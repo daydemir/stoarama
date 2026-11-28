@@ -46,7 +46,7 @@ def load_contract():
              "StitchEvidenceSnapshot", "StitchNativeEvidenceStage", "stitch_evidence_index",
              "StitchEvidenceLedger", "StitchEvidenceDispatch", "StitchEvidenceProgress",
              "stitch_evidence_task", "parse_certification_timestamp", "MediaCertificationError"}
-    constants = {"CLIENT_VERSION", "LOW_MEMORY_COPY_CLIENT_VERSION", "LOW_MEMORY_CLEANUP_CLIENT_VERSION", "KEEP20_CLEANUP_CLIENT_VERSION", "FAST_COPY_CLIENT_VERSION", "NAS_INSTALLED_RECEIPT_VERSION",
+    constants = {"CLIENT_VERSION", "LOW_MEMORY_COPY_CLIENT_VERSION", "LOW_MEMORY_CLEANUP_CLIENT_VERSION", "KEEP20_CLEANUP_CLIENT_VERSION", "FAST_COPY_CLIENT_VERSION", "NAS_INSTALLED_RECEIPT_VERSION", "NAS_VERIFICATION_ONLY_VERSION",
                  "STITCH_READBACK_SCHEMA_SHA", "STITCH_READBACK_SCHEMA_JSON",
                  "STITCH_PROOF_SCHEMA_SHA", "STITCH_PROOF_SCHEMA_JSON", "V85R_MANIFEST_SHA",
                  "STITCH_POLICY", "STITCH_REVISION", "STITCH_CORPUS_SHA", "STITCH_PROOF_SOURCE_SHA",
@@ -62,7 +62,9 @@ def load_contract():
             selected.append(node)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in constants:
+                if isinstance(target, ast.Name) and target.id in ("NAS_RECEIPT_ONLY_VERSIONS", "FAST_COPY_READ_VERSIONS"):
+                    selected.append(node)
+                elif isinstance(target, ast.Name) and target.id in constants:
                     if target.id == "STITCH_PROOF_MAX_BYTES":
                         assert ast.unparse(node.value) == "128 * 1024 * 1024"
                         namespace[target.id] = 128*1024*1024

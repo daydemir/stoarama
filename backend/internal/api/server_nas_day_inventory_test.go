@@ -73,6 +73,7 @@ INSERT INTO storage_destinations(id,account_id,name,endpoint,region,bucket,acces
  VALUES(1,47,'test','https://storage.example.test','auto','bucket','fixture',decode('00','hex'));
 INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
  VALUES(335,47,1,'brzeg','https://storage.example.test','* * * * *','Europe/Warsaw','paused',17216,now())`)
+	exec(`UPDATE connections SET client_version=$1 WHERE id=13`, nasVerificationOnlyClientVersion)
 	var ke bool
 	if err := pool.QueryRow(ctx, `SELECT keep_everything FROM nas_media_keep20_windows WHERE stream_id=17216`).Scan(&ke); err != nil || ke {
 		t.Fatalf("fixture stream must be pinned and not Keep Everything: ke=%v err=%v", ke, err)
@@ -133,7 +134,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	}
 	lease := func() nasDayInventoryLeaseResponse {
 		t.Helper()
-		code, body := call(47, nasDayInventoryClientVersion, "/day-inventory/lease", map[string]any{"client_version": nasDayInventoryClientVersion})
+		code, body := call(47, nasVerificationOnlyClientVersion, "/day-inventory/lease", map[string]any{"client_version": nasVerificationOnlyClientVersion})
 		var resp nasDayInventoryLeaseResponse
 		if code != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil {
 			t.Fatalf("lease status=%d body=%s", code, body)
@@ -156,12 +157,12 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	}
 
 	// Every other release is refused before anything is leased.
-	for _, version := range []string{nasOutputRestoreClientVersion, nasDayInventoryClientVersion + "-extra", "development"} {
+	for _, version := range []string{nasOutputRestoreClientVersion, nasDayInventoryClientVersion + "-extra", nasVerificationOnlyClientVersion + "-extra", "development"} {
 		if code, body := call(47, version, "/day-inventory/lease", map[string]any{}); code != http.StatusConflict {
 			t.Fatalf("release %q leased an inventory: %d %s", version, code, body)
 		}
 	}
-	if code, body := call(48, nasDayInventoryClientVersion, "/day-inventory/lease", map[string]any{}); code != http.StatusForbidden {
+	if code, body := call(48, nasVerificationOnlyClientVersion, "/day-inventory/lease", map[string]any{}); code != http.StatusForbidden {
 		t.Fatalf("connection running another release leased: %d %s", code, body)
 	}
 
@@ -192,8 +193,8 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		{RelativePath: "joined/03_Brzeg/September/25-Friday/x_hour_08_080000-085959.mp4", Kind: nasDayInventoryJoined, SizeBytes: 3, SHA256: strings.Repeat("b", 64)},
 	}
 	report := func(attempt int, files []nasDayInventoryFile, errText string) (int, string) {
-		return call(47, nasDayInventoryClientVersion, fmt.Sprintf("/day-inventory/%d/result", u.UnitID), nasDayInventoryResult{
-			Attempt: attempt, StartedAt: time.Now().Add(-time.Minute), ClientVersion: nasDayInventoryClientVersion, Files: files, Error: errText})
+		return call(47, nasVerificationOnlyClientVersion, fmt.Sprintf("/day-inventory/%d/result", u.UnitID), nasDayInventoryResult{
+			Attempt: attempt, StartedAt: time.Now().Add(-time.Minute), ClientVersion: nasVerificationOnlyClientVersion, Files: files, Error: errText})
 	}
 	if code, _ := report(2, files, ""); code != http.StatusConflict {
 		t.Fatalf("stale attempt accepted: %d", code)

@@ -80,11 +80,16 @@ const nasOutputRestoreClientVersion = "r2-copy-v8-output-restore"
 // capability is exactly output-restore's.
 const nasDayInventoryClientVersion = "r2-copy-v8-inventory"
 
-// Receipt-only successor keeps read/copy compatibility, never cleanup execution.
+// Receipt-only releases keep read/copy eligibility.
 const nasInstalledReceiptClientVersion = "r2-copy-v8-inventory-receipt"
+const nasVerificationOnlyClientVersion = "r2-copy-v8-inventory-verify-only"
+
+func nasReceiptOnlyCopyVersion(version string) bool {
+	return version == nasInstalledReceiptClientVersion || version == nasVerificationOnlyClientVersion
+}
 
 // Only these releases lease stream-day inventories.
-var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasInstalledReceiptClientVersion}
+var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion}
 
 // These releases receive day permits with a mode.
 var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
@@ -103,16 +108,16 @@ func nasFastCopyLine(version string) bool {
 
 // Raw-copy protocol compatibility is separate from cleanup evidence eligibility.
 func nasR2FastCopyLine(version string) bool {
-	return nasFastCopyLine(version) || version == nasInstalledReceiptClientVersion
+	return nasFastCopyLine(version) || nasReceiptOnlyCopyVersion(version)
 }
 
 // These releases have raw-copy authority only.
 func nasLowMemoryRawCopyOnly(version string) bool {
 	switch version {
-	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasInstalledReceiptClientVersion:
+	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
 		return true
 	default:
-		return false
+		return nasReceiptOnlyCopyVersion(version)
 	}
 }
 
@@ -122,10 +127,10 @@ func nasCopySupportsVersion(version string) bool {
 	switch version {
 	case nasCleanupCertifiedStitchVersion, NASR2CopyPagedClientVersion, nasCleanupR2CopyDiagnosticsClientVersion, nasCleanupR2CopyProgressClientVersion, nasCleanupR2CopyClientVersion, "v85r-nas-proof-v1", nasCleanupProofClientVersion,
 		nasCleanupR2CopyControlClientVersion, nasCleanupItemTruthClientVersion, nasCleanupFreshPermitClientVersion,
-		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasInstalledReceiptClientVersion:
+		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
 		return true
 	default:
-		return false
+		return nasReceiptOnlyCopyVersion(version)
 	}
 }
 

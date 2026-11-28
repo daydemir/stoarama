@@ -100,7 +100,7 @@ func TestNASSelectedVerifyLifecycle(t *testing.T) {
 	}
 	lease := func() nasSelectedVerifyTask {
 		t.Helper()
-		code, out := call(s.handleAccountConnectionSelectedVerifyLease, 47, 5, "", nasSelectedVerifyLeaseRequest{MaxTasks: 1, ClientVersion: "test"})
+		code, out := call(s.handleAccountConnectionSelectedVerifyLease, 47, 5, "", nasSelectedVerifyLeaseRequest{MaxTasks: 1, ClientVersion: nasVerificationOnlyClientVersion})
 		if code != 200 {
 			t.Fatalf("lease %d %v", code, out)
 		}
@@ -113,7 +113,7 @@ func TestNASSelectedVerifyLifecycle(t *testing.T) {
 		return response.Tasks[0]
 	}
 	first := lease()
-	result := nasSelectedVerifyResultRequest{Attempt: first.Attempt, PlanSHA256: first.PlanSHA256, Outcome: "match", DurationMS: 1}
+	result := nasSelectedVerifyResultRequest{Attempt: first.Attempt, PlanSHA256: first.PlanSHA256, Outcome: "match", DurationMS: 1, ClientVersion: nasVerificationOnlyClientVersion}
 	if code, _ := call(s.handleAccountConnectionSelectedVerifyResult, 48, 6, "1", result); code != 409 {
 		t.Fatalf("foreign result %d", code)
 	}
@@ -133,6 +133,10 @@ func TestNASSelectedVerifyLifecycle(t *testing.T) {
 	result.Attempt = second.Attempt
 	if code, out := call(s.handleAccountConnectionSelectedVerifyResult, 47, 5, "1", result); code != 200 {
 		t.Fatalf("result=%d %v", code, out)
+	}
+	var storedVersion string
+	if err := pool.QueryRow(ctx, `SELECT client_version FROM nas_selected_verify_items WHERE id=1`).Scan(&storedVersion); err != nil || storedVersion != nasVerificationOnlyClientVersion {
+		t.Fatalf("selected read receipt version=%q err=%v", storedVersion, err)
 	}
 	if code, _ := call(s.handleAccountConnectionSelectedVerifyResult, 47, 5, "1", result); code != 200 {
 		t.Fatalf("ACK retry=%d", code)

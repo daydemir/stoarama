@@ -72,6 +72,8 @@ func TestNASClientAdmissionExactVersions(t *testing.T) {
 		{nasDayInventoryClientVersion, true, true, false},
 		{nasInstalledReceiptClientVersion, false, true, false},
 		{nasInstalledReceiptClientVersion + "-extra", false, false, false},
+		{nasVerificationOnlyClientVersion, false, true, false},
+		{nasVerificationOnlyClientVersion + "-extra", false, false, false},
 		{nasDayInventoryClientVersion + "-extra", false, false, false},
 		{nasKeep20CleanupClientVersion + "-extra", false, false, false},
 		{"r2-copy-v5-extra", false, false, false},
@@ -534,11 +536,12 @@ func TestNASClientAdmissionModernNativeIdentity(t *testing.T) {
 }
 
 func TestInstalledReceiptVersionReadOnlyAdmission(t *testing.T) {
-	v := nasInstalledReceiptClientVersion
-	if nasCleanupSupportsExecution(v) || nasCleanupSupportsGroupedExecution(v) || nasClientSupportsStitchProof(v) || nasFastCopyLine(v) || SupportsNASStorageBudget(v) || slices.Contains(nasCleanupDayVersions, v) || slices.Contains(nasCleanupDayModeVersions, v) || slices.Contains(nasCleanupDayKEVersions, v) {
-		t.Fatal("receipt release gained cleanup or stitch capability")
-	}
-	if !nasR2FastCopyLine(v) || !nasLowMemoryRawCopyOnly(v) || !nasCopySupportsVersion(v) || nasStorageBudgetVersion(v) != v || !slices.Contains(nasDayInventoryVersions, v) {
-		t.Fatal("receipt release lost existing read-only/copy eligibility")
+	for _, v := range []string{nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion} {
+		if nasCleanupSupportsExecution(v) || nasCleanupSupportsGroupedExecution(v) || nasClientSupportsStitchProof(v) || nasFastCopyLine(v) || SupportsNASStorageBudget(v) || slices.Contains(nasCleanupDayVersions, v) || slices.Contains(nasCleanupDayModeVersions, v) || slices.Contains(nasCleanupDayKEVersions, v) {
+			t.Fatalf("%s gained cleanup or stitch capability", v)
+		}
+		if !nasR2FastCopyLine(v) || !nasLowMemoryRawCopyOnly(v) || !nasCopySupportsVersion(v) || nasStorageBudgetVersion(v) != v || !slices.Contains(nasDayInventoryVersions, v) {
+			t.Fatalf("%s lost read-only/copy eligibility", v)
+		}
 	}
 }

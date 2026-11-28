@@ -139,13 +139,25 @@ class HeartbeatFreshStorageTests(unittest.TestCase):
             self.assertNotIn("artifact_sha256", runtime.heartbeat_payload(None)["host"]["release"])
 
     def test_receipt_release_keeps_fast_copy_and_no_local_stitch(self):
-        with mock.patch.object(pull, "CLIENT_VERSION", pull.NAS_INSTALLED_RECEIPT_VERSION), \
-             mock.patch.object(pull, "r2_fast_copy_worker") as fast, \
-             mock.patch.object(pull, "r2_copy_worker") as slow:
-            self.assertFalse(pull.StitchSwitches().local_enabled)
-            pull.r2_copy_loop(None, None, None, None)
-            fast.assert_called_once_with(None, None, None, None)
-            slow.assert_not_called()
+        for version in (pull.NAS_INSTALLED_RECEIPT_VERSION, pull.NAS_VERIFICATION_ONLY_VERSION):
+            with self.subTest(version=version), \
+                 mock.patch.object(pull, "CLIENT_VERSION", version), \
+                 mock.patch.object(pull, "r2_fast_copy_worker") as fast, \
+                 mock.patch.object(pull, "r2_copy_worker") as slow:
+                self.assertFalse(pull.StitchSwitches().local_enabled)
+                pull.r2_copy_loop(None, None, None, None)
+                fast.assert_called_once_with(None, None, None, None)
+                slow.assert_not_called()
+
+    def test_verification_only_release_reports_actual_installed_digest(self):
+        self.cfg.is_candidate = False
+        self.cfg.current_file.write_bytes(b"verification-only installed artifact")
+        runtime = pull.Runtime(self.cfg)
+        runtime.stable_marked = True
+        runtime.host_facts = lambda: {"machine": "x86_64"}
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.NAS_VERIFICATION_ONLY_VERSION):
+            release = runtime.heartbeat_payload(None)["host"]["release"]
+        self.assertEqual(release["artifact_sha256"], hashlib.sha256(self.cfg.current_file.read_bytes()).hexdigest())
 
     def test_sample_follows_inventory_and_host_assembly(self):
         runtime = pull.Runtime(self.cfg)
