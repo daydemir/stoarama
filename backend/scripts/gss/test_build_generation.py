@@ -161,6 +161,154 @@ class SyntheticBuildTests(unittest.TestCase):
         body = Path(local).read_bytes() if os.path.exists(local) else Path(os.path.join(self.fx.assets_dir, o['key'])).read_bytes()
         return json.loads(gzip.decompress(body) if path.endswith('.gz') else body)
 
+    def rewrite(self, path, o):
+        """Replace one parent asset body and its registry entry (the fixture's parents are hash-checked)."""
+        body = self.fx.encode(path, o)
+        name = 'manifest' if path.startswith('/api/') else path.rsplit('/', 1)[1]
+        key = b.ASSET_PREFIX + hashlib.sha256(body).hexdigest() + '/' + name
+        local = os.path.join(self.fx.assets_dir, key)
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        Path(local).write_bytes(body)
+        old = self.fx.parent['assets'][path]
+        self.fx.parent['assets'][path] = dict(old, key=key, sha256=hashlib.sha256(body).hexdigest(),
+                                             size_bytes=len(body), etag='"' + hashlib.md5(body).hexdigest() + '"')
+        self.fx.holds.append({'object_key': key, 'kind': hold_kind(path), 'recording_id': old.get('recording_id'),
+                              'relative_path': f'rel/{name}'})
+        Path(self.fx.registry_path).write_bytes(gzip.compress(b.dumps(self.fx.parent)))
+
+    def test_timeline_names_claim_one_output_each(self):
+        """A kept historical row repeating a current file's name takes its own output name; the
+        current path bytes and every non-colliding name stay exactly as the parent served them."""
+        rid, oid = RIDS[0], RIDS[0] * 1000 + 2
+        name, path = 'collision_hour_02.mp4', f'{rid}_Folder/July/Thursday/collision_hour_02.mp4'
+        man = self.store.load(f'/public/manifests/{rid}.json')
+        for o in man['outputs']:
+            if str(o['id']) == str(oid):
+                o['path'] = path
+        self.rewrite(f'/public/manifests/{rid}.json', man)
+        self.rewrite(f'/api/coverage-delivery/manifest?stream={rid}&scope=available', man)
+        sp = self.store.load(f'/public/streams/{rid}.json')
+        # Hour 0 of day 0 is served by the assembly, so its rows are the historical ones.
+        historical, other_oid = sp['days'][0]['hours'][0][9][0][0], sp['days'][0]['hours'][0][9][1][0]
+        kept_name = sp['days'][0]['hours'][0][9][1][8]
+        sp['days'][0]['hours'][0][9][0][8] = name
+        for p in (q for day in sp['days'] for h in day['hours'] for q in h[9]):
+            if str(p[0]) == str(oid):
+                p[8] = name  # a current row names its own delivered file
+        self.rewrite(f'/public/streams/{rid}.json', sp)
+        self.store = b.AssetStore(self.fx.parent, self.fx.assets_dir)
+        present = b.select_files(self.fx.parent, list(self.fx.parent['files']))
+        out, changed = b.rebuild(self.store, self.fx.parent['recording_ids'], present, GEN, NOW)
+        self.assertIn(rid, changed)
+        new = out[f'/public/streams/{rid}.json']
+        rows = {str(p[0]): p[8] for day in new['days'] for h in day['hours'] for p in h[9]}
+        self.assertEqual(rows[str(historical)], f'source-{historical}.mp4')
+        self.assertEqual(rows[str(oid)], name)
+        self.assertEqual(rows[str(other_oid)], kept_name)
+        self.assertNotIn(kept_name, (f'source-{historical}.mp4',))
+        self.assertEqual(new['current_download_paths'][str(oid)], path)
+        self.assertEqual(out[f'/public/streams/{RIDS[1]}.json'], self.store.load(f'/public/streams/{RIDS[1]}.json'))
+        # A rebuild of the repaired generation is stable: nothing is renamed twice.
+        store = b.OverlayStore(self.store, out)
+        again, changed_again = b.rebuild(store, self.fx.parent['recording_ids'], present, GEN, NOW)
+        self.assertEqual(again[f'/public/streams/{rid}.json'], new)
+        self.assertEqual(changed_again, set())
+
+    def test_a_missing_or_stale_cached_path_map_takes_the_manifest(self):
+        """A legacy parent can cache no map (or a stale one) while its manifest assembly is live:
+        the manifest is the authority, so the assembly's name is a claim without a timeline row."""
+        rid = RIDS[0]
+        asm = assembly_id(rid)
+        asm_path = N.delivery_path(FX_NAMES, rid, DAYS[0], 1, 1, 1)
+        man = self.store.load(f'/public/manifests/{rid}.json')
+        for o in man['outputs']:
+            if str(o['id']) == asm:
+                o['path'] = asm_path
+        self.rewrite(f'/public/manifests/{rid}.json', man)
+        self.rewrite(f'/api/coverage-delivery/manifest?stream={rid}&scope=available', man)
+        sp = self.store.load(f'/public/streams/{rid}.json')
+        historical = sp['days'][0]['hours'][0][9][0][0]  # replaced by the assembly: not current
+        sp['days'][0]['hours'][0][9][0][8] = asm_path.rsplit('/', 1)[-1]
+        sp.pop('current_download_paths')          # the absent legacy cache
+        self.rewrite(f'/public/streams/{rid}.json', sp)
+        self.store = b.AssetStore(self.fx.parent, self.fx.assets_dir)
+        present = b.select_files(self.fx.parent, list(self.fx.parent['files']))
+        out, changed = b.rebuild(self.store, self.fx.parent['recording_ids'], present, GEN, NOW)
+        self.assertIn(rid, changed)
+        new = out[f'/public/streams/{rid}.json']
+        rows = {str(p[0]): p[8] for day in new['days'] for h in day['hours'] for p in h[9]}
+        self.assertEqual(rows[str(historical)], f'source-{historical}.mp4')
+        self.assertEqual(new['current_download_paths'][asm], asm_path)  # rebuilt from the manifest
+        self.assertEqual(new['current_download_generation'], GEN)
+        # A stale cache naming the assembly's path for an old id is no claim of its own.
+        sp['current_download_paths'] = {asm: asm_path, str(historical): 'elsewhere/old.mp4'}
+        self.rewrite(f'/public/streams/{rid}.json', sp)
+        self.store = b.AssetStore(self.fx.parent, self.fx.assets_dir)
+        out2, changed2 = b.rebuild(self.store, self.fx.parent['recording_ids'], present, GEN, NOW)
+        self.assertIn(rid, changed2)
+        new2 = out2[f'/public/streams/{rid}.json']
+        self.assertEqual({str(p[0]): p[8] for day in new2['days'] for h in day['hours'] for p in h[9]}[str(historical)],
+                         f'source-{historical}.mp4')
+        self.assertEqual(new2['current_download_paths'],
+                         {str(o['id']): o['path'] for o in man['outputs'] if o['available']})
+
+    def test_an_unnameable_collision_fails_closed(self):
+        rid = RIDS[0]
+        sp = self.store.load(f'/public/streams/{rid}.json')
+        parts = sp['days'][0]['hours'][0][9]
+        later = sp['days'][0]['hours'][1][9][0]
+        historical, other = parts[0][0], parts[1][0]
+        parts[0][8] = parts[1][8] = 'same.mp4'
+        later[8] = f'source-{historical}.mp4'
+        self.rewrite(f'/public/streams/{rid}.json', sp)
+        self.store = b.AssetStore(self.fx.parent, self.fx.assets_dir)
+        present = b.select_files(self.fx.parent, list(self.fx.parent['files']))
+        with self.assertRaisesRegex(SystemExit, 'cannot be named'):
+            b.rebuild(self.store, self.fx.parent['recording_ids'], present, GEN, NOW)
+
+    def test_a_filename_repair_keeps_availability(self):
+        """A real build whose only change is a repaired historical file name stays available: the
+        served outputs, their times and their order are untouched."""
+        rid, oid = RIDS[0], RIDS[0] * 1000 + 2
+        name, path = 'collision_hour_02.mp4', f'{rid}_Folder/July/Thursday/collision_hour_02.mp4'
+        man = self.store.load(f'/public/manifests/{rid}.json')
+        for o in man['outputs']:
+            if str(o['id']) == str(oid):
+                o['path'] = path
+        self.rewrite(f'/public/manifests/{rid}.json', man)
+        self.rewrite(f'/api/coverage-delivery/manifest?stream={rid}&scope=available', man)
+        sp = self.store.load(f'/public/streams/{rid}.json')
+        historical = sp['days'][0]['hours'][0][9][0][0]
+        sp['days'][0]['hours'][0][9][0][8] = name
+        for p in (q for day in sp['days'] for h in day['hours'] for q in h[9]):
+            if str(p[0]) == str(oid):
+                p[8] = name
+        self.rewrite(f'/public/streams/{rid}.json', sp)
+        self.store = b.AssetStore(self.fx.parent, self.fx.assets_dir)
+        best14 = {r: {(d, 'R') for d in DAYS} for r in RIDS}
+        present = b.select_files(self.fx.parent, list(self.fx.parent['files']))
+        out = self.out('collision')
+        summary = self.fx.build(present, out, best14)
+        self.assertEqual(summary['availability'], {'available': len(RIDS), 'partial': 0})
+        reg = b.read_registry(os.path.join(out, 'registry.json.gz'))
+        new = self.object(out, reg, f'/public/streams/{rid}.json')
+        self.assertEqual({str(p[0]): p[8] for day in new['days'] for h in day['hours'] for p in h[9]}[str(historical)],
+                         f'source-{historical}.mp4')
+        self.assertEqual(new['current_download_paths'][str(oid)], path)
+        md = {s['id']: s for s in self.object(out, reg, '/public/metadata.json')['streams']}
+        self.assertEqual(md[rid]['availability'], 'available')
+        go_validate(self, os.path.join(out, 'registry.json.gz'))
+        # Any change to a served output other than part[8] still makes the stream partial.
+        for field, value in ((2, 1799.0), (3, 13.0), (9, 0), (10, 0)):
+            out, _ = b.rebuild(self.store, self.fx.parent['recording_ids'], present, GEN, NOW)
+            out[f'/public/streams/{rid}.json']['days'][1]['hours'][0][9][0][field] = value
+            result = b.annotate_availability(out, self.store, best14)
+            self.assertEqual(result['partial'], 1, field)
+        # A dropped part is a real difference too.
+        out, _ = b.rebuild(self.store, self.fx.parent['recording_ids'], present, GEN, NOW)
+        del out[f'/public/streams/{rid}.json']['days'][1]['hours'][0][9][0]
+        self.assertEqual(b.annotate_availability(out, self.store, best14)['partial'], 1)
+
     def test_a_vetoed_assembly_is_never_published(self):
         rid = RIDS[0]
         present = b.select_files(self.fx.parent, list(self.fx.parent['files']))

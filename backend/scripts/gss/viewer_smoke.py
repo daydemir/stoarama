@@ -21,6 +21,7 @@ ensureDownloadPaths):
 Exits nonzero listing every broken stream.
 """
 import argparse
+import collections
 import gzip
 import json
 import os
@@ -124,6 +125,31 @@ def project(parts, assemblies, all_parts):
     return out
 
 
+def name_problems(rid, data, *maps):
+    """Problems with the file names one public stream asset claims, or [] for none.
+
+    Every name a stream delivers is one output: each timeline row's part[8] basename and every
+    current download path's basename in any of `maps`. An assembly has no timeline row, so only a
+    path names it, and the raw current_download_paths field and the available manifest are both
+    claims whichever of them the page picks at runtime. A name is NFC case-folded and belongs to
+    exactly one output id in this stream; one id may claim a name repeatedly."""
+    claims, problems = {}, []
+    rows = [(str(p[0]), p[8]) for day in data.get('days', ()) for h in day.get('hours', ()) for p in h[9]]
+    named = [(str(i), p.rsplit('/', 1)[-1]) for m in maps for i, p in (m or {}).items()]
+    for oid, name in rows + named:
+        if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name or '\\' in name \
+                or CONTROL.search(name):
+            problems.append(f'{rid}: output {oid} has an unusable file name {name!r}')
+            continue
+        claims.setdefault(delivery_naming.fold(name), collections.defaultdict(set))[name].add(oid)
+    for folded, by_name in sorted(claims.items()):
+        owners = set().union(*by_name.values())
+        if len(owners) > 1:
+            problems.append(f'{rid}: {sorted(by_name)[0]} is the file name of {len(owners)} outputs, e.g. '
+                            f'{sorted(owners)[:3]}')
+    return problems
+
+
 def check_stream(src, r, gen, names, growth, catalog, mode):
     rid = r['id']
     problems = []
@@ -163,6 +189,10 @@ def check_stream(src, r, gen, names, growth, catalog, mode):
     missing = [str(o['id']) for o in available if str(o['id']) not in paths]
     if missing:
         problems.append(f'{len(missing)} available files have no download path, e.g. {missing[:3]}')
+    # Both maps are claims even though the page uses one: the raw cached field a generation may
+    # still carry, and the available manifest (which names assemblies the timeline cannot).
+    problems += name_problems(rid, data, paths, data.get('current_download_paths') or {},
+                              {str(o['id']): o['path'] for o in available if isinstance(o.get('path'), str)})
     served = sorted((rid, o['local_date'], paths[str(o['id'])]) for o in available if str(o['id']) in paths)
     problems += delivery_naming.check_paths(names, served)
     folder = catalog[rid].get('folder')

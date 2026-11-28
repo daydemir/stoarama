@@ -74,5 +74,56 @@ class NamingTests(unittest.TestCase):
         self.assertTrue(any('not a delivery name' in x for x in N.check_paths(self.names, [(379, '2026-08-05', good[0][2])])))
 
 
+class RepairTests(unittest.TestCase):
+    """A timeline row's own name may repeat another output's name; only rows that are not current move."""
+
+    def stream(self, rows):
+        return {'days': [{'date': '2026-07-23', 'hours': [
+            ['collated', 3600.0, 3600.0, 0.0, 60, 3600.0, 0, 0.0, 3600.0,
+             [[oid, k + 1, 1800.0, k * 1800.0, k * 1800.0 + 1800.0, 1800.0, 60, 0, name, 1, None]
+              for k, (oid, name) in enumerate(rows)], [], 3]]}]}
+
+    def test_a_historical_row_takes_its_output_identity(self):
+        s = self.stream([(148067, '335_hour_03_part_03.mp4'), (148068, '335_hour_03_part_03.mp4')])
+        cur = {'148068': 'D/July/Thursday/335_hour_03_part_03.mp4'}
+        renames, problems = N.repair_stream_names(s, cur)
+        self.assertEqual((renames, problems), ({'148067': 'source-148067.mp4'}, []))
+        self.assertEqual([p[8] for p in s['days'][0]['hours'][0][9]], ['source-148067.mp4', '335_hour_03_part_03.mp4'])
+
+    def test_nothing_moves_without_a_collision(self):
+        s = self.stream([(148067, 'a.mp4'), (148068, 'b.mp4')])
+        self.assertEqual(N.repair_stream_names(s, {'148068': 'D/b.mp4'}), ({}, []))
+        self.assertEqual([p[8] for p in s['days'][0]['hours'][0][9]], ['a.mp4', 'b.mp4'])
+
+    def test_the_current_name_is_never_moved(self):
+        # The current row keeps its name even when a historical row claimed it first.
+        s = self.stream([(148067, 'x.mp4'), (148068, 'x.mp4')])
+        renames, _ = N.repair_stream_names(s, {'148068': 'D/x.mp4'})
+        self.assertEqual(renames, {'148067': 'source-148067.mp4'})
+
+    def test_an_assembly_name_is_a_claim_without_a_row(self):
+        s = self.stream([(148067, 'sha256_9f24_hour_01_part_01.mp4'), (148068, 'y.mp4')])
+        renames, _ = N.repair_stream_names(s, {'148068': 'D/y.mp4',
+                                               'sha256:9f24': 'D/sha256_9f24_hour_01_part_01.mp4'})
+        self.assertEqual(renames, {'148067': 'source-148067.mp4'})
+
+    def test_case_fold_and_nfc_collisions_are_names(self):
+        s = self.stream([(148067, 'A_hour_03.MP4'), (148068, 'a_hour_03.mp4')])
+        self.assertEqual(N.repair_stream_names(s, {'148068': 'D/a_hour_03.mp4'})[0], {'148067': 'source-148067.mp4'})
+        self.assertEqual(N.fold('Valašské'), N.fold('VALAŠSKÉ'))
+
+    def test_a_taken_output_name_fails_closed(self):
+        # A row whose own name is another row's historical target cannot be named; no silent skip.
+        s = self.stream([(148067, 'dup.mp4'), (148068, 'dup.mp4'), (148069, 'source-148067.mp4')])
+        renames, problems = N.repair_stream_names(s, {'148068': 'D/dup.mp4'})
+        self.assertEqual(renames, {})
+        self.assertTrue(any('source-148067.mp4' in p for p in problems))
+
+    def test_repair_is_idempotent(self):
+        s = self.stream([(148067, 'dup.mp4'), (148068, 'dup.mp4')])
+        N.repair_stream_names(s, {'148068': 'D/dup.mp4'})
+        self.assertEqual(N.repair_stream_names(s, {'148068': 'D/dup.mp4'}), ({}, []))
+
+
 if __name__ == '__main__':
     unittest.main()
