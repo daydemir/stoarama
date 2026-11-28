@@ -79,6 +79,12 @@ BEGIN
    RAISE EXCEPTION 'survivor protection conflicts with R2 retirement history';
   END IF;
  ELSE
+  -- Existing receipt writers take the public fence exclusively before plan
+  -- and item locks. A contradictory receipt may invalidate an earlier keep;
+  -- do not observe the old MVCC state while such a receipt is in flight.
+  IF NOT pg_try_advisory_xact_lock_shared(7343226011101) THEN
+   RAISE EXCEPTION 'NAS cleanup receipt admission is busy' USING ERRCODE='55P03';
+  END IF;
   -- Existing singleton row is locked by cleanup permit and media publication
   -- admission. Do not admit on a stale maintenance flag or a busy operation.
   SELECT active INTO maintenance_active FROM nas_cleanup_maintenance WHERE singleton FOR UPDATE NOWAIT;
@@ -102,7 +108,12 @@ BEGIN
        OR (i.state='keep' AND i.outcome->>'outcome'='unverified'
         AND i.outcome->'refusal_protocol'='1'::jsonb AND i.outcome->'unlink_attempted'='false'::jsonb
         AND i.outcome->>'refusal_reason' IN ('deadline_exceeded','proof_mismatch','permit_expired','execution_disabled','local_guard','pre_unlink_failure'))),false))
-   OR EXISTS(SELECT 1 FROM nas_cleanup_day_plans p WHERE p.units<>(SELECT count(*) FROM nas_cleanup_day_units u WHERE u.plan_id=p.id))
+   OR EXISTS(SELECT 1 FROM nas_cleanup_plans p CROSS JOIN LATERAL (
+     SELECT count(*) AS n,coalesce(max(i.ordinal),0) AS last FROM nas_cleanup_items i WHERE i.plan_id=p.id) x
+     WHERE jsonb_array_length(p.manifest)<>x.n OR x.last<>x.n)
+   OR EXISTS(SELECT 1 FROM nas_cleanup_day_plans p CROSS JOIN LATERAL (
+     SELECT count(*) AS n,coalesce(max(u.ordinal),0) AS last FROM nas_cleanup_day_units u WHERE u.plan_id=p.id) x
+     WHERE p.units<>x.n OR x.last<>x.n)
    OR EXISTS(SELECT 1 FROM nas_cleanup_day_units u WHERE
      (u.attempt=0 AND (u.permit_token_sha256 IS NOT NULL OR u.permit_expires_at IS NOT NULL OR jsonb_array_length(u.receipts)<>0))
      OR (u.attempt>0 AND (u.permit_token_sha256 IS NULL OR u.permit_expires_at IS NOT NULL OR u.state='permitted'
