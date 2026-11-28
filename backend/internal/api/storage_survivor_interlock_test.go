@@ -148,7 +148,7 @@ func survivorNASFixturePlans(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
-const survivorFilePermitSQL = `UPDATE nas_cleanup_items SET state='delete_issued',delete_ever_issued=true,attempt=1,permit_expires_at=now()-interval '1 hour' WHERE id=800`
+const survivorFilePermitSQL = `UPDATE nas_cleanup_items SET state='delete_issued',delete_ever_issued=true,attempt=1,proof_sha256=repeat('a',64),permit_expires_at=now()-interval '1 hour' WHERE id=800`
 const survivorDayPermitSQL = `UPDATE nas_cleanup_day_units SET state='permitted',attempt=1,permit_token_sha256=repeat('a',64),permit_expires_at=now()-interval '1 hour' WHERE id=801`
 
 func TestStorageSurvivorNASInterlock(t *testing.T) {
@@ -207,6 +207,8 @@ func TestStorageSurvivorNASInterlock(t *testing.T) {
 	survivorRequireRefusal(t, err, "prevents maintenance fence release")
 	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_maintenance`)
 	survivorRequireRefusal(t, err, "prevents maintenance fence release")
+	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_units`)
+	survivorRequireRefusal(t, err, "cleanup audit is immutable")
 	// Non-authorizing observations and receipt state may still be recorded.
 	exec(`UPDATE nas_cleanup_items SET state='would_delete' WHERE id=800`)
 }
@@ -219,6 +221,7 @@ func TestStorageSurvivorNASUnresolvedPermits(t *testing.T) {
  UPDATE nas_cleanup_day_units SET state='client_refused',receipts='[{"attempt":2,"outcome":"refused","media_files":0,"media_bytes":0,"sidecar_files":0,"sidecar_bytes":0,"remaining_files":1,"refusal":"fixture","client_version":"fixture"}]',permit_expires_at=NULL WHERE id=801`},
 		{"duplicate receipt attempt", survivorDayPermitSQL, `UPDATE nas_cleanup_day_units SET attempt=2,permit_token_sha256=repeat('b',64),permit_expires_at=now()-interval '1 minute' WHERE id=801;
  UPDATE nas_cleanup_day_units SET state='deleted',receipts='[{"attempt":2,"outcome":"deleted"},{"attempt":2,"outcome":"deleted"}]',permit_expires_at=NULL WHERE id=801`},
+		{"malformed receipt with correct attempt", survivorDayPermitSQL, `UPDATE nas_cleanup_day_units SET state='client_refused',receipts='[{"attempt":1,"outcome":"refused"}]',permit_expires_at=NULL WHERE id=801`},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			pool, exec, _ := dayFixture(t)
@@ -233,6 +236,45 @@ func TestStorageSurvivorNASUnresolvedPermits(t *testing.T) {
 			survivorRequireRefusal(t, err, "deletion authority has not reconciled")
 		})
 	}
+}
+
+func TestStorageSurvivorNASFileReceiptHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, outcome string
+		allowed              bool
+	}{
+		{"missing receipt", "deleted", `NULL`, false},
+		{"wrong proof", "deleted", `jsonb_build_object('attempt',1,'plan_sha256',repeat('e',64),'proof_sha256',repeat('f',64),'outcome','deleted')`, false},
+		{"exact deleted", "deleted", `jsonb_build_object('attempt',1,'plan_sha256',repeat('e',64),'proof_sha256',repeat('a',64),'outcome','deleted')`, true},
+		{"exact certified refusal", "keep", `jsonb_build_object('attempt',1,'plan_sha256',repeat('e',64),'proof_sha256',repeat('a',64),'outcome','unverified','refusal_protocol',1,'unlink_attempted',false,'refusal_reason','deadline_exceeded')`, true},
+		{"legacy refusal", "keep", `jsonb_build_object('attempt',1,'plan_sha256',repeat('e',64),'proof_sha256',repeat('a',64),'outcome','unverified','unlink_attempted',false,'refusal_reason','deadline_exceeded')`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, exec, _ := dayFixture(t)
+			survivorNASFixturePlans(t, pool)
+			exec(survivorFilePermitSQL)
+			exec(`UPDATE nas_cleanup_items SET state=$1,proof_sha256=repeat('a',64),outcome=`+tc.outcome+` WHERE id=800`, tc.state)
+			exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+			_, err := pool.Exec(context.Background(), survivorNASFixture)
+			if tc.allowed {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				survivorRequireRefusal(t, err, "deletion authority has not reconciled")
+			}
+		})
+	}
+}
+
+func TestStorageSurvivorNASMissingDayUnit(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	// A declared unit missing from historical data cannot prove no authority.
+	exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes)
+ VALUES(82,47,13,'survivor-missing-day','bcc670a34024c2f8e2ba3df2566397f370d03e93ff33a7bb828c4b83eb123393',repeat('e',64),1,1,20)`)
+	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+	_, err := pool.Exec(context.Background(), survivorNASFixture)
+	survivorRequireRefusal(t, err, "deletion authority has not reconciled")
 }
 
 func TestStorageSurvivorNASReconciledDayHistory(t *testing.T) {

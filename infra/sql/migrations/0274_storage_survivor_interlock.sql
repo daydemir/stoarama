@@ -29,6 +29,26 @@ CREATE TABLE storage_survivor_reservations (
 CREATE UNIQUE INDEX storage_survivor_r2_identity ON storage_survivor_reservations(bucket,location) WHERE store='r2';
 CREATE UNIQUE INDEX storage_survivor_nas_identity ON storage_survivor_reservations(connection_id,location) WHERE store='nas';
 
+-- Old day attempts cannot be assumed reconciled from a state word or from
+-- arbitrary JSON. Mirror the stored receipt's API count/refusal contract;
+-- this is only a database-history check, not a new physical verification.
+CREATE FUNCTION storage_survivor_day_receipt_valid(e jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+ SELECT coalesce(CASE WHEN jsonb_typeof(e)='object'
+  AND jsonb_typeof(e->'refusal')='string' AND octet_length(e->>'refusal')<=500
+  AND jsonb_typeof(e->'client_version')='string' AND e->>'client_version'<>''
+  AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['media_files','media_bytes','sidecar_files','sidecar_bytes','remaining_files']) AS x(k)
+    WHERE jsonb_typeof(e->k) IS DISTINCT FROM 'number' OR coalesce(e->>k,'') !~ '^(0|[1-9][0-9]*)$')
+ THEN (e->>'media_files')::numeric<=1048576 AND (e->>'sidecar_files')::numeric<=1048576
+  AND (e->>'media_bytes')::numeric<=9223372036854775807 AND (e->>'sidecar_bytes')::numeric<=9223372036854775807
+  AND (e->>'remaining_files')::numeric<=9223372036854775807
+  AND CASE e->>'outcome'
+   WHEN 'deleted' THEN (e->>'remaining_files')::numeric=0 AND e->>'refusal'=''
+   WHEN 'partial' THEN (e->>'remaining_files')::numeric>0
+   WHEN 'refused' THEN (e->>'media_files')::numeric=0 AND (e->>'sidecar_files')::numeric=0 AND e->>'refusal'<>''
+   ELSE false END
+ ELSE false END,false);
+$$;
+
 -- There is deliberately no time-based release or settlement endpoint. A
 -- failed or ambiguous operation, expired capability or process exit cannot
 -- release the survivor. Reconciliation is a separate reviewed change.
@@ -68,16 +88,32 @@ BEGIN
   -- An old permit can still run even after its expiry or plan retirement. A
   -- missing exact receipt is not drainage. Conservatively exclude the entire
   -- NAS while any such permit remains unresolved.
-  IF EXISTS(SELECT 1 FROM nas_cleanup_items WHERE delete_ever_issued AND state<>'deleted')
+  IF EXISTS(SELECT 1 FROM nas_cleanup_items i JOIN nas_cleanup_plans p ON p.id=i.plan_id
+    WHERE i.delete_ever_issued AND NOT coalesce(
+      i.attempt>0 AND jsonb_typeof(i.outcome->'attempt')='number'
+      AND i.outcome->>'attempt'=i.attempt::text
+      AND i.proof_sha256 ~ '^[a-f0-9]{64}$' AND i.outcome->>'proof_sha256'=i.proof_sha256
+      AND i.outcome->>'plan_sha256'=p.plan_sha256
+      AND ((i.state='deleted' AND i.outcome->>'outcome'='deleted'
+        AND coalesce(i.outcome->>'refusal_reason','')=''
+        AND (i.outcome->'unlink_attempted' IS NULL OR i.outcome->'unlink_attempted'='true'::jsonb))
+       -- Match the existing cleanupReceiptState protocol-1 certified
+       -- pre-unlink refusal, not a legacy or replayed observation.
+       OR (i.state='keep' AND i.outcome->>'outcome'='unverified'
+        AND i.outcome->'refusal_protocol'='1'::jsonb AND i.outcome->'unlink_attempted'='false'::jsonb
+        AND i.outcome->>'refusal_reason' IN ('deadline_exceeded','proof_mismatch','permit_expired','execution_disabled','local_guard','pre_unlink_failure'))),false))
+   OR EXISTS(SELECT 1 FROM nas_cleanup_day_plans p WHERE p.units<>(SELECT count(*) FROM nas_cleanup_day_units u WHERE u.plan_id=p.id))
    OR EXISTS(SELECT 1 FROM nas_cleanup_day_units u WHERE
      (u.attempt=0 AND (u.permit_token_sha256 IS NOT NULL OR u.permit_expires_at IS NOT NULL OR jsonb_array_length(u.receipts)<>0))
      OR (u.attempt>0 AND (u.permit_token_sha256 IS NULL OR u.permit_expires_at IS NOT NULL OR u.state='permitted'
       OR jsonb_array_length(u.receipts)<>u.attempt
-      OR (SELECT count(DISTINCT e->>'attempt') FROM jsonb_array_elements(u.receipts) e)<>u.attempt
-      OR EXISTS(SELECT 1 FROM jsonb_array_elements(u.receipts) e WHERE
-        CASE WHEN jsonb_typeof(e)='object' AND jsonb_typeof(e->'attempt')='number'
-          AND e->>'attempt' ~ '^[1-9][0-9]*$' AND e->>'outcome' IN ('deleted','partial','refused')
-         THEN (e->>'attempt')::numeric>u.attempt ELSE true END)))) THEN
+      OR EXISTS(SELECT 1 FROM jsonb_array_elements(u.receipts) WITH ORDINALITY x(e,n) WHERE
+        jsonb_typeof(e->'attempt') IS DISTINCT FROM 'number' OR e->>'attempt' IS DISTINCT FROM n::text
+        OR NOT storage_survivor_day_receipt_valid(e)
+        OR (n<u.attempt AND e->>'outcome'<>'partial')
+        OR (n=u.attempt AND NOT coalesce(CASE e->>'outcome'
+         WHEN 'deleted' THEN u.state='deleted' WHEN 'refused' THEN u.state='client_refused'
+         WHEN 'partial' THEN u.state IN ('pending','retired') ELSE false END,false)))))) THEN
    RAISE EXCEPTION 'NAS deletion authority has not reconciled';
   END IF;
  END IF;
@@ -181,3 +217,14 @@ CREATE TRIGGER nas_survivor_file_permit_guard BEFORE INSERT OR UPDATE OF delete_
  FOR EACH ROW EXECUTE FUNCTION guard_nas_survivor_permit();
 CREATE TRIGGER nas_survivor_day_permit_guard BEFORE INSERT OR UPDATE OF state,attempt,permit_token_sha256,permit_expires_at ON nas_cleanup_day_units
  FOR EACH ROW EXECUTE FUNCTION guard_nas_survivor_permit();
+
+-- The existing row guards preserve plan/unit/item history. TRUNCATE would
+-- bypass row triggers, including CASCADE from a parent; keep that history.
+CREATE TRIGGER nas_survivor_file_plan_no_truncate BEFORE TRUNCATE ON nas_cleanup_plans
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_audit();
+CREATE TRIGGER nas_survivor_file_item_no_truncate BEFORE TRUNCATE ON nas_cleanup_items
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_audit();
+CREATE TRIGGER nas_survivor_day_plan_no_truncate BEFORE TRUNCATE ON nas_cleanup_day_plans
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_audit();
+CREATE TRIGGER nas_survivor_day_unit_no_truncate BEFORE TRUNCATE ON nas_cleanup_day_units
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_audit();
