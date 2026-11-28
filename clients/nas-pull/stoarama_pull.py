@@ -23262,6 +23262,16 @@ def write_joined_stage(directory_fd, name, content):
     return current
 
 
+def write_private_joined_stage(directory_fd, name, content):
+    for _attempt in range(8):
+        stage = name + ".stage-" + os.urandom(16).hex()
+        try:
+            return stage, write_joined_stage(directory_fd, stage, content)
+        except FileExistsError:
+            continue
+    raise ExistingFileMismatch("could not allocate a private joined stage")
+
+
 def joined_sidecar_intent(cfg, directory_fd, name, content):
     artifact = json.loads(content)
     marker_path = joined_output_path(cfg, artifact).with_name(name).absolute()
@@ -23443,40 +23453,10 @@ def joined_quarantine_startup_status(cfg):
     return notice, utc_now(), status
 
 
-def append_joined_quarantine_ledger(cfg, record):
-    """Fsync intent before NAS mutations, and completion afterwards; never rewrite."""
-    path = cfg.state_dir / "joined-alias-quarantine.jsonl"
-    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(str(path), flags, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        current = os.fstat(descriptor)
-        if not stat_module.S_ISREG(current.st_mode) or current.st_nlink != 1:
-            raise ExistingFileMismatch("joined quarantine ledger is not exclusively owned")
-
-        def write_line(data):
-            # Never resume a short write: it is a torn record, and the next
-            # append must frame it off before any new intent can authorize a move.
-            if os.write(descriptor, data) != len(data):
-                raise OSError(errno.EIO, "short joined quarantine ledger write")
-            os.fsync(descriptor)
-
-        if current.st_size and os.pread(descriptor, 1, current.st_size - 1) != b"\n":
-            write_line(b"\n")
-            recovery = {"operation": "torn_tail_recovered", "recorded_at": utc_now()}
-            write_line((json.dumps(recovery, sort_keys=True) + "\n").encode("utf-8"))
-        data = (json.dumps(dict(record, recorded_at=utc_now()), sort_keys=True) + "\n").encode("utf-8")
-        write_line(data)
-    finally:
-        os.close(descriptor)
-    fsync_dir(cfg.state_dir)
-
-
 def report_joined_quarantine(runtime, message):
     # Keep the notice visible after successful joined/raw delivery clears errors.
     if runtime is None:
-        # Local stitch publication shares the durable alias ledger. Its lane
-        # has no delivery Runtime; retain the live notice in stitch telemetry.
+        # Retain the live notice in stitch telemetry if no delivery Runtime.
         STITCH_STATUS.fail(message[:1000])
     else:
         with runtime.lock:
@@ -23485,270 +23465,49 @@ def report_joined_quarantine(runtime, message):
     log("WARN", message)
 
 
-def open_joined_quarantine(cfg, directory_fd):
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(str(cfg.output_dir), flags)
-    device = os.fstat(directory_fd).st_dev
-    try:
-        if os.fstat(descriptor).st_dev != device:
-            raise ExistingFileMismatch("joined quarantine crosses filesystem")
-        for part in (".stoarama-quarantine", "aliases"):
-            try:
-                child = os.open(part, flags, dir_fd=descriptor)
-            except FileNotFoundError:
-                os.mkdir(part, mode=0o700, dir_fd=descriptor)
-                os.fsync(descriptor)
-                child = os.open(part, flags, dir_fd=descriptor)
-            if os.fstat(child).st_dev != device:
-                os.close(child)
-                raise ExistingFileMismatch("joined quarantine crosses filesystem")
-            os.close(descriptor)
-            descriptor = child
-        return descriptor
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-
-def joined_alias_is_canonical(name):
-    # All joined media/manifests and every transfer's partial/marker are protected.
-    return name.lower().endswith((".mp4", ".json")) or re.search(r"\.joined-[0-9]+\.part$", name) is not None
-
-
-def copy_joined_canonical(directory_fd, name, current, cfg, stop_event):
-    """Read the canonical bytes once; independently hash the fsynced private copy."""
-    volume = os.fstatvfs(directory_fd)
-    if volume.f_bavail * (volume.f_frsize or volume.f_bsize) < current.st_size + cfg.min_free_bytes:
-        raise ExistingFileMismatch("joined quarantine copy has insufficient NAS free space")
-    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    source = os.open(name, os.O_RDONLY | flags, dir_fd=directory_fd)
-    temporary = ".stoarama-copy-" + os.urandom(16).hex()
-    target = None
-    try:
-        if certification_identity(os.fstat(source)) != certification_identity(current):
-            raise ExistingFileMismatch("joined canonical changed before quarantine copy")
-        target = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=directory_fd)
-        if os.fstat(target).st_nlink != 1:
-            raise ExistingFileMismatch("joined quarantine copy is not private")
-        source_hash = hashlib.sha256()
-        copied = 0
-        while True:
-            if stop_event.is_set():
-                raise JoinedDownloadYield("joined quarantine copy stopped at a read boundary")
-            block = os.read(source, JOINED_RANGE_BYTES)
-            if not block:
-                break
-            source_hash.update(block)
-            copied += len(block)
-            offset = 0
-            while offset < len(block):
-                offset += os.write(target, block[offset:])
-        os.fsync(target)
-        os.lseek(target, 0, os.SEEK_SET)
-        copy_hash = hashlib.sha256()
-        while True:
-            block = os.read(target, JOINED_RANGE_BYTES)
-            if not block:
-                break
-            copy_hash.update(block)
-        fresh = os.fstat(target)
-        canonical_after = joined_entry_stat(directory_fd, name)
-        if (
-            copied != current.st_size or fresh.st_size != copied or fresh.st_nlink != 1
-            or source_hash.digest() != copy_hash.digest()
-            or certification_identity(os.fstat(source)) != certification_identity(current)
-            or canonical_after is None or certification_identity(canonical_after) != certification_identity(current)
-        ):
-            raise ExistingFileMismatch("joined quarantine copy size/hash or canonical identity changed")
-        os.fsync(directory_fd)
-        return temporary, fresh, source_hash.hexdigest()
-    finally:
-        os.close(source)
-        if target is not None:
-            os.close(target)
-        # Failed/interrupted private copies are preserved, never treated as aliases.
-
-
-def quarantine_joined_aliases(cfg, runtime, directory_fd, name, artifact, stop_event, hinted_stage=None, *, canonical_path=None):
-    """Move only non-canonical names, then detach the canonical inode by copying."""
+def require_unaliased_joined_entry(directory_fd, name):
+    """Existing aliases cannot authorize a move or canonical replacement."""
     current = joined_entry_stat(directory_fd, name)
-    if current is None:
-        raise ExistingFileMismatch("joined canonical path is missing")
-    aliases = []
-    for entry in sorted(os.listdir(directory_fd)):
-        if entry == name:
-            continue
-        candidate = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
-        if same_joined_inode(current, candidate) or entry == hinted_stage:
-            if joined_alias_is_canonical(entry) or not stat_module.S_ISREG(candidate.st_mode):
-                raise ExistingFileMismatch("joined canonical ambiguity: %s and %s" % (name, entry))
-            aliases.append((entry, candidate))
-    if current.st_nlink == 1 and not aliases:
-        return
-    quarantine_fd = open_joined_quarantine(cfg, directory_fd)
-    try:
-        quarantined_links = sum(
-            same_joined_inode(current, os.stat(entry, dir_fd=quarantine_fd, follow_symlinks=False))
-            for entry in os.listdir(quarantine_fd)
-        )
-        found_links = sum(same_joined_inode(current, candidate) for _, candidate in aliases)
-        if current.st_nlink != 1 + found_links + quarantined_links:
-            raise ExistingFileMismatch("joined unknown hardlink outside inspected directory; refusing quarantine")
-        # Complete every copy check before moving any source name.
-        copied = copy_joined_canonical(directory_fd, name, current, cfg, stop_event) if current.st_nlink > 1 else None
-        parent = (joined_output_path(cfg, artifact) if canonical_path is None else canonical_path).parent.absolute()
-        qroot = cfg.output_dir.absolute() / ".stoarama-quarantine" / "aliases"
-        reason = "extra joined hardlink or interrupted sidecar stage"
-        for entry, candidate in aliases:
-            destination = "%s-%d-%s-%s" % (
-                time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), artifact["id"], os.urandom(16).hex(), entry[-120:],
-            )
-            record = {
-                "operation": "alias_move", "artifact_id": artifact["id"], "old_path": str(parent / entry),
-                "new_path": str(qroot / destination), "device": candidate.st_dev, "inode": candidate.st_ino,
-                "size_bytes": candidate.st_size, "link_count": candidate.st_nlink, "reason": reason,
-            }
-            append_joined_quarantine_ledger(cfg, dict(record, state="intent"))
-            observed = joined_entry_stat(directory_fd, entry)
-            if observed is None or (
-                observed.st_mode, observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_nlink
-            ) != (candidate.st_mode, candidate.st_dev, candidate.st_ino, candidate.st_size, candidate.st_mtime_ns, candidate.st_nlink):
-                raise ExistingFileMismatch("joined alias changed before quarantine rename")
-            if joined_entry_stat(quarantine_fd, destination) is not None:
-                raise ExistingFileMismatch("joined quarantine destination already exists")
-            os.rename(entry, destination, src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
-            os.fsync(directory_fd)
-            os.fsync(quarantine_fd)
-            append_joined_quarantine_ledger(cfg, dict(record, state="complete"))
-            report_joined_quarantine(runtime, "joined quarantine artifact_id=%d old=%s new=%s inode=%d links=%d size=%d" % (
-                artifact["id"], record["old_path"], record["new_path"], candidate.st_ino, candidate.st_nlink, candidate.st_size))
-        if copied is not None:
-            temporary, fresh, digest = copied
-            observed = joined_entry_stat(directory_fd, name)
-            # Renaming an alias can change ctime. Bytes, inode, size and mtime
-            # must still match; link count must not change during the moves.
-            if observed is None or (
-                observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_nlink
-            ) != (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_nlink):
-                raise ExistingFileMismatch("joined canonical changed before copy replacement")
-            temp_stat = joined_entry_stat(directory_fd, temporary)
-            if temp_stat is None or certification_identity(temp_stat) != certification_identity(fresh) or temp_stat.st_nlink != 1:
-                raise ExistingFileMismatch("joined private copy changed before replacement")
-            record = {
-                "operation": "canonical_copy", "artifact_id": artifact["id"], "canonical_path": str(parent / name),
-                "temporary_path": str(parent / temporary), "device": current.st_dev, "old_inode": current.st_ino,
-                "new_inode": fresh.st_ino, "size_bytes": fresh.st_size, "sha256": digest, "reason": reason,
-            }
-            append_joined_quarantine_ledger(cfg, dict(record, state="intent"))
-            final_source = joined_entry_stat(directory_fd, name)
-            final_copy = joined_entry_stat(directory_fd, temporary)
-            if (
-                final_source is None or certification_identity(final_source) != certification_identity(observed)
-                or final_copy is None or certification_identity(final_copy) != certification_identity(fresh)
-                or final_copy.st_nlink != 1
-            ):
-                raise ExistingFileMismatch("joined canonical or private copy changed during ledger sync")
-            os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-            os.fsync(directory_fd)
-            append_joined_quarantine_ledger(cfg, dict(record, state="complete"))
-            report_joined_quarantine(runtime, "joined quarantine detached artifact_id=%d path=%s old_inode=%d new_inode=%d size=%d sha256=%s" % (
-                artifact["id"], record["canonical_path"], current.st_ino, fresh.st_ino, fresh.st_size, digest))
-    except OSError as exc:
-        raise ExistingFileMismatch("joined quarantine failed: %s" % exc) from exc
-    finally:
-        os.close(quarantine_fd)
-
-
-def recover_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event, journal, identity, record, created_stage=None):
-    # The journal is only a path hint. Recorded device/inode never authorizes
-    # deletion or establishes provenance (inodes can be reused after a crash).
-    stage = record.get("stage_name") if isinstance(record, dict) else None
-    if (
-        not isinstance(stage, str) or not stage.startswith(name + ".stage-")
-        or re.fullmatch(r"[0-9a-f]{32}", stage[len(name + ".stage-"):]) is None
-        or any(record.get(key) != identity[key] for key in ("artifact_id", "marker_path"))
-    ):
-        raise ExistingFileMismatch("joined sidecar durable intent has an invalid path hint")
-    marker_stat = joined_entry_stat(directory_fd, name)
-    if marker_stat is None:
-        stage_stat = joined_entry_stat(directory_fd, stage)
-        if stage_stat is None or stage_stat.st_nlink != 1 or not verify_joined_sidecar(
-            cfg, runtime, directory_fd, stage, content, stop_event,
-        ):
-            raise ExistingFileMismatch("joined sidecar durable intent has no unambiguous complete stage")
-        # Link publication cannot overwrite a concurrently created canonical
-        # path. Its extra staging alias follows the same preservation path.
-        os.link(stage, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
-        os.fsync(directory_fd)
-    if not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event):
-        raise ExistingFileMismatch("joined partial ownership marker conflicts")
-    if created_stage is None:
-        # Restart journals remain hints. Matching bytes/inodes cannot establish
-        # ownership after a crash; preserve recovered and foreign stages.
-        quarantine_joined_aliases(cfg, runtime, directory_fd, name, json.loads(content), stop_event, stage)
-    else:
-        # Only this invocation's O_EXCL-created stage can be removed. Normal
-        # publication used to quarantine this expected hardlink on every call.
-        parent = os.fstat(directory_fd)
-        current = joined_entry_stat(directory_fd, stage)
-        marker = joined_entry_stat(directory_fd, name)
-        if (parent.st_dev != identity["directory_device"] or parent.st_ino != identity["directory_inode"]
-                or current is None or marker is None or not same_joined_inode(current, marker)
-                or current.st_nlink != 2 or marker.st_nlink != 2
-                or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
-                != (created_stage.st_dev, created_stage.st_ino, created_stage.st_size, created_stage.st_mtime_ns)
-                or not verify_joined_sidecar(cfg, runtime, directory_fd, stage, content, stop_event)):
-            raise ExistingFileMismatch("fresh joined sidecar stage changed before removal")
-        latest = joined_entry_stat(directory_fd, stage)
-        canonical = joined_entry_stat(directory_fd, name)
-        if (latest is None or canonical is None or certification_identity(latest) != certification_identity(current)
-                or certification_identity(canonical) != certification_identity(marker)
-                or latest.st_nlink != 2 or canonical.st_nlink != 2):
-            raise ExistingFileMismatch("fresh joined sidecar namespace changed before removal")
-        os.unlink(stage, dir_fd=directory_fd)
-        os.fsync(directory_fd)
-        canonical = joined_entry_stat(directory_fd, name)
-        if (canonical is None or not same_joined_inode(canonical, created_stage) or canonical.st_nlink != 1
-                or not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event)):
-            raise ExistingFileMismatch("joined sidecar changed after private stage removal")
-    os.fsync(directory_fd)
-    journal.unlink()
-    fsync_dir(journal.parent)
+    if current is None or current.st_nlink != 1:
+        raise ExistingFileMismatch("joined canonical ambiguity: missing or aliased entry; preserved: %s" % name)
+    return current
 
 
 def publish_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event):
     journal, identity = joined_sidecar_intent(cfg, directory_fd, name, content)
     try:
         try:
-            encoded = journal.read_bytes()
+            journal.lstat()
         except FileNotFoundError:
             pass
         else:
-            try:
-                record = json.loads(encoded)
-            except ValueError as exc:
-                raise ExistingFileMismatch("joined sidecar durable intent is invalid") from exc
-            recover_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event, journal, identity, record)
-            return
+            # A previous intent is a historical path hint, never ownership or
+            # permission to move a recovered stage or retire its receipt.
+            raise ExistingFileMismatch("joined sidecar durable intent unresolved; all paths preserved")
         if joined_entry_stat(directory_fd, name) is not None:
-            if not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event):
+            observed = require_unaliased_joined_entry(directory_fd, name)
+            if (not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event)
+                    or certification_identity(observed) != certification_identity(require_unaliased_joined_entry(directory_fd, name))):
                 raise ExistingFileMismatch("joined partial ownership marker conflicts")
-            quarantine_joined_aliases(cfg, runtime, directory_fd, name, json.loads(content), stop_event)
             return
-        for _attempt in range(8):
-            stage = name + ".stage-" + os.urandom(16).hex()
-            try:
-                current = write_joined_stage(directory_fd, stage, content)
-                break
-            except FileExistsError:
-                continue
+        stage, current = write_private_joined_stage(directory_fd, name, content)
+        if (certification_identity(current) != certification_identity(require_unaliased_joined_entry(directory_fd, stage))
+                or not verify_joined_sidecar(cfg, runtime, directory_fd, stage, content, stop_event)):
+            raise ExistingFileMismatch("fresh joined sidecar stage changed")
+        # No new recovery intent is needed: the stage moves to an absent
+        # canonical name atomically or remains intact on a collision.
+        try:
+            rename_joined_create_only(directory_fd, stage, name)
+        except FileExistsError:
+            observed = require_unaliased_joined_entry(directory_fd, name)
         else:
-            raise ExistingFileMismatch("could not allocate a private joined sidecar stage")
-        record = dict(identity, stage_name=stage,
-                      stage_path=str(Path(identity["marker_path"]).with_name(stage)),
-                      device=current.st_dev, inode=current.st_ino)
-        atomic_write(journal, json.dumps(record, sort_keys=True).encode("utf-8"))
-        recover_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event, journal, identity, record, created_stage=current)
+            observed = require_unaliased_joined_entry(directory_fd, name)
+            if not same_joined_inode(observed, current):
+                raise ExistingFileMismatch("joined sidecar publication inode changed")
+        os.fsync(directory_fd)
+        if (not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event)
+                or certification_identity(observed) != certification_identity(require_unaliased_joined_entry(directory_fd, name))):
+            raise ExistingFileMismatch("joined sidecar publication conflicts")
     except (ExistingFileMismatch, OSError) as exc:
         message = "joined marker=%s artifact_id=%d: %s" % (identity["marker_path"], identity["artifact_id"], exc)
         report_joined_quarantine(runtime, message)
@@ -23764,12 +23523,12 @@ def ensure_owned_joined_partial(cfg, runtime, directory_fd, part_name, marker_na
     marker_stat = joined_entry_stat(directory_fd, marker_name)
     if marker_stat is None and part_stat is not None:
         raise ExistingFileMismatch("joined partial has no ownership marker")
-    # Recover by preserving aliases and detaching canonical files before writes.
+    # Refuse aliases rather than detaching canonical files before writes.
     publish_joined_sidecar(cfg, runtime, directory_fd, marker_name, sidecar, stop_event)
     marker_stat = joined_entry_stat(directory_fd, marker_name)
     if part_stat is not None and part_stat.st_nlink != 1:
         try:
-            quarantine_joined_aliases(cfg, runtime, directory_fd, part_name, json.loads(sidecar), stop_event)
+            require_unaliased_joined_entry(directory_fd, part_name)
         except (ExistingFileMismatch, OSError) as exc:
             report_joined_quarantine(runtime, "joined partial quarantine refused: %s" % exc)
             raise
@@ -49575,32 +49334,63 @@ class StitchDirectory:
 
     def publish(self, temporary, name):
         descriptor = self.fds[-1]
-        current = joined_entry_stat(descriptor, temporary)
-        if current is None or current.st_nlink != 1:
-            raise StitchHold("stitch publication stage is not private")
-        fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.fds[-1])
+        current = require_unaliased_joined_entry(descriptor, temporary)
+        expected = stitch_proof_digest(self.path / temporary, self.stop)
+        fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
         try:
             os.fsync(fd)
+            if (certification_identity(current) != certification_identity(os.fstat(fd))
+                    or certification_identity(current) != certification_identity(require_unaliased_joined_entry(descriptor, temporary))):
+                raise StitchHold("stitch publication stage changed")
+            stitch_check(self.stop)
+            # Never move a canonical path or its aliases. Even an exact
+            # duplicate scratch is preserved here; this method didn't
+            # create it and cannot establish ownership of its name.
+            observed = joined_entry_stat(descriptor, name)
+            if observed is None:
+                try:
+                    rename_joined_create_only(descriptor, temporary, name)
+                except FileExistsError:
+                    observed = require_unaliased_joined_entry(descriptor, name)
+                else:
+                    observed = require_unaliased_joined_entry(descriptor, name)
+                    if not same_joined_inode(observed, current):
+                        raise StitchHold("stitch publication inode changed")
+            elif observed.st_nlink != 1:
+                raise ExistingFileMismatch("stitch canonical has aliases; preserved: %s" % name)
+            os.fsync(descriptor)
+            _, verified, _ = hash_certification_file(self.root, self.relative + "/" + name, *expected)
+            if (certification_identity(verified) != certification_identity(observed)
+                    or verified.st_nlink != 1):
+                raise StitchHold("stitch published output changed")
         finally:
             os.close(fd)
-        expected = sha256_file(self.path / temporary)
-        # Move the tool's scratch name before linking, so even a crash cannot
-        # leave a future tool writing through an alias of a published output.
-        # The opaque stage is preserved by the common #454 quarantine path.
-        stage = name + ".stage-" + os.urandom(16).hex()
-        os.rename(temporary, stage, src_dir_fd=descriptor, dst_dir_fd=descriptor)
-        os.fsync(descriptor)
-        try:
-            os.link(stage, name, src_dir_fd=descriptor, dst_dir_fd=descriptor, follow_symlinks=False)
-        except FileExistsError:
-            joined_entry_stat(descriptor, name)  # Refuse symlinks/special files.
-            if sha256_file(self.path / name) != expected:
-                raise StitchHold("published output collision")
-        os.fsync(descriptor)
-        quarantine_joined_aliases(self.cfg, None, descriptor, name, {"id": self.task_id}, self.stop,
-                                  hinted_stage=stage, canonical_path=self.root / self.relative / name)
-        hash_certification_file(self.root, self.relative + "/" + name, *expected)
         return self.path / name
+
+
+def rename_joined_create_only(descriptor, temporary, name):
+    """Atomic no-replace publication; no ordinary rename fallback."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    args = (descriptor, os.fsencode(temporary), descriptor, os.fsencode(name))
+    if sys.platform.startswith("linux") and os.uname().machine in ("x86_64", "aarch64"):
+        # renameat2 syscall numbers on the NAS (amd64) and Durham (arm64).
+        syscall_number = {"x86_64": 316, "aarch64": 276}[os.uname().machine]
+        rename = libc.syscall
+        rename.argtypes = (ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_long
+        result = rename(syscall_number, *args, 1)
+    elif sys.platform == "darwin":
+        # RENAME_EXCL for local Mac fixtures and Durham scratch.
+        rename = libc.renameatx_np
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        result = rename(*args, 4)
+    else:
+        raise OSError(errno.ENOTSUP, "atomic joined publication requires a supported no-replace rename")
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, "atomic joined publication refused", name)
 
 
 def stitch_packet_rows(file, stop):
@@ -50564,7 +50354,6 @@ class StitchProofDirectory(StitchDirectory):
             raise
 
     def publish(self, temporary, name):
-        import ctypes
         stitch_check(self.stop)
         if not sys.platform.startswith("linux") or os.uname().machine != "x86_64":
             raise StitchHold("NAS proof publication requires Linux amd64 renameat2")
@@ -50578,15 +50367,10 @@ class StitchProofDirectory(StitchDirectory):
             os.fsync(fd)
         finally:
             os.close(fd)
-        rename = ctypes.CDLL(None, use_errno=True).syscall
-        rename.argtypes = (ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        rename.restype = ctypes.c_long
         stitch_check(self.stop)
-        # renameat2 is syscall 316 on the required Linux amd64 target.
-        if rename(316, descriptor, os.fsencode(temporary), descriptor, os.fsencode(name), 1):
-            error = ctypes.get_errno()
-            if error != errno.EEXIST:
-                raise OSError(error, "atomic proof publication refused")
+        try:
+            rename_joined_create_only(descriptor, temporary, name)
+        except FileExistsError:
             target = joined_entry_stat(descriptor, name)
             if target is None or target.st_nlink != 1 or stitch_proof_digest(self.path/name, self.stop) != expected:
                 raise StitchHold("immutable proof publication conflict")
@@ -52173,9 +51957,9 @@ def stitch_register(cfg, inventory, task_id, result):
         relative = Path(output["relative_path"])
         with StitchDirectory(cfg, str(relative.parent), task_id, threading.Event()) as directory:
             receipt = dict(recorded=True, task_id=task_id, plan_sha256=result["plan_sha256"], sha256=output["sha256"])
-            temporary = directory.path / "registration.partial.json"
-            temporary.write_bytes(cleanup_json_bytes(receipt))
-            directory.publish(temporary.name, relative.name + ".registered.json")
+            name = relative.name + ".registered.json"
+            temporary, _ = write_private_joined_stage(directory.fds[-1], name, cleanup_json_bytes(receipt))
+            directory.publish(temporary, name)
     ready = restore_api(cfg, "/account/connections/stitch/%d/ready" % task_id,
                         dict(lease_token=result["lease_token"], plan_sha256=result["plan_sha256"], outputs_ready=True))
     if ready.get("ready") is not True or ready.get("id") != task_id:
