@@ -640,18 +640,23 @@ class CleanupTests(unittest.TestCase):
                 self.assertEqual(after, before)
 
     def test_dry_observation_rejects_unsolicited_permit_without_advancing_journal(self):
-        def reply(cfg, path, body, **kwargs):
-            self.assertTrue(path.endswith("/observe"))
-            return fixture_ack(body, action="delete_issued", delete=True)
-        with mock.patch.object(pull, "restore_api", side_effect=reply) as request, \
-             mock.patch.object(pull.os, "unlink") as unlink, \
-             self.assertRaisesRegex(pull.CleanupResponseError, "dry-run observation returned deletion authority"):
-            pull.cleanup_process_task(self.cfg, self.inventory, threading.Event(), self.task)
-        request.assert_called_once()
-        unlink.assert_not_called()
-        self.assertEqual([phase for _, phase, _ in pull.cleanup_journal(self.inventory)], ["observe"])
-        self.assertTrue(self.path.exists())
-        self.assertTrue(self.sidecar.exists())
+        for refusal, outcome in ((None, "match"), ("fixture keep window", "conflict")):
+            with self.subTest(outcome=outcome):
+                def reply(cfg, path, body, **kwargs):
+                    self.assertTrue(path.endswith("/observe"))
+                    self.assertEqual(body["outcome"], outcome)
+                    return fixture_ack(body, action="delete_issued", delete=True)
+                with mock.patch.object(pull, "restore_api", side_effect=reply) as request, \
+                     mock.patch.object(pull, "cleanup_guard_refusal", return_value=refusal), \
+                     mock.patch.object(pull.os, "unlink") as unlink, \
+                     self.assertRaisesRegex(pull.CleanupResponseError, "dry-run observation returned deletion authority"):
+                    pull.cleanup_process_task(self.cfg, self.inventory, threading.Event(), self.task)
+                request.assert_called_once()
+                unlink.assert_not_called()
+                self.assertEqual([phase for _, phase, _ in pull.cleanup_journal(self.inventory)], ["observe"])
+                self.assertTrue(self.path.exists())
+                self.assertTrue(self.sidecar.exists())
+                pull.cleanup_journal(self.inventory, self.task["item_id"])
 
     def test_stale_observe_and_result_receipts_are_archived_without_blocking(self):
         import urllib.error
@@ -1189,6 +1194,8 @@ def approve_api(test, calls, receipt_reply=None):
         if path.endswith('/observe'):
             if body['outcome'] != 'match':
                 return fixture_ack(body, action=body['outcome'], delete=False)
+            if test.task.get('approved_proof') is None:
+                return fixture_ack(body, action='would_delete', delete=False)
             return dict(delivery_keep_checked=True, action='delete_issued', delete=True, item_id=1, attempt=1, plan_sha256='a'*64,
                         proof_sha256=hashlib.sha256(json.dumps(body['proof']).encode()).hexdigest(),
                         expires_at=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(seconds=30)).isoformat())

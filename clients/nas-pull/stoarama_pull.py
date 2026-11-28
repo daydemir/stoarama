@@ -17781,7 +17781,7 @@ def cleanup_quarantined_items(inventory):
         return {row[0] for row in inventory.db.execute("SELECT DISTINCT item_id FROM cleanup_quarantine")}
 
 
-def cleanup_validate_ack(item_id, phase, body, response):
+def cleanup_validate_ack(item_id, phase, body, response, *, allow_delete=True):
     """Only a positive response bound to this exact checkpoint retires it.
     Older servers lacking identity echoes leave evidence available for replay.
     """
@@ -17799,6 +17799,8 @@ def cleanup_validate_ack(item_id, phase, body, response):
             raise CleanupResponseError("invalid cleanup observation action")
         if type(response.get("delete")) is not bool or response["delete"] != (action == "delete_issued"):
             raise CleanupResponseError("inconsistent cleanup permit response")
+        if response["delete"] and not allow_delete:
+            raise CleanupResponseError("dry-run observation returned deletion authority")
     elif response.get("ok") is not True:
         raise CleanupResponseError("cleanup result not acknowledged")
 
@@ -18182,9 +18184,7 @@ def _cleanup_process_task(cfg, inventory, stop_event, task, api, owner, timings,
             finally:
                 observe_elapsed_ms = round((time.monotonic() - permit_request_started) * 1000)
                 timings["observe_ms"] = observe_elapsed_ms
-            cleanup_validate_ack(item_id, "observe", body, decision)
-            if decision["delete"] and not fenced:
-                raise CleanupResponseError("dry-run observation returned deletion authority")
+            cleanup_validate_ack(item_id, "observe", body, decision, allow_delete=fenced)
             execution_outcome["outcome"] = decision["action"]
             if decision.get("delete") is True:
                 receipt = {"attempt": attempt, "plan_sha256": task["plan_sha256"], "proof_sha256": decision.get("proof_sha256"), "outcome": "unverified", "error": "", "observe_elapsed_ms": observe_elapsed_ms}
@@ -18255,7 +18255,7 @@ def _cleanup_process_task(cfg, inventory, stop_event, task, api, owner, timings,
         body.update(outcome="conflict" if isinstance(exc, (OSError, ValueError, RuntimeError)) else "unverified", proof=None, error=str(exc)[:500])
         cleanup_journal(inventory, item_id, "observe", body, owner=owner)
         response = api.observe(cfg, item_id, body)
-        cleanup_validate_ack(item_id, "observe", body, response)
+        cleanup_validate_ack(item_id, "observe", body, response, allow_delete=False)
         cleanup_journal(inventory, item_id, owner=owner)
     finally:
         if fenced:
