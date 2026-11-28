@@ -585,6 +585,23 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [15, 2, 120])
         api.return_value.close.assert_called_once()
 
+    def test_verification_only_loop_replays_receipts_without_requests_for_mutation(self):
+        stop = mock.Mock()
+        stop.wait.side_effect = [False, True]
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.FAST_COPY_CLIENT_VERSION), \
+                mock.patch.object(pull, 'CleanupBatchAPI') as api, \
+                mock.patch.object(pull, 'cleanup_day_replay') as day_replay, \
+                mock.patch.object(pull, 'cleanup_day_cycle') as day, \
+                mock.patch.object(pull, 'cleanup_replay_receipts') as replay, \
+                mock.patch.object(pull, 'cleanup_batch_v2', return_value=120) as v2, \
+                mock.patch.object(pull, 'cleanup_batch') as v1:
+            pull.cleanup_loop(self.cfg, self.inventory, stop, verification_only=True)
+        day_replay.assert_called_once_with(self.cfg, self.inventory)
+        replay.assert_called_once_with(self.cfg, self.inventory, api.return_value, budget=pull.CLEANUP_REPLAY_BUDGET_SEC)
+        self.assertIs(v2.call_args.kwargs['dry_run_only'], True)
+        day.assert_not_called()
+        v1.assert_not_called()
+
     def test_stale_observe_and_result_receipts_are_archived_without_blocking(self):
         import urllib.error
         for phase in ('observe','result'):

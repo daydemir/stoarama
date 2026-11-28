@@ -85,6 +85,28 @@ plan lists.
 backs up `gss-protect.tsv` and the lane's `cycle.py`, and raises `cycle.py`'s
 short-list threshold to the new count. Run it after every publish.
 
+### Survivor protection interlock
+
+`0276_storage_survivor_interlock.sql` reserves the exact bucket, endpoint and
+key or NAS connection and path, with source identity, size, SHA-256, R2 ETag
+and plan digest. Reservations are immutable and remain active until a separate
+reconciliation contract is reviewed. Stitch staging uses its own ledger.
+
+R2 reserves the key under the existing writer fence and per-key retirement
+lock. `0277_storage_survivor_r2_writes.sql` brings the scoped exceptions for NAS
+restore signing and collation recovery PUTs under the same lock. NAS requires
+maintenance and complete known permit history. An exact matching R2 reservation
+causes the NAS per-file dry run to record the reservation ID after a full SHA-256
+read and a final check of the current R2 object generation.
+
+Fresh retirement is held. The legacy per-key CLI restricts apply to
+reconciliation of historical requests, and the NAS client polls for dry-run
+work and replays existing receipts. An interrupted NAS day intent requires
+separate reconciliation. Both STOP files remain required until external R2
+writers and previously accepted requests are excluded, older NAS authority is
+resolved, physical survivor protection is verified, and the reviewed canary
+passes.
+
 ## Other commands
 
 ```sh

@@ -376,6 +376,7 @@ class R2CopyWorkerTests(unittest.TestCase):
                 self.assertEqual(row["sidecar_sha256"], hashlib.sha256(original).hexdigest())
                 self.assertEqual(row["sidecar_size_bytes"], len(original))
                 self.assertTrue(any(path.endswith("/result") for path, _ in self.calls))
+                sidecar.unlink()  # Each encoding starts with its own existing fixture.
 
     def test_mismatch_latch_survives_failed_report_restart_and_reassigned_token(self):
         final = self.cfg.output_dir / self.item["relative_path"]

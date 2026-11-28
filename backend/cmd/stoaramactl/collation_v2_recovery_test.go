@@ -293,6 +293,31 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		}
 	}
 
+	t.Run("survivor blocks the real recovery wire", func(t *testing.T) {
+		key, body, sha := part("protected survivor")
+		holdSQL := `INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256)
+			VALUES('r2','bucket',$1,$2,'collated',123,$3,$4,'fixture-etag',repeat('b',64))`
+		var earlierIntent int64
+		if err := pool.QueryRow(ctx, `INSERT INTO r2_retirement_writer_operations(bucket,collation_recovery_hour_id,object_key,size_bytes,sha256)
+			VALUES('bucket',$1,$2,$3,$4) RETURNING id`, scoped.HourID, key, len(body), sha).Scan(&earlierIntent); err != nil {
+			t.Fatal(err)
+		}
+		_, err := pool.Exec(ctx, holdSQL, r2tSHA, key, len(body), sha)
+		refused("unfinished writer", "writer fence has not drained", err)
+		exec(`UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1`, earlierIntent)
+		exec(holdSQL, r2tSHA, key, len(body), sha)
+		refused("reserved recovery target", "write admission refused", publish(rs, key, body, sha))
+		bucket.mu.Lock()
+		puts := bucket.puts[key]
+		bucket.mu.Unlock()
+		if puts != 0 || inBucket(key) {
+			t.Fatalf("protected target reached wire: %d PUTs", puts)
+		}
+		if open, done := intents(key); open != 0 || done != 1 {
+			t.Fatalf("refused write changed history: open=%d completed=%d", open, done)
+		}
+	})
+
 	// plan --recovery-batch LISTs an unscoped batch's prefix: any object there
 	// means the batch is not fresh. A scoped batch's objects are its own.
 	bucket.mu.Lock()

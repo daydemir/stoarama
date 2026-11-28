@@ -204,6 +204,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	// recording_clips inserts are fenced too: catalogue every clip first.
 	otherLate, keLateTest := newClip(otherStream, "other-late"), newClip(keStream, "ke-late-test")
 	late, ghost := newClip(keStream, "ke-late"), newClip(keStream, "ke-ghost")
+	held := newClip(keStream, "ke-held")
 
 	exec(`INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256) VALUES('stoarama',repeat('a',64))`)
 	// The fence still refuses every other restore row, and admits a KE original.
@@ -419,6 +420,32 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if after := frozen(); after != before {
 		t.Fatalf("non-KE-original rows or clips changed:\nbefore %s\nafter  %s", before, after)
 	}
+	t.Run("prior capabilities and survivor protection", func(t *testing.T) {
+		heldID := mustRequest(held, "original")
+		// Advance the fixture's drain horizon without modifying real clocks or
+		// allowing any provider writes. The old capability belongs to this row.
+		exec(`ALTER TABLE r2_retirement_writer_fences DISABLE TRIGGER r2_writer_fence_transition;
+			UPDATE r2_retirement_writer_fences SET drain_not_before=now()-interval '1 day';
+			ALTER TABLE r2_retirement_writer_fences ENABLE TRIGGER r2_writer_fence_transition;
+			UPDATE nas_restore_requests SET put_expires_at=now()-interval '1 hour' WHERE put_expires_at IS NOT NULL`)
+		exec(`UPDATE nas_restore_requests SET state='leased',attempts=1,lease_expires_at=now()+interval '2 minutes',put_expires_at=now()+interval '4 minutes' WHERE id=$1`, heldID)
+		holdSQL := `INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256)
+			VALUES('r2','stoarama',repeat('a',64),$1,'raw',$2,$3,$4,'etag',repeat('b',64))`
+		_, err := pool.Exec(ctx, holdSQL, held.key, held.id, len(held.body), held.sha)
+		survivorRequireRefusal(t, err, "writer fence has not drained")
+		exec(`UPDATE nas_restore_requests SET put_expires_at=now()-interval '1 hour' WHERE id=$1`, heldID)
+		exec(holdSQL, held.key, held.id, len(held.body), held.sha)
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		capability, err := client.PresignNASRestorePut(ctx, tx, heldID, time.Minute)
+		survivorRequireRefusal(t, err, "active R2 survivor protection")
+		if capability.URL != "" {
+			t.Fatal("protected target received a PUT capability")
+		}
+	})
 }
 
 // A stitched output whose R2 object is gone goes back to its own key from the

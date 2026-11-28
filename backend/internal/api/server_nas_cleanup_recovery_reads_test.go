@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,6 +43,69 @@ func TestNASCleanupRecoveryReadWeights(t *testing.T) {
 		if got := cleanupRecoveryReadWeight(c.size); got != c.want {
 			t.Fatalf("size %d: weight %d want %d", c.size, got, c.want)
 		}
+	}
+}
+
+func TestNASCleanupRecoveryReadHeldPersistsExactDryRunReceipt(t *testing.T) {
+	f := newCleanupFixture(t, 24)
+	f.useClientVersion(nasFastCopyClientVersion) // normally records size only
+	_, manifest, ids := f.admit("held-dry-run", syntheticFiles(100, 2, 2))
+	tasks := f.leaseV2(2, 0, 0, "")
+	if len(tasks) != 2 {
+		t.Fatalf("dry-run leases %d", len(tasks))
+	}
+	for _, task := range tasks {
+		digest := manifest
+		if task.ItemID != ids[0] {
+			digest = strings.Repeat("a", 64)
+		}
+		if _, err := f.pool.Exec(f.ctx, `INSERT INTO storage_survivor_reservations(id,store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256)
+		  SELECT id,'r2',bucket,$1,object_key,'raw',id,size_bytes,sha256,trim(both '"' from etag),$2 FROM recording_clips WHERE id=$3`,
+			f.s.r2.EndpointSHA256(), digest, task.Item.SourceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := f.bucket.counts()
+	for _, result := range f.observe(tasks, nil) {
+		want := cleanupRecoveryNameSizeMatched
+		if result.ItemID == ids[0] {
+			want = "r2_sha_verified"
+		}
+		if result.Delete || result.Recovery != want {
+			t.Fatalf("dry-run result %+v, want %s", result, want)
+		}
+	}
+	after, _ := f.bucket.counts()
+	if after-before != 1 {
+		t.Fatalf("wanted a full read only for the exact reserved item, got %d", after-before)
+	}
+	var holdID, sourceID int64
+	var issued bool
+	err := f.pool.QueryRow(f.ctx, `SELECT (recovery_evidence->>'survivor_reservation_id')::bigint,
+	 (item->>'source_id')::bigint,delete_ever_issued FROM nas_cleanup_items WHERE id=$1`, ids[0]).Scan(&holdID, &sourceID, &issued)
+	if err != nil || holdID != sourceID || issued {
+		t.Fatalf("durable receipt hold=%d source=%d issued=%v err=%v", holdID, sourceID, issued, err)
+	}
+}
+
+func TestNASCleanupRecoveryReadHeldRejectsReplacementAfterFullGET(t *testing.T) {
+	var bucket *fakeCleanupBucket
+	var itemSize int64
+	s, b, item := recoveryReadServer(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r)
+			if r.Method == http.MethodGet {
+				bucket.put("object", []byte(strings.Repeat("x", int(itemSize))))
+			}
+		})
+	})
+	bucket, itemSize = b, item.SizeBytes
+	head, err := s.r2.Head(context.Background(), item.ObjectKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, ev := s.cleanupRecoveryReadHeld(context.Background(), item, 1, head.ETag); status != "conflict" || ev != nil {
+		t.Fatalf("replacement led to %q, %+v", status, ev)
 	}
 }
 

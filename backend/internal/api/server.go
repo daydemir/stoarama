@@ -154,6 +154,10 @@ type frameExportRow struct {
 }
 
 func NewRouter(cfg config.Config, pool *pgxpool.Pool, r2c *r2.Client, mailer email.Sender) (http.Handler, error) {
+	// Both first issuance and replay of NAS cleanup permits are held until
+	// provider-side writer exclusion is proven. Dry runs and receipt recovery
+	// still use their existing routes.
+	cfg.NASCleanupDeletionEnabled = false
 	streamsHTML, err := loadStreamsHTML()
 	if err != nil {
 		return nil, err

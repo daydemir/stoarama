@@ -89,6 +89,7 @@ type inverseApplyOptions struct {
 	MaxItems                                                                           int
 	MaxBytes, Budget24h                                                                int64
 	Workers                                                                            int
+	reconcileOnly                                                                      bool
 	// skipped remembers keys a later batch must not reselect. A key skipped for a
 	// live stitch hold wrote nothing durable, so only this run can tell the next
 	// batch, in the same job, that it was already passed over. Batches of one job
@@ -126,6 +127,7 @@ func (s *inverseSkipSet) add(key string) {
 }
 
 type inverseApplySummary struct {
+	ReconciliationOnly bool `json:"reconciliation_only,omitempty"`
 	// Selected counts the new keys this batch chose to work on.
 	Selected      int64 `json:"selected"`
 	Deleted       int64 `json:"deleted"`
@@ -1234,7 +1236,7 @@ func runR2InverseApply(ctx context.Context, cfg config.Config, args []string) {
 }
 func runR2InverseLane(ctx context.Context, cfg config.Config, args []string, lane inverseLane) {
 	fs := flag.NewFlagSet("r2-inverse apply", flag.ExitOnError)
-	o := inverseApplyOptions{Lane: lane}
+	o := inverseApplyOptions{Lane: lane, reconcileOnly: true}
 	fs.StringVar(&o.Manifest, "manifest", "", "partition.jsonl")
 	fs.StringVar(&o.ManifestSHA, "expected-sha256", "", "partition SHA256")
 	fs.StringVar(&o.Summary, "summary", "", "summary.json")
@@ -1276,7 +1278,7 @@ func inverseWorkersFit(pool *pgxpool.Pool, workers int) error {
 
 func applyInverse(ctx context.Context, pool *pgxpool.Pool, store inverseReader, o inverseApplyOptions) (inverseApplySummary, error) {
 	started := time.Now()
-	result := inverseApplySummary{}
+	result := inverseApplySummary{ReconciliationOnly: o.reconcileOnly}
 	// A direct apply is one batch: a skip still has to stay out of its own retry
 	// loop, and a job's batches pass the shared set instead.
 	if o.skipped == nil {
@@ -1430,6 +1432,9 @@ func applyInverse(ctx context.Context, pool *pgxpool.Pool, store inverseReader, 
 			return result, fmt.Errorf("held intent %s now names a different object; held for review", p.e.Key)
 		}
 		result.AmbiguousHeld++
+	}
+	if o.reconcileOnly {
+		return result, nil
 	}
 	f, err := os.Open(o.Manifest)
 	if err != nil {

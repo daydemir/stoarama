@@ -77,6 +77,7 @@ func runR2InverseJob(ctx context.Context, cfg config.Config, args []string, lane
 	if err != nil {
 		log.Fatal(err)
 	}
+	o.reconcileOnly = true
 	if err = runInverseJobBatches(ctx, pool, store, o, f.owner, f.work, f.batches); err != nil {
 		log.Fatal(err)
 	}
@@ -135,6 +136,7 @@ func runInverseJobBatches(ctx context.Context, pool *pgxpool.Pool, store inverse
 // rereads the same held intents and the same partition, so summing would count
 // them again, and a batch that failed before reading keeps the last measurement.
 func (t *inverseApplySummary) addBatch(r inverseApplySummary) {
+	t.ReconciliationOnly = r.ReconciliationOnly
 	t.Selected += r.Selected
 	t.Deleted += r.Deleted
 	t.Bytes += r.Bytes
@@ -145,6 +147,8 @@ func (t *inverseApplySummary) addBatch(r inverseApplySummary) {
 	t.Unpublished = append(t.Unpublished, r.Unpublished...)
 	if r.partitionRead {
 		t.AmbiguousHeld, t.HeldAbsent, t.LastModifiedHeld = r.AmbiguousHeld, r.HeldAbsent, r.LastModifiedHeld
+	} else if r.ReconciliationOnly {
+		t.AmbiguousHeld, t.HeldAbsent = r.AmbiguousHeld, r.HeldAbsent
 	}
 }
 

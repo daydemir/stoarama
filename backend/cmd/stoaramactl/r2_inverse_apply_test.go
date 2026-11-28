@@ -299,6 +299,20 @@ func TestR2InverseExecutorLifecycle(t *testing.T) {
 		}
 		return runID
 	}
+	t.Run("reconciliation mode does not mint or transmit fresh authority", func(t *testing.T) {
+		a, entries := build(1)
+		a.ledger.close()
+		a.opts.reconcileOnly = true
+		before := providerDeletes()
+		result, err := applyInverse(ctx, pool, sdk, a.opts)
+		if err != nil || !result.ReconciliationOnly || result.Selected != 0 || result.Deleted != 0 || providerDeletes() != before {
+			t.Fatalf("reconciliation selected or sent a fresh delete: %+v, %v", result, err)
+		}
+		var durable bool
+		if err := pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM r2_inverse_intents WHERE object_key=$1)", entries[0].Key).Scan(&durable); err != nil || durable {
+			t.Fatalf("reconciliation minted a new intent: %v, %v", durable, err)
+		}
+	})
 	t.Run("owner_policy_without_completion_claim", func(t *testing.T) {
 		a, _ := build(1)
 		a.ledger.close()

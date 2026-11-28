@@ -1034,6 +1034,7 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             path.write_bytes(content)
             sidecar = pull.stitch_sidecar_path(path)
             pull.write_stitch_sidecar(path, clip)
+            original_sidecar = sidecar.read_bytes()
             inventory = pull.Inventory(cfg)
             stop = threading.Event()
             original_hash = pull.sha256_file_throttled
@@ -1055,7 +1056,7 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             inventory._meta_set({"scan_completed_at": ""})
             with mock.patch.object(pull, "request_json", return_value={}), self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
                 inventory.full_scan(cfg, threading.Event())
-            pull.write_stitch_sidecar(path, clip)
+            sidecar.write_bytes(original_sidecar)  # Model external repair of deliberately corrupted fixture.
             with mock.patch.object(pull, "request_json", return_value={}):
                 inventory.full_scan(cfg, threading.Event())
             self.assertEqual(inventory.db.execute("SELECT state FROM files WHERE clip_id=7").fetchone()[0], "present")
@@ -1706,6 +1707,22 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             self.assertEqual(old_partial.stat().st_ino, retained.stat().st_ino)
             self.assertEqual(old_sidecar_tmp.stat().st_ino, retained.stat().st_ino)
             self.assertEqual(list(final.parent.glob(".stoarama-raw.part-*")), [])
+
+    def test_ordinary_raw_replay_preserves_conflicting_canonical_sidecar_alias(self):
+        with tempfile.TemporaryDirectory() as raw:
+            cfg, final, clip = self.raw_publication_fixture(raw)
+            final.write_bytes(b"abc")
+            retained = final.with_name("retained.mp4")
+            retained.write_bytes(b"retained media")
+            sidecar = pull.stitch_sidecar_path(final)
+            os.link(retained, sidecar)
+            before = retained.stat()
+            with mock.patch.object(pull, "release_clip") as release, self.assertRaises(pull.ExistingFileMismatch):
+                pull.process_clip(cfg, clip)
+            release.assert_not_called()
+            self.assertEqual((sidecar.stat().st_ino, sidecar.stat().st_nlink), (before.st_ino, before.st_nlink))
+            self.assertEqual(retained.read_bytes(), b"retained media")
+            self.assertEqual(final.read_bytes(), b"abc")
 
     def test_exclusive_stage_refuses_preexisting_inode(self):
         with tempfile.TemporaryDirectory() as raw:

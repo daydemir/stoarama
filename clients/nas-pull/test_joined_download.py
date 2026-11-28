@@ -1770,6 +1770,11 @@ class JoinedDownloadTests(unittest.TestCase):
             os.link(stage, marker, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
         return journal, stage
 
+    def append_historical_quarantine_record(self, cfg, record):
+        # Seed legacy history without calling any production mutation path.
+        with (cfg.state_dir / "joined-alias-quarantine.jsonl").open("ab") as output:
+            output.write((json.dumps(record, sort_keys=True) + "\n").encode())
+
     def quarantine_records(self, cfg):
         return [json.loads(line) for line in (cfg.state_dir / "joined-alias-quarantine.jsonl").read_text().splitlines()]
 
@@ -1781,12 +1786,24 @@ class JoinedDownloadTests(unittest.TestCase):
             runtime = self.runtime(cfg)
             directory_fd, _, _, marker = self.names(cfg, item)
             try:
-                self.crash_marker_publication(cfg, runtime, directory_fd, marker, expected)
-                with mock.patch.object(pull, "poll_raw_pending", return_value=False):
-                    pull.publish_joined_sidecar(cfg, runtime, directory_fd, marker, expected, threading.Event())
+                parent = pull.joined_output_path(cfg, item).parent
+                qroot = cfg.output_dir / ".stoarama-quarantine/aliases"
+                qroot.mkdir(parents=True)
+                alias = qroot / "retained-stage"
+                alias.write_bytes(expected)
+                canonical = parent / marker
+                canonical.write_bytes(expected)
+                old = alias.stat()
+                self.append_historical_quarantine_record(cfg, dict(
+                    operation="alias_move", state="complete", artifact_id=item["id"],
+                    old_path=str(parent / (marker + ".stage-" + "a" * 32)), new_path=str(alias),
+                    device=old.st_dev, inode=old.st_ino, size_bytes=old.st_size))
+                self.append_historical_quarantine_record(cfg, dict(
+                    operation="canonical_copy", state="complete", artifact_id=item["id"],
+                    canonical_path=str(canonical), device=old.st_dev, old_inode=old.st_ino,
+                    new_inode=canonical.stat().st_ino, size_bytes=old.st_size, sha256=hashlib.sha256(expected).hexdigest()))
             finally:
                 os.close(directory_fd)
-            alias = next((cfg.output_dir / ".stoarama-quarantine/aliases").iterdir())
             before = self.entry_snapshot(alias)
             _, _, status = pull.joined_quarantine_startup_status(cfg)
             self.assertEqual(status["alias_count"], 1)
@@ -1808,8 +1825,7 @@ class JoinedDownloadTests(unittest.TestCase):
             self.assertEqual(status["proven_stage_count"], 0)
             self.assertEqual(status["unknown_alias_count"], 1)
 
-    def test_torn_ledger_restart_then_alias_rename_crash_retains_mapping(self):
-        class Crash(BaseException): pass
+    def test_torn_historical_ledger_and_pending_intent_are_preserved(self):
         item = pull.valid_joined_item(self.media_item()); expected = self.marker(item)
         with tempfile.TemporaryDirectory() as raw:
             cfg = self.config(Path(raw)); runtime = self.runtime(cfg)
@@ -1824,68 +1840,16 @@ class JoinedDownloadTests(unittest.TestCase):
                 with mock.patch.object(pull, "log") as warnings:
                     restarted = self.runtime(cfg)
                 self.assertIn("malformed line 1", str(warnings.call_args_list))
-                real_rename = os.rename
-                def crash_after_rename(*args, **kwargs):
-                    real_rename(*args, **kwargs)
-                    raise Crash()
-                with mock.patch.object(pull.os, "rename", side_effect=crash_after_rename), self.assertRaises(Crash):
+                before = {p.name: self.entry_snapshot(p) for p in parent.iterdir()}
+                with self.assertRaisesRegex(pull.ExistingFileMismatch, "durable intent unresolved"):
                     pull.ensure_owned_joined_partial(cfg, restarted, directory_fd, part, marker, expected, threading.Event())
-                lines = ledger.read_bytes().splitlines()
-                self.assertEqual(lines[0], torn)
-                records = [json.loads(line) for line in lines[1:]]
-                self.assertEqual([r["operation"] for r in records], ["torn_tail_recovered", "alias_move"])
-                move = records[-1]
-                self.assertEqual(move["state"], "intent")
-                self.assertEqual(move["old_path"], str(parent / stage))
-                quarantined = Path(move["new_path"])
-                self.assertEqual(quarantined.read_bytes(), expected)
-                self.assertFalse((parent / stage).exists())
-                with mock.patch.object(pull, "log") as warnings:
-                    restarted = self.runtime(cfg)
-                messages = str(warnings.call_args_list)
-                self.assertIn(move["old_path"], messages)
-                self.assertIn(move["new_path"], messages)
-                self.assertIn("ledger replay", restarted.heartbeat_payload(None)["client_last_error"])
-                self.assertNotIn("unrecorded", messages)
-                self.assertEqual((parent / part).read_bytes(), b"preserved partial")
-                self.assertEqual(quarantined.read_bytes(), expected)
+                self.assertEqual(torn, ledger.read_bytes())
+                self.assertEqual(before, {p.name: self.entry_snapshot(p) for p in parent.iterdir()})
+                _, _, status = pull.joined_quarantine_startup_status(cfg)
+                self.assertEqual(status["pending_recovery_count"], 1)
+                self.assertEqual(status["ledger_problem_count"], 1)
             finally:
                 os.close(directory_fd)
-
-    def test_quarantine_ledger_partial_write_and_enospc_are_framed_on_retry(self):
-        for failure in ("short", "zero", "enospc"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
-                cfg = self.config(Path(raw))
-                record = {"operation": "alias_move", "old_path": "/old", "new_path": "/new", "state": "intent"}
-                real_write = os.write
-                attempts = []
-                def partial_write(descriptor, data):
-                    attempts.append(data)
-                    self.assertEqual(len(attempts), 1, "a short ledger write must never be resumed")
-                    self.assertTrue(data.endswith(b"\n"))
-                    written = real_write(descriptor, data[:17]) if failure != "zero" else 0
-                    if failure == "enospc":
-                        raise OSError(errno.ENOSPC, "no space left")
-                    return written
-                with mock.patch.object(pull.os, "write", side_effect=partial_write) as writes, self.assertRaises(OSError) as error:
-                    pull.append_joined_quarantine_ledger(cfg, record)
-                self.assertEqual(writes.call_count, 1)
-                self.assertEqual(error.exception.errno, errno.ENOSPC if failure == "enospc" else errno.EIO)
-                ledger = cfg.state_dir / "joined-alias-quarantine.jsonl"
-                torn = ledger.read_bytes()
-                with mock.patch.object(pull, "log") as warnings:
-                    self.runtime(cfg)
-                self.assertEqual("malformed line 1" in str(warnings.call_args_list), failure != "zero")
-                with mock.patch.object(pull.os, "write", wraps=real_write) as writes, mock.patch.object(pull.os, "fsync", wraps=os.fsync) as syncs:
-                    pull.append_joined_quarantine_ledger(cfg, record)
-                self.assertEqual(writes.call_count, 1 if failure == "zero" else 3)
-                self.assertEqual(syncs.call_count, writes.call_count + 1)  # Every write plus state directory.
-                if failure != "zero":
-                    self.assertTrue(ledger.read_bytes().startswith(torn + b"\n"))
-                    self.assertEqual(writes.call_args_list[0].args[1], b"\n")
-                    self.assertEqual(json.loads(writes.call_args_list[1].args[1])["operation"], "torn_tail_recovered")
-                complete = json.loads(ledger.read_bytes().splitlines()[-1])
-                self.assertEqual({key: complete[key] for key in record}, record)
 
     def test_quarantine_scan_reports_unrecorded_aliases_without_mutation(self):
         for ledger_kind in ("missing", "malformed", "old_record"):
@@ -1901,7 +1865,7 @@ class JoinedDownloadTests(unittest.TestCase):
                 if ledger_kind == "malformed":
                     ledger.write_bytes(b'bad json\n[]\n{"operation": "alias_move"}\xff\n{"operation": "torn')
                 elif ledger_kind == "old_record":
-                    pull.append_joined_quarantine_ledger(cfg, {"operation": "alias_move", "new_path": str(known), "state": "intent"})
+                    self.append_historical_quarantine_record(cfg, {"operation": "alias_move", "new_path": str(known), "state": "intent"})
                     with ledger.open("ab") as output:
                         output.write((b'{"operation": "torn_tail_recovered"}\n' * 3000) + b'bad json\n')
                     self.assertGreater(ledger.stat().st_size, 65536)
@@ -1919,8 +1883,7 @@ class JoinedDownloadTests(unittest.TestCase):
                 self.assertEqual(ledger.exists(), ledger_kind != "missing")
                 self.assertEqual(ledger.read_bytes() if ledger.exists() else None, ledger_before)
 
-    def test_startup_reports_both_aliases_after_second_rename_or_canonical_replacement(self):
-        class Crash(BaseException): pass
+    def test_startup_reports_historical_aliases_and_canonical_replacements(self):
         item = pull.valid_joined_item(self.media_item()); expected = self.marker(item)
         for crash_point in ("second_rename", "canonical_replace", "canonical_complete"):
             with self.subTest(crash_point=crash_point), tempfile.TemporaryDirectory() as raw:
@@ -1929,29 +1892,20 @@ class JoinedDownloadTests(unittest.TestCase):
                 parent = pull.joined_output_path(cfg, item).parent
                 try:
                     journal, _ = self.crash_marker_publication(cfg, runtime, directory_fd, marker, expected)
-                    os.link(marker, "second-alias", src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
                     self.write_entry(directory_fd, part, b"preserved partial")
-                    real_rename, real_replace = os.rename, os.replace
-                    real_append = pull.append_joined_quarantine_ledger
-                    renames = 0
-                    def rename(*args, **kwargs):
-                        nonlocal renames
-                        result = real_rename(*args, **kwargs)
-                        renames += 1
-                        if crash_point == "second_rename" and renames == 2: raise Crash()
-                        return result
-                    def replace(*args, **kwargs):
-                        result = real_replace(*args, **kwargs)
-                        if crash_point == "canonical_replace": raise Crash()
-                        return result
-                    def append(cfg, record):
-                        real_append(cfg, record)
-                        if crash_point == "canonical_complete" and record["operation"] == "canonical_copy" and record["state"] == "complete":
-                            raise Crash()
-                    with mock.patch.object(pull.os, "rename", side_effect=rename), \
-                            mock.patch.object(pull.os, "replace", side_effect=replace), \
-                            mock.patch.object(pull, "append_joined_quarantine_ledger", side_effect=append), self.assertRaises(Crash):
-                        pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
+                    qroot = cfg.output_dir / ".stoarama-quarantine/aliases"
+                    qroot.mkdir(parents=True)
+                    for n in range(2):
+                        alias = qroot / ("historical-alias-%d" % n)
+                        alias.write_bytes(expected)
+                        state = "intent" if crash_point == "second_rename" and n == 1 else "complete"
+                        self.append_historical_quarantine_record(cfg, dict(
+                            operation="alias_move", state=state, old_path=str(parent / ("old-alias-%d" % n)),
+                            new_path=str(alias), inode=alias.stat().st_ino, size_bytes=len(expected), reason="historical"))
+                    if crash_point != "second_rename":
+                        self.append_historical_quarantine_record(cfg, dict(
+                            operation="canonical_copy", state="complete" if crash_point == "canonical_complete" else "intent",
+                            canonical_path=str(parent / marker), temporary_path=str(parent / "old-copy")))
                     moves = {r["new_path"]: r for r in self.quarantine_records(cfg) if r["operation"] == "alias_move"}
                     self.assertEqual(len(moves), 2)
                     before = {path: self.entry_snapshot(Path(path)) for path in moves}
@@ -1995,8 +1949,8 @@ class JoinedDownloadTests(unittest.TestCase):
                 if index % 2 == 0:
                     record = dict(operation="alias_move", old_path=str(cfg.output_dir / "old" / ("%02d" % index)),
                                   new_path=str(alias), inode=alias.stat().st_ino, size_bytes=9, reason="test")
-                    pull.append_joined_quarantine_ledger(cfg, dict(record, state="intent"))
-                    pull.append_joined_quarantine_ledger(cfg, dict(record, state="complete"))
+                    self.append_historical_quarantine_record(cfg, dict(record, state="intent"))
+                    self.append_historical_quarantine_record(cfg, dict(record, state="complete"))
                 (cfg.state_dir / ("joined-sidecar-intent-%02d.json" % index)).write_text("{}")
             ring = pull.ClientLogRing(); ring.configure(cfg)
             with mock.patch.object(pull, "CLIENT_LOG_RING", ring), mock.patch.object(pull, "request_json") as upload:
@@ -2024,7 +1978,7 @@ class JoinedDownloadTests(unittest.TestCase):
     def test_startup_reports_unfinished_ledger_recovery_without_quarantine_directory(self):
         with tempfile.TemporaryDirectory() as raw:
             cfg = self.config(Path(raw))
-            pull.append_joined_quarantine_ledger(cfg, dict(
+            self.append_historical_quarantine_record(cfg, dict(
                 operation="canonical_copy", state="intent", canonical_path=str(cfg.output_dir / "canonical"),
                 temporary_path=str(cfg.output_dir / "temporary"), old_inode=1, new_inode=2, size_bytes=8, reason="test"))
             ring = pull.ClientLogRing(); ring.configure(cfg)
@@ -2037,7 +1991,7 @@ class JoinedDownloadTests(unittest.TestCase):
             self.assertIn("<nas>/canonical", status["pending_recoveries"][0])
             self.assertIn("pending recoveries=1", heartbeat["client_last_error"])
 
-    def test_foreign_alias_after_crash_and_inode_reuse_are_quarantined_and_delivered(self):
+    def test_foreign_alias_after_crash_and_inode_reuse_hold_without_delivery(self):
         for reused_inode in (False, True):
             with self.subTest(reused_inode=reused_inode), tempfile.TemporaryDirectory() as raw:
                 cfg = self.config(Path(raw)); runtime = self.runtime(cfg)
@@ -2059,43 +2013,24 @@ class JoinedDownloadTests(unittest.TestCase):
                         record["inode"] = os.stat(marker, dir_fd=directory_fd).st_ino
                         journal.write_text(json.dumps(record))
                     os.link(marker, stage, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-                    alias_inode = (parent / stage).stat().st_ino
                     self.write_entry(directory_fd, part, b"abcdef")
                     self.write_entry(directory_fd, "unrelated.mp4", b"preserved media")
-                    media_before = self.entry_snapshot(parent / "unrelated.mp4")
-                    acks = []
+                    before = {p.name: self.entry_snapshot(p) for p in parent.iterdir()}
+                    journal_before = journal.read_bytes()
                     def api(_cfg, _method, path, body=None, **_kwargs):
                         if path == "/account/joined": return {"item": raw_item}
                         if path.startswith("/account/clips?"): return {"clips": []}
                         if path == raw_item["download_path"]: return self.prepared(raw_item)
-                        if path == "/account/joined/ack": acks.append(body); return {"ok": True}
-                        raise AssertionError(path)
+                        raise AssertionError("unexpected request after held publication: " + path)
                     with mock.patch.object(pull, "CLIENT_LOG_RING", ring), \
-                            mock.patch.object(pull, "storage_status", return_value=self.storage()), \
-                            mock.patch.object(pull, "request_json", side_effect=api):
-                        self.assertTrue(pull.drain_joined(cfg, runtime, threading.Event()))
-                    self.assertEqual(len(acks), 1)
-                    self.assertEqual((parent / final).read_bytes(), b"abcdef")
-                    self.assertEqual(media_before, self.entry_snapshot(parent / "unrelated.mp4"))
-                    self.assertFalse(journal.exists())
-                    self.assertFalse((parent / stage).exists())
-                    records = self.quarantine_records(cfg)
-                    move = next(r for r in records if r["operation"] == "alias_move" and r["state"] == "complete")
-                    quarantined = Path(move["new_path"])
-                    self.assertEqual(quarantined.read_bytes(), expected)
-                    self.assertEqual(quarantined.stat().st_ino, alias_inode)
-                    detached = next(r for r in records if r["operation"] == "canonical_copy" and r["state"] == "complete")
-                    self.assertEqual(detached["old_inode"], alias_inode)
-                    self.assertNotEqual(detached["new_inode"], alias_inode)
-                    self.assertEqual(detached["sha256"], hashlib.sha256(expected).hexdigest())
-                    self.assertEqual(detached["size_bytes"], len(expected))
-                    runtime.add_successes(cfg, 1, [(1, 6)])
-                    self.assertIn("quarantine", runtime.heartbeat_payload(None)["client_last_error"])
-                    with mock.patch.object(pull, "CLIENT_LOG_RING", ring), mock.patch.object(pull, "request_json") as upload:
-                        pull.client_log_upload_once(cfg, runtime, None, 0)
-                    messages = "\n".join(line["message"] for line in upload.call_args.kwargs["body"]["lines"])
-                    self.assertIn("<nas>/" + str(quarantined.relative_to(cfg.output_dir)), messages)
-                    self.assertIn("sha256=" + detached["sha256"], messages)
+                         mock.patch.object(pull, "storage_status", return_value=self.storage()), \
+                         mock.patch.object(pull, "request_json", side_effect=api), \
+                         self.assertRaisesRegex(pull.ExistingFileMismatch, "durable intent unresolved"):
+                        pull.drain_joined(cfg, runtime, threading.Event())
+                    self.assertEqual(before, {p.name: self.entry_snapshot(p) for p in parent.iterdir()})
+                    self.assertEqual(journal.read_bytes(), journal_before)
+                    self.assertFalse((parent / final).exists())
+                    self.assertFalse((cfg.output_dir / ".stoarama-quarantine").exists())
                 finally:
                     os.close(directory_fd)
 
@@ -2109,18 +2044,13 @@ class JoinedDownloadTests(unittest.TestCase):
                 journal, stage = self.crash_marker_publication(cfg, runtime, directory_fd, marker, expected)
                 os.unlink(stage, dir_fd=directory_fd)
                 self.write_entry(directory_fd, stage, b"foreign bytes with no relationship to marker")
-                alias_inode = (parent / stage).stat().st_ino
-                marker_before = self.entry_snapshot(parent / marker)
                 self.write_entry(directory_fd, part, b"preserved partial")
-                pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
-                self.assertEqual(marker_before, self.entry_snapshot(parent / marker))
-                self.assertEqual((parent / part).read_bytes(), b"preserved partial")
-                moves = [r for r in self.quarantine_records(cfg) if r["state"] == "complete"]
-                self.assertEqual(len(moves), 1)
-                quarantined = Path(moves[0]["new_path"])
-                self.assertEqual(quarantined.read_bytes(), b"foreign bytes with no relationship to marker")
-                self.assertEqual(quarantined.stat().st_ino, alias_inode)
-                self.assertFalse(journal.exists())
+                before = {p.name: self.entry_snapshot(p) for p in parent.iterdir()}
+                journal_before = journal.read_bytes()
+                with self.assertRaisesRegex(pull.ExistingFileMismatch, "durable intent unresolved"):
+                    pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
+                self.assertEqual(before, {p.name: self.entry_snapshot(p) for p in parent.iterdir()})
+                self.assertEqual(journal.read_bytes(), journal_before)
             finally:
                 os.close(directory_fd)
 
@@ -2130,15 +2060,16 @@ class JoinedDownloadTests(unittest.TestCase):
             cfg = self.config(Path(raw)); runtime = self.runtime(cfg)
             directory_fd, _, _, marker = self.names(cfg, item)
             parent = pull.joined_output_path(cfg, item).parent
-            real_link = os.link
-            def concurrent_marker(*args, **kwargs):
+            rename = pull.rename_joined_create_only
+            def concurrent_marker(*args):
                 self.write_entry(directory_fd, marker, b"foreign canonical marker")
-                return real_link(*args, **kwargs)
+                return rename(*args)
             try:
-                with mock.patch.object(pull.os, "link", side_effect=concurrent_marker), self.assertRaises(pull.ExistingFileMismatch):
+                with mock.patch.object(pull, "rename_joined_create_only", side_effect=concurrent_marker), self.assertRaises(pull.ExistingFileMismatch):
                     pull.publish_joined_sidecar(cfg, runtime, directory_fd, marker, expected, threading.Event())
                 self.assertEqual((parent / marker).read_bytes(), b"foreign canonical marker")
                 self.assertFalse((cfg.output_dir / ".stoarama-quarantine").exists())
+                self.assertEqual([p.read_bytes() for p in parent.glob("*.stage-*")], [expected])
             finally:
                 os.close(directory_fd)
 
@@ -2153,21 +2084,15 @@ class JoinedDownloadTests(unittest.TestCase):
                     self.write_entry(directory_fd, marker, expected)
                     self.write_entry(directory_fd, part, b"keep partial bytes")
                     canonical = part if canonical_kind == "partial" else marker
-                    content = (parent / canonical).read_bytes()
-                    inode = (parent / canonical).stat().st_ino
                     for alias in ("foreign-alias-1", "foreign-alias-2"):
                         os.link(canonical, alias, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-                    info = pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
-                    self.assertEqual(info.st_nlink, 1)
-                    self.assertEqual((parent / part).read_bytes(), b"keep partial bytes")
-                    self.assertEqual((parent / marker).read_bytes(), expected)
-                    self.assertEqual((parent / canonical).stat().st_nlink, 1)
-                    self.assertNotEqual((parent / canonical).stat().st_ino, inode)
-                    quarantined = list((cfg.output_dir / ".stoarama-quarantine" / "aliases").iterdir())
-                    self.assertEqual(len(quarantined), 2)
-                    for path in quarantined:
-                        self.assertEqual(path.read_bytes(), content)
-                        self.assertEqual(path.stat().st_ino, inode)
+                    before = {p.name: self.entry_snapshot(p) for p in parent.iterdir()}
+                    with mock.patch.object(pull.os, "rename", side_effect=AssertionError("destructive rename")), \
+                         mock.patch.object(pull.os, "replace", side_effect=AssertionError("destructive replace")), \
+                         self.assertRaises(pull.ExistingFileMismatch):
+                        pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
+                    self.assertEqual(before, {p.name: self.entry_snapshot(p) for p in parent.iterdir()})
+                    self.assertFalse((cfg.output_dir / ".stoarama-quarantine").exists())
                 finally:
                     os.close(directory_fd)
 
@@ -2190,109 +2115,49 @@ class JoinedDownloadTests(unittest.TestCase):
                 finally:
                     os.close(directory_fd)
 
-    def test_quarantine_preflight_failures_preserve_source_paths_and_bytes(self):
+    def test_interrupted_new_sidecar_create_only_replays_without_alias_mutation(self):
         item = pull.valid_joined_item(self.media_item()); expected = self.marker(item)
-        for failure in ("cross_device", "space", "hash", "fsync", "ledger", "symlink"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
+        for after in (False, True):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as raw:
                 cfg = self.config(Path(raw)); runtime = self.runtime(cfg)
-                directory_fd, _, part, marker = self.names(cfg, item)
+                directory_fd, _, _, marker = self.names(cfg, item)
                 parent = pull.joined_output_path(cfg, item).parent
+                rename = pull.rename_joined_create_only
+                def crash(*args):
+                    if after:
+                        rename(*args)
+                    raise OSError(errno.EIO, "interrupted")
                 try:
-                    self.write_entry(directory_fd, marker, expected)
-                    self.write_entry(directory_fd, part, b"preserved partial")
-                    os.link(marker, "foreign-alias", src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                    with mock.patch.object(pull, "rename_joined_create_only", side_effect=crash), self.assertRaises(pull.ExistingFileMismatch):
+                        pull.publish_joined_sidecar(cfg, runtime, directory_fd, marker, expected, threading.Event())
                     before = {p.name: self.entry_snapshot(p) for p in parent.iterdir()}
-                    with ExitStack() as patches:
-                        if failure == "cross_device":
-                            real_stat = os.fstat
-                            root_inode = cfg.output_dir.stat().st_ino
-                            def stat(descriptor):
-                                current = real_stat(descriptor)
-                                if current.st_ino == root_inode:
-                                    return SimpleNamespace(st_dev=current.st_dev + 1)
-                                return current
-                            patches.enter_context(mock.patch.object(pull.os, "fstat", side_effect=stat))
-                        elif failure == "space":
-                            patches.enter_context(mock.patch.object(pull.os, "fstatvfs", return_value=SimpleNamespace(f_bavail=0, f_frsize=4096)))
-                        elif failure == "hash":
-                            real_read = os.read
-                            reads = 0
-                            def corrupt_copy(descriptor, size):
-                                nonlocal reads
-                                block = real_read(descriptor, size)
-                                # Marker verification reads once, copy reads once,
-                                # and the independent copy hash reads third.
-                                if block:
-                                    reads += 1
-                                    if reads == 3: return b"x" * len(block)
-                                return block
-                            patches.enter_context(mock.patch.object(pull.os, "read", side_effect=corrupt_copy))
-                        elif failure == "fsync":
-                            patches.enter_context(mock.patch.object(pull.os, "fsync", side_effect=OSError(errno.EIO, "fsync failed")))
-                        elif failure == "ledger":
-                            patches.enter_context(mock.patch.object(pull, "append_joined_quarantine_ledger", side_effect=OSError(errno.ENOSPC, "ledger full")))
-                        else:
-                            (cfg.output_dir / ".stoarama-quarantine").symlink_to(parent, target_is_directory=True)
-                        with self.assertRaises(pull.ExistingFileMismatch):
-                            pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
+                    self.assertEqual(len(before), 1)
+                    pull.publish_joined_sidecar(cfg, self.runtime(cfg), directory_fd, marker, expected, threading.Event())
                     for name, snapshot in before.items():
                         self.assertEqual(snapshot, self.entry_snapshot(parent / name))
-                    self.assertIn("joined", runtime.heartbeat_payload(None)["client_last_error"])
+                    self.assertEqual((parent / marker).read_bytes(), expected)
+                    self.assertEqual((parent / marker).stat().st_nlink, 1)
+                    self.assertFalse(list(cfg.state_dir.glob("joined-sidecar-intent-*")))
                 finally:
                     os.close(directory_fd)
 
-    def test_quarantine_restart_after_each_persistent_operation(self):
+    def test_old_sidecar_intent_before_link_remains_read_only(self):
         item = pull.valid_joined_item(self.media_item()); expected = self.marker(item)
-        class Crash(BaseException): pass
-        operations = ("write", "fsync", "replace", "rename", "link", "unlink")
-        real = {name: getattr(os, name) for name in operations}
-        def run(crash_at=None):
-            trace = []
-            with tempfile.TemporaryDirectory() as raw:
-                cfg = self.config(Path(raw)); runtime = self.runtime(cfg)
-                directory_fd, _, part, marker = self.names(cfg, item)
-                parent = pull.joined_output_path(cfg, item).parent
-                journal, stage = self.crash_marker_publication(cfg, runtime, directory_fd, marker, expected)
-                self.write_entry(directory_fd, part, b"preserved partial")
-                self.write_entry(directory_fd, "unrelated.mp4", b"preserved media")
-                media_before = self.entry_snapshot(parent / "unrelated.mp4")
-                old_inode = (parent / marker).stat().st_ino
-                def operation(name):
-                    def wrapped(*args, **kwargs):
-                        result = real[name](*args, **kwargs)
-                        trace.append(name)
-                        if len(trace) == crash_at: raise Crash()
-                        return result
-                    return wrapped
-                try:
-                    with ExitStack() as patches:
-                        for name in operations:
-                            patches.enter_context(mock.patch.object(pull.os, name, side_effect=operation(name)))
-                        if crash_at is None:
-                            pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
-                        else:
-                            with self.assertRaises(Crash):
-                                pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
-                    restarted = self.runtime(cfg)
-                    pull.ensure_owned_joined_partial(cfg, restarted, directory_fd, part, marker, expected, threading.Event())
-                    self.assertIn("quarantine", restarted.heartbeat_payload(None)["client_last_error"])
-                    self.assertEqual((parent / marker).read_bytes(), expected)
-                    self.assertEqual((parent / marker).stat().st_nlink, 1)
-                    self.assertEqual((parent / part).read_bytes(), b"preserved partial")
-                    self.assertFalse(journal.exists())
-                    quarantine = list((cfg.output_dir / ".stoarama-quarantine" / "aliases").iterdir())
-                    self.assertEqual(len(quarantine), 1)
-                    self.assertEqual(quarantine[0].read_bytes(), expected)
-                    self.assertEqual(quarantine[0].stat().st_ino, old_inode)
-                    self.assertEqual(media_before, self.entry_snapshot(parent / "unrelated.mp4"))
-                finally:
-                    os.close(directory_fd)
-            return trace
-        trace = run()
-        self.assertIn("rename", trace)
-        self.assertEqual(trace.count("unlink"), 1)  # Local intent only; no NAS alias deletion.
-        for step, operation in enumerate(trace, 1):
-            with self.subTest(step=step, operation=operation): run(step)
+        with tempfile.TemporaryDirectory() as raw:
+            cfg = self.config(Path(raw)); runtime = self.runtime(cfg)
+            directory_fd, _, _, marker = self.names(cfg, item)
+            parent = pull.joined_output_path(cfg, item).parent
+            try:
+                journal, stage = self.crash_marker_publication(cfg, runtime, directory_fd, marker, expected, after_link=False)
+                before = self.entry_snapshot(parent / stage)
+                journal_before = journal.read_bytes()
+                with self.assertRaisesRegex(pull.ExistingFileMismatch, "durable intent unresolved"):
+                    pull.publish_joined_sidecar(cfg, runtime, directory_fd, marker, expected, threading.Event())
+                self.assertEqual(before, self.entry_snapshot(parent / stage))
+                self.assertEqual(journal.read_bytes(), journal_before)
+                self.assertFalse((parent / marker).exists())
+            finally:
+                os.close(directory_fd)
 
     def test_publication_restart_after_each_persistent_operation(self):
         item = pull.valid_joined_item(self.media_item()); expected = self.marker(item)
@@ -2341,7 +2206,7 @@ class JoinedDownloadTests(unittest.TestCase):
                 self.write_entry(directory_fd, part, b"keep partial bytes")
                 os.link(parent / marker, cfg.output_dir / "external-alias")
                 before = {p.name: self.entry_snapshot(p) for p in parent.iterdir()}
-                with self.assertRaisesRegex(pull.ExistingFileMismatch, "unknown hardlink outside"):
+                with self.assertRaisesRegex(pull.ExistingFileMismatch, "canonical ambiguity"):
                     pull.ensure_owned_joined_partial(cfg, runtime, directory_fd, part, marker, expected, threading.Event())
                 self.assertEqual(before, {p.name: self.entry_snapshot(p) for p in parent.iterdir()})
             finally:
