@@ -25223,6 +25223,15 @@ def check_raw_stage(parent, stage, out):
     return info
 
 
+def link_raw_private_stage(parent, stage, name, out):
+    if sys.platform.startswith("linux"):
+        # Publish the already verified descriptor on the NAS.
+        os.link("/proc/self/fd/%d" % out.fileno(), name, dst_dir_fd=parent, follow_symlinks=True)
+    else:
+        # Local Mac fixtures use the exclusively created stage name.
+        os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+
+
 def stitch_sidecar_payloads(clip):
     provenance = stitch_provenance(clip)
     payload = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -25266,7 +25275,7 @@ def write_stitch_sidecar(clip_path, clip, *, parent_fd=None):
             os.fsync(out.fileno())
             check_raw_stage(parent_fd, stage, out)
             try:
-                rename_joined_create_only(parent_fd, stage, name)
+                link_raw_private_stage(parent_fd, stage, name, out)
             except FileExistsError:
                 check_existing()
             os.fsync(parent_fd)
@@ -25305,13 +25314,7 @@ def process_clip(cfg, clip, release=True, prepare_download=None):
                     # Atomic create-only publication. A racing writer's canonical
                     # bytes are either exact and usable, or a conflict to preserve.
                     try:
-                        if sys.platform.startswith("linux"):
-                            # As in collated handoff, publish the exact open inode,
-                            # not an independently re-resolved stage pathname.
-                            os.link("/proc/self/fd/%d" % out.fileno(), name, dst_dir_fd=parent, follow_symlinks=True)
-                        else:
-                            # The exclusively generated stage name is used by local Mac fixtures.
-                            os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        link_raw_private_stage(parent, stage, name, out)
                     except FileExistsError:
                         observed = verify_raw_entry(parent, name, expected_bytes, expected_sha)
                         if observed is None:
