@@ -238,6 +238,32 @@ func TestStorageSurvivorNASUnresolvedPermits(t *testing.T) {
 	}
 }
 
+func TestStorageSurvivorNASIndependentAuthorityEvidence(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	ctx := context.Background()
+	survivorNASFixturePlans(t, pool)
+	malformed := strings.Replace(survivorFilePermitSQL, "delete_ever_issued=true", "delete_ever_issued=false", 1)
+	_, err := pool.Exec(ctx, malformed)
+	survivorRequireRefusal(t, err, "contradicts durable issuance flag")
+	// Only the newly introduced trigger is disabled in this disposable fixture
+	// to model a schema-legal historical authority recorded before this change.
+	exec(`ALTER TABLE nas_cleanup_items DISABLE TRIGGER nas_survivor_file_permit_guard; ` + malformed + `; ALTER TABLE nas_cleanup_items ENABLE TRIGGER nas_survivor_file_permit_guard`)
+	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+	_, err = pool.Exec(ctx, survivorNASFixture)
+	survivorRequireRefusal(t, err, "deletion authority has not reconciled")
+}
+
+func TestStorageSurvivorNASLeaseOnlyUnverified(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	survivorNASFixturePlans(t, pool)
+	// Attempts also count lease-only observations. This is not issuance.
+	exec(`UPDATE nas_cleanup_items SET state='unverified',attempt=1 WHERE id=800`)
+	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+	if _, err := pool.Exec(context.Background(), survivorNASFixture); err != nil {
+		t.Fatalf("lease-only uncertainty incorrectly treated as permit authority: %v", err)
+	}
+}
+
 func TestStorageSurvivorNASFileReceiptHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name, state, outcome string

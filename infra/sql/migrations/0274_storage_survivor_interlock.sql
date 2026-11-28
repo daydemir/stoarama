@@ -95,8 +95,11 @@ BEGIN
   -- missing exact receipt is not drainage. Conservatively exclude the entire
   -- NAS while any such permit remains unresolved.
   IF EXISTS(SELECT 1 FROM nas_cleanup_items i JOIN nas_cleanup_plans p ON p.id=i.plan_id
-    WHERE i.delete_ever_issued AND NOT coalesce(
-      i.attempt>0 AND jsonb_typeof(i.outcome->'attempt')='number'
+    WHERE (i.delete_ever_issued OR i.permit_expires_at IS NOT NULL
+      OR i.state IN ('delete_issued','deleted','media_deleted_sidecar_failed')
+      OR i.outcome ? 'unlink_attempted' OR i.outcome ? 'refusal_protocol'
+      OR i.outcome->>'outcome' IN ('deleted','media_deleted_sidecar_failed')) AND NOT coalesce(
+      i.delete_ever_issued AND i.attempt>0 AND jsonb_typeof(i.outcome->'attempt')='number'
       AND i.outcome->>'attempt'=i.attempt::text
       AND i.proof_sha256 ~ '^[a-f0-9]{64}$' AND i.outcome->>'proof_sha256'=i.proof_sha256
       AND i.outcome->>'plan_sha256'=p.plan_sha256
@@ -205,6 +208,10 @@ CREATE FUNCTION guard_nas_survivor_permit() RETURNS trigger LANGUAGE plpgsql AS 
 DECLARE issuing boolean; maintenance_active boolean;
 BEGIN
  IF TG_TABLE_NAME='nas_cleanup_items' THEN
+  IF NOT NEW.delete_ever_issued AND (NEW.state IN ('delete_issued','deleted','media_deleted_sidecar_failed')
+    OR NEW.permit_expires_at IS NOT NULL) THEN
+   RAISE EXCEPTION 'NAS file permit authority contradicts durable issuance flag';
+  END IF;
   issuing:=(NEW.delete_ever_issued AND (TG_OP='INSERT' OR NOT OLD.delete_ever_issued))
    OR (NEW.state='delete_issued' AND (TG_OP='INSERT' OR OLD.state IS DISTINCT FROM NEW.state
     OR OLD.attempt IS DISTINCT FROM NEW.attempt OR OLD.permit_expires_at IS DISTINCT FROM NEW.permit_expires_at));
