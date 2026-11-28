@@ -88,6 +88,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # best14_ledger, imported where used (it imports this)
+import delivery_naming  # noqa: E402
 
 ASSET_PREFIX = 'datasets/global-street-scores-delivery/47/assets/'
 BUCKET = 'stoarama'
@@ -216,10 +217,21 @@ def rebuild(store, recording_ids, present, gen_id, now, refresh_paths=False):
                 h[9] = parts; h[2] = sum(p[5] for p in parts); h[5] = sum(p[6] for p in parts)
         all_ids = {str(p[0]) for h in hours for p in h[9]}
         assert all_ids == kept, rid  # every kept original appears once on the timeline
-        stream_changed = refresh_paths or sp2 != sp or any(k not in present for k in sp.get('current_download_paths', {}))
+        # A stream's current download paths are its filtered available manifest outputs'. A parent
+        # may carry a stale or absent cached map while the manifest output is live, so the manifest
+        # is the authority and a changed map alone marks the stream changed.
+        current_paths = {str(o['id']): o['path'] for o in outputs if o['available']}
+        # A historical row's own file name may repeat a current file's (or another historical row's)
+        # name. Current paths never change; the other row takes its own output identity, so a
+        # stream never claims one name for two outputs.
+        _, naming = delivery_naming.repair_stream_names(sp2, current_paths)
+        if naming:
+            raise SystemExit(f'recording {rid}: {len(naming)} timeline names collide and cannot be named '
+                             f'by output identity, e.g. {naming[:3]}')
+        stream_changed = refresh_paths or sp2 != sp or sp.get('current_download_paths') != current_paths
         if stream_changed:
             changed_streams.add(rid)
-            sp2['current_download_paths'] = {str(o['id']): o['path'] for o in outputs if o['available']}
+            sp2['current_download_paths'] = current_paths
             sp2['current_download_generation'] = gen_id
         out[f'/public/streams/{rid}.json'] = sp2
 
@@ -417,8 +429,12 @@ def annotate_availability(out, store, best14):
         captured = any(code != '.' for _, code in days)
         base = store.load(f'/public/streams/{rid}.json')['days']
         new = out[f'/public/streams/{rid}.json']['days']
+        # Part[8] is a delivery presentation name: a repaired file name is still the same served
+        # output, so identity, times, ranges, counts and order must match with or without it.
         served = [d['date'] for d in base] == dates and all(
-            h[1] == 0 or h[0] in NO_CAPTURE_STATES or (h[0] == 'collated' and n[9] == h[9])
+            h[1] == 0 or h[0] in NO_CAPTURE_STATES or
+            (h[0] == 'collated' and len(n[9]) == len(h[9]) and all(
+                bp[:8] == np[:8] and bp[9:] == np[9:] for bp, np in zip(h[9], n[9])))
             for bd, nd in zip(base, new) for h, n in zip(bd['hours'], nd['hours']))
         a = Availability.AVAILABLE if ready == 14 and captured and served else Availability.PARTIAL
         s.update(availability=a.value, best14_start=dates[0], best14_end=dates[-1], best14_days_ready=ready)
