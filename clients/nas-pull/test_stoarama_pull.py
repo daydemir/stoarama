@@ -1724,6 +1724,25 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             self.assertEqual(retained.read_bytes(), b"retained media")
             self.assertEqual(final.read_bytes(), b"abc")
 
+    def test_ordinary_raw_replay_preserves_equivalent_legacy_sidecar_bytes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            cfg, final, clip = self.raw_publication_fixture(raw)
+            final.write_bytes(b"abc")
+            clip.update(clip_start_at="2026-09-12T10:30:00Z", clip_end_at="2026-09-12T10:31:00Z")
+            _, alternate = pull.stitch_sidecar_payloads(clip)
+            sidecar = pull.stitch_sidecar_path(final)
+            sidecar.write_bytes(alternate)
+            alias = final.parent / "original-sidecar"
+            os.link(sidecar, alias)
+            before = pull.file_identity(sidecar.stat())
+            with mock.patch.object(pull, "release_clip") as release:
+                pull.process_clip(cfg, clip)
+            release.assert_called_once()
+            self.assertEqual(pull.file_identity(sidecar.stat()), before)
+            self.assertEqual(sidecar.read_bytes(), alternate)
+            self.assertEqual(sidecar.stat().st_ino, alias.stat().st_ino)
+            self.assertEqual(sidecar.stat().st_nlink, 2)
+
     def test_exclusive_stage_refuses_preexisting_inode(self):
         with tempfile.TemporaryDirectory() as raw:
             cfg, final, clip = self.raw_publication_fixture(raw)
@@ -2037,9 +2056,13 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             started = []
 
             class FakeThread:
-                def __init__(self, target, args=(), **_kwargs):
+                def __init__(self, target, args=(), kwargs=None, **_kwargs):
                     self.target = target
                     self.args = args
+                    if target is pull.cleanup_loop:
+                        self.verification_only = kwargs == {"verification_only": True}
+                        if not self.verification_only:
+                            raise AssertionError("installed worker must start verification-only")
                     self.alive = target not in (pull.inventory_loop, pull.listing_proof_loop, pull.joined_loop, pull.cleanup_loop, pull.stitch_loop, pull.r2_copy_loop)
 
                 def start(self):
@@ -2069,6 +2092,7 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             # The lane must exist while OFF so a later heartbeat can enable it.
             self.assertFalse(cfg.stitch_enabled)
             self.assertIn(pull.stitch_loop, started)
+            self.assertIn(pull.cleanup_loop, started)
             self.assertEqual(mark.call_args_list[-1].args[2], pull.PreviousExit.SELF_UPDATE.value)
 
     def test_signal_during_delivery_never_activates_staged_candidate(self):

@@ -60,7 +60,9 @@ KEEP20_CLEANUP_CLIENT_VERSION = "r2-copy-v8-keep20-cleanup"
 # inventories.
 FAST_COPY_CLIENT_VERSION = "r2-copy-v8-inventory"
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
-FAST_COPY_READ_VERSIONS = frozenset((FAST_COPY_CLIENT_VERSION, NAS_INSTALLED_RECEIPT_VERSION))
+NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
+NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION))
+FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION}
 LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION))
 CLEANUP_CERTIFIED_STITCH_REASON = "durham_stitch_certified"
 CLEANUP_CERTIFIED_STITCH_RECOVERY = "nas_stitch_certified"
@@ -700,7 +702,8 @@ class StitchSwitches:
     def __init__(self):
         # Both low-memory literals are copy-only; the tuple keeps this class
         # loadable as an isolated contract fixture.
-        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, NAS_INSTALLED_RECEIPT_VERSION) and
+        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION) and
+                              CLIENT_VERSION not in FAST_COPY_READ_VERSIONS and
                               env_str("STOARAMA_V85_STITCH_ENABLED", "true").lower() == "true")
         self.local_deletion_enabled = env_str("STOARAMA_V85_STITCH_DELETION_ENABLED", "true").lower() == "true"
         cancel = threading.Event()
@@ -2264,7 +2267,7 @@ class Runtime:
                     raise StitchHold("bounded proof status unavailable")
             payload["stitch"] = redact_diagnostics(dict(stitch, last_error=error, last_error_at=at))
         payload["client_last_error"] = redact_diagnostics(payload["client_last_error"])
-        if CLIENT_VERSION == NAS_INSTALLED_RECEIPT_VERSION and release["stable"] and not release["candidate"]:
+        if CLIENT_VERSION in NAS_RECEIPT_ONLY_VERSIONS and release["stable"] and not release["candidate"]:
             digest = installed_client_sha256(self.release_cfg)
             if digest is not None:
                 release["artifact_sha256"] = digest
@@ -17778,7 +17781,7 @@ def cleanup_quarantined_items(inventory):
         return {row[0] for row in inventory.db.execute("SELECT DISTINCT item_id FROM cleanup_quarantine")}
 
 
-def cleanup_validate_ack(item_id, phase, body, response):
+def cleanup_validate_ack(item_id, phase, body, response, *, allow_delete=True):
     """Only a positive response bound to this exact checkpoint retires it.
     Older servers lacking identity echoes leave evidence available for replay.
     """
@@ -17796,6 +17799,8 @@ def cleanup_validate_ack(item_id, phase, body, response):
             raise CleanupResponseError("invalid cleanup observation action")
         if type(response.get("delete")) is not bool or response["delete"] != (action == "delete_issued"):
             raise CleanupResponseError("inconsistent cleanup permit response")
+        if response["delete"] and not allow_delete:
+            raise CleanupResponseError("dry-run observation returned deletion authority")
     elif response.get("ok") is not True:
         raise CleanupResponseError("cleanup result not acknowledged")
 
@@ -18179,7 +18184,7 @@ def _cleanup_process_task(cfg, inventory, stop_event, task, api, owner, timings,
             finally:
                 observe_elapsed_ms = round((time.monotonic() - permit_request_started) * 1000)
                 timings["observe_ms"] = observe_elapsed_ms
-            cleanup_validate_ack(item_id, "observe", body, decision)
+            cleanup_validate_ack(item_id, "observe", body, decision, allow_delete=fenced)
             execution_outcome["outcome"] = decision["action"]
             if decision.get("delete") is True:
                 receipt = {"attempt": attempt, "plan_sha256": task["plan_sha256"], "proof_sha256": decision.get("proof_sha256"), "outcome": "unverified", "error": "", "observe_elapsed_ms": observe_elapsed_ms}
@@ -18250,7 +18255,7 @@ def _cleanup_process_task(cfg, inventory, stop_event, task, api, owner, timings,
         body.update(outcome="conflict" if isinstance(exc, (OSError, ValueError, RuntimeError)) else "unverified", proof=None, error=str(exc)[:500])
         cleanup_journal(inventory, item_id, "observe", body, owner=owner)
         response = api.observe(cfg, item_id, body)
-        cleanup_validate_ack(item_id, "observe", body, response)
+        cleanup_validate_ack(item_id, "observe", body, response, allow_delete=False)
         cleanup_journal(inventory, item_id, owner=owner)
     finally:
         if fenced:
@@ -18667,16 +18672,28 @@ def cleanup_execution_allowance():
     return files, CLEANUP_EXECUTION_BYTES
 
 
+def cleanup_require_dry_lease(lease):
+    authority_fields = ("approved_proof", "execution_batch", "execution_group", "execution_only",
+                        "delete", "permit_token", "permit_expires_at")
+    if any(field in record for record in (lease, *lease["tasks"]) for field in authority_fields):
+        raise CleanupResponseError("verification-only lease contains execution state")
+
+
 def cleanup_lease_v2(cfg, limit, execution_files, execution_bytes, execution_only=False):
     started = time.monotonic()
     if type(limit) is not int or not 1 <= limit <= CLEANUP_V2_LEASE:
         raise ValueError("invalid cleanup lease bound")
     execution_files = max(0, min(int(execution_files), CLEANUP_V2_LEASE))
     execution_bytes = max(0, int(execution_bytes))
+    execution_capable = execution_files > 0 and execution_bytes > 0
+    if not execution_capable:
+        execution_files = execution_bytes = 0
+        if execution_only:
+            raise ValueError("execution-only lease requires nonzero caps")
     body = {"client_version": CLIENT_VERSION, "protocol": 2, "limit": limit, "execution_files": execution_files,
             "execution_bytes": execution_bytes, "request_id": uuid.uuid4().hex,
             "reconciliation_protocol": CLEANUP_RECONCILIATION_PROTOCOL}
-    if CLIENT_VERSION in CLEANUP_GROUP_VERSIONS:
+    if execution_capable and CLIENT_VERSION in CLEANUP_GROUP_VERSIONS:
         body["execution_batch"] = True
     if CLIENT_VERSION in CLEANUP_BULK_VERSIONS:
         body["dry_run_limit"] = min(2, limit)  # No long local queue ahead of execution.
@@ -18697,6 +18714,8 @@ def cleanup_lease_v2(cfg, limit, execution_files, execution_bytes, execution_onl
         raise RuntimeError("invalid cleanup task identity")
     if len({task["item_id"] for task in tasks}) != len(tasks):
         raise RuntimeError("duplicate cleanup task identity")
+    if not execution_capable:
+        cleanup_require_dry_lease(lease)
     executing = [task for task in tasks if task.get("approved_proof") is not None]
     if execution_only and len(executing) != len(tasks):
         raise CleanupResponseError("dry-run work in execution-only lease")
@@ -18730,6 +18749,7 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
     replay = (dict(failed=0) if dry_run_only else
               cleanup_replay_receipts(cfg, inventory, api, budget=CLEANUP_REPLAY_BUDGET_SEC))
     pins, pins_error = cleanup_pins()
+    poll_execution = not dry_run_only and pins_error is None and CLIENT_VERSION in CLEANUP_BULK_VERSIONS
     pending = {}
     leased = 0
     processed = 0
@@ -18743,9 +18763,9 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
             verified_event.set()
     try:
         while not stop_event.is_set() and (active is None or active.is_set()):
-            while not exhausted and not stop_event.is_set() and (active is None or active.is_set()) and error is None and (len(pending) < inflight or (pending and not dry_run_only and CLIENT_VERSION in CLEANUP_BULK_VERSIONS)) and leased < task_limit:
+            while not exhausted and not stop_event.is_set() and (active is None or active.is_set()) and error is None and (len(pending) < inflight or (pending and poll_execution)) and leased < task_limit:
                 lane.before_lease()
-                execution_poll = bool(pending) and not dry_run_only and CLIENT_VERSION in CLEANUP_BULK_VERSIONS
+                execution_poll = bool(pending) and poll_execution
                 room = min(cleanup_execution_group_size() if execution_poll else min(CLEANUP_V2_LEASE, inflight - len(pending)), task_limit - leased)
                 files_left, bytes_left = (0, 0) if dry_run_only else cleanup_execution_allowance()
                 if pins_error is not None:
@@ -18756,6 +18776,8 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                     room = min(max(room, files_left), task_limit - leased)
                 lease = (cleanup_lease_v2(cfg, room, files_left, bytes_left, execution_only=True)
                          if execution_poll else cleanup_lease_v2(cfg, room, files_left, bytes_left))
+                if dry_run_only:
+                    cleanup_require_dry_lease(lease)
                 retry = lease.get("retry_after_sec", 120)
                 if not dry_run_only:
                     CLEANUP_STATUS.update(last_lease_at=utc_now(), last_lease_tasks=len(lease["tasks"]))
@@ -18795,8 +18817,6 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                     task["_recovery_md5"] = lease.get("recovery_md5") is True  # local only, never sent
                     processed += 1
                     if task.get("approved_proof") is not None:
-                        if dry_run_only:
-                            raise CleanupResponseError("execution task in dry-only pipeline")
                         # Drain dry runs, then finish observation, unlink and
                         # acknowledged receipt inline. The next iteration leases
                         # immediately, without an executor/cycle/poll handoff.
@@ -18815,7 +18835,6 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                 break
             # An empty execution lease is only a snapshot: the runner can
             # enable a plan while the at-most-two dry runs are still hashing.
-            poll_execution = not dry_run_only and CLIENT_VERSION in CLEANUP_BULK_VERSIONS
             done, _ = concurrent.futures.wait(list(pending), timeout=CLEANUP_DRAIN_RETRY_SEC if poll_execution else None,
                                                return_when=concurrent.futures.FIRST_COMPLETED)
             if poll_execution:
@@ -53368,7 +53387,7 @@ def run(cfg):
         copy_worker = threading.Thread(target=r2_copy_loop, args=(cfg, runtime, inventory, inventory_stop_event), daemon=True, name="nas-r2-copy")
         copy_worker.start()
     cleanup_worker = None
-    if not cfg.dry_run and CLIENT_VERSION != NAS_INSTALLED_RECEIPT_VERSION:
+    if not cfg.dry_run and CLIENT_VERSION not in NAS_RECEIPT_ONLY_VERSIONS:
         # The physical unlink path remains held while older capabilities and
         # out-of-process writers lack independently enforced exclusion.
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
