@@ -85,6 +85,28 @@ plan lists.
 backs up `gss-protect.tsv` and the lane's `cycle.py`, and raises `cycle.py`'s
 short-list threshold to the new count. Run it after every publish.
 
+### Survivor protection interlock (source-only; activation blocked)
+
+`0274_storage_survivor_interlock.sql` is a restrictive database-side foundation,
+not live redundancy evidence or permission to execute a cleanup. A reservation
+names the store, exact bucket/endpoint/key or NAS connection/path, catalog
+source identity, size, hash, R2 ETag and manifest digest. It never expires and
+cannot be modified, deleted or truncated. There is no live admission or release
+command: release requires a separately reviewed reconciliation contract.
+
+The R2 side reuses the existing writer fence and its drain predicate, and the
+0223/0225 per-key lock at all eight retirement ledger admissions. The NAS side
+requires the existing maintenance singleton and no unresolved permit; new
+per-file and day permit issuance is serialized with that singleton. Neither
+store's protective fence can be released while its reservation exists. Ordinary
+catalog updates do not take a new advisory lock. These are database admission
+properties only. The standalone batch wire command, accepted external R2
+requests, old capabilities and independent NAS filesystem replacement paths
+are not proven covered by this migration. A missing ledger claim or an expired
+permit is not proof that a physical write has drained. Both cleanup lanes stay
+STOP until the actual boundaries and live verification are integrated and the
+reviewed canary succeeds; do not activate a reservation as a cleanup permit.
+
 ## Other commands
 
 ```sh
