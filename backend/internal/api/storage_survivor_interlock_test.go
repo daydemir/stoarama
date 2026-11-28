@@ -58,6 +58,8 @@ func TestStorageSurvivorR2Interlock(t *testing.T) {
 	survivorRequireRefusal(t, err, "writer fence has not drained")
 	_, err = pool.Exec(ctx, survivorR2Fixture, "raw/../invalid")
 	survivorRequireRefusal(t, err, "check constraint")
+	_, err = pool.Exec(ctx, survivorR2Fixture, "stitch-staging/fixture/clip.mp4")
+	survivorRequireRefusal(t, err, "check constraint")
 
 	// Existing shared-lock ledger path is the real 0223/0225 trigger, not a
 	// simulated reservation callback. Each direction must refuse while busy.
@@ -213,6 +215,10 @@ func TestStorageSurvivorNASUnresolvedPermits(t *testing.T) {
 	for _, scenario := range []struct{ name, permit, after string }{
 		{"expired file", survivorFilePermitSQL, ""},
 		{"retired expired day", survivorDayPermitSQL, `UPDATE nas_cleanup_day_units SET state='retired' WHERE id=801`},
+		{"current receipt with older attempt missing", survivorDayPermitSQL, `UPDATE nas_cleanup_day_units SET attempt=2,permit_token_sha256=repeat('b',64),permit_expires_at=now()-interval '1 minute' WHERE id=801;
+ UPDATE nas_cleanup_day_units SET state='client_refused',receipts='[{"attempt":2,"outcome":"refused","media_files":0,"media_bytes":0,"sidecar_files":0,"sidecar_bytes":0,"remaining_files":1,"refusal":"fixture","client_version":"fixture"}]',permit_expires_at=NULL WHERE id=801`},
+		{"duplicate receipt attempt", survivorDayPermitSQL, `UPDATE nas_cleanup_day_units SET attempt=2,permit_token_sha256=repeat('b',64),permit_expires_at=now()-interval '1 minute' WHERE id=801;
+ UPDATE nas_cleanup_day_units SET state='deleted',receipts='[{"attempt":2,"outcome":"deleted"},{"attempt":2,"outcome":"deleted"}]',permit_expires_at=NULL WHERE id=801`},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			pool, exec, _ := dayFixture(t)
@@ -226,5 +232,19 @@ func TestStorageSurvivorNASUnresolvedPermits(t *testing.T) {
 			_, err := pool.Exec(ctx, survivorNASFixture)
 			survivorRequireRefusal(t, err, "deletion authority has not reconciled")
 		})
+	}
+}
+
+func TestStorageSurvivorNASReconciledDayHistory(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	ctx := context.Background()
+	survivorNASFixturePlans(t, pool)
+	exec(survivorDayPermitSQL)
+	exec(`UPDATE nas_cleanup_day_units SET state='pending',receipts='[{"attempt":1,"outcome":"partial","media_files":0,"media_bytes":0,"sidecar_files":0,"sidecar_bytes":0,"remaining_files":1,"refusal":"fixture","client_version":"fixture"}]',permit_expires_at=NULL WHERE id=801;
+ UPDATE nas_cleanup_day_units SET state='permitted',attempt=2,permit_token_sha256=repeat('b',64),permit_expires_at=now()+interval '1 minute' WHERE id=801;
+ UPDATE nas_cleanup_day_units SET state='deleted',receipts=receipts||'[{"attempt":2,"outcome":"deleted","media_files":1,"media_bytes":20,"sidecar_files":0,"sidecar_bytes":0,"remaining_files":0,"refusal":"","client_version":"fixture"}]',permit_expires_at=NULL WHERE id=801`)
+	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+	if _, err := pool.Exec(ctx, survivorNASFixture); err != nil {
+		t.Fatalf("complete database receipt history refused: %v", err)
 	}
 }

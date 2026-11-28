@@ -90,7 +90,9 @@ short-list threshold to the new count. Run it after every publish.
 `0274_storage_survivor_interlock.sql` is a restrictive database-side foundation,
 not live redundancy evidence or permission to execute a cleanup. A reservation
 names the store, exact bucket/endpoint/key or NAS connection/path, catalog
-source identity, size, hash, R2 ETag and manifest digest. It never expires and
+source identity, size, hash, R2 ETag and manifest digest. Stitch-staging keys
+cannot qualify as survivors: they have a separate staging-retirement ledger.
+The reservation never expires and
 cannot be modified, deleted or truncated. There is no live admission or release
 command: release requires a separately reviewed reconciliation contract.
 

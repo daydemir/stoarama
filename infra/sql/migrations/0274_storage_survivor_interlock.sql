@@ -21,7 +21,8 @@ CREATE TABLE storage_survivor_reservations (
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  CHECK((store='r2' AND bucket IS NOT NULL AND btrim(bucket)<>''
    AND endpoint_sha256 IS NOT NULL AND endpoint_sha256 ~ '^[a-f0-9]{64}$'
-   AND etag IS NOT NULL AND etag<>'' AND connection_id IS NULL)
+   AND etag IS NOT NULL AND etag<>'' AND connection_id IS NULL
+   AND location NOT LIKE 'stitch-staging/%')
  OR (store='nas' AND connection_id IS NOT NULL AND connection_id=13
    AND bucket IS NULL AND endpoint_sha256 IS NULL AND etag IS NULL))
 );
@@ -68,8 +69,15 @@ BEGIN
   -- missing exact receipt is not drainage. Conservatively exclude the entire
   -- NAS while any such permit remains unresolved.
   IF EXISTS(SELECT 1 FROM nas_cleanup_items WHERE delete_ever_issued AND state<>'deleted')
-   OR EXISTS(SELECT 1 FROM nas_cleanup_day_units u WHERE u.permit_token_sha256 IS NOT NULL AND NOT EXISTS(
-     SELECT 1 FROM jsonb_array_elements(u.receipts) e WHERE (e->>'attempt')::int=u.attempt)) THEN
+   OR EXISTS(SELECT 1 FROM nas_cleanup_day_units u WHERE
+     (u.attempt=0 AND (u.permit_token_sha256 IS NOT NULL OR u.permit_expires_at IS NOT NULL OR jsonb_array_length(u.receipts)<>0))
+     OR (u.attempt>0 AND (u.permit_token_sha256 IS NULL OR u.permit_expires_at IS NOT NULL OR u.state='permitted'
+      OR jsonb_array_length(u.receipts)<>u.attempt
+      OR (SELECT count(DISTINCT e->>'attempt') FROM jsonb_array_elements(u.receipts) e)<>u.attempt
+      OR EXISTS(SELECT 1 FROM jsonb_array_elements(u.receipts) e WHERE
+        CASE WHEN jsonb_typeof(e)='object' AND jsonb_typeof(e->'attempt')='number'
+          AND e->>'attempt' ~ '^[1-9][0-9]*$' AND e->>'outcome' IN ('deleted','partial','refused')
+         THEN (e->>'attempt')::numeric>u.attempt ELSE true END)))) THEN
    RAISE EXCEPTION 'NAS deletion authority has not reconciled';
   END IF;
  END IF;
