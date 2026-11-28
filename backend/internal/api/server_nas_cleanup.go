@@ -1240,7 +1240,7 @@ func (s *Server) cleanupObserveOne(ctx context.Context, tx pgx.Tx, cid, id int64
 			if mode == "dry_run" && state == "would_delete" && oldRecovery == "r2_present_unverified" {
 				pre, ok := s.cleanupRecoveryFor(id, item, mode, evidence, req, env)
 				verified := pre.recovery == "r2_sha_verified" && pre.method == "full_sha_recheck"
-				if nameSize {
+				if nameSize && (pre.out == nil || pre.out.SurvivorReservationID == 0) {
 					verified = pre.recovery == cleanupRecoveryNameSizeMatched && pre.method == "name_size"
 				}
 				if !ok || !verified || pre.out == nil {

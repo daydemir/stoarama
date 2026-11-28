@@ -495,8 +495,9 @@ type cleanupRecoveryEvidence struct {
 	ClientVersion string `json:"client_version,omitempty"`
 	// MD5 is set when the copy was matched by its single-part ETag against
 	// the MD5 the NAS client computed together with the SHA-256.
-	MD5        string    `json:"md5,omitempty"`
-	VerifiedAt time.Time `json:"verified_at"`
+	MD5                   string    `json:"md5,omitempty"`
+	VerifiedAt            time.Time `json:"verified_at"`
+	SurvivorReservationID int64     `json:"survivor_reservation_id,omitempty"`
 }
 
 // cleanupRecoveryFull is the full recovery check: HEAD, then stream exactly
@@ -549,6 +550,30 @@ func (s *Server) cleanupRecoveryFullOnce(ctx context.Context, i nasCleanupItem) 
 		return "conflict", nil
 	}
 	return "r2_sha_verified", &cleanupRecoveryEvidence{ObjectKey: i.ObjectKey, ETag: head.ETag, VersionID: head.VersionID, SizeBytes: i.SizeBytes, SHA256: i.SHA256, VerifiedAt: time.Now().UTC()}
+}
+
+// Keep a full-byte dry-run observation bound to the immutable hold that was
+// present before the read. Resolve the current key again after GET, even
+// when a successful read by version ID could still return an older object.
+func (s *Server) cleanupRecoveryReadHeld(ctx context.Context, i nasCleanupItem, id int64, etag string) (string, *cleanupRecoveryEvidence) {
+	status, ev := s.cleanupRecoveryFull(ctx, i)
+	if ev == nil {
+		return status, nil
+	}
+	if ev.ETag != etag {
+		return "conflict", nil
+	}
+	head, failure := s.cleanupRecoveryHead(ctx, i)
+	if failure != "" {
+		return failure, nil
+	}
+	if head.ETag != ev.ETag || head.VersionID != ev.VersionID ||
+		(head.SHA256Metadata != "" && !strings.EqualFold(head.SHA256Metadata, i.SHA256)) {
+		return "conflict", nil
+	}
+	ev.SurvivorReservationID = id
+	ev.VerifiedAt = time.Now().UTC()
+	return status, ev
 }
 
 func (s *Server) cleanupRecoveryHead(ctx context.Context, i nasCleanupItem) (r2.ObjectHead, string) {
@@ -1030,12 +1055,17 @@ func (s *Server) cleanupPrefetchRecovery(ctx context.Context, cid int64, clientV
 	// The catalogued upload ETag exists for raw clips only (recording_clips.etag);
 	// collated outputs have none.
 	rows, err := s.pool.Query(ctx, `SELECT i.id,m.item,p.mode,i.recovery_evidence,i.state='would_delete',
- CASE WHEN m.item->>'kind'='raw' THEN coalesce((SELECT lower(btrim(btrim(c.etag),'"')) FROM recording_clips c WHERE c.id=(m.item->>'source_id')::bigint),'') ELSE '' END
+ CASE WHEN m.item->>'kind'='raw' THEN coalesce((SELECT lower(btrim(btrim(c.etag),'"')) FROM recording_clips c WHERE c.id=(m.item->>'source_id')::bigint),'') ELSE '' END,
+ coalesce(h.id,0),coalesce(h.etag,'')
  FROM nas_cleanup_items i JOIN nas_cleanup_plans p ON p.id=i.plan_id CROSS JOIN LATERAL (SELECT coalesce(i.item,p.manifest->(i.ordinal-1)) item) m
+ LEFT JOIN storage_survivor_reservations h ON p.mode='dry_run' AND h.store='r2' AND h.bucket=$4 AND h.endpoint_sha256=$5
+  AND h.location=m.item->>'object_key' AND h.source_kind=m.item->>'kind' AND h.source_id=(m.item->>'source_id')::bigint
+  AND h.size_bytes=(m.item->>'size_bytes')::bigint AND h.sha256=m.item->>'sha256' AND h.manifest_sha256=p.plan_sha256
  WHERE i.id=ANY($1) AND p.connection_id=$2 AND
  coalesce(m.item->>'permit_reason','')<>$3 AND
  (i.state='leased' AND p.mode IN ('dry_run','enabled') OR
-  i.state='would_delete' AND p.mode='dry_run' AND i.recovery='r2_present_unverified' AND NOT i.delete_ever_issued)`, ids, cid, nasCleanupCertifiedStitchReason)
+  i.state='would_delete' AND p.mode='dry_run' AND i.recovery='r2_present_unverified' AND NOT i.delete_ever_issued)`,
+		ids, cid, nasCleanupCertifiedStitchReason, s.r2.Bucket(), s.r2.EndpointSHA256())
 	if err != nil {
 		log.Printf("nas cleanup recovery prefetch: %v", err)
 		return out
@@ -1047,12 +1077,14 @@ func (s *Server) cleanupPrefetchRecovery(ctx context.Context, cid int64, clientV
 		evidence []byte
 		catalog  string
 		reverify bool
+		holdID   int64
+		holdETag string
 	}
 	var jobs []job
 	for rows.Next() {
 		var j job
 		var raw []byte
-		if rows.Scan(&j.id, &raw, &j.mode, &j.evidence, &j.reverify, &j.catalog) != nil || json.Unmarshal(raw, &j.item) != nil {
+		if rows.Scan(&j.id, &raw, &j.mode, &j.evidence, &j.reverify, &j.catalog, &j.holdID, &j.holdETag) != nil || json.Unmarshal(raw, &j.item) != nil {
 			continue
 		}
 		jobs = append(jobs, j)
@@ -1075,13 +1107,21 @@ func (s *Server) cleanupPrefetchRecovery(ctx context.Context, cid int64, clientV
 			defer func() { <-slots }()
 			var result cleanupPrefetchedRecovery
 			nameSize := nasFastCopyLine(clientVersion)
-			if j.reverify && !nameSize {
+			switch {
+			case j.holdID != 0:
+				result = cleanupPrefetchedRecovery{mode: j.mode, objectKey: j.item.ObjectKey, sizeBytes: j.item.SizeBytes, sha256: j.item.SHA256, evidence: j.evidence, md5: md5s[j.id], nameSize: nameSize}
+				result.recovery, result.out = s.cleanupRecoveryReadHeld(budget, j.item, j.holdID, j.holdETag)
+				result.method = "full_sha"
+				if j.reverify {
+					result.method = "full_sha_recheck"
+				}
+			case j.reverify && !nameSize:
 				// Historical failed audits must finish SHA verification, even if
 				// this object is outside today's deterministic audit sample.
 				result = cleanupPrefetchedRecovery{mode: j.mode, objectKey: j.item.ObjectKey, sizeBytes: j.item.SizeBytes, sha256: j.item.SHA256, evidence: j.evidence, md5: md5s[j.id]}
 				result.recovery, result.out = s.cleanupRecoveryFull(budget, j.item)
 				result.method = "full_sha_recheck"
-			} else {
+			default:
 				result = s.cleanupRecoveryCompute(budget, j.item, j.mode, j.evidence, md5s[j.id], j.catalog, nameSize)
 			}
 			if budget.Err() != nil {

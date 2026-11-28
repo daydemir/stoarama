@@ -209,6 +209,7 @@ func (s *Server) handleAccountConnectionRestoreLease(w http.ResponseWriter, r *h
 		  SELECT id FROM nas_restore_requests
 		  WHERE connection_id=$1 AND state='pending' AND nas_restore_admitted(nas_restore_requests)
 		    AND (target<>'output' OR $5) AND NOT nas_cleanup_clip_held(clip_id)
+		    AND NOT EXISTS (SELECT 1 FROM storage_survivor_reservations h WHERE h.store='r2' AND h.bucket=$6 AND h.location=nas_restore_requests.object_key)
 		  ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
 		UPDATE nas_restore_requests q SET state='leased', attempts=q.attempts+1, leased_at=now(),
 		  first_leased_at=COALESCE(q.first_leased_at, now()),
@@ -216,7 +217,7 @@ func (s *Server) handleAccountConnectionRestoreLease(w http.ResponseWriter, r *h
 		  client_version=CASE WHEN $4<>'' THEN $4 ELSE q.client_version END
 		FROM picked WHERE q.id=picked.id
 		RETURNING q.id, q.attempts, COALESCE(q.clip_id,0), COALESCE(q.output_id,0), q.relative_path, q.size_bytes, q.sha256, q.lease_expires_at`,
-		connectionID, req.MaxTasks, nasRestoreLeaseTTL.Microseconds(), req.ClientVersion, req.OutputRestores)
+		connectionID, req.MaxTasks, nasRestoreLeaseTTL.Microseconds(), req.ClientVersion, req.OutputRestores, s.r2.Bucket())
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, "lease restores failed")
 		return

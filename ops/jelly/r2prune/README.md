@@ -85,29 +85,27 @@ plan lists.
 backs up `gss-protect.tsv` and the lane's `cycle.py`, and raises `cycle.py`'s
 short-list threshold to the new count. Run it after every publish.
 
-### Survivor protection interlock (source-only; activation blocked)
+### Survivor protection interlock
 
-`0274_storage_survivor_interlock.sql` is a restrictive database-side foundation,
-not live redundancy evidence or permission to execute a cleanup. A reservation
-names the store, exact bucket/endpoint/key or NAS connection/path, catalog
-source identity, size, hash, R2 ETag and manifest digest. Stitch-staging keys
-cannot qualify as survivors: they have a separate staging-retirement ledger.
-The reservation never expires and
-cannot be modified, deleted or truncated. There is no live admission or release
-command: release requires a separately reviewed reconciliation contract.
+`0276_storage_survivor_interlock.sql` reserves the exact bucket, endpoint and
+key or NAS connection and path, with source identity, size, SHA-256, R2 ETag
+and plan digest. Reservations are immutable and remain active until a separate
+reconciliation contract is reviewed. Stitch staging uses its own ledger.
 
-The R2 side reuses the existing writer fence and its drain predicate, and the
-0223/0225 per-key lock at all eight retirement ledger admissions. The NAS side
-requires the existing maintenance singleton and no unresolved permit; new
-per-file and day permit issuance is serialized with that singleton. Neither
-store's protective fence can be released while its reservation exists. Ordinary
-catalog updates do not take a new advisory lock. These are database admission
-properties only. The standalone batch wire command, accepted external R2
-requests, old capabilities and independent NAS filesystem replacement paths
-are not proven covered by this migration. A missing ledger claim or an expired
-permit is not proof that a physical write has drained. Both cleanup lanes stay
-STOP until the actual boundaries and live verification are integrated and the
-reviewed canary succeeds; do not activate a reservation as a cleanup permit.
+R2 reserves the key under the existing writer fence and per-key retirement
+lock. `0277_storage_survivor_r2_writes.sql` brings the scoped exceptions for NAS
+restore signing and collation recovery PUTs under the same lock. NAS requires
+maintenance and complete known permit history. An exact matching R2 reservation
+causes the NAS per-file dry run to record the reservation ID after a full SHA-256
+read and a final check of the current R2 object generation.
+
+Fresh retirement is held. The legacy per-key CLI restricts apply to
+reconciliation of historical requests, and the NAS client polls for dry-run
+work and replays existing receipts. An interrupted NAS day intent requires
+separate reconciliation. Both STOP files remain required until external R2
+writers and previously accepted requests are excluded, older NAS authority is
+resolved, physical survivor protection is verified, and the reviewed canary
+passes.
 
 ## Other commands
 

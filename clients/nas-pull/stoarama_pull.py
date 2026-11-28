@@ -19543,21 +19543,15 @@ def cleanup_day_finish(cfg, inventory, receipt, timings):
 
 
 def cleanup_day_replay(cfg, inventory):
-    """Resend unacknowledged receipts; an interrupted pass is accounted from disk."""
+    """Resend durable receipts and preserve interrupted intents for reconciliation."""
+    unresolved = []
     for unit_id, phase, body in cleanup_day_journal(inventory, None):
-        record = json.loads(body)
-        if phase == "intent":
-            try:
-                descriptor = cleanup_day_open(cfg.output_dir, record["relative_dir"])
-            except FileNotFoundError:
-                record = dict(record, files=[])  # Whole directory gone: nothing remains.
-                descriptor = None
-            try:
-                record = cleanup_day_receipt(descriptor, record)
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
-        cleanup_day_finish(cfg, inventory, record, {})
+        if phase != "receipt":
+            unresolved.append(unit_id)
+        else:
+            cleanup_day_finish(cfg, inventory, json.loads(body), {})
+    if unresolved:
+        raise CleanupResponseError("NAS day unit %d has no durable terminal receipt; reconcile before retry" % unresolved[0])
 
 
 def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
@@ -19658,7 +19652,7 @@ def cleanup_day_cycle(cfg, inventory, stop_event):
     return True
 
 
-def cleanup_loop(cfg, inventory, stop_event, verified_event=None):
+def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verification_only=False):
     wait = 15
     v2_after = 0.0
     api = None
@@ -19671,7 +19665,9 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None):
                 v2 = time.monotonic() >= v2_after
                 if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION:
                     try:
-                        if cleanup_day_cycle(cfg, inventory, stop_event):
+                        if verification_only:
+                            cleanup_day_replay(cfg, inventory)
+                        elif cleanup_day_cycle(cfg, inventory, stop_event):
                             wait = 0
                             continue
                     except Exception as exc:
@@ -19683,14 +19679,18 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None):
                         if api is None:
                             api = CleanupBatchAPI(cfg)
                         try:
-                            retry = cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=verified_event, preflight=preflight)
+                            if verification_only:
+                                cleanup_replay_receipts(cfg, inventory, api, budget=CLEANUP_REPLAY_BUDGET_SEC)
+                            retry = cleanup_batch_v2(cfg, inventory, stop_event, executor, api,
+                                                     verified_event=verified_event, preflight=preflight,
+                                                     dry_run_only=verification_only)
                         except CleanupProtocolUnsupported as exc:
-                            if CLIENT_VERSION in LOW_MEMORY_CLEANUP_VERSIONS:
+                            if verification_only or CLIENT_VERSION in LOW_MEMORY_CLEANUP_VERSIONS:
                                 # The low-memory release is admitted only for the
                                 # bounded protocol-2 group path. Never fall back to
                                 # the wider protocol-1 loop; stay closed and retry
                                 # on the slow fallback cadence, not the error loop.
-                                log("ERROR", "low-memory cleanup requires protocol 2: %s" % exc)
+                                log("ERROR", "this cleanup mode requires protocol 2: %s" % exc)
                                 CLEANUP_STATUS.fail("protocol: %s" % exc)
                                 wait = restore_wait(CLEANUP_V2_FALLBACK_SEC)
                                 continue
@@ -25223,22 +25223,52 @@ def check_raw_stage(parent, stage, out):
     return info
 
 
+def stitch_sidecar_payloads(clip):
+    provenance = stitch_provenance(clip)
+    payload = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    # PostgreSQL and the account feed spell the same UTC timestamps differently.
+    for field in ("clip_start_at", "clip_end_at"):
+        stamp = provenance[field]
+        if isinstance(stamp, str) and stamp.endswith("Z"):
+            provenance[field] = stamp[:-1] + "+00:00"
+        elif isinstance(stamp, str) and stamp.endswith("+00:00"):
+            provenance[field] = stamp[:-6] + "Z"
+    alternate = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    return payload, alternate
+
+
 def write_stitch_sidecar(clip_path, clip, *, parent_fd=None):
-    payload = (json.dumps(stitch_provenance(clip), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    payload, alternate = stitch_sidecar_payloads(clip)
     name = stitch_sidecar_path(clip_path).name
-    # Keep ordinary replay's deterministic metadata rewrite, but never truncate
-    # a predictable .tmp inode which might be shared with retained media.
     with ExitStack() as stack:
         if parent_fd is None:
             clip_path.parent.mkdir(parents=True, exist_ok=True)
             parent_fd = os.open(str(clip_path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, parent_fd)
+
+        def check_existing():
+            actual, opened = stable_regular_file_bytes(name, max(len(payload), len(alternate)), parent_fd)
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if actual not in (payload, alternate) or certification_identity(opened) != certification_identity(current):
+                raise ExistingFileMismatch("raw sidecar conflicts; preserved: %s" % name)
+
+        try:
+            check_existing()
+        except FileNotFoundError:
+            pass
+        except ValueError as exc:
+            raise ExistingFileMismatch("raw sidecar conflicts; preserved: %s" % name) from exc
+        else:
+            return
         with raw_private_stage(parent_fd, name, 0o600) as (stage, out):
             out.write(payload)
             out.flush()
             os.fsync(out.fileno())
             check_raw_stage(parent_fd, stage, out)
-            os.replace(stage, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            try:
+                rename_joined_create_only(parent_fd, stage, name)
+            except FileExistsError:
+                check_existing()
             os.fsync(parent_fd)
 
 
@@ -53336,7 +53366,10 @@ def run(cfg):
         copy_worker.start()
     cleanup_worker = None
     if not cfg.dry_run and CLIENT_VERSION != NAS_INSTALLED_RECEIPT_VERSION:
-        cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified), daemon=True)
+        # The physical unlink path remains held while older capabilities and
+        # out-of-process writers lack independently enforced exclusion.
+        cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
+                                          kwargs={"verification_only": True}, daemon=True)
         cleanup_worker.start()
     stitch_worker = None
     if not cfg.dry_run:
@@ -54688,8 +54721,7 @@ def r2_copy_range(cfg, task, offset, length, guard, fd, digest):
 
 
 def r2_copy_sidecar(parent, name, clip, guard, *, sync_parent=True):
-    provenance = stitch_provenance(clip)
-    payload = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    payload, alternate = stitch_sidecar_payloads(clip)
     sidecar = name + ".stoarama.json"
     try:
         fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -54716,16 +54748,6 @@ def r2_copy_sidecar(parent, name, clip, guard, *, sync_parent=True):
             os.fsync(parent)
     else:
         try:
-            # The PostgreSQL and account-feed encodings spell the same UTC
-            # timestamps differently. Compare whole payloads and attest the
-            # bytes already on disk, including for legacy COPY sidecars.
-            for field in ("clip_start_at", "clip_end_at"):
-                stamp = provenance[field]
-                if isinstance(stamp, str) and stamp.endswith("Z"):
-                    provenance[field] = stamp[:-1] + "+00:00"
-                elif isinstance(stamp, str) and stamp.endswith("+00:00"):
-                    provenance[field] = stamp[:-6] + "Z"
-            alternate = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
             if not stat_module.S_ISREG(os.fstat(fd).st_mode):
                 raise R2CopyBlocked(R2CopyBlockReason.SIDECAR)
             actual = os.read(fd, max(len(payload), len(alternate)) + 1)

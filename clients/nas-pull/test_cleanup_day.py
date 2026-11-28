@@ -275,7 +275,7 @@ class DayCleanupTests(unittest.TestCase):
         self.assertEqual(self.receipts()[0]['outcome'], 'refused')
         self.assertTrue(media.exists())
 
-    def test_interrupted_pass_is_accounted_from_disk_on_replay(self):
+    def test_interrupted_pass_remains_unresolved_when_replayed(self):
         first, second = self.write(plaza(DAY, '103000'), b'abc'), self.write(plaza(DAY, '113000'), b'defg')
         self.next_permit = self.permit()
         unlink = os.unlink
@@ -286,13 +286,17 @@ class DayCleanupTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
         self.assertEqual([phase for _, phase, _ in pull.cleanup_day_journal(self.inventory, None)], ['intent'])
+        pending = pull.cleanup_day_journal(self.inventory, None)
         self.next_permit = None
-        self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
-        [receipt] = self.receipts()
-        self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['media_bytes'], receipt['remaining_files']),
-                         ('partial', 1, 3, 1))
-        self.assertTrue(second.exists())
-        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+        for directory_exists in (True, False):
+            if not directory_exists:
+                second.unlink()
+                second.parent.rmdir()
+            with self.assertRaisesRegex(pull.CleanupResponseError, "no durable terminal receipt"):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            self.assertEqual(self.receipts(), [])
+            self.assertEqual(pull.cleanup_day_journal(self.inventory, None), pending)
+            self.assertEqual(second.exists(), directory_exists)
 
     def test_day_release_is_on_the_cleanup_line(self):
         self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.LOW_MEMORY_CLEANUP_VERSIONS)

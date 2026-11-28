@@ -1056,6 +1056,9 @@ func (a *r2RetireApplier) applyOne(ctx context.Context, it r2RetireItem) (string
 	case head.SHA256Metadata != "" && !strings.EqualFold(head.SHA256Metadata, it.SHA256):
 		return "", "", r2RetireAnomalyf("R2 sha256 metadata differs from the catalog")
 	}
+	if a.opts.RecordAbsent && !absent {
+		return "ineligible", "reconciliation_requires_absence", nil
+	}
 	if err := r2RetireDeliveryHeld(ctx, tx, it.Bucket, it.ObjectKey); err != nil {
 		return "", "", err
 	}
@@ -1264,9 +1267,9 @@ func runR2Retire(ctx context.Context, cfg config.Config, args []string) {
   stoaramactl r2-retire delivery-fence --settle-drain-acknowledgment EVIDENCE
   stoaramactl r2-retire plan --picks FILE --out DIR [--sample 200 --grace 168h --connection-id N --page-size 5000 --json]
   stoaramactl r2-retire verify-stitch-proof --stitch-proof FILE --expected-stitch-proof-sha256 SHA (read-only)
-  stoaramactl r2-retire apply --manifest FILE --expected-sha256 SHA --max-bytes N
+  stoaramactl r2-retire apply --record-already-absent --manifest FILE --expected-sha256 SHA --max-bytes N
       --stitch-proof FILE --expected-stitch-proof-sha256 SHA [--budget-24h-bytes N --picks FILE
-      --ledger PATH --rate 10 --max-items N --max-manifest-age 24h --skip-ineligible --record-already-absent --json]`
+      --ledger PATH --rate 10 --max-items N --max-manifest-age 24h --skip-ineligible --json]`
 	if len(args) < 1 {
 		log.Fatal(usage)
 	}
@@ -1553,6 +1556,9 @@ func runR2RetireApply(ctx context.Context, cfg config.Config, args []string, usa
 	asJSON := fs.Bool("json", false, "print the summary as JSON")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || opts.ManifestPath == "" || opts.ExpectedSHA == "" || opts.MaxBytes <= 0 || opts.StitchProofPath == "" || !r2RetireLowerHex64(opts.StitchProofSHA) {
 		log.Fatal(usage)
+	}
+	if !opts.RecordAbsent {
+		log.Fatal("fresh R2 retirement is held pending physical survivor and writer exclusion; apply requires --record-already-absent")
 	}
 	if opts.Rate <= 0 || opts.Rate > 100 || opts.MaxItems < 0 || opts.Budget24h <= 0 || opts.MaxManifestAge <= 0 || opts.MaxManifestAge > r2RetireMaxManifestAge {
 		log.Fatalf("r2-retire apply: --rate must be in (0,100], --max-items >= 0, --budget-24h-bytes > 0, --max-manifest-age in (0, %s]", r2RetireMaxManifestAge)
