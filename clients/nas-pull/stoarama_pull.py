@@ -49888,7 +49888,7 @@ def stitch_repair_annexb(nals, drop_vcl=0, upto=None):
     return b''.join(b'\x00\x00\x00\x01' + n for n in nals[:end]), len(vcl) - drop_vcl
 
 
-def stitch_repair_local(clip, directory, stage_file, tools, deadline, stop):
+def stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop):
     """Labeled partial recovery, always excluded from raw retirement/V85 joins."""
     if getattr(stop, "kind", None) is StitchRunKind.DURHAM_R2 or clip["size_bytes"] > 16 * 1024 * 1024:
         return None
@@ -49906,7 +49906,6 @@ def stitch_repair_local(clip, directory, stage_file, tools, deadline, stop):
     fps = stitch_repair_fps(sps) if sps else None
     if fps is None or not 5 <= fps <= 120:
         return None
-    work = directory.path
     h264, temporary = work / "repair.h264", work / "repair.partial.mp4"
     choices = [(drop, None) for drop in (0, 1)] + ([(drop, gap_indices[0]) for drop in (0, 1)] if gap_indices else [])
     for drop, upto in choices:
@@ -50004,47 +50003,27 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
             root = stitch_v85r_bundle(cfg.state_dir, stop) if admitted is None else None
     stitch_check(stop)
     ffmpeg, ffprobe = tools["ffmpeg"], tools["ffprobe"]
-    # Deterministic owner directory allows an interrupted task to be rebuilt
-    # and byte-identical published runs to be adopted without overwriting.
+    # Deterministic output names support replay. Every invocation gets its
+    # own scratch names so an older attempt or unrelated alias stays intact.
     import contextlib
     with contextlib.ExitStack() as resources:
         stop.start()
         resources.callback(stop.close)
         directory_type = StitchProofDirectory if kind is StitchRunKind.PROOF else StitchDirectory
         directory = resources.enter_context(directory_type(cfg, plan["output_folder"], task["id"], stop))
-        work = directory.path
-        pending = []
-        descriptor = directory.fds[-1]
-        stage_prefix = ".stitch-%d-pending-" % task["id"]
-
-        def stage_file(temporary, name):
-            stage = stage_prefix + str(len(pending))
-            os.rename(temporary, stage, src_dir_fd=descriptor, dst_dir_fd=descriptor)
-            pending.append((stage, name))
-
-        def clear_scratch():
-            names = ["concat.txt", "run.partial.mp4", "proof.partial.json", "output.json", "output.packets", "output.hidden", "output.frames", "repair.h264", "repair.partial.mp4", "repair.frames", "repair.proof.partial.json", "v85r-request.json", "v85r-decision.json"]
-            if kind is StitchRunKind.PROOF:
-                names = ["concat.txt", "run.partial.mp4", "proof.partial.json", "v85r-request.json"]
-            else:
-                names += ["source-%03d.%s" % (n, suffix) for n in range(len(clips)) for suffix in ("json", "packets", "hidden", "frames")]
-                # At most one run or repair per input, with one sidecar each.
-                names += [stage_prefix + str(n) for n in range(2 * len(clips))]
-            for name in set(names).intersection(os.listdir(descriptor)):
-                try:
-                    os.unlink(name, dir_fd=directory.fds[-1])
-                except FileNotFoundError:
-                    pass
-            os.fsync(directory.fds[-1])
-        resources.callback(clear_scratch)
         if kind is not StitchRunKind.PROOF:
-            # Reclaim abandoned private stages before checking the build's
-            # full reservation. An interrupted batch can use that headroom.
-            clear_scratch()
             if kind is StitchRunKind.DURHAM_R2:
                 stitch_resources(cfg, input_bytes, local_scratch=True)
             else:
                 stitch_resources(cfg, input_bytes)
+        work = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix=".stitch-work-", dir=directory.path)))
+        pending = []
+
+        def stage_file(temporary, name):
+            stage = work / ("pending-%d" % len(pending))
+            (work / temporary).rename(stage)
+            pending.append((str(stage.relative_to(directory.path)), name))
+
         held = set()
         if admitted is None:
             inputs = plan.get("feature_inputs", [])
@@ -50118,7 +50097,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 proof["inputs"].append(evidence)
             if kind is StitchRunKind.PROOF:
                 proof["media_seconds"] = float(cumulative)
-                directory.publish(output.name, name)
+                directory.publish(str(output.relative_to(directory.path)), name)
                 stitch_hash(cfg, relative, size, sha, stop)
                 STITCH_STATUS.add("outputs_verified")
             else:
@@ -50158,7 +50137,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 if kind is StitchRunKind.PROOF:
                     raise StitchHold("proof source is ineligible")
                 flush()
-                repaired = stitch_repair_local(clip, directory, stage_file, tools, deadline, stop)
+                repaired = stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop)
                 if repaired:
                     result["repairs"].append(repaired)
                 result["left_out"].append(clip["source_id"])
@@ -50171,7 +50150,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 if kind is StitchRunKind.PROOF or stop.is_set():
                     raise
                 flush()
-                repaired = stitch_repair_local(clip, directory, stage_file, tools, deadline, stop)
+                repaired = stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop)
                 if repaired:
                     result["repairs"].append(repaired)
                 result["left_out"].append(clip["source_id"])
@@ -50184,7 +50163,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
             run_clips.append(clip)
         flush()
         if kind is StitchRunKind.PROOF:
-            stitch_proof_complete(cfg, task, result, work, stop)
+            stitch_proof_complete(cfg, task, result, directory, work, stop)
         else:
             # A late task-data failure must leave no canonical media without
             # a result. Publish only after every source and repair is checked.
@@ -50391,7 +50370,7 @@ def stitch_proof_success(result):
         raise StitchHold("proof requires one real nominated two-input joined output")
 
 
-def stitch_proof_complete(cfg, task, result, work, stop):
+def stitch_proof_complete(cfg, task, result, directory, work, stop):
     if stop.is_set():
         raise StitchHold(stop.reason or "proof cancelled")
     stitch_proof_success(result)
@@ -50428,8 +50407,7 @@ def stitch_proof_complete(cfg, task, result, work, stop):
     with stage.open("wb") as output:
         output.write(body); output.flush(); os.fsync(output.fileno())
     # Local registration is append-only and distinct from task1/catalogue admission.
-    with StitchProofDirectory(cfg, task["plan"]["output_folder"], 1, stop) as directory:
-        directory.publish(stage.name, "receipt.json.gz")
+    directory.publish(str(stage.relative_to(directory.path)), "receipt.json.gz")
 
 
 def stitch_proof_emit(cfg, task, body, boot):

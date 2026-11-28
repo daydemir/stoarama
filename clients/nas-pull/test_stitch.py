@@ -642,24 +642,29 @@ class StitchIntegrationTests(unittest.TestCase):
         output = self.cfg.output_dir / self.task["plan"]["output_folder"]
         self.assertEqual(list(output.iterdir()), [])
 
-    def test_abandoned_stages_reclaimed_before_build_space_check(self):
+    def test_old_scratch_aliases_survive_failed_reservation_and_build_retry(self):
         output = self.cfg.output_dir / self.task["plan"]["output_folder"]
         output.mkdir(parents=True)
-        orphan = output / ".stitch-7-pending-0"
-        orphan.write_bytes(b"old private stage")
-        unrelated = output / ".stitch-9-pending-0"
-        unrelated.write_bytes(b"other task")
+        canonical = output / "old-run.mp4"
+        canonical.write_bytes(b"retained copy")
+        aliases = [output / name for name in (".stitch-7-pending-0", "concat.txt", "run.partial.mp4")]
+        for alias in aliases:
+            os.link(canonical, alias)
+        before = [(path.stat().st_ino, path.stat().st_nlink, path.read_bytes()) for path in [canonical, *aliases]]
 
         def reserve(cfg, size=0):
             if not size:
                 return
-            self.assertFalse(orphan.exists())
-            self.assertTrue(unrelated.is_file())
             raise pull.StitchResourceHold("space fixture")
 
         with mock.patch.object(pull, "stitch_resources", side_effect=reserve):
             with self.assertRaisesRegex(pull.StitchResourceHold, "space fixture"):
                 self.build()
+        self.assertEqual(before, [(path.stat().st_ino, path.stat().st_nlink, path.read_bytes()) for path in [canonical, *aliases]])
+        self.assertEqual(set(output.iterdir()), {canonical, *aliases})
+        self.assertEqual(len(self.build()["outputs"]), 1)
+        self.assertEqual(before, [(path.stat().st_ino, path.stat().st_nlink, path.read_bytes()) for path in [canonical, *aliases]])
+        self.assertEqual(list(output.glob(".stitch-work-*")), [])
 
     def test_stable_source_hardlink_is_task_data_in_runs_and_repairs(self):
         for clip in (self.clips[0], self.clips[2]):
