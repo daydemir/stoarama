@@ -264,6 +264,44 @@ func TestStorageSurvivorNASLeaseOnlyUnverified(t *testing.T) {
 	}
 }
 
+func TestStorageSurvivorNASLegacyReceiptOnlyAuthority(t *testing.T) {
+	for _, outcome := range []string{"unverified", "deleted"} {
+		t.Run(outcome, func(t *testing.T) {
+			pool, exec, _ := dayFixture(t)
+			ctx := context.Background()
+			survivorNASFixturePlans(t, pool)
+			// Pre-expiry historical schemas could contain issued state without the
+			// current flag. Preserve a late receipt rather than mistaking that
+			// history for an ordinary lease or preventing reconciliation.
+			exec(`ALTER TABLE nas_cleanup_items DISABLE TRIGGER nas_survivor_file_permit_guard;
+ UPDATE nas_cleanup_items SET state='delete_issued',attempt=1,proof_sha256=repeat('a',64) WHERE id=800;
+ ALTER TABLE nas_cleanup_items ENABLE TRIGGER nas_survivor_file_permit_guard`)
+			receipt, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer receipt.Rollback(ctx)
+			if err = cleanupReceiptFence(ctx, receipt, 13, []int64{800}); err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, err = cleanupApplyReceipt(ctx, receipt, 13, 800, cleanupReceipt{Attempt: 1, PlanSHA: strings.Repeat("e", 64), ProofSHA: strings.Repeat("a", 64), Outcome: outcome})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = receipt.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var recorded bool
+			if err = pool.QueryRow(ctx, `SELECT state=$1 AND NOT delete_ever_issued AND permit_expires_at IS NULL AND outcome ? 'proof_sha256' FROM nas_cleanup_items WHERE id=800`, outcome).Scan(&recorded); err != nil || !recorded {
+				t.Fatalf("legacy receipt history not reproduced: %v %v", recorded, err)
+			}
+			exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+			_, err = pool.Exec(ctx, survivorNASFixture)
+			survivorRequireRefusal(t, err, "deletion authority has not reconciled")
+		})
+	}
+}
+
 func TestStorageSurvivorNASFileReceiptHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name, state, outcome string
