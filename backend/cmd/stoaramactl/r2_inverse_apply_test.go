@@ -301,10 +301,11 @@ func TestR2InverseExecutorLifecycle(t *testing.T) {
 	}
 	t.Run("reconciliation mode does not mint or transmit fresh authority", func(t *testing.T) {
 		a, entries := build(1)
+		a.ledger.close()
 		a.opts.reconcileOnly = true
 		before := providerDeletes()
 		result, err := applyInverse(ctx, pool, sdk, a.opts)
-		if err != nil || result.Selected != 0 || result.Deleted != 0 || providerDeletes() != before {
+		if err != nil || !result.ReconciliationOnly || result.Selected != 0 || result.Deleted != 0 || providerDeletes() != before {
 			t.Fatalf("reconciliation selected or sent a fresh delete: %+v, %v", result, err)
 		}
 		var durable bool
