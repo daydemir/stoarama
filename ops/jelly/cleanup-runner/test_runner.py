@@ -2028,6 +2028,23 @@ class DayVerifyTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(r.Halt):
                 self.verify(plan, catalog)
 
+    def test_the_gss_prefilter_holds_every_clip_on_any_failure(self):
+        # The pre-filter is a read: a 5xx, a transport error or a malformed answer
+        # holds every clip it was asked about, so a transient failure never plans a
+        # unit the server would refuse.
+        with tempfile.TemporaryDirectory() as root:
+            job = r.Runner(Path('.'), Path(root))
+            job.preparer = lambda: None
+            for outcome in (r.ReadFailure('x'), r.Halt('x'), {'held': [999]}, {'held': 'all'}):
+                with patch.object(job, 'call', side_effect=[outcome] if isinstance(outcome, BaseException) else outcome):
+                    self.assertEqual(job.day_gss_held([1, 2]), {1, 2})
+            with patch.object(job, 'call', return_value={'held': [2]}) as call:
+                self.assertEqual(job.day_gss_held([1, 2]), {2})
+                self.assertEqual(call.call_args.args, ('POST', 'day-gss-held', {'clips': [1, 2]}))
+            with patch.object(job, 'call') as call:
+                self.assertEqual(job.day_gss_held([]), set())
+                self.assertFalse(call.called)
+
     def test_totals_digest_started_units_and_multi_stream_stop(self):
         for mutate in (lambda p, c: p.update(files=5), lambda p, c: p['units'][0].update(local_date='2026-08-01'),
                        lambda p, c: c.pop(), lambda p, c: p['units'][0].update(state='permitted'),

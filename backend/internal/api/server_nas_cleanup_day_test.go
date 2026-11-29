@@ -510,8 +510,11 @@ job = r.Runner(Path("../../.."), Path("."))
 job.windows = {3: (r.timestamp("2026-09-15T15:00:00+00:00"), r.timestamp("2026-10-05T15:00:00+00:00"))}
 job.timezones = {3: "Asia/Tokyo"}
 job.keep_everything = set()
-job.query = lambda sql, step=None: print(sql)
-job.day_catalog(json.loads(sys.argv[1]))`, string(plan)).Output()
+job.queries = []
+job.query = lambda sql, step=None: job.queries.append(sql) or []
+job.day_gss_held = lambda clips: set()
+job.day_catalog(json.loads(sys.argv[1]))
+print("\x00".join(job.queries))`, string(plan)).Output()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -520,9 +523,18 @@ job.day_catalog(json.loads(sys.argv[1]))`, string(plan)).Output()
 			t.Fatal(err)
 		}
 		defer readTx.Rollback(ctx)
+		// Both the catalog query and the GSS source query must parse and run.
+		parts := strings.Split(string(sql), "\x00")
 		var raw []byte
-		if err := readTx.QueryRow(ctx, string(sql)).Scan(&raw); err != nil {
+		if err := readTx.QueryRow(ctx, parts[0]).Scan(&raw); err != nil {
 			t.Fatal(err)
+		}
+		var live []byte
+		if err := readTx.QueryRow(ctx, parts[1]).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if string(live) != "[]" {
+			t.Fatalf("a fixture with no live or rollback GSS source reported %s", live)
 		}
 		return string(raw)
 	}
@@ -798,7 +810,7 @@ COMMIT`, clip, dir))
 
 // dayCheck totals cleanupDayCheck's media entries.
 func dayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit) (int64, int64, error) {
-	entries, err := cleanupDayCheck(ctx, q, u, nil)
+	entries, err := cleanupDayCheck(ctx, q, u, nil, cleanupDayGSSProof{})
 	files, bytes := cleanupDayMedia(entries)
 	return files, bytes, err
 }
@@ -929,7 +941,7 @@ func TestNASCleanupDayDirectoryModeNeedsFreshExactInventory(t *testing.T) {
 	if err != nil || inv == nil {
 		t.Fatalf("fresh inventory read: %+v %v", inv, err)
 	}
-	entries, err := cleanupDayCheck(ctx, pool, unit, nil)
+	entries, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1149,7 +1161,7 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	}
 	// A flat directory is names mode: the entries are exactly the inventoried
 	// files, each beside its inventoried sidecar. The plaza day is dir mode.
-	entries, err := cleanupDayCheck(ctx, pool, units[0], nil)
+	entries, err := cleanupDayCheck(ctx, pool, units[0], nil, cleanupDayGSSProof{})
 	want := []nasCleanupDayEntry{{Name: a, SizeBytes: 101}, {Name: a + ".stoarama.json", SizeBytes: 50, Sidecar: true}, {Name: b, SizeBytes: 102}}
 	if err != nil || cleanupDayModeOf(units[0]) != nasCleanupDayNames || fmt.Sprint(entries) != fmt.Sprint(want) {
 		t.Fatalf("names check: %v %v", entries, err)
@@ -1157,7 +1169,7 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	if cleanupDayModeOf(units[1]) != nasCleanupDayDir {
 		t.Fatal("a non-KE plaza unit must be permitted in dir mode")
 	}
-	plaza, err := cleanupDayCheck(ctx, pool, units[1], nil)
+	plaza, err := cleanupDayCheck(ctx, pool, units[1], nil, cleanupDayGSSProof{})
 	if pf, pb := cleanupDayMedia(plaza); err != nil || pf != 1 || pb != 500 || len(plaza) != 1 {
 		t.Fatalf("dir check: %v %v", plaza, err)
 	}
@@ -1198,7 +1210,7 @@ func TestNASCleanupDayKeepEverythingNeedsALiveR2Counterpart(t *testing.T) {
 		t.Fatal(err)
 	}
 	keCheck := func(u nasCleanupDayUnit) (int64, int64, error) {
-		entries, err := cleanupDayCheck(ctx, pool, u, store)
+		entries, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{})
 		files, bytes := cleanupDayMedia(entries)
 		return files, bytes, err
 	}
@@ -1316,11 +1328,11 @@ COMMIT`)
 	insert(21, "2026-10-10", "103000", 500, at, at.Add(time.Minute))
 	_, heads := bucket.counts()
 	if entries, err := cleanupDayCheck(ctx, pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, day), LocalDate: "2026-10-10",
-		StreamID: 3, Files: 1, Bytes: 500}, store); err != nil || len(entries) != 1 {
+		StreamID: 3, Files: 1, Bytes: 500}, store, cleanupDayGSSProof{}); err != nil || len(entries) != 1 {
 		t.Fatalf("non-KE unit: %v %v", entries, err)
 	}
 	if _, after := bucket.counts(); after != heads {
-		t.Fatalf("non-KE unit made %d R2 HEADs", after-heads)
+		t.Fatalf("non-KE unit with no GSS source made %d R2 HEADs", after-heads)
 	}
 	if _, _, err := keCheck(unit(named(12))); err == nil || !strings.Contains(err.Error(), "live R2 counterpart") {
 		t.Fatalf("KE file without a counterpart qualified: %v", err)

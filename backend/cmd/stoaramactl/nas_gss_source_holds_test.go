@@ -378,18 +378,50 @@ func gssLegacyImport(ctx context.Context, pool *pgxpool.Pool, rows []nasGSSHoldR
 		return nil, fmt.Errorf("GSS hold import failed")
 	}
 	added := int(tag.RowsAffected())
+	// The same per-generation source rows and attributed outputs the set path
+	// records, so the two paths are still compared whole.
+	for _, row := range rows {
+		id := resolved[row.Generation+"\x00"+gssLegacyRowIdentity(row)][0]
+		if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id)
+ VALUES($1,$2) ON CONFLICT DO NOTHING`, row.Generation, id); err != nil {
+			return nil, fmt.Errorf("GSS source generation import failed")
+		}
+		if row.OutputKey != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, row.Generation, row.OutputKey, id, row.OutputSizeBytes, row.OutputETag); err != nil {
+				return nil, fmt.Errorf("GSS source output import failed")
+			}
+		}
+	}
+	var rollback string
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT prev.live_generation FROM nas_cleanup_gss_roster_loads prev
+ WHERE prev.live_generation<>$1 ORDER BY prev.id DESC LIMIT 1),'')`, live).Scan(&rollback); err != nil {
+		return nil, fmt.Errorf("GSS roster completion record failed")
+	}
+	if rollback != "" {
+		known := false
+		for _, id := range ids {
+			if id == rollback {
+				known = true
+			}
+		}
+		if !known {
+			rollback = ""
+		}
+	}
 	countsJSON, _ := json.Marshal(loaded)
-	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,counts,rows_expected,rows_loaded,clips,added)
- SELECT $1,$2,$3,$4::jsonb,s.total,s.total,$5,$6 FROM
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
+ SELECT $1,$2,$3,$6,$4::jsonb,s.total,s.total,$5,$7 FROM
   (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s`,
-		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), added); err != nil {
+		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), rollback, added); err != nil {
 		return nil, fmt.Errorf("GSS roster completion record failed")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("GSS hold import failed")
 	}
 	return map[string]any{"phase": "GSS_SOURCE_HOLDS_IMPORTED", "roster_sha256": rosterSHA,
-		"generations_sha256": indexSHA, "live_generation": live, "rows": len(rows), "clips": len(clipIDs),
+		"generations_sha256": indexSHA, "live_generation": live, "rollback_generation": rollback,
+		"rows": len(rows), "clips": len(clipIDs),
 		"generations": ids, "counts": loaded, "added": added}, nil
 }
 
@@ -516,6 +548,32 @@ INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,buck
 		}
 		if gssLoaderState(t, pool) != before {
 			t.Fatal("a missing pin wrote state")
+		}
+	}
+}
+
+// A roster line may attribute its clip to the stitched delivery output it was
+// stitched into. A malformed attribution is refused before any lookup, and an
+// output key outside the reviewed delivery prefix is never accepted.
+func TestNASGSSRosterOutputAttributionIsExact(t *testing.T) {
+	key := "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("c", 64) + "/manifest"
+	good := `{"generation":"g","clip_id":1,"output_key":"` + key + `","output_size_bytes":900,"output_etag":"` + strings.Repeat("d", 32) + `"}`
+	rows, err := parseNASGSSRoster(strings.NewReader(good + "\n" + `{"generation":"g","clip_id":2}` + "\n"))
+	if err != nil || len(rows) != 2 || rows[0].OutputKey != key || rows[0].OutputSizeBytes != 900 ||
+		rows[0].OutputETag != strings.Repeat("d", 32) || rows[1].OutputKey != "" {
+		t.Fatalf("attributed roster: %+v %v", rows, err)
+	}
+	for name, body := range map[string]string{
+		"size without key":         `{"generation":"g","clip_id":1,"output_size_bytes":900}`,
+		"etag without key":         `{"generation":"g","clip_id":1,"output_etag":"` + strings.Repeat("d", 32) + `"}`,
+		"zero size":                `{"generation":"g","clip_id":1,"output_key":"` + key + `","output_size_bytes":0}`,
+		"outside the delivery":     `{"generation":"g","clip_id":1,"output_key":"joined/other/objects/x.mp4","output_size_bytes":9}`,
+		"padded key":               `{"generation":"g","clip_id":1,"output_key":" ` + key + `","output_size_bytes":9}`,
+		"uppercase etag":           `{"generation":"g","clip_id":1,"output_key":"` + key + `","output_size_bytes":9,"output_etag":"` + strings.ToUpper(strings.Repeat("d", 32)) + `"}`,
+		"repeated clip and output": good + "\n" + good,
+	} {
+		if _, err := parseNASGSSRoster(strings.NewReader(body)); err == nil {
+			t.Errorf("%s accepted", name)
 		}
 	}
 }

@@ -334,6 +334,7 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 }
 
 type cleanupDayQuerier interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
@@ -581,7 +582,13 @@ func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, u nasCle
 // Everything plaza) returns every media and sidecar of that date in it: the
 // permit covers the directory-day. A Keep Everything result then needs each of
 // those counterparts verified in R2 itself.
-func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client) ([]nasCleanupDayEntry, error) {
+//
+// A non-Keep-Everything unit's GSS sources are decided by proof, never by the
+// conservative SQL predicate: a clip that sources a live or rollback stitched
+// output is held unless every such output is proven present in R2. A proof with
+// an empty Phase writes no receipt (the pre-filter the preparer and runner ask
+// for); the server's own checks name their phase and receipt every verdict.
+func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client, proof cleanupDayGSSProof) ([]nasCleanupDayEntry, error) {
 	w, day, loc, err := cleanupDayStatic(u)
 	if err != nil {
 		return nil, err
@@ -645,11 +652,22 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	if len(files) == 0 {
 		return nil, errors.New("no catalogued NAS media in the directory-day")
 	}
-	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held(id,$2))`, dated, w.KeepEverything).Scan(&held); err != nil {
+	// Every 0261 refusal except the GSS hold: incident, delivery source and
+	// delivery path holds, and a live R2 counterpart for Keep Everything.
+	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`, dated, w.KeepEverything).Scan(&held); err != nil {
 		return nil, err
 	}
 	if held {
 		return nil, errors.New("catalogued clip is held")
+	}
+	if !w.KeepEverything {
+		gssHeld, err := cleanupDayGSSHeld(ctx, q, store, dated, proof)
+		if err != nil {
+			return nil, err
+		}
+		if len(gssHeld) > 0 {
+			return nil, fmt.Errorf("%s: clips %s", nasCleanupDayGSSBlock, nasCleanupClipIDs(gssHeld))
+		}
 	}
 	named := map[string]int64{}
 	for _, n := range u.Names {
@@ -734,6 +752,17 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	return entries, nil
 }
 
+// nasCleanupClipIDs names the clips of one refusal; a day unit holds a handful.
+func nasCleanupClipIDs(ids []int64) string {
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	parts := make([]string, len(sorted))
+	for i, id := range sorted {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ", ")
+}
+
 var cleanupDayLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,79}$`)
 
 func (s *Server) handleServiceNASCleanupDayCreate(w http.ResponseWriter, r *http.Request) {
@@ -796,7 +825,9 @@ func (s *Server) handleServiceNASCleanupDayCreate(w http.ResponseWriter, r *http
 		return
 	}
 	for n, u := range req.Units {
-		entries, err := cleanupDayCheck(ctx, tx, u, s.r2)
+		// Admission writes the first receipt of each unit's GSS proof; the
+		// unit row does not exist yet, so the receipt names the plan neither.
+		entries, err := cleanupDayCheck(ctx, tx, u, s.r2, cleanupDayGSSProof{Phase: "admission"})
 		if gotFiles, gotBytes := cleanupDayMedia(entries); err == nil && (gotFiles != u.Files || gotBytes != u.Bytes) {
 			err = fmt.Errorf("catalogued NAS media is %d files, %d bytes", gotFiles, gotBytes)
 		}
@@ -887,6 +918,52 @@ func (s *Server) handleServiceNASCleanupDayPilot(w http.ResponseWriter, r *http.
 		return
 	}
 	util.WriteJSON(w, 200, map[string]any{"remaining_units": units, "remaining_bytes": bytes})
+}
+
+// handleServiceNASCleanupDayGSSHeld is the read-only GSS pre-filter the preparer
+// and the runner plan with: for these clips, which are still GSS-held because a
+// live or rollback stitched output they source is not proven present in R2. It
+// applies the same live HEAD proof the server itself uses, writes no receipt
+// (it is not delete authority), and never refuses a unit the server would
+// release, so neither caller plans work the server will refuse. The server's own
+// admission, enable and permit checks stay authoritative.
+func (s *Server) handleServiceNASCleanupDayGSSHeld(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Clips []int64 `json:"clips"`
+	}
+	if util.DecodeJSON(r, &req) != nil || len(req.Clips) < 1 || len(req.Clips) > nasCleanupDayGSSHeldMaxClips {
+		util.WriteError(w, 400, "1 to 100000 distinct clips required")
+		return
+	}
+	seen := make(map[int64]bool, len(req.Clips))
+	for _, clip := range req.Clips {
+		if clip <= 0 || seen[clip] {
+			util.WriteError(w, 400, "1 to 100000 distinct clips required")
+			return
+		}
+		seen[clip] = true
+	}
+	verdicts, err := cleanupDayGSSVerdicts(r.Context(), s.pool, s.r2, req.Clips)
+	if err != nil {
+		util.WriteError(w, 500, err.Error())
+		return
+	}
+	heldSet := map[int64]bool{}
+	held := []int64{}
+	for _, v := range verdicts {
+		if v.held() && !heldSet[v.Clip] {
+			heldSet[v.Clip] = true
+			held = append(held, v.Clip)
+		}
+	}
+	slices.Sort(held)
+	released := []int64{}
+	for _, clip := range req.Clips {
+		if !heldSet[clip] {
+			released = append(released, clip)
+		}
+	}
+	util.WriteJSON(w, 200, map[string]any{"held": held, "released": released})
 }
 
 func (s *Server) handleServiceNASCleanupDayControl(w http.ResponseWriter, r *http.Request) {
@@ -1128,7 +1205,7 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 		}
 		// A directory-mode permit covers the whole directory-day, so the fresh
 		// exact stream-day inventory of that day must be what the permit covers.
-		entries, err := cleanupDayCheck(ctx, tx, p.unit, s.r2)
+		entries, err := cleanupDayCheck(ctx, tx, p.unit, s.r2, cleanupDayGSSProof{Phase: "enable", PlanID: id, UnitID: p.id})
 		if err == nil {
 			err = cleanupDayInventoryCheck(ctx, tx, p.unit, entries)
 		}
@@ -1317,7 +1394,9 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			continue
 		}
 		unit := nasCleanupDayUnit{RelativeDir: permit.RelativeDir, LocalDate: permit.LocalDate, StreamID: permit.StreamID, Files: permit.Files, Bytes: permit.Bytes, Names: names}
-		entries, err := cleanupDayCheck(ctx, tx, unit, s.r2)
+		// The last GSS proof is taken here, immediately before this permit: an
+		// output that vanished since enable refuses the unit.
+		entries, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
 		if err != nil {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")

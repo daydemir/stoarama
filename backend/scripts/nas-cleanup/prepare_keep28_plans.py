@@ -70,12 +70,20 @@ is skipped and listed in the summary rather than ending the run.
 
 No survivor proof is needed for this class (non-Keep-Everything days). Keep
 Everything day units are never prepared: they stay on the NAS, whole in R2.
-Every GSS delivery generation's source objects stay on the NAS too: the
-complete GSS roster (0261, completion records in 0280) must be loaded against
-the authoritative generations index -- per generation its registry object, size,
-SHA-256 and expected distinct clips --
+A GSS delivery source stays on the NAS only while it feeds a live or rollback
+stitched output that is not present in R2 ("Live + 1 rollback"; owner, Nov 28:
+"rest can be deleted when confirmed not in that list"). The complete GSS roster
+(0261, completion records in 0280) must be loaded against the authoritative
+generations index -- per generation its registry object, size, SHA-256 and
+expected distinct clips --
 (`stoaramactl nas-gss-source-holds load --roster FILE --generations FILE`) or
-the preparer refuses (fail closed).
+the preparer refuses (fail closed). A clip that sources only an older
+generation is no longer held. A clip that sources a live or rollback output is
+held unless that output is proven present in R2; the server alone proves it,
+with a live HEAD, so the preparer asks the read-only
+POST /service/nas-cleanup/day-gss-held and treats any failure as "held". The
+server re-proves every unit at admission, enable and each permit (0281
+receipts), so a transient failure here only plans less, never more.
 
 Environment: DATABASE_URL (read-only use) and, for --submit, SERVICE_TOKEN.
 """
@@ -398,13 +406,15 @@ def day_digest(units):
 
 def day_stream_rows(w, psql):
     """Every catalogued clip of one non-Keep-Everything stream: path, bounds, held flag, present NAS size
-    (-1 if absent), id, and when the NAS last reported it; the units a live or deleted day plan already
+    (-1 if absent), id, when the NAS last reported it, and whether it is a source of a live or rollback GSS
+    generation (whose outputs only a live R2 HEAD can release); the units a live or deleted day plan already
     claimed; and whether a complete GSS roster (0280) is loaded. The pilot's balance is the server's
     (day_pilot_balance), not a per-stream count here."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
-  nas_cleanup_day_clip_held(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
-  (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path))),'[]')
+  nas_cleanup_day_clip_held_base(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
+  (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
+  EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)))),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
@@ -414,6 +424,26 @@ def day_stream_rows(w, psql):
   FROM delivery_keep_holds h WHERE h.relative_path<>''),
  'keep_gss_loaded',EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
+
+
+def day_gss_held(api, clips):
+    """The clips the server's own live R2 HEAD proof still holds: a source of a live or rollback stitched
+    output not present in R2 at its exact key and size. This is the read-only pre-filter
+    (POST /service/nas-cleanup/day-gss-held); it is not delete authority. Any failure holds every clip, so a
+    transient server or R2 error never plans a unit the server would refuse."""
+    clips = sorted(set(int(c) for c in clips))
+    if not clips:
+        return set()
+    try:
+        body = service(api, 'POST', 'day-gss-held', {'clips': clips})
+        held = body['held']
+        if (not isinstance(body, dict) or not isinstance(held, list)
+                or any(type(c) is not int or c not in set(clips) for c in held)):
+            raise RuntimeError('day GSS pre-filter response is invalid')
+        return set(held)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError,
+            http.client.IncompleteRead, OSError, RuntimeError, KeyError, TypeError, ValueError):
+        return set(clips)
 
 
 def r2_live_raw(clip, bucket):
@@ -467,13 +497,15 @@ def day_outside_best14(w, date):
     return date < first or date > last
 
 
-def day_units(w, folders, facts):
+def day_units(w, folders, facts, gss_held=None):
     """Admissible units of one non-Keep-Everything stream, the server's rule applied to the same catalogue:
     directory-days outside keep 20 (with the guard band) and outside the stream's pinned Best-14 window, with
     no held clip. Keep Everything is refused; the day lane never touches it. A plaza day directory is a
     directory-mode unit (the permit covers the day); a flat recordings/<id> directory is a names-mode unit
     naming its exact inventoried media (name, size), because the same directory holds every day of its
-    recording. This mirrors the NAS client's cleanup_day_refusal. (units, excluded)."""
+    recording. This mirrors the NAS client's cleanup_day_refusal. `gss_held` is the server's live R2 proof of
+    which clips a live or rollback stitched output does not cover; None (no proof taken) holds every live or
+    rollback source, and any clip it names refuses its unit. (units, excluded)."""
     sid, ke = w['stream_id'], w['keep_everything']
     excluded = {'files': 0, 'bytes': 0}
     if ke:
@@ -487,8 +519,11 @@ def day_units(w, folders, facts):
     end = datetime.datetime.fromisoformat(w['keep_end_utc'])
     claimed = {(d, day) for d, day, _state, _, _ in facts['claimed']}
     held_dirs = set(facts['held_dirs'])
+    # None means no proof was taken: every live or rollback source is held, the
+    # same conservative answer the SQL predicate gives.
+    gss_held = None if gss_held is None else set(gss_held)
     groups, refused = defaultdict(list), set()
-    for path, a, b, held, size, cid, seen in facts['clips']:
+    for path, a, b, held, size, cid, seen, gss_live in facts['clips']:
         directory, name = path.rsplit('/', 1) if '/' in path else ('', path)
         if not (DAY_PLAZA_DIR.fullmatch(directory) or DAY_FLAT_DIR.fullmatch(directory)) or folders.get(folder_key(directory)) != sid:
             continue
@@ -496,6 +531,11 @@ def day_units(w, folders, facts):
         if date is None:
             refused.add(directory)  # The server refuses a directory with an undated catalogued name.
             continue
+        # A live or rollback GSS source is held by the base predicate's own
+        # exclusion, so it is held here only while the server's live R2 proof
+        # still names it. No proof at all holds every such source.
+        if gss_live and (gss_held is None or cid in gss_held):
+            held = True
         groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen))
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
@@ -622,12 +662,15 @@ def day_main(a, policy):
     balance_units, balance_bytes = day_pilot_balance(a.api)
     for sid in streams:
         facts = day_stream_rows(policy[sid], a.psql)
-        part, missing = day_units(policy[sid], folders, facts)
+        # A live or rollback GSS source is held by SQL; the server's own live R2 HEAD proof is the only
+        # authority that releases it, so the preparer asks before it plans. A pre-filter failure holds.
+        gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7]])
+        part, missing = day_units(policy[sid], folders, facts, gss_held)
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
         print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': False, 'units': len(part),
                           'files': sum(u['files'] for u in part), 'bytes': sum(u['bytes'] for u in part),
-                          **redundancy_counts(missing)}), file=sys.stderr, flush=True)
+                          'gss_sources_checked': len(gss_held), **redundancy_counts(missing)}), file=sys.stderr, flush=True)
     max_units, max_bytes = min(a.max_units, balance_units), min(a.max_bytes, balance_bytes)
     # A unit too large for what is left is skipped, not a reason to stop; every
     # skipped unit is reported so the operator can re-bound deliberately.
