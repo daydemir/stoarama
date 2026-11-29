@@ -7,6 +7,7 @@
 //	               --controller-protect J --picks K --keep F --survivors V \
 //	               --nas-keep20 N --best14-pins B --candidate-receipts R \
 //	               --keep-previous P --keep-sources L --allowed-prefix X \
+//	               --refuse-keys R --refuse-previous Q \
 //	               --lock-readback Z --lock-bucket B --out DIR
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
@@ -27,6 +28,20 @@
 // bucket lock when K holds it from the served, rollback or ke-cover source and
 // every other admission proof still passes. Without the acknowledgement a lock
 // read-back stays mandatory.
+//
+// --refuse-keys is the live GSS delivery protection roster (the last TSV column
+// of each row is an R2 key). A candidate key on that roster is protected by key
+// alone, at plan and again at the batch boundary: most roster rows carry no
+// SHA-256 and so could never be a K row, but no live page's key may leave R2.
+// --refuse-previous is the previous run's roster, and every key in it must
+// still be refused, so the refuse set only grows.
+//
+// --refuse-release is the one exception, and only as an explicit pinned list of
+// roster keys the owner released. A released key may leave the roster just when
+// K binds it to a served cover (a `served` row's covers entry matching the
+// candidate receipt's key, size and SHA-256) and holds no K row of its own, so
+// no generation registry contains it. Any other release key refuses the whole
+// run, and the same two conditions are re-proved before every batch.
 //
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.

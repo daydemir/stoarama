@@ -168,12 +168,15 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 		`{"key":%q,"size":100,"etag":"e","sha256":%q,"source":"full_body"}`+"\n"+
 			`{"key":%q,"size":106,"etag":%q,"sha256":%q,"source":"catalog"}`+"\n",
 		cand, shaOf(cand), ke, keETag, shaOf(ke)))
+	refuse := writeRefuse(t, dir, "refuse.tsv", ke)
 	fixture := &admissionFixture{
 		sizes: sizes, cand: cand, cover: cover, ke: ke, etags: map[string]string{},
 		files: ruleFiles{
 			candidateReceipts: receipts,
 			keepSources:       "ke-cover,ke-serve",
 			allowedPrefixes:   []string{"managed/", "joined/"},
+			refuseKeys:        []string{refuse},
+			refusePrevious:    refuse,
 			lockReadback:      writeLock(t, dir, "lock.json", "joined/recovery/"),
 			lockBucket:        "stoarama",
 			identities:        writeFile(t, dir, "ids.tsv", ids),

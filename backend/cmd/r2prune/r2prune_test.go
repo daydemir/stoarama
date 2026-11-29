@@ -128,6 +128,7 @@ func admissionFiles(t *testing.T, dir string, objects map[string]int64) (keep []
 func admissionArgs(f ruleFiles) []string {
 	out := []string{"--survivors", f.survivors, "--nas-keep20", f.nasKeep20, "--best14-pins", f.best14Pins,
 		"--candidate-receipts", f.candidateReceipts, "--keep-previous", f.keepPrevious, "--keep-sources", f.keepSources,
+		"--refuse-previous", f.refusePrevious,
 		"--lock-readback", f.lockReadback, "--lock-bucket", f.lockBucket}
 	for _, x := range f.allowedPrefixes {
 		out = append(out, "--allowed-prefix", x)
@@ -138,7 +139,24 @@ func admissionArgs(f ruleFiles) []string {
 	for _, k := range f.keep {
 		out = append(out, "--keep", k)
 	}
+	for _, r := range f.refuseKeys {
+		out = append(out, "--refuse-keys", r)
+	}
+	for _, r := range f.refuseRelease {
+		out = append(out, "--refuse-release", r)
+	}
 	return out
+}
+
+// writeRefuse writes a live delivery roster and returns its path. Each key
+// becomes a two-column page_link<TAB>key row, the operator's live shape.
+func writeRefuse(t *testing.T, dir, name string, keys ...string) string {
+	t.Helper()
+	body := &strings.Builder{}
+	for _, k := range keys {
+		fmt.Fprintf(body, "https://gss.example/pages/x.mp4\t%s\n", k)
+	}
+	return writeFile(t, dir, name, body.String())
 }
 
 // writeLock writes a bucket-lock read-back in Cloudflare's GET lock shape: one
@@ -238,6 +256,8 @@ func fixtureWithAdmission(t *testing.T) (ruleFiles, map[string]int64) {
 	files.lockBucket = "stoarama"
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
+	files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", "managed/acct-47/ke_folder/x.mp4")}
+	files.refusePrevious = files.refuseKeys[0]
 	return files, objects
 }
 
@@ -469,6 +489,8 @@ func keFixture(t *testing.T) (ruleFiles, *strings.Builder) {
 	files.lockBucket = "stoarama"
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
+	files.refuseKeys = []string{writeRefuse(t, adir, "refuse.tsv", "managed/acct-47/ke_folder/x.mp4")}
+	files.refusePrevious = files.refuseKeys[0]
 	return files, extra
 }
 
@@ -768,6 +790,8 @@ func best14Fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	files.lockBucket = "stoarama"
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
+	files.refuseKeys = []string{writeRefuse(t, adir, "refuse.tsv", "managed/acct-47/ke_folder/b14/ke.mp4")}
+	files.refusePrevious = files.refuseKeys[0]
 	return files, out
 }
 
