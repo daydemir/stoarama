@@ -8,13 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"golang.org/x/sync/errgroup"
 )
 
 // deleteBatchSize is S3/R2's DeleteObjects limit. It is a variable only so
@@ -29,7 +28,8 @@ const (
 	outcomeSkippedProtected outcome = "skipped_protected"
 	outcomeSkippedChanged   outcome = "skipped_changed"
 	// outcomeSkippedSurvivor is a key whose batch was never sent because a
-	// survivor HEAD before it did not prove the copy it was admitted on.
+	// survivor or candidate HEAD before it did not prove the bytes it was
+	// admitted on.
 	outcomeSkippedSurvivor outcome = "skipped_survivor"
 )
 
@@ -42,8 +42,8 @@ type ledgerRow struct {
 }
 
 // objectStore is the wire this path needs: batched DeleteObjects over the
-// bucket, and one HEAD per distinct survivor before a batch may go out. Tests
-// supply a fake that counts both.
+// bucket, and one HEAD per object before a batch may go out. Tests supply a
+// fake that counts both.
 type objectStore interface {
 	Bucket() string
 	DeleteObjects(ctx context.Context, keys []string) ([]string, map[string]string, error)
@@ -52,15 +52,25 @@ type objectStore interface {
 
 func (s store) Bucket() string { return s.bucket }
 
+// noRetry is the retryer every mutating and proving call uses: one attempt
+// only. Deleting is not idempotent against an object rewritten mid-flight, so a
+// failed DeleteObjects is reported and recorded, never silently repeated.
+func noRetry() aws.Retryer {
+	return retry.NewStandard(func(o *retry.StandardOptions) { o.MaxAttempts = 1 })
+}
+
 // DeleteObjects sends one batch and reports what the service said it deleted
-// and what it refused, by key.
+// and what it refused, by key. R2 ignores If-Match on DELETE, so the proof is
+// the caller's HEADs; this call is sent exactly once.
 func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[string]string, error) {
 	ids := make([]types.ObjectIdentifier, len(keys))
 	for i, k := range keys {
 		ids[i] = types.ObjectIdentifier{Key: aws.String(k)}
 	}
 	out, err := s.s3.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(s.bucket),
-		Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(false)}})
+		Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(false)}}, func(o *s3.Options) {
+		o.Retryer = noRetry()
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -75,10 +85,12 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 	return deleted, failed, nil
 }
 
-// HeadObject reads a survivor's current size and ETag. Any non-200, transport
-// error or ambiguous answer is an error: an unproven survivor is a failure.
+// HeadObject reads an object's current size and ETag. Any non-200, transport
+// error or ambiguous answer is an error: an unproven object is a failure.
 func (s store) HeadObject(ctx context.Context, key string) (int64, string, error) {
-	out, err := s.s3.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	out, err := s.s3.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}, func(o *s3.Options) {
+		o.Retryer = noRetry()
+	})
 	if err != nil {
 		return 0, "", err
 	}
@@ -112,56 +124,98 @@ func runDelete(ctx context.Context, args []string) error {
 	summaryPath := fs.String("summary", "", "summary.json the reviewed plan wrote beside the manifest")
 	freshPath := fs.String("fresh-listing", "", "listing taken right before this run; a key whose ETag, size or mtime changed since the plan is skipped")
 	expected := fs.String("expected-sha256", "", "reviewed SHA-256 of the manifest")
+	expectedSummary := fs.String("expected-summary-sha256", "", "reviewed SHA-256 of summary.json")
 	ledger := fs.String("ledger", "", "new ledger JSONL path")
-	workers := fs.Int("workers", 4, "parallel DeleteObjects requests")
 	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
 	nasMaxAge := fs.Duration("nas-max-age", defaultNASMaxAge, "refuse when a NAS survivor receipt is older than this (max "+maxNASMaxAge.String()+")")
 	fs.Parse(args)
-	if *manifest == "" || *expected == "" || *ledger == "" || *summaryPath == "" || *freshPath == "" {
-		return errors.New("--manifest, --summary, --fresh-listing, --expected-sha256 and --ledger are required")
-	}
-	if *workers < 1 {
-		return errors.New("--workers must be at least 1")
+	if *manifest == "" || *expected == "" || *expectedSummary == "" || *ledger == "" || *summaryPath == "" || *freshPath == "" {
+		return errors.New("--manifest, --summary, --fresh-listing, --expected-sha256, --expected-summary-sha256 and --ledger are required")
 	}
 	if *nasMaxAge <= 0 || *nasMaxAge > maxNASMaxAge {
 		return fmt.Errorf("--nas-max-age must be positive and at most %s", maxNASMaxAge)
 	}
-	run, err := verifyReviewedInputs(*manifest, *summaryPath, *expected, files)
+	if *limit < 0 {
+		return errors.New("--limit cannot be negative")
+	}
+	in := newInputSet()
+	run, err := verifyReviewedInputs(in, *manifest, *summaryPath, *expected, *expectedSummary, files)
 	if err != nil {
 		return err
 	}
-	started := time.Now().UTC()
-	adm, err := loadAdmission(files)
+	started := clock().UTC()
+	adm, err := loadAdmission(in, files)
 	if err != nil {
 		return err
 	}
 	if adm.pins != run.Inputs["best14_pins"] {
 		return fmt.Errorf("best14-pins SHA-256 %s is not the reviewed %s", adm.pins, run.Inputs["best14_pins"])
 	}
-	if err := adm.checkNASFresh(*manifest, started, *nasMaxAge); err != nil {
+	manifestFile, err := in.file(*manifest)
+	if err != nil {
+		return err
+	}
+	total, err := planRows(manifestFile, adm)
+	if err != nil {
+		return err
+	}
+	if *limit > total {
+		return fmt.Errorf("--limit %d is larger than the manifest's %d rows", *limit, total)
+	}
+	adm.maxAge = *nasMaxAge
+	if err := adm.checkNASFresh(manifestFile, started, *nasMaxAge); err != nil {
 		return err
 	}
 	st, err := newObjectStore()
 	if err != nil {
 		return err
 	}
-	r, err := files.load()
+	r, err := files.loadWith(in)
 	if err != nil {
 		return err
 	}
-	if run.FreshListingSHA256, err = fileSHA256(*freshPath); err != nil {
+	fresh, err := in.file(*freshPath)
+	if err != nil {
 		return err
 	}
-	if r.Fresh, err = loadFresh(*freshPath, *manifest); err != nil {
+	run.FreshListingSHA256 = fresh.sha
+	if r.Fresh, err = loadFresh(fresh, manifestFile); err != nil {
 		return err
 	}
 	// Coverage outputs are judged against the same fresh listing, never the
 	// plan-time snapshot.
-	if r.Outputs, err = scanOutputSizes(*freshPath, r.OutputKeys); err != nil {
+	if r.Outputs, err = scanOutputSizes(fresh, r.OutputKeys); err != nil {
 		return err
 	}
 	run.NASMaxAge = nasMaxAge.String()
-	return deleteManifest(ctx, st, r, adm, run, *manifest, *ledger, *workers, *limit)
+	return deleteManifest(ctx, st, r, adm, run, manifestFile, *ledger, *limit)
+}
+
+// planRows counts a manifest's rows and refuses, before any wire call, a
+// duplicate key or a key outside every allowed prefix: neither can come from a
+// plan reviewed with these same inputs.
+func planRows(manifest sourceFile, adm *admission) (int, error) {
+	seen := map[string]bool{}
+	n := 0
+	err := manifest.eachLine(func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Key == "" {
+			return errors.New("empty manifest key")
+		}
+		if seen[row.Key] {
+			return fmt.Errorf("duplicate manifest key %q", row.Key)
+		}
+		if !adm.allowedKey(row.Key) {
+			return fmt.Errorf("manifest key %q is outside every --allowed-prefix", row.Key)
+		}
+		seen[row.Key] = true
+		n++
+		return nil
+	})
+	return n, err
 }
 
 // runHeader is the ledger's first line: exactly what this run was proven
@@ -169,40 +223,53 @@ func runDelete(ctx context.Context, args []string) error {
 type runHeader struct {
 	Type           string            `json:"type"`
 	ManifestSHA256 string            `json:"manifest_sha256"`
+	SummarySHA256  string            `json:"summary_sha256"`
 	Inputs         map[string]string `json:"inputs_sha256"`
 	RecentFrom     string            `json:"recent_from"`
 	Release        string            `json:"release"`
 	// FreshListingSHA256 pins the listing each key's identity was re-checked against.
-	FreshListingSHA256 string `json:"fresh_listing_sha256"`
-	PinsSHA256         string `json:"best14_pins_sha256"`
-	NASMaxAge          string `json:"nas_max_age"`
-	Limit              int    `json:"limit"`
-	StartedAt          string `json:"started_at"`
+	FreshListingSHA256 string   `json:"fresh_listing_sha256"`
+	PinsSHA256         string   `json:"best14_pins_sha256"`
+	AllowedPrefixes    []string `json:"allowed_prefixes"`
+	KeepSources        []string `json:"keep_sources"`
+	NASMaxAge          string   `json:"nas_max_age"`
+	Limit              int      `json:"limit"`
+	StartedAt          string   `json:"started_at"`
 }
 
-// verifyReviewedInputs refuses unless the manifest and every rule file the
-// re-check reads are byte-identical to the reviewed plan's, and recent-from
-// is the one that plan used.
-func verifyReviewedInputs(manifest, summaryPath, expected string, files ruleFiles) (runHeader, error) {
-	run := runHeader{Type: "run"}
-	raw, err := os.ReadFile(summaryPath)
+// verifyReviewedInputs refuses unless the manifest, the summary and every rule
+// file the re-check reads are byte-identical to the reviewed plan's, and
+// recent-from is the one that plan used. Each digest comes from the bytes that
+// were read, never from a second read of the same path.
+func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expectedSummary string, files ruleFiles) (runHeader, error) {
+	run := runHeader{Type: "run", AllowedPrefixes: files.allowedPrefixes}
+	if files.keepSources != "" {
+		run.KeepSources = files.keepSourcesList()
+	}
+	sumSrc, err := in.file(summaryPath)
 	if err != nil {
 		return run, err
 	}
 	var sum summary
-	if err := json.Unmarshal(raw, &sum); err != nil {
+	if err := json.Unmarshal(sumSrc.data, &sum); err != nil {
 		return run, err
 	}
-	if run.ManifestSHA256, err = fileSHA256(manifest); err != nil {
+	run.SummarySHA256 = sumSrc.sha
+	if run.SummarySHA256 != expectedSummary {
+		return run, fmt.Errorf("summary SHA-256 %s is not the reviewed %s", run.SummarySHA256, expectedSummary)
+	}
+	manSrc, err := in.file(manifest)
+	if err != nil {
 		return run, err
 	}
+	run.ManifestSHA256 = manSrc.sha
 	if run.ManifestSHA256 != expected || sum.ManifestSHA256 != expected {
 		return run, fmt.Errorf("manifest SHA-256 %s, summary %s, reviewed %s must all match", run.ManifestSHA256, sum.ManifestSHA256, expected)
 	}
 	if files.recentFrom != sum.RecentFrom {
 		return run, fmt.Errorf("--recent-from %q is not the plan's %q", files.recentFrom, sum.RecentFrom)
 	}
-	if run.Inputs, err = files.digests(); err != nil {
+	if run.Inputs, err = files.digests(in); err != nil {
 		return run, err
 	}
 	if files.release != sum.Release {
@@ -230,8 +297,9 @@ func verifyReviewedInputs(manifest, summaryPath, expected string, files ruleFile
 // deleteManifest re-decides every key against freshly loaded rules and re-runs
 // every admission proof right before the wire; a key that no longer decides to
 // the same delete class, or whose survivor proof does not hold, is skipped and
-// recorded, never deleted.
-func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admission, run runHeader, manifest, ledgerPath string, workers, limit int) error {
+// recorded, never deleted. Batches are strictly serial: a failed proof makes
+// every later batch unsent, so no key goes on a proof that followed a failure.
+func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admission, run runHeader, manifest sourceFile, ledgerPath string, limit int) error {
 	if st.Bucket() != r.Bucket {
 		return fmt.Errorf("R2_BUCKET %q is not the protect file's bucket %q", st.Bucket(), r.Bucket)
 	}
@@ -240,18 +308,20 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 		return err
 	}
 	defer lf.Close()
-	var mu sync.Mutex
 	lw := bufio.NewWriter(lf)
 	enc := json.NewEncoder(lw)
-	run.Limit, run.StartedAt = limit, time.Now().UTC().Format(time.RFC3339Nano)
+	run.Limit, run.StartedAt = limit, clock().UTC().Format(time.RFC3339Nano)
 	run.PinsSHA256 = adm.pins
+	// The header is on disk before any HEAD or DeleteObjects: a crash must
+	// leave the run's own pins behind it.
 	if err := enc.Encode(run); err != nil {
+		return err
+	}
+	if err := flushSync(lw, lf); err != nil {
 		return err
 	}
 	var deleted, failed, skipped int64
 	record := func(rows []ledgerRow) error {
-		mu.Lock()
-		defer mu.Unlock()
 		for _, row := range rows {
 			row.At = time.Now().UTC().Format(time.RFC3339Nano)
 			switch row.Outcome {
@@ -266,22 +336,29 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 				return err
 			}
 		}
-		return lw.Flush()
+		if err := lw.Flush(); err != nil {
+			return err
+		}
+		return lf.Sync()
 	}
 
-	// aborted stops scheduling: a failed batch proof ends the run rather than
-	// sending a later batch whose survivor was never re-proven.
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(workers)
 	var batch []manifestRow
-	flush := func() {
+	aborted := false
+	flush := func() error {
 		b := batch
 		batch = nil
-		g.Go(func() error { return deleteBatchOnce(gctx, st, adm, b, record) })
+		if aborted {
+			return nil
+		}
+		if err := deleteBatchOnce(ctx, st, r, adm, b, record); err != nil {
+			aborted = true
+			return err
+		}
+		return nil
 	}
 	n := 0
-	err = eachLine(manifest, func(line string) error {
-		if gctx.Err() != nil {
+	err = manifest.eachLine(func(line string) error {
+		if aborted {
 			return nil
 		}
 		var row manifestRow
@@ -303,18 +380,20 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 		if c, reason := r.decide(planned); c != row.Class || !c.deletes() {
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected, Detail: string(c) + ":" + reason}})
 		}
-		sha := candidateSHA(row, adm)
-		if row.SHA256 != "" && row.SHA256 != sha {
-			// The reviewed row's own copy of the candidate bytes disagrees with
-			// the survivor proof: only a re-pinned manifest can do that, and its
-			// bytes are unproven, so the key stays.
-			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
-				Detail: string(protectNoSurvivor) + ":" + admissionReason[protectNoSurvivor]}})
-		}
 		// Defense in depth: the reviewed row must still pass every admission
-		// proof against the files as they are now.
-		if c, held := adm.admit(planned, sha); held {
+		// proof against the files as they are now. This runs before the row's
+		// own digest is compared so a key the keep list holds reports that,
+		// not a receipt it never needed.
+		if c, held := adm.admit(planned); held {
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected, Detail: string(c) + ":" + admissionReason[c]}})
+		}
+		sha, ok := adm.candidateSHA(planned)
+		if !ok || row.SHA256 != sha {
+			// The reviewed row's own copy of the candidate bytes disagrees with
+			// the independent receipt: only a re-pinned manifest can do that,
+			// and its bytes are unproven, so the key stays.
+			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
+				Detail: string(protectCandidateUnverified) + ":" + admissionReason[protectCandidateUnverified]}})
 		}
 		// The batch HEAD proves the manifest's survivor; admission proves the
 		// survivors file's. They must be the same copy or the key stays.
@@ -323,59 +402,88 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 				Detail: string(protectNoSurvivor) + ":survivor_differs_from_proof"}})
 		}
 		batch = append(batch, row)
-		if len(batch) == deleteBatchSize {
-			flush()
+		if len(batch) >= deleteBatchSize {
+			return flush()
 		}
 		return nil
 	})
 	if err == nil && len(batch) > 0 {
-		flush()
+		err = flush()
 	}
-	if werr := g.Wait(); err == nil {
-		err = werr
-	}
-	fmt.Fprintf(os.Stderr, "deleted %d, failed %d, skipped (protected, changed or unproven survivor) %d\n", deleted, failed, skipped)
+	fmt.Fprintf(os.Stderr, "deleted %d, failed %d, skipped (protected, changed or unproven) %d\n", deleted, failed, skipped)
 	if err == nil && failed > 0 {
 		err = fmt.Errorf("%d keys failed; see the ledger", failed)
 	}
 	return err
 }
 
-// candidateSHA is the SHA-256 the survivor proof was made against, never the
-// manifest's own copy of it: a re-pinned manifest must not be able to move the
-// bytes a cover is bound to.
-func candidateSHA(row manifestRow, adm *admission) string {
-	return adm.survivors[row.Key].SHA256
+// flushSync writes buffered bytes through to the file and fsyncs them.
+func flushSync(w *bufio.Writer, f *os.File) error {
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // errPinsChanged is the abort for a pins file rewritten between plan and a
 // batch's wire call.
 var errPinsChanged = errors.New("best14-pins changed since the reviewed plan: no further batch is sent")
 
-// deleteBatchOnce proves every distinct R2 survivor in this batch is still
-// live at exactly the bytes the keep list pins, and only then sends one
-// DeleteObjects. A failed proof records skipped_survivor for the whole batch,
+// errReceiptAged is the abort for a NAS readback that expired between plan and
+// a batch's wire call.
+var errReceiptAged = errors.New("a NAS survivor receipt aged out before this batch: no further batch is sent")
+
+// deleteBatchOnce is the only place this program mutates the bucket, so it
+// proves the whole batch itself and trusts no caller: every row must still be
+// admissible (keep list, receipts, survivor proof), every survivor and every
+// candidate must HEAD back exactly as pinned, and only then is one
+// DeleteObjects sent. Any failure records skipped_survivor for the whole batch,
 // sends nothing, and aborts the run.
 //
-// Every send re-checks the run context first, so a batch whose sibling already
-// aborted never reaches the wire.
-func deleteBatchOnce(ctx context.Context, st objectStore, adm *admission, rows []manifestRow, record func([]ledgerRow) error) error {
+// Order, all before the send: hash the pinned files, HEAD the survivors, HEAD
+// the candidates, hash the pins again, re-check the NAS receipt ages.
+func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admission, rows []manifestRow, record func([]ledgerRow) error) error {
 	if len(rows) == 0 {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, "run_aborted:"+err.Error(), record)
 	}
+	// The only mutation boundary re-runs full admission for every row. A row
+	// with no survivor proof, a K key, or a candidate whose receipt is missing
+	// or mismatched never reaches a batch, whoever the caller was.
+	for _, row := range rows {
+		if row.Survivor == nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, "no_survivor_proof:"+row.Key, record)
+		}
+		o := object{Key: row.Key, Size: row.Size, ETag: row.ETag, MTime: row.MTime}
+		// The rules themselves are re-decided too: the Keep Everything roster
+		// and every other protection must still hold this key out of a delete
+		// class, whoever built the batch.
+		if class, reason := r.decide(o); !class.deletes() || class != row.Class {
+			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_rules_"+string(class)+":"+reason+":"+row.Key, record)
+		}
+		if c, held := adm.admit(o); held {
+			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_"+string(c)+":"+row.Key, record)
+		}
+		if sha, ok := adm.candidateSHA(o); !ok || sha != row.SHA256 {
+			return abortBatch(rows, outcomeSkippedSurvivor, "candidate_unverified:"+row.Key, record)
+		}
+		if proof, ok := adm.survivors[row.Key]; !ok || *row.Survivor != proof.Survivor {
+			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_differs_from_proof:"+row.Key, record)
+		}
+	}
 	// (a) The opaque pins file must not have moved since the plan.
-	if pins, err := fileSHA256(adm.pinsPath); err != nil {
-		return abortBatch(rows, outcomeSkippedSurvivor, "pins_unreadable: "+err.Error(), record)
-	} else if pins != adm.pins {
-		return abortBatch(rows, outcomeSkippedSurvivor, errPinsChanged.Error(), record)
+	if err := adm.checkPins(); err != nil {
+		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 	}
 	// (b) Every distinct R2 survivor must HEAD back exactly as kept.
 	proven := map[string]bool{}
+	// headETag records what each survivor actually is now, for the same-bytes
+	// cross-check below.
+	headETag := map[string]string{}
 	for _, row := range rows {
-		if row.Survivor == nil || row.Survivor.Store != "r2" || proven[row.Survivor.Key] {
+		if row.Survivor.Store != "r2" || proven[row.Survivor.Key] {
 			continue
 		}
 		proven[row.Survivor.Key] = true
@@ -383,17 +491,54 @@ func deleteBatchOnce(ctx context.Context, st objectStore, adm *admission, rows [
 		if !ok {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_not_in_keep_list:"+row.Survivor.Key, record)
 		}
-		size, etag, err := st.HeadObject(ctx, row.Survivor.Key)
-		switch {
-		case err != nil:
-			return abortBatch(rows, outcomeSkippedSurvivor, "head_failed:"+row.Survivor.Key+":"+err.Error(), record)
-		case size != row.Survivor.Size:
-			return abortBatch(rows, outcomeSkippedSurvivor, fmt.Sprintf("head_size_%d_want_%d:%s", size, row.Survivor.Size, row.Survivor.Key), record)
-		case etag == "" || etag != trimETag(k.ETag):
-			return abortBatch(rows, outcomeSkippedSurvivor, "head_etag_"+etag+"_want_"+k.ETag+":"+row.Survivor.Key, record)
+		if err := headProves(ctx, st, row.Survivor.Key, row.Survivor.Size, trimETag(k.ETag)); err != nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+		}
+		headETag[row.Survivor.Key] = trimETag(k.ETag)
+	}
+	// A "same" survivor claims the very same bytes. For a single-part object
+	// the ETag is the content digest, so the candidate's fresh listing must
+	// carry it too. A multipart ETag ("-N") is a part digest, not the content's,
+	// so there the admission rests on the independent receipt's SHA-256 alone.
+	for _, row := range rows {
+		if row.Survivor.Store != "r2" || row.Survivor.Kind != "same" {
+			continue
+		}
+		etag := headETag[row.Survivor.Key]
+		fresh, ok := r.Fresh[row.Key]
+		if etag == "" || fresh.ETag == "" || !ok || multipartETag(etag) || multipartETag(fresh.ETag) {
+			continue
+		}
+		if fresh.ETag != etag {
+			return abortBatch(rows, outcomeSkippedSurvivor,
+				fmt.Sprintf("same_survivor_etag_%s_want_%s:%s", etag, fresh.ETag, row.Key), record)
 		}
 	}
-	// A sibling batch may have aborted while these HEADs ran.
+	// (c) Every candidate must still be exactly the object the manifest names.
+	// R2 ignores If-Match on DELETE, so this is the overwrite window's only
+	// proof: a candidate rewritten after the plan is skipped, not deleted.
+	for _, row := range rows {
+		if err := headProves(ctx, st, row.Key, row.Size, trimETag(row.ETag)); err != nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+		}
+	}
+	// (d) A sibling file may have changed while these HEADs ran: hash again.
+	if err := adm.checkPins(); err != nil {
+		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+	}
+	// (e) A NAS receipt that was live at run start may have aged out.
+	for _, row := range rows {
+		if row.Survivor.Store != "nas" {
+			continue
+		}
+		path := row.Survivor.RelativePath
+		if path == "" {
+			path = row.Survivor.Key
+		}
+		if err := adm.checkNASAge(path, clock().UTC(), adm.maxAge); err != nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, errReceiptAged.Error()+": "+err.Error(), record)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, "run_aborted:"+err.Error(), record)
 	}
@@ -425,8 +570,23 @@ func deleteBatchOnce(ctx context.Context, st objectStore, adm *admission, rows [
 	return record(result)
 }
 
+// headProves requires one HEAD to answer with exactly the pinned size and
+// ETag. Any error, any miss and any disagreement is a failure.
+func headProves(ctx context.Context, st objectStore, key string, size int64, etag string) error {
+	gotSize, gotETag, err := st.HeadObject(ctx, key)
+	switch {
+	case err != nil:
+		return fmt.Errorf("head_failed:%s:%w", key, err)
+	case gotSize != size:
+		return fmt.Errorf("head_size_%d_want_%d:%s", gotSize, size, key)
+	case etag == "" || gotETag != etag:
+		return fmt.Errorf("head_etag_%s_want_%s:%s", gotETag, etag, key)
+	}
+	return nil
+}
+
 // abortBatch records every key of an unsent batch and returns the error that
-// stops the run and cancels the other batches.
+// stops the run and keeps every later batch unsent.
 func abortBatch(rows []manifestRow, o outcome, detail string, record func([]ledgerRow) error) error {
 	out := make([]ledgerRow, len(rows))
 	for i, row := range rows {
@@ -447,9 +607,9 @@ func sortedKeysOf(m map[string]string) []string {
 }
 
 // loadFresh reads the fresh listing rows for the manifest's keys only.
-func loadFresh(listing, manifest string) (map[string]object, error) {
+func loadFresh(listing sourceFile, manifest sourceFile) (map[string]object, error) {
 	want := map[string]bool{}
-	if err := eachLine(manifest, func(line string) error {
+	if err := manifest.eachLine(func(line string) error {
 		var row manifestRow
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return err
@@ -460,7 +620,7 @@ func loadFresh(listing, manifest string) (map[string]object, error) {
 		return nil, err
 	}
 	fresh := make(map[string]object, len(want))
-	err := eachSnapshot(listing, func(o object) error {
+	err := eachSnapshot(listing.data, func(o object) error {
 		if want[o.Key] {
 			fresh[o.Key] = o
 		}

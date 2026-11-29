@@ -29,15 +29,18 @@ type fakeStore struct {
 	bucket  string
 	objects map[string]fakeObject
 	headErr map[string]error
-	deletes int
-	heads   map[string]int
+	// failKeys makes DeleteObjects report those keys refused, with the code.
+	failKeys map[string]string
+	deletes  int
+	heads    map[string]int
 	// beforeDelete, when set, runs once immediately before the first
 	// DeleteObjects: the seam for a pinned file changing between batches.
 	beforeDelete func()
 }
 
 func newFakeStore(bucket string, objects map[string]fakeObject) *fakeStore {
-	return &fakeStore{bucket: bucket, objects: objects, headErr: map[string]error{}, heads: map[string]int{}}
+	return &fakeStore{bucket: bucket, objects: objects, headErr: map[string]error{}, heads: map[string]int{},
+		failKeys: map[string]string{}}
 }
 
 func (f *fakeStore) Bucket() string { return f.bucket }
@@ -66,14 +69,19 @@ func (f *fakeStore) DeleteObjects(_ context.Context, keys []string) ([]string, m
 	}
 	f.deletes++
 	deleted := make([]string, 0, len(keys))
+	failed := map[string]string{}
 	for _, k := range keys {
 		if _, ok := f.objects[k]; !ok {
 			return nil, nil, fmt.Errorf("fake: DeleteObjects of absent key %q", k)
 		}
+		if code, ok := f.failKeys[k]; ok {
+			failed[k] = code
+			continue
+		}
 		delete(f.objects, k)
 		deleted = append(deleted, k)
 	}
-	return deleted, nil, nil
+	return deleted, failed, nil
 }
 
 // keeps reports whether every named key is still live.
@@ -140,20 +148,73 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 	survivors := writeFile(t, dir, "survivors.jsonl", fmt.Sprintf(
 		`{"key":%q,"sha256":%q,"survivor":{"store":"r2","key":%q,"size":400,"sha256":%q,"kind":"cover"}}`+"\n",
 		cand, shaOf(cand), cover, shaOf(cover)))
-	return &admissionFixture{
+	receipts := writeFile(t, dir, "receipts.jsonl", fmt.Sprintf(
+		`{"key":%q,"size":100,"etag":"e","sha256":%q,"source":"full_body"}`+"\n"+
+			`{"key":%q,"size":106,"etag":%q,"sha256":%q,"source":"catalog"}`+"\n",
+		cand, shaOf(cand), ke, keETag, shaOf(ke)))
+	fixture := &admissionFixture{
 		sizes: sizes, cand: cand, cover: cover, ke: ke,
 		files: ruleFiles{
-			identities: writeFile(t, dir, "ids.tsv", ids),
-			dbProtect:  writeFile(t, dir, "db.tsv", ""),
-			closure:    writeFile(t, dir, "closure.tsv", ""),
-			controller: writeFile(t, dir, "controller.jsonl", controller),
-			picks:      writeFile(t, dir, "picks.json", `{"choices":{"10":{"choice":"none"},"20":{"choice":"all"}}}`),
-			recentFrom: "2026-11-20T00:00:00Z",
-			keep:       []string{keep},
-			survivors:  survivors,
-			nasKeep20:  writeFile(t, dir, "nas-keep20.jsonl", ""),
-			best14Pins: writeFile(t, dir, "best14-pins.json", `{"generation":"gss-2026-11"}`+"\n"),
+			candidateReceipts: receipts,
+			keepSources:       "ke-cover,ke-serve",
+			allowedPrefixes:   []string{"managed/", "joined/"},
+			identities:        writeFile(t, dir, "ids.tsv", ids),
+			dbProtect:         writeFile(t, dir, "db.tsv", ""),
+			closure:           writeFile(t, dir, "closure.tsv", ""),
+			controller:        writeFile(t, dir, "controller.jsonl", controller),
+			picks:             writeFile(t, dir, "picks.json", `{"choices":{"10":{"choice":"none"},"20":{"choice":"all"}}}`),
+			recentFrom:        "2026-11-20T00:00:00Z",
+			keep:              []string{keep},
+			survivors:         survivors,
+			nasKeep20:         writeFile(t, dir, "nas-keep20.jsonl", ""),
+			best14Pins:        writeFile(t, dir, "best14-pins.json", `{"generation":"gss-2026-11"}`+"\n"),
 		},
+	}
+	fixture.files.keepPrevious = fixture.files.keep[0]
+	return fixture
+}
+
+// setKeep rewrites the keep list and re-pins the two files that must follow it:
+// the previous run's K (the same bytes on a first run) and the sources this run
+// requires covered, derived from the rows written.
+func (a *admissionFixture) setKeep(t *testing.T, rows ...any) {
+	t.Helper()
+	path := a.files.keep[0]
+	writeJSONL(t, path, rows...)
+	a.files.keepPrevious = path
+	a.keepSourcesOf(t, rows...)
+}
+
+// keepSourcesOf sets --keep-sources to exactly the sources rows carry.
+func (a *admissionFixture) keepSourcesOf(t *testing.T, rows ...any) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if k, ok := r.(keepObject); ok && k.Source != "" {
+			seen[k.Source] = true
+		}
+	}
+	if len(seen) == 0 {
+		a.files.keepSources = "served"
+		return
+	}
+	a.files.keepSources = strings.Join(sortedKeys(seen), ",")
+}
+
+// addReceipts appends independent candidate receipts at the listing's etag "e"
+// for keys whose bytes the fixture does not receipt yet.
+func (a *admissionFixture) addReceipts(t *testing.T, keys ...string) {
+	t.Helper()
+	f, err := os.OpenFile(a.files.candidateReceipts, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	for _, k := range keys {
+		if err := enc.Encode(candidateReceipt{Key: k, Size: 100, ETag: "e", SHA256: shaOf(k), Source: "full_body"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -220,8 +281,21 @@ func (a *admissionFixture) deleteAgainst(t *testing.T, fake *fakeStore, fresh, s
 	newObjectStore = func() (objectStore, error) { return fake, nil }
 	t.Cleanup(func() { newObjectStore = prev })
 	args := append([]string{"--manifest", manifest, "--summary", summaryPath, "--fresh-listing", fresh,
-		"--expected-sha256", mustSHA(t, manifest), "--ledger", ledger}, a.ruleFlags()...)
+		"--expected-sha256", mustSHA(t, manifest), "--expected-summary-sha256", mustSHA(t, summaryPath),
+		"--ledger", ledger}, a.ruleFlags()...)
 	return ledger, runDelete(context.Background(), append(args, extra...))
+}
+
+// eachFileLine walks a file's lines for a test, reading it once.
+func eachFileLine(t *testing.T, path string, fn func(string) error) {
+	t.Helper()
+	f, err := newInputSet().file(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.eachLine(fn); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mustSHA(t *testing.T, path string) string {
@@ -276,17 +350,15 @@ func writeJSONL(t *testing.T, path string, rows ...any) {
 // one R2 cover row, and checks the ledger header pins every input.
 func TestDeleteHappyPathR2Survivors(t *testing.T) {
 	a := newAdmissionFixture(t)
-	dir := t.TempDir()
 	candA := "joined/nightly-collation-v2/objects/old.mp4"
 	same := "joined/recovery/objects/same-copy.mp4"
 	a.addIdentities(t, collatedIdentity(candA))
-	keepPath := filepath.Join(dir, "keep.jsonl")
-	writeJSONL(t, keepPath,
-		keepObject{Key: same, Size: 100, SHA256: shaOf(candA), ETag: "same-etag", Source: "served"},
+	a.setKeep(t,
+		keepObject{Key: same, Size: 100, SHA256: shaOf(candA), ETag: "e", Source: "served"},
 		keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
 			Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
 		keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
-	a.files.keep = []string{keepPath}
+	a.addReceipts(t, candA)
 	writeJSONL(t, a.files.survivors,
 		survivorRow{Key: candA, SHA256: shaOf(candA), Survivor: survivorRef{Store: "r2", Key: same, Size: 100, SHA256: shaOf(candA), Kind: "same"}},
 		survivorRow{Key: a.cand, SHA256: shaOf(a.cand), Survivor: survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}})
@@ -313,9 +385,29 @@ func TestDeleteHappyPathR2Survivors(t *testing.T) {
 			t.Errorf("manifest row lacks %s: %s", want, reviewed)
 		}
 	}
+	// Every admitted candidate stands on its own independent receipt, and the
+	// digest in the manifest is the receipt's, not the survivors file's.
+	adm, err := loadAdmission(newInputSet(), a.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eachFileLine(t, manifest, func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		receipt, ok := adm.receipts[row.Key]
+		if !ok {
+			return fmt.Errorf("admitted key %q has no independent receipt", row.Key)
+		}
+		if receipt.SHA256 != row.SHA256 || receipt.Size != row.Size || receipt.ETag != row.ETag {
+			return fmt.Errorf("admitted key %q does not stand on its receipt: %+v", row.Key, receipt)
+		}
+		return nil
+	})
 
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		same: {100, "same-etag"}, a.cover: {400, coverETag}, candA: {100, "e"}, a.cand: {100, "e"}, a.ke: {106, keETag},
+		same: {100, "e"}, a.cover: {400, coverETag}, candA: {100, "e"}, a.cand: {100, "e"}, a.ke: {106, keETag},
 	})
 	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest)
 	if err != nil {
@@ -386,11 +478,12 @@ func TestDeleteRefusesTamperedManifestKKey(t *testing.T) {
 	// would delete (an outside-window collated key), and re-pin both SHAs.
 	inK := "joined/nightly-collation-v2/objects/in-k.mp4"
 	a.addIdentities(t, collatedIdentity(inK))
-	writeJSONL(t, a.files.keep[0],
+	a.setKeep(t,
 		keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
 			Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
 		keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"},
 		keepObject{Key: inK, Size: 100, SHA256: shaOf(inK), ETag: "in-k-etag", Source: "served"})
+	a.addReceipts(t, inK)
 	fresh, summaryPath, manifest, sum := a.plan(t, map[string]int64{a.cand: 100, a.cover: 400, a.ke: 106, inK: 100})
 	row := manifestRow{Key: inK, Size: 100, ETag: "e", MTime: w0, Class: deleteCollatedOutsideWindow, Reason: "outside_20d_window:joined/nightly-collation-v2"}
 	f, err := os.OpenFile(manifest, os.O_APPEND|os.O_WRONLY, 0)
@@ -505,18 +598,17 @@ func TestPinsChangeBetweenBatchesStopsTheRun(t *testing.T) {
 	for _, k := range keys {
 		a.addIdentities(t, collatedIdentity(k))
 	}
-	keepPath := filepath.Join(t.TempDir(), "keep.jsonl")
 	rows := []any{keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"}}
 	var srows []any
 	listing := map[string]int64{a.ke: 106}
 	for i, k := range keys {
-		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "copy-etag", Source: "served"})
+		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "e", Source: "served"})
 		srows = append(srows, survivorRow{Key: k, SHA256: shaOf(k),
 			Survivor: survivorRef{Store: "r2", Key: copies[i], Size: 100, SHA256: shaOf(k), Kind: "same"}})
 		listing[k], listing[copies[i]] = 100, 100
 	}
-	writeJSONL(t, keepPath, rows...)
-	a.files.keep = []string{keepPath}
+	a.setKeep(t, rows...)
+	a.addReceipts(t, keys...)
 	writeJSONL(t, a.files.survivors, srows...)
 	fresh, summaryPath, manifest, sum := a.plan(t, listing)
 	if sum.Delete.Objects != 2 {
@@ -528,7 +620,7 @@ func TestPinsChangeBetweenBatchesStopsTheRun(t *testing.T) {
 	t.Cleanup(func() { deleteBatchSize = prev })
 
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "copy-etag"}, copies[1]: {100, "copy-etag"},
+		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "e"}, copies[1]: {100, "e"},
 		a.ke: {106, keETag}})
 	pins := a.files.best14Pins
 	fake.beforeDelete = func() {
@@ -537,7 +629,7 @@ func TestPinsChangeBetweenBatchesStopsTheRun(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest, "--workers", "1")
+	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest)
 	if err == nil {
 		t.Fatal("a pins change between batches must error the run")
 	}
@@ -571,15 +663,14 @@ func TestDeleteBatchHeadsEachSurvivorOnce(t *testing.T) {
 	a := newAdmissionFixture(t)
 	second := "joined/nightly-collation-v2/objects/second.mp4"
 	a.addIdentities(t, collatedIdentity(second))
-	keepPath := filepath.Join(t.TempDir(), "keep.jsonl")
-	writeJSONL(t, keepPath,
+	a.setKeep(t,
 		keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
 			Covers: []coverRef{
 				{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)},
 				{Key: second, Size: 100, SHA256: shaOf(second)},
 			}},
 		keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
-	a.files.keep = []string{keepPath}
+	a.addReceipts(t, second)
 	writeJSONL(t, a.files.survivors,
 		survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
 			Survivor: survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}},
@@ -631,25 +722,24 @@ func TestDeleteRefusesManifestSurvivorThatDiffersFromProof(t *testing.T) {
 	for _, k := range keys {
 		a.addIdentities(t, collatedIdentity(k))
 	}
-	keepPath := filepath.Join(t.TempDir(), "keep.jsonl")
 	rows := []any{keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"}}
 	var srows []any
 	listing := map[string]int64{a.ke: 106}
 	for i, k := range keys {
-		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "copy-etag", Source: "served"})
+		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "e", Source: "served"})
 		srows = append(srows, survivorRow{Key: k, SHA256: shaOf(k),
 			Survivor: survivorRef{Store: "r2", Key: copies[i], Size: 100, SHA256: shaOf(k), Kind: "same"}})
 		listing[k], listing[copies[i]] = 100, 100
 	}
-	writeJSONL(t, keepPath, rows...)
-	a.files.keep = []string{keepPath}
+	a.setKeep(t, rows...)
+	a.addReceipts(t, keys...)
 	writeJSONL(t, a.files.survivors, srows...)
 	fresh, summaryPath, manifest, sum := a.plan(t, listing)
 	if sum.Delete.Objects != 2 {
 		t.Fatalf("want two admitted rows, got %+v", sum.Delete)
 	}
 	var out []any
-	if err := eachLine(manifest, func(line string) error {
+	eachFileLine(t, manifest, func(line string) error {
 		var row manifestRow
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return err
@@ -661,9 +751,7 @@ func TestDeleteRefusesManifestSurvivorThatDiffersFromProof(t *testing.T) {
 		}
 		out = append(out, row)
 		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	writeJSONL(t, manifest, out...)
 	sum.ManifestSHA256 = mustSHA(t, manifest)
 	raw, err := json.Marshal(sum)
@@ -674,7 +762,7 @@ func TestDeleteRefusesManifestSurvivorThatDiffersFromProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "copy-etag"}, copies[1]: {100, "copy-etag"},
+		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "e"}, copies[1]: {100, "e"},
 		a.ke: {106, keETag}})
 	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest)
 	if err != nil {

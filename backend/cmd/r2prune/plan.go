@@ -64,11 +64,12 @@ func runPlan(args []string) error {
 	if *snapshot == "" || *out == "" {
 		return errors.New("--snapshot and --out are required")
 	}
-	r, err := files.load()
+	in := newInputSet()
+	r, err := files.loadWith(in)
 	if err != nil {
 		return err
 	}
-	adm, err := loadAdmission(files)
+	adm, err := loadAdmission(in, files)
 	if err != nil {
 		return err
 	}
@@ -76,13 +77,15 @@ func runPlan(args []string) error {
 		return err
 	}
 	sum := summary{Bucket: r.Bucket, RecentFrom: files.recentFrom, Release: files.release, ByClass: map[class]*tally{}, ByReason: map[class]map[string]*tally{}}
-	if sum.Inputs, err = files.digests(); err != nil {
+	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
 	}
-	if sum.Inputs["snapshot"], err = fileSHA256(*snapshot); err != nil {
+	snap, err := in.file(*snapshot)
+	if err != nil {
 		return err
 	}
-	if r.Outputs, err = scanOutputSizes(*snapshot, r.OutputKeys); err != nil {
+	sum.Inputs["snapshot"] = snap.sha
+	if r.Outputs, err = scanOutputSizes(snap, r.OutputKeys); err != nil {
 		return err
 	}
 	classified, err := os.OpenFile(filepath.Join(*out, "classified.tsv"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -92,19 +95,18 @@ func runPlan(args []string) error {
 	defer classified.Close()
 	cw := bufio.NewWriterSize(classified, 1<<20)
 	var rows []manifestRow
-	err = eachSnapshot(*snapshot, func(o object) error {
+	err = eachSnapshot(snap.data, func(o object) error {
 		c, reason := r.decide(o)
 		var survivor *survivorRef
 		var sha string
 		if c.deletes() {
 			// A delete class alone is not enough: the keep-list admission must
 			// also hold, or the key is protected and never enters the manifest.
-			row := adm.survivors[o.Key]
-			sha = row.SHA256
-			if pc, held := adm.admit(o, sha); held {
+			if pc, held := adm.admit(o); held {
 				c, reason = pc, admissionReason[pc]
 			} else {
-				s := row.Survivor
+				sha, _ = adm.candidateSHA(o)
+				s := adm.survivors[o.Key].Survivor
 				survivor = &s
 			}
 		}
@@ -164,9 +166,11 @@ func writeManifest(path string, rows []manifestRow) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), f.Sync()
 }
 
-func eachSnapshot(path string, fn func(object) error) error {
+// eachSnapshot walks a listing's bytes once: a duplicate key is an error, so no
+// key can be judged twice from two different rows.
+func eachSnapshot(data []byte, fn func(object) error) error {
 	seen := map[string]bool{}
-	return eachTSV(path, 4, func(c []string) error {
+	return eachTSVData("snapshot", data, 4, func(c []string) error {
 		size, err := strconv.ParseInt(c[1], 10, 64)
 		if err != nil {
 			return err
@@ -185,12 +189,12 @@ func eachSnapshot(path string, fn func(object) error) error {
 
 // scanOutputSizes records the listed size of every coverage output key found
 // in the listing being decided: plan's snapshot, or delete's fresh listing.
-func scanOutputSizes(path string, want map[string]bool) (map[string]int64, error) {
+func scanOutputSizes(listing sourceFile, want map[string]bool) (map[string]int64, error) {
 	out := map[string]int64{}
 	if len(want) == 0 {
 		return out, nil
 	}
-	err := eachSnapshot(path, func(o object) error {
+	err := eachSnapshot(listing.data, func(o object) error {
 		if want[o.Key] {
 			out[o.Key] = o.Size
 		}
@@ -199,6 +203,8 @@ func scanOutputSizes(path string, want map[string]bool) (map[string]int64, error
 	return out, err
 }
 
+// fileSHA256 hashes a file in one pass. Pinned inputs go through inputSet
+// instead, so their digest and their parsed bytes are the same read.
 func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

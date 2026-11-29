@@ -33,15 +33,13 @@ func planOne(t *testing.T, a *admissionFixture, size int64) (class, string, summ
 	}
 	var got class
 	var reason string
-	err = eachTSV(filepath.Join(out, "classified.tsv"), 4, func(c []string) error {
+	eachFileLine(t, filepath.Join(out, "classified.tsv"), func(line string) error {
+		c := strings.Split(line, "\t")
 		if c[0] == a.cand {
 			got, reason = class(c[2]), c[3]
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return got, reason, sum
 }
 
@@ -66,7 +64,7 @@ func TestPlanAdmissionProtectsUnprovenSurvivors(t *testing.T) {
 		},
 		"r2 survivor not in keep list": {
 			mutate: func(t *testing.T, a *admissionFixture) {
-				writeJSONL(t, a.files.keep[0], keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag})
+				a.setKeep(t, keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
 			},
 			want: protectSurvivorUnprotected, reason: "survivor_unprotected",
 		},
@@ -81,7 +79,7 @@ func TestPlanAdmissionProtectsUnprovenSurvivors(t *testing.T) {
 			mutate: func(t *testing.T, a *admissionFixture) {
 				writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
 					Survivor: survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}})
-				writeJSONL(t, a.files.keep[0],
+				a.setKeep(t,
 					keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Source: "ke-cover",
 						Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
 					keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag})
@@ -109,8 +107,7 @@ func TestPlanAdmissionProtectsUnprovenSurvivors(t *testing.T) {
 				// The survivor itself is properly kept; only its bytes differ
 				// from the candidate's.
 				other := "joined/recovery/objects/other.mp4"
-				keepPath := a.files.keep[0]
-				writeJSONL(t, keepPath, keepObject{Key: other, Size: 100, SHA256: shaOf(other), ETag: "other-etag", Source: "served"},
+				a.setKeep(t, keepObject{Key: other, Size: 100, SHA256: shaOf(other), ETag: "other-etag", Source: "served"},
 					keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag})
 				writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
 					Survivor: survivorRef{Store: "r2", Key: other, Size: 100, SHA256: shaOf(other), Kind: "same"}})
@@ -121,8 +118,7 @@ func TestPlanAdmissionProtectsUnprovenSurvivors(t *testing.T) {
 			mutate: func(t *testing.T, a *admissionFixture) {
 				// Bytes match, but the copy is 99 bytes and the candidate 100.
 				other := "joined/recovery/objects/short.mp4"
-				keepPath := a.files.keep[0]
-				writeJSONL(t, keepPath, keepObject{Key: other, Size: 99, SHA256: shaOf(a.cand), ETag: "short-etag", Source: "served"},
+				a.setKeep(t, keepObject{Key: other, Size: 99, SHA256: shaOf(a.cand), ETag: "short-etag", Source: "served"},
 					keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag})
 				writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
 					Survivor: survivorRef{Store: "r2", Key: other, Size: 99, SHA256: shaOf(a.cand), Kind: "same"}})
@@ -131,7 +127,7 @@ func TestPlanAdmissionProtectsUnprovenSurvivors(t *testing.T) {
 		},
 		"cover not listed in K covers": {
 			mutate: func(t *testing.T, a *admissionFixture) {
-				writeJSONL(t, a.files.keep[0],
+				a.setKeep(t,
 					keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover"},
 					keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag})
 			},
@@ -139,7 +135,7 @@ func TestPlanAdmissionProtectsUnprovenSurvivors(t *testing.T) {
 		},
 		"cover bound to different bytes": {
 			mutate: func(t *testing.T, a *admissionFixture) {
-				writeJSONL(t, a.files.keep[0],
+				a.setKeep(t,
 					keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
 						Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf("other bytes")}}},
 					keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag})
@@ -196,7 +192,7 @@ func TestPlanAdmissionKeepsKeyInKeepList(t *testing.T) {
 	// the candidate itself.
 	writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
 		Survivor: survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}})
-	writeJSONL(t, a.files.keep[0],
+	a.setKeep(t,
 		keepObject{Key: a.cand, Size: 100, SHA256: shaOf(a.cand), ETag: "cand-etag", Source: "served"},
 		keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
 			Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
@@ -214,28 +210,31 @@ func TestPlanAdmissionKeepsKeyInKeepList(t *testing.T) {
 // malformed sha256, rather than admitting either row.
 func TestKeepListRefusesBadRows(t *testing.T) {
 	for name, body := range map[string]string{
-		"duplicate different bytes": `{"key":"a","size":1,"sha256":"` + shaOf("a") + `","etag":"e"}` + "\n" +
-			`{"key":"a","size":2,"sha256":"` + shaOf("a") + `","etag":"e"}` + "\n",
-		"bad sha256":     `{"key":"a","size":1,"sha256":"deadbeef","etag":"e"}` + "\n",
-		"short sha256":   `{"key":"a","size":1,"sha256":"` + shaOf("a")[:32] + `","etag":"e"}` + "\n",
-		"non-hex sha256": `{"key":"a","size":1,"sha256":"` + strings.Repeat("z", 64) + `","etag":"e"}` + "\n",
-		"empty key":      `{"key":"","size":1,"sha256":"` + shaOf("a") + `","etag":"e"}` + "\n",
-		"zero size":      `{"key":"a","size":0,"sha256":"` + shaOf("a") + `","etag":"e"}` + "\n",
-		"bad cover sha":  `{"key":"a","size":1,"sha256":"` + shaOf("a") + `","etag":"e","covers":[{"key":"b","size":1,"sha256":"x"}]}` + "\n",
+		"duplicate different bytes": `{"key":"a","size":1,"sha256":"` + shaOf("a") + `","etag":"e","source":"served"}` + "\n" +
+			`{"key":"a","size":2,"sha256":"` + shaOf("a") + `","etag":"e","source":"served"}` + "\n",
+		"bad sha256":     `{"key":"a","size":1,"sha256":"deadbeef","etag":"e","source":"served"}` + "\n",
+		"short sha256":   `{"key":"a","size":1,"sha256":"` + shaOf("a")[:32] + `","etag":"e","source":"served"}` + "\n",
+		"non-hex sha256": `{"key":"a","size":1,"sha256":"` + strings.Repeat("z", 64) + `","etag":"e","source":"served"}` + "\n",
+		"empty key":      `{"key":"","size":1,"sha256":"` + shaOf("a") + `","etag":"e","source":"served"}` + "\n",
+		"zero size":      `{"key":"a","size":0,"sha256":"` + shaOf("a") + `","etag":"e","source":"served"}` + "\n",
+		"bad cover sha":  `{"key":"a","size":1,"sha256":"` + shaOf("a") + `","etag":"e","source":"served","covers":[{"key":"b","size":1,"sha256":"x"}]}` + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newAdmissionFixture(t)
 			a.files.keep = []string{writeFile(t, t.TempDir(), "keep.jsonl", body)}
-			if _, err := loadAdmission(a.files); err == nil {
+			a.files.keepPrevious = a.files.keep[0]
+			if _, err := loadAdmission(newInputSet(), a.files); err == nil {
 				t.Fatal("a bad keep row must refuse")
 			}
 		})
 	}
 	// The same key twice with identical bytes is one row, not an error.
 	a := newAdmissionFixture(t)
-	row := `{"key":"a","size":1,"sha256":"` + shaOf("a") + `","etag":"e"}` + "\n"
+	row := `{"key":"a","size":1,"sha256":"` + shaOf("a") + `","etag":"e","source":"served"}` + "\n"
 	a.files.keep = []string{writeFile(t, t.TempDir(), "keep.jsonl", row+row)}
-	adm, err := loadAdmission(a.files)
+	a.files.keepPrevious = a.files.keep[0]
+	a.files.keepSources = "served"
+	adm, err := loadAdmission(newInputSet(), a.files)
 	if err != nil {
 		t.Fatalf("an identical duplicate must load: %v", err)
 	}
@@ -277,7 +276,7 @@ func TestKeepIsRepeatableAndEachFilePinned(t *testing.T) {
 	first := writeFile(t, dir, "keep-1.jsonl", `{"key":"`+a.cover+`","size":400,"sha256":"`+shaOf(a.cover)+`","etag":"`+coverETag+`","source":"ke-cover","covers":[{"key":"`+a.cand+`","size":100,"sha256":"`+shaOf(a.cand)+`"}]}`+"\n")
 	second := writeFile(t, dir, "keep-2.jsonl", `{"key":"`+a.ke+`","size":106,"sha256":"`+shaOf(a.ke)+`","etag":"`+keETag+`","source":"ke-serve"}`+"\n")
 	a.files.keep = []string{first, second}
-	digests, err := a.files.digests()
+	digests, err := a.files.digests(newInputSet())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,11 +36,13 @@ const (
 	// does not hold is protected here and never enters the manifest.
 	protectKeepList            class = "protect_keep_list"
 	protectNoSurvivor          class = "protect_no_survivor"
+	protectCandidateUnverified class = "protect_candidate_unverified"
 	protectSurvivorUnprotected class = "protect_survivor_unprotected"
 	protectSurvivorUnverified  class = "protect_survivor_unverified"
 	protectSurvivorMismatch    class = "protect_survivor_mismatch"
 	protectSurvivorUnknown     class = "protect_survivor_unknown"
 	protectCoverUnbound        class = "protect_cover_unbound"
+	protectOutsidePrefix       class = "protect_outside_allowed_prefix"
 )
 
 func (c class) deletes() bool {
@@ -145,6 +145,12 @@ type ruleFiles struct {
 	best14Coverage, served                            string
 	keep                                              []string
 	survivors, nasKeep20, best14Pins                  string
+	candidateReceipts                                 string
+	keepPrevious                                      string
+	keepSources                                       string
+	// allowedPrefixes are the only key prefixes this run may delete under. They
+	// are values, not a file, and are pinned into the summary like one.
+	allowedPrefixes []string
 }
 
 func (f *ruleFiles) register(fs *flag.FlagSet) {
@@ -169,6 +175,16 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.survivors, "survivors", "", "survivor proof JSONL: one row per candidate key")
 	fs.StringVar(&f.nasKeep20, "nas-keep20", "", "NAS SHA readback receipts JSONL (may be empty)")
 	fs.StringVar(&f.best14Pins, "best14-pins", "", "opaque best-14 pins file; only its SHA-256 is read")
+	fs.StringVar(&f.candidateReceipts, "candidate-receipts", "", "independent candidate receipts JSONL: {key,size,etag,sha256,source}; the only source of a candidate's SHA-256")
+	fs.StringVar(&f.keepPrevious, "keep-previous", "", "the previous run's keep list; every key in it must still be in --keep with identical bytes")
+	fs.StringVar(&f.keepSources, "keep-sources", "", "comma-separated sources --keep must each cover at least once, e.g. served,rollback,ke-cover")
+	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
+		if v == "" {
+			return errors.New("empty --allowed-prefix")
+		}
+		f.allowedPrefixes = append(f.allowedPrefixes, v)
+		return nil
+	})
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -180,33 +196,49 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-// digests are the SHA-256 of every rule file, keyed as summary.json records them.
-func (f ruleFiles) digests() (map[string]string, error) {
+// digests are the SHA-256 of every rule file and pinned value, keyed as
+// summary.json records them. Every digest comes from the same in-memory bytes
+// the rules are parsed from.
+func (f ruleFiles) digests(in *inputSet) (map[string]string, error) {
 	out := map[string]string{}
-	for name, p := range map[string]string{"identities": f.identities, "db_protect": f.dbProtect, "closure": f.closure,
+	files := map[string]string{"identities": f.identities, "db_protect": f.dbProtect, "closure": f.closure,
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
 		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
-		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins} {
+		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
+		"keep_previous": f.keepPrevious}
+	for name, p := range files {
 		if p == "" {
 			continue
 		}
-		sum, err := fileSHA256(p)
+		sum, err := in.sha256(p)
 		if err != nil {
 			return nil, err
 		}
 		out[name] = sum
 	}
 	for i, p := range f.keep {
-		sum, err := fileSHA256(p)
+		sum, err := in.sha256(p)
 		if err != nil {
 			return nil, err
 		}
 		out[fmt.Sprintf("keep_%d", i+1)] = sum
 	}
+	// The allowed prefixes and required keep sources are values on the command
+	// line, pinned so a rerun cannot widen either without a fresh review.
+	if len(f.allowedPrefixes) > 0 {
+		out["allowed_prefixes"] = digestOf(f.allowedPrefixes)
+	}
+	if f.keepSources != "" {
+		out["keep_sources"] = digestOf(strings.Split(f.keepSources, ","))
+	}
 	return out, nil
 }
 
-func (f ruleFiles) load() (*rules, error) {
+func (f ruleFiles) load() (*rules, error) { return f.loadWith(newInputSet()) }
+
+// loadWith parses every rule file from bytes already read by in, never from a
+// second read of the path.
+func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 	for name, v := range map[string]string{"identities": f.identities, "db-protect": f.dbProtect, "closure": f.closure, "controller-protect": f.controller, "picks": f.picks, "recent-from": f.recentFrom} {
 		if v == "" {
 			return nil, fmt.Errorf("--%s is required", name)
@@ -232,21 +264,39 @@ func (f ruleFiles) load() (*rules, error) {
 	}
 	if f.nasEvidence != "" {
 		r.Evidence = map[string]evidence{}
-		if err := r.loadEvidence(f.nasEvidence); err != nil {
+		src, err := in.file(f.nasEvidence)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.loadEvidence(src); err != nil {
 			return nil, err
 		}
 	}
-	if err := r.loadController(f.controller); err != nil {
+	controller, err := in.file(f.controller)
+	if err != nil {
 		return nil, err
 	}
-	if err := r.loadPicks(f.picks); err != nil {
+	if err := r.loadController(controller); err != nil {
 		return nil, err
 	}
-	if err := r.loadDBProtect(f.dbProtect); err != nil {
+	picks, err := in.file(f.picks)
+	if err != nil {
 		return nil, err
 	}
-	if f.served != "" {
-		if err := eachLine(f.served, func(key string) error {
+	if err := r.loadPicks(picks); err != nil {
+		return nil, err
+	}
+	dbProtect, err := in.file(f.dbProtect)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.loadDBProtect(dbProtect); err != nil {
+		return nil, err
+	}
+	if served, err := in.optional(f.served); err != nil {
+		return nil, err
+	} else if f.served != "" {
+		if err := served.eachLine(func(key string) error {
 			if strings.TrimSpace(key) != key || strings.Contains(key, "\t") {
 				return fmt.Errorf("bad served key %q", key)
 			}
@@ -256,13 +306,17 @@ func (f ruleFiles) load() (*rules, error) {
 			return nil, err
 		}
 	}
-	if err := eachTSV(f.closure, 2, func(c []string) error { r.Closure[c[1]] = true; return nil }); err != nil {
+	closure, err := in.file(f.closure)
+	if err != nil {
 		return nil, err
 	}
-	if err := r.loadIdentities(f.identities, f.derived); err != nil {
+	if err := closure.eachTSV(2, func(c []string) error { r.Closure[c[1]] = true; return nil }); err != nil {
 		return nil, err
 	}
-	if err := r.loadCoverage(f.best14Coverage); err != nil {
+	if err := r.loadIdentities(in, f.identities, f.derived); err != nil {
+		return nil, err
+	}
+	if err := r.loadCoverage(in, f.best14Coverage); err != nil {
 		return nil, err
 	}
 	if len(r.Windows) == 0 || len(r.KE) == 0 || len(r.Identities) == 0 {
@@ -288,9 +342,9 @@ func controllerClass(reason string) (class, error) {
 	return "", fmt.Errorf("unknown controller reason %q", reason)
 }
 
-func (r *rules) loadController(path string) error {
+func (r *rules) loadController(src sourceFile) error {
 	meta := false
-	return eachLine(path, func(line string) error {
+	return src.eachLine(func(line string) error {
 		var row struct {
 			Type     string   `json:"type"`
 			Bucket   string   `json:"bucket"`
@@ -350,11 +404,8 @@ func (r *rules) loadController(path string) error {
 	})
 }
 
-func (r *rules) loadPicks(path string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
+func (r *rules) loadPicks(src sourceFile) error {
+	raw := src.data
 	var doc struct {
 		Choices map[string]struct {
 			Choice string `json:"choice"`
@@ -394,8 +445,8 @@ func (r *rules) addKey(key string, k keyRule) {
 	r.Keys[key] = k
 }
 
-func (r *rules) loadDBProtect(path string) error {
-	return eachTSV(path, 2, func(c []string) error {
+func (r *rules) loadDBProtect(src sourceFile) error {
+	return src.eachTSV(2, func(c []string) error {
 		switch c[0] {
 		case "page_link", "stitch_input_hold", "nas_copy_pending", "nas_restore_pending", "nas_incident":
 			cl := protectNASPipeline
@@ -416,8 +467,8 @@ func (r *rules) loadDBProtect(path string) error {
 	})
 }
 
-func (r *rules) loadEvidence(path string) error {
-	return eachTSV(path, 6, func(c []string) error {
+func (r *rules) loadEvidence(src sourceFile) error {
+	return src.eachTSV(6, func(c []string) error {
 		var e evidence
 		switch c[2] {
 		case "t":
@@ -442,15 +493,19 @@ func (r *rules) loadEvidence(path string) error {
 	})
 }
 
-func (r *rules) loadIdentities(catalog, derived string) error {
+func (r *rules) loadIdentities(in *inputSet, catalog, derived string) error {
 	for _, f := range []struct {
 		path    string
 		derived bool
 	}{{catalog, false}, {derived, true}} {
+		src, err := in.optional(f.path)
+		if err != nil {
+			return err
+		}
 		if f.path == "" {
 			continue
 		}
-		if err := r.loadIdentityFile(f.path, f.derived); err != nil {
+		if err := r.loadIdentityFile(src, f.derived); err != nil {
 			return err
 		}
 	}
@@ -464,8 +519,8 @@ func (r *rules) loadIdentities(catalog, derived string) error {
 	return nil
 }
 
-func (r *rules) loadIdentityFile(path string, derived bool) error {
-	return eachTSV(path, 10, func(c []string) error {
+func (r *rules) loadIdentityFile(src sourceFile, derived bool) error {
+	return src.eachTSV(10, func(c []string) error {
 		id := identity{Derived: derived}
 		switch kind(c[0]) {
 		case kindRaw, kindCollated, kindDuplicate:
@@ -533,13 +588,17 @@ func (r *rules) coveredDelete(o object, ids []identity, rows []coverageRow) (str
 // loadCoverage reads the owner's --best14-coverage raw_key,raw_size,output_key,output_size TSV (path may be "").
 // A malformed row, empty key, non-positive size, manifest key, duplicate
 // (raw, output) pair, or raw that is also a coverage output refuses the run.
-func (r *rules) loadCoverage(path string) error {
+func (r *rules) loadCoverage(in *inputSet, path string) error {
 	r.Best14Coverage, r.OutputKeys, r.Outputs = map[string][]coverageRow{}, map[string]bool{}, map[string]int64{}
 	if path == "" {
 		return nil
 	}
+	src, err := in.file(path)
+	if err != nil {
+		return err
+	}
 	seen := map[[2]string]bool{}
-	if err := eachTSV(path, 4, func(c []string) error {
+	if err := src.eachTSV(4, func(c []string) error {
 		if c[0] == "" || c[2] == "" {
 			return errors.New("empty raw or output key")
 		}
@@ -778,35 +837,4 @@ func topPrefix(key string) string {
 		return parts[0]
 	}
 	return parts[0] + "/" + parts[1]
-}
-
-func eachLine(path string, fn func(string) error) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<24)
-	n := 0
-	for sc.Scan() {
-		n++
-		if sc.Text() == "" {
-			continue
-		}
-		if err := fn(sc.Text()); err != nil {
-			return fmt.Errorf("%s:%d: %w", path, n, err)
-		}
-	}
-	return sc.Err()
-}
-
-func eachTSV(path string, cols int, fn func([]string) error) error {
-	return eachLine(path, func(line string) error {
-		c := strings.Split(line, "\t")
-		if len(c) != cols {
-			return fmt.Errorf("want %d columns, got %d", cols, len(c))
-		}
-		return fn(c)
-	})
 }

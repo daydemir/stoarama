@@ -107,22 +107,30 @@ func admissionFiles(t *testing.T, dir string, objects map[string]int64) (keep []
 	keepBody := &strings.Builder{}
 	fmt.Fprintf(keepBody, `{"key":"managed/acct-47/ke_folder/x.mp4","size":106,"sha256":%q,"etag":"e","source":"served"}`, shaOf("managed/acct-47/ke_folder/x.mp4"))
 	keep = []string{writeFile(t, dir, "keep.jsonl", keepBody.String()+"\n")}
-	sb, nb := &strings.Builder{}, &strings.Builder{}
+	sb, nb, rb := &strings.Builder{}, &strings.Builder{}, &strings.Builder{}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for key, size := range objects {
 		fmt.Fprintf(sb, `{"key":%q,"sha256":%q,"survivor":{"store":"nas","relative_path":"nas/%s","size":%d,"sha256":%q,"kind":"same"}}`+"\n",
 			key, shaOf(key), key, size, shaOf(key))
 		fmt.Fprintf(nb, `{"relative_path":"nas/%s","size":%d,"sha256":%q,"verified_at":%q}`+"\n", key, size, shaOf(key), now)
+		fmt.Fprintf(rb, `{"key":%q,"size":%d,"etag":"e","sha256":%q,"source":"full_body"}`+"\n", key, size, shaOf(key))
 	}
 	survivors = writeFile(t, dir, "survivors.jsonl", sb.String())
 	nasKeep20 = writeFile(t, dir, "nas-keep20.jsonl", nb.String())
 	pins = writeFile(t, dir, "best14-pins.json", `{"generation":"gss-2026-11"}`+"\n")
+	// Every fixture key is independently receipted, so admission never has to
+	// guess what a candidate's bytes are.
+	writeFile(t, dir, "candidate-receipts.jsonl", rb.String())
 	return keep, survivors, nasKeep20, pins
 }
 
 // admissionArgs renders the admission flags for a plan or delete call.
 func admissionArgs(f ruleFiles) []string {
-	out := []string{"--survivors", f.survivors, "--nas-keep20", f.nasKeep20, "--best14-pins", f.best14Pins}
+	out := []string{"--survivors", f.survivors, "--nas-keep20", f.nasKeep20, "--best14-pins", f.best14Pins,
+		"--candidate-receipts", f.candidateReceipts, "--keep-previous", f.keepPrevious, "--keep-sources", f.keepSources}
+	for _, x := range f.allowedPrefixes {
+		out = append(out, "--allowed-prefix", x)
+	}
 	for _, k := range f.keep {
 		out = append(out, "--keep", k)
 	}
@@ -196,7 +204,14 @@ func fixture(t *testing.T) (ruleFiles, map[string]int64) {
 func fixtureWithAdmission(t *testing.T) (ruleFiles, map[string]int64) {
 	t.Helper()
 	files, objects := fixture(t)
-	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, t.TempDir(), objects)
+	dir := t.TempDir()
+	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, dir, objects)
+	files.candidateReceipts = filepath.Join(dir, "candidate-receipts.jsonl")
+	// The whole fixture bucket grew up under two roots; a first run may keep
+	// exactly what it keeps now, and must cover the one source it uses.
+	files.allowedPrefixes = []string{"managed/", "joined/"}
+	files.keepPrevious = files.keep[0]
+	files.keepSources = "served"
 	return files, objects
 }
 
@@ -295,7 +310,7 @@ func TestListPlanAndDeleteHoldAgainstFakeS3(t *testing.T) {
 		t.Fatal("summary does not pin the manifest digest")
 	}
 	// Every manifest row carries the bytes and the survivor it was judged on.
-	if err := eachLine(manifest, func(line string) error {
+	eachFileLine(t, manifest, func(line string) error {
 		var row manifestRow
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return err
@@ -304,22 +319,20 @@ func TestListPlanAndDeleteHoldAgainstFakeS3(t *testing.T) {
 			return fmt.Errorf("row %s lost its survivor proof: %+v", row.Key, row)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 
 	summaryPath := filepath.Join(out, "summary.json")
-	run, err := verifyReviewedInputs(manifest, summaryPath, sum.ManifestSHA256, files)
+	run, err := verifyReviewedInputs(newInputSet(), manifest, summaryPath, sum.ManifestSHA256, mustSHA(t, summaryPath), files)
 	if err != nil || run.Inputs["controller_protect"] == "" || run.Inputs["survivors"] == "" ||
 		run.Inputs["nas_keep20"] == "" || run.Inputs["best14_pins"] == "" || run.Inputs["keep_1"] == "" || run.RecentFrom != files.recentFrom {
 		t.Fatalf("reviewed inputs must pin every new file: %v %+v", err, run)
 	}
-	if _, err := verifyReviewedInputs(manifest, summaryPath, strings.Repeat("0", 64), files); err == nil {
+	if _, err := verifyReviewedInputs(newInputSet(), manifest, summaryPath, strings.Repeat("0", 64), mustSHA(t, summaryPath), files); err == nil {
 		t.Fatal("wrong manifest digest must refuse")
 	}
 	other := files
 	other.recentFrom = "2026-11-19T00:00:00Z"
-	if _, err := verifyReviewedInputs(manifest, summaryPath, sum.ManifestSHA256, other); err == nil {
+	if _, err := verifyReviewedInputs(newInputSet(), manifest, summaryPath, sum.ManifestSHA256, mustSHA(t, summaryPath), other); err == nil {
 		t.Fatal("a recent-from other than the plan's must refuse")
 	}
 
@@ -329,7 +342,7 @@ func TestListPlanAndDeleteHoldAgainstFakeS3(t *testing.T) {
 	f, _ := os.OpenFile(files.dbProtect, os.O_APPEND|os.O_WRONLY, 0)
 	f.WriteString("stitch_input_hold\tmanaged/acct-47/a_folder/late.mp4\n")
 	f.Close()
-	if _, err := verifyReviewedInputs(manifest, summaryPath, sum.ManifestSHA256, files); err == nil {
+	if _, err := verifyReviewedInputs(newInputSet(), manifest, summaryPath, sum.ManifestSHA256, mustSHA(t, summaryPath), files); err == nil {
 		t.Fatal("a changed protect input must refuse")
 	}
 }
@@ -416,13 +429,18 @@ func keFixture(t *testing.T) (ruleFiles, *strings.Builder) {
 		"managed/acct-47/ke_folder/page.mp4\t126\tjoined/nightly-collation-v2/objects/out.mp4\t500",
 		"joined/nightly-collation-v2/objects/kecol.mp4\t122\tjoined/nightly-collation-v2/objects/out.mp4\t500",
 	}, "\n")+"\n")
-	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, t.TempDir(), map[string]int64{
+	adir := t.TempDir()
+	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, adir, map[string]int64{
 		"managed/acct-47/ke_folder/cov.mp4": 120, "managed/acct-47/recordings/1/ke2.mp4": 124,
 		"managed/acct-47/ke_folder/x.mp4": 106, "joined/nightly-collation-v2/objects/out.mp4": 500,
 		"managed/acct-47/ke_folder/alias.mp4": 107, "managed/acct-47/ke_folder/recent.mp4": 125,
 		"managed/acct-47/ke_folder/page.mp4": 126, "joined/nightly-collation-v2/objects/kecol.mp4": 122,
 		"managed/acct-47/recordings/1/ke.mp4": 108,
 	})
+	files.candidateReceipts = filepath.Join(adir, "candidate-receipts.jsonl")
+	files.allowedPrefixes = []string{"managed/", "joined/"}
+	files.keepPrevious = files.keep[0]
+	files.keepSources = "served"
 	return files, extra
 }
 
@@ -714,7 +732,12 @@ func best14Fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	for n, s := range sizes {
 		out[key(n)] = s
 	}
-	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, t.TempDir(), out)
+	adir := t.TempDir()
+	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, adir, out)
+	files.candidateReceipts = filepath.Join(adir, "candidate-receipts.jsonl")
+	files.allowedPrefixes = []string{"managed/", "joined/"}
+	files.keepPrevious = files.keep[0]
+	files.keepSources = "served"
 	return files, out
 }
 
@@ -827,20 +850,29 @@ func TestBest14CoveragePlanThenDeleteRechecksOutput(t *testing.T) {
 	}
 	// The fresh listing still has the raw but no longer its output: the key is skipped, never deleted.
 	fresh := writeFile(t, dir, "fresh.tsv", fmt.Sprintf("%s\t%d\te\t%d\n", k, sizes[k], w0))
-	if r.Fresh, err = loadFresh(fresh, manifest); err != nil {
+	in := newInputSet()
+	freshFile, err := in.file(fresh)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Outputs, err = scanOutputSizes(fresh, r.OutputKeys); err != nil {
+	manFile, err := in.file(manifest)
+	if err != nil {
 		t.Fatal(err)
 	}
-	adm, err := loadAdmission(files)
+	if r.Fresh, err = loadFresh(freshFile, manFile); err != nil {
+		t.Fatal(err)
+	}
+	if r.Outputs, err = scanOutputSizes(freshFile, r.OutputKeys); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := loadAdmission(in, files)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fake := newFakeStore("stoarama", map[string]fakeObject{k: {size: sizes[k], etag: "e"}})
 	ledger := filepath.Join(dir, "ledger.jsonl")
 	run := runHeader{Type: "run", Inputs: map[string]string{}}
-	if err := deleteManifest(context.Background(), fake, r, adm, run, manifest, ledger, 2, 0); err != nil {
+	if err := deleteManifest(context.Background(), fake, r, adm, run, manFile, ledger, 0); err != nil {
 		t.Fatal(err)
 	}
 	body, _ := os.ReadFile(ledger)
@@ -880,7 +912,7 @@ func TestServedKeysHoldEverywhere(t *testing.T) {
 			t.Errorf("%s served: got %s (%s)", key, got, reason)
 		}
 	}
-	if d, _ := files.digests(); d["served"] == "" {
+	if d, _ := files.digests(newInputSet()); d["served"] == "" {
 		t.Error("the served list must be a pinned rule input")
 	}
 	files.served = writeFile(t, t.TempDir(), "bad.txt", " lead\n")
