@@ -1784,7 +1784,8 @@ class Runner:
     def day_gss_loaded(self):
         """Fail closed: without a completed GSS roster import (0280) no unit may be planned or permitted.
         One hold row is not a roster; only a completion record proves completeness."""
-        return self.query("SELECT EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads)", 'GSS roster query') is True
+        # psql -At prints a bare boolean as t/f; query() parses JSON, so emit JSON.
+        return self.query("SELECT to_json(EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads))", 'GSS roster query') is True
 
     def day_checked(self, p):
         """day_verify's bytes, or None after closing a never-started plan that names a Keep
