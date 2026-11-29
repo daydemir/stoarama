@@ -131,6 +131,9 @@ func admissionArgs(f ruleFiles) []string {
 	for _, x := range f.allowedPrefixes {
 		out = append(out, "--allowed-prefix", x)
 	}
+	for _, x := range f.survivorLockedPrefixes {
+		out = append(out, "--survivor-locked-prefix", x)
+	}
 	for _, k := range f.keep {
 		out = append(out, "--keep", k)
 	}
@@ -208,8 +211,10 @@ func fixtureWithAdmission(t *testing.T) (ruleFiles, map[string]int64) {
 	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, dir, objects)
 	files.candidateReceipts = filepath.Join(dir, "candidate-receipts.jsonl")
 	// The whole fixture bucket grew up under two roots; a first run may keep
-	// exactly what it keeps now, and must cover the one source it uses.
+	// exactly what it keeps now, must cover the one source it uses, and may
+	// only rest on survivors under a bucket-locked prefix.
 	files.allowedPrefixes = []string{"managed/", "joined/"}
+	files.survivorLockedPrefixes = []string{"managed/", "joined/"}
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
 	return files, objects
@@ -439,6 +444,7 @@ func keFixture(t *testing.T) (ruleFiles, *strings.Builder) {
 	})
 	files.candidateReceipts = filepath.Join(adir, "candidate-receipts.jsonl")
 	files.allowedPrefixes = []string{"managed/", "joined/"}
+	files.survivorLockedPrefixes = []string{"managed/", "joined/"}
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
 	return files, extra
@@ -736,6 +742,7 @@ func best14Fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, adir, out)
 	files.candidateReceipts = filepath.Join(adir, "candidate-receipts.jsonl")
 	files.allowedPrefixes = []string{"managed/", "joined/"}
+	files.survivorLockedPrefixes = []string{"managed/", "joined/"}
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
 	return files, out

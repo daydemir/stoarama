@@ -165,11 +165,33 @@ type admission struct {
 	receipts  map[string]candidateReceipt
 	nas       map[string]nasReceipt
 	allowed   []string
+	locked    []string
 	sources   []string
-	pinsPath  string
 	maxAge    time.Duration // --nas-max-age, re-checked before every batch
 	pins      string        // SHA-256 of the pins file as planned
 	loadedAt  time.Time
+	// files is the run's own configured inputs and want their digests as
+	// loaded, so a batch boundary can re-hash every one of them and refuse on
+	// any difference from the reviewed plan.
+	files ruleFiles
+	want  map[string]string
+	// pinned are the run's other on-disk inputs (manifest, summary, fresh
+	// listing) with the digest the reviewed plan pinned, re-hashed per batch.
+	pinned []pinnedInput
+}
+
+// pinnedInput is one on-disk input with the digest the run was reviewed with.
+type pinnedInput struct {
+	name, path, sha string
+}
+
+// pin records an on-disk input the batch boundary must re-hash before every
+// DeleteObjects.
+func (a *admission) pin(name, path, sha string) {
+	if path == "" || sha == "" {
+		return
+	}
+	a.pinned = append(a.pinned, pinnedInput{name: name, path: path, sha: sha})
 }
 
 // keepSourcesList is the required sources as configured, for the ledger header.
@@ -183,16 +205,42 @@ func (f ruleFiles) keepSourcesList() []string {
 	return out
 }
 
-// checkPins re-reads the pins file as it is now and refuses when its digest is
-// no longer the one the plan was reviewed with. This is a deliberate second
-// read: it must see the file's current bytes, not the run's snapshot of it.
-func (a *admission) checkPins() error {
-	now, err := fileSHA256(a.pinsPath)
+// recheckInputs re-hashes every pinned input file from disk as it is now and
+// refuses when any digest is no longer the one the reviewed plan pinned. This is
+// a deliberate second read: a batch boundary must see each file's current bytes,
+// not the run's snapshot. Every admission and rule input is covered — all --keep
+// files, --keep-previous, survivors, candidate receipts, nas-keep20, best14 pins
+// and the Keep Everything roster/protect/identity rule files — so a file that
+// grew K or moved a roster row between batches stops the next DeleteObjects.
+func (a *admission) recheckInputs() error {
+	now, err := a.files.digestsWith(fileSHA256)
 	if err != nil {
-		return fmt.Errorf("pins_unreadable: %w", err)
+		return fmt.Errorf("%w: %v", errInputsChanged, err)
 	}
-	if now != a.pins {
-		return errPinsChanged
+	if len(now) != len(a.want) {
+		return fmt.Errorf("%w: input set changed", errInputsChanged)
+	}
+	// Report the first differing input in a stable order, so one run always
+	// names the same file for the same change.
+	for _, name := range sortedKeysOf(a.want) {
+		got, ok := now[name]
+		if !ok || got != a.want[name] {
+			if name == "best14_pins" {
+				return errPinsChanged
+			}
+			return fmt.Errorf("%w: %s is %s, reviewed %s", errInputsChanged, name, got, a.want[name])
+		}
+	}
+	// The manifest, the reviewed summary and the fresh listing are inputs too:
+	// the batch rests on the listing's identity and the manifest's rows.
+	for _, p := range a.pinned {
+		got, err := fileSHA256(p.path)
+		if err != nil {
+			return fmt.Errorf("%w: %s: %v", errInputsChanged, p.name, err)
+		}
+		if got != p.sha {
+			return fmt.Errorf("%w: %s is %s, reviewed %s", errInputsChanged, p.name, got, p.sha)
+		}
 	}
 	return nil
 }
@@ -207,17 +255,32 @@ func (a *admission) allowedKey(key string) bool {
 	return false
 }
 
+// survivorLocked reports whether an R2 survivor key sits under one of the
+// prefixes the operator read back from a live R2 bucket lock. A survivor under
+// any other prefix can be deleted or rewritten under this run's feet, so it is
+// not a proven copy.
+func (a *admission) survivorLocked(key string) bool {
+	for _, p := range a.locked {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // loadAdmission loads and validates every admission proof from bytes already
 // read once by in. The keep list is required; an unreadable, duplicated or
 // malformed proof refuses the run rather than admitting a key.
 func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if len(f.keep) == 0 || f.survivors == "" || f.nasKeep20 == "" || f.best14Pins == "" ||
-		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 {
-		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous and --allowed-prefix are required")
+		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 ||
+		len(f.survivorLockedPrefixes) == 0 {
+		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous, --allowed-prefix and --survivor-locked-prefix are required")
 	}
 	a := &admission{keep: map[string]keepObject{}, survivors: map[string]survivorRow{},
 		receipts: map[string]candidateReceipt{}, nas: map[string]nasReceipt{},
-		allowed: f.allowedPrefixes, pinsPath: f.best14Pins, loadedAt: clock().UTC()}
+		allowed: f.allowedPrefixes, locked: f.survivorLockedPrefixes,
+		loadedAt: clock().UTC(), files: f}
 	for _, path := range f.keep {
 		src, err := in.file(path)
 		if err != nil {
@@ -247,6 +310,11 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	}
 	var err error
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
+		return nil, err
+	}
+	// The baseline a batch boundary re-checks against: every input's digest as
+	// this run read it, which is exactly what the plan pinned.
+	if a.want, err = f.digests(in); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -462,6 +530,7 @@ var admissionReason = map[class]string{
 	protectSurvivorUnknown:     "survivor_unknown",
 	protectCoverUnbound:        "cover_unbound",
 	protectOutsidePrefix:       "outside_allowed_prefix",
+	protectSurvivorUnlocked:    "survivor_unlocked",
 }
 
 // admit reports the protect class that keeps a delete-class row out of the
@@ -499,6 +568,11 @@ func (a *admission) admit(o object) (class, bool) {
 		switch {
 		case s.Key == o.Key, !kept, k.SHA256 != s.SHA256, k.Size != s.Size, k.ETag == "":
 			return protectSurvivorUnprotected, true
+		// An R2 survivor must also sit under a bucket-locked prefix: a kept key
+		// outside the lock can be rewritten or deleted by another writer, so it
+		// is not the frozen copy this run's proof needs.
+		case !a.survivorLocked(s.Key):
+			return protectSurvivorUnlocked, true
 		}
 	case "nas":
 		n, receipted := a.nas[s.RelativePath]

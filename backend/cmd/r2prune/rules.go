@@ -43,6 +43,7 @@ const (
 	protectSurvivorUnknown     class = "protect_survivor_unknown"
 	protectCoverUnbound        class = "protect_cover_unbound"
 	protectOutsidePrefix       class = "protect_outside_allowed_prefix"
+	protectSurvivorUnlocked    class = "protect_survivor_unlocked"
 )
 
 func (c class) deletes() bool {
@@ -151,6 +152,10 @@ type ruleFiles struct {
 	// allowedPrefixes are the only key prefixes this run may delete under. They
 	// are values, not a file, and are pinned into the summary like one.
 	allowedPrefixes []string
+	// survivorLockedPrefixes are the only key prefixes an R2 survivor may sit
+	// under: each must be a prefix under a live R2 bucket lock, read back from
+	// the lock itself. Also a value, pinned like one.
+	survivorLockedPrefixes []string
 }
 
 func (f *ruleFiles) register(fs *flag.FlagSet) {
@@ -185,6 +190,13 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 		f.allowedPrefixes = append(f.allowedPrefixes, v)
 		return nil
 	})
+	fs.Func("survivor-locked-prefix", "key prefix under a live R2 bucket lock (repeatable, at least one required); an R2 survivor must start with one", func(v string) error {
+		if v == "" {
+			return errors.New("empty --survivor-locked-prefix")
+		}
+		f.survivorLockedPrefixes = append(f.survivorLockedPrefixes, v)
+		return nil
+	})
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -200,6 +212,13 @@ func sortedKeys(m map[string]bool) []string {
 // summary.json records them. Every digest comes from the same in-memory bytes
 // the rules are parsed from.
 func (f ruleFiles) digests(in *inputSet) (map[string]string, error) {
+	return f.digestsWith(func(p string) (string, error) { return in.sha256(p) })
+}
+
+// digestsWith is digests over an arbitrary hash source: the run's own snapshot
+// for the reviewed plan, or a fresh read of each path for a batch boundary that
+// must see the files as they are now.
+func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]string, error) {
 	out := map[string]string{}
 	files := map[string]string{"identities": f.identities, "db_protect": f.dbProtect, "closure": f.closure,
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
@@ -210,14 +229,14 @@ func (f ruleFiles) digests(in *inputSet) (map[string]string, error) {
 		if p == "" {
 			continue
 		}
-		sum, err := in.sha256(p)
+		sum, err := hash(p)
 		if err != nil {
 			return nil, err
 		}
 		out[name] = sum
 	}
 	for i, p := range f.keep {
-		sum, err := in.sha256(p)
+		sum, err := hash(p)
 		if err != nil {
 			return nil, err
 		}
@@ -229,6 +248,9 @@ func (f ruleFiles) digests(in *inputSet) (map[string]string, error) {
 	// header records, never a raw string.
 	if len(f.allowedPrefixes) > 0 {
 		out["allowed_prefixes"] = digestOf(f.allowedPrefixes)
+	}
+	if len(f.survivorLockedPrefixes) > 0 {
+		out["survivor_locked_prefixes"] = digestOf(f.survivorLockedPrefixes)
 	}
 	if len(f.keepSourcesList()) > 0 {
 		out["keep_sources"] = digestOf(f.keepSourcesList())

@@ -338,6 +338,181 @@ func TestKeepSourcesMustBeCovered(t *testing.T) {
 	}
 }
 
+// TestInputChangeBetweenBatchesStopsBatchTwo is the re-pin regression. Batch 1 is
+// on the wire, then one pinned input changes; batch 2 rests on inputs no longer
+// identical to the reviewed plan, so it must not be sent and the run must error.
+// The keep list growing to name batch 2's own candidate is the worst case.
+func TestInputChangeBetweenBatchesStopsBatchTwo(t *testing.T) {
+	cases := map[string]func(t *testing.T, f *twoBatchFixture){
+		"keep list grows to keep batch 2": func(t *testing.T, f *twoBatchFixture) {
+			f.appendKeep(t, f.files.keep[0],
+				keepObject{Key: f.keys[1], Size: 100, SHA256: shaOf(f.keys[1]), ETag: md5ETagA, Source: "served"})
+		},
+		"keep everything roster changes": func(t *testing.T, f *twoBatchFixture) {
+			// A new controller row names a key outside this batch, so no
+			// decision changes: only the re-pin can stop batch 2.
+			addRow(t, f.files.controller,
+				`{"type":"key","bucket":"stoarama","key":"managed/acct-47/a_folder/hold.mp4","reasons":["live_stitch_input"]}`)
+		},
+		"survivor proof changes": func(t *testing.T, f *twoBatchFixture) {
+			writeJSONL(t, f.files.survivors)
+		},
+		"fresh listing changes": func(t *testing.T, f *twoBatchFixture) {
+			// A listing re-taken mid-run must never stand in for the one the
+			// batch's identities were checked against.
+			addRow(t, f.fresh, "joined/nightly-collation-v2/objects/three.mp4\t100\te\t1")
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newTwoBatchFixture(t)
+			fake := f.store()
+			fake.beforeDelete = func() { mutate(t, f) }
+			ledger, err := f.deleteAgainst(t, fake, f.fresh, f.summary, f.manifest)
+			if err == nil {
+				t.Fatal("a pinned input changing between batches must error the run")
+			}
+			if fake.deleteCount() != 1 {
+				t.Fatalf("batch 2 must never be sent, got %d DeleteObjects", fake.deleteCount())
+			}
+			if !fake.keeps(f.keys[1]) {
+				t.Fatal("batch 2's candidate must survive")
+			}
+			_, rows := ledgerRows(t, ledger)
+			saw := false
+			for _, r := range rows {
+				if r.Key == f.keys[1] && r.Outcome == outcomeSkippedSurvivor &&
+					(strings.Contains(r.Detail, "pinned input changed") || strings.Contains(r.Detail, "best14-pins")) {
+					saw = true
+				}
+			}
+			if !saw {
+				t.Fatalf("batch 2 must be recorded as refused by the re-pin, got %+v", rows)
+			}
+		})
+	}
+}
+
+// addRow appends one raw line to a file, as an edited roster would.
+func addRow(t *testing.T, path, line string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer f.Close()
+	if _, err := f.WriteString(line + "\n"); err != nil {
+		t.Error(err)
+	}
+}
+
+// appendKeep appends rows to an existing keep file, as an operator widening K
+// would between batches.
+func (f *twoBatchFixture) appendKeep(t *testing.T, path string, rows ...any) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer file.Close()
+	enc := json.NewEncoder(file)
+	for _, row := range rows {
+		if err := enc.Encode(row); err != nil {
+			t.Error(err)
+			return
+		}
+	}
+}
+
+// TestSurvivorLockedPrefixIsRequiredAndPinned refuses a run with no locked
+// prefix and refuses a delete whose locked set is not the plan's, before any
+// wire call: widening the lock set is a new proof, not a rerun.
+func TestSurvivorLockedPrefixIsRequiredAndPinned(t *testing.T) {
+	a := newAdmissionFixture(t)
+	fresh, summary, manifest, _ := a.plan(t, map[string]int64{a.cand: 100, a.cover: 400, a.ke: 106})
+	// Required: a run with no locked prefix never loads.
+	held := a.files.survivorLockedPrefixes
+	a.files.survivorLockedPrefixes = nil
+	if _, err := loadAdmission(newInputSet(), a.files); err == nil ||
+		!strings.Contains(err.Error(), "--survivor-locked-prefix") {
+		t.Fatalf("a run with no locked survivor prefix must refuse, got %v", err)
+	}
+	a.files.survivorLockedPrefixes = held
+	// Pinned: a delete that widens the set no longer matches the reviewed plan.
+	fake := newFakeStore("stoarama", map[string]fakeObject{a.cover: {400, coverETag}, a.cand: {100, "e"}, a.ke: {106, keETag}})
+	if _, err := a.deleteAgainst(t, fake, fresh, summary, manifest, "--survivor-locked-prefix", "joined/staging/"); err == nil {
+		t.Fatal("a changed --survivor-locked-prefix must refuse the run")
+	}
+	if fake.deleteCount() != 0 || len(fake.heads) != 0 {
+		t.Fatalf("a changed lock set sent %d deletes and %d HEADs", fake.deleteCount(), len(fake.heads))
+	}
+}
+
+// TestSurvivorMustSitUnderBucketLock keeps an R2 survivor outside every
+// --survivor-locked-prefix: it is refused at plan and again at the batch
+// boundary, so the reviewed plan can never rest on a copy that is not frozen.
+func TestSurvivorMustSitUnderBucketLock(t *testing.T) {
+	for name, mutate := range map[string]func(t *testing.T, a *admissionFixture){
+		"cover survivor unlocked": func(t *testing.T, a *admissionFixture) {
+			// The default cover sits under joined/recovery/; lock only managed/.
+			a.files.survivorLockedPrefixes = []string{"managed/"}
+		},
+		"survivor outside the nested lock": func(t *testing.T, a *admissionFixture) {
+			// K holds the copy, and the covers bind it — but it sits under
+			// neither locked prefix, so it is not a frozen survivor.
+			other := "joined/staging/objects/copy.mp4"
+			a.setKeep(t,
+				keepObject{Key: other, Size: 400, SHA256: shaOf(other), ETag: coverETag, Source: "ke-cover",
+					Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
+				keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
+			writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
+				Survivor: survivorRef{Store: "r2", Key: other, Size: 400, SHA256: shaOf(other), Kind: "cover"}})
+			a.files.survivorLockedPrefixes = []string{"joined/recovery/"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAdmissionFixture(t)
+			mutate(t, a)
+			got, reason, sum := planOne(t, a, 100)
+			if got != protectSurvivorUnlocked || reason != "survivor_unlocked" {
+				t.Fatalf("got %s (%s), want survivor_unlocked", got, reason)
+			}
+			if sum.Delete.Objects != 0 || sum.ByClass[protectSurvivorUnlocked] == nil {
+				t.Fatalf("an unlocked survivor must be protected and counted: %+v %+v", sum.Delete, sum.ByClass)
+			}
+			// The batch boundary refuses a hand-built row for the same reason:
+			// an unlocked survivor never proves a batch, whoever built it.
+			adm, err := loadAdmission(newInputSet(), a.files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := a.files.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := object{Key: a.cand, Size: 100, ETag: a.etagOf(a.cand), MTime: w0}
+			r.Fresh = map[string]object{a.cand: o}
+			proof := adm.survivors[a.cand].Survivor
+			row := manifestRow{Key: a.cand, Size: 100, ETag: a.etagOf(a.cand), MTime: w0, Class: deleteRawOutsideWindow,
+				SHA256: shaOf(a.cand), Survivor: &proof}
+			fake := newFakeStore("stoarama", map[string]fakeObject{
+				a.cand: {100, a.etagOf(a.cand)}, a.cover: {400, coverETag}, a.ke: {106, keETag}})
+			var recorded []ledgerRow
+			err = deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
+				func(rows []ledgerRow) error { recorded = append(recorded, rows...); return nil })
+			if err == nil || fake.deleteCount() != 0 || !fake.keeps(a.cand) {
+				t.Fatalf("an unlocked survivor must abort the batch (err=%v deletes=%d)", err, fake.deleteCount())
+			}
+			if len(recorded) != 1 || recorded[0].Outcome != outcomeSkippedSurvivor ||
+				recorded[0].Detail != "readmit_"+string(protectSurvivorUnlocked) {
+				t.Fatalf("want a survivor_unlocked abort, got %+v", recorded)
+			}
+		})
+	}
+}
+
 // TestCandidateOutsideAllowedPrefixProtects keeps a candidate no prefix allows,
 // at plan and again at delete even when the manifest was re-pinned.
 func TestCandidateOutsideAllowedPrefixProtects(t *testing.T) {
@@ -366,47 +541,66 @@ func TestCandidateOutsideAllowedPrefixProtects(t *testing.T) {
 // a K key or a row without a survivor must never reach DeleteObjects, whatever
 // the caller believed.
 func TestDeleteBatchOnceRefusesUnprovenRows(t *testing.T) {
-	for name, nilSurvivor := range map[string]bool{"keep list key": false, "nil survivor": true} {
-		t.Run(name, func(t *testing.T) {
-			a := newAdmissionFixture(t)
-			a.setKeep(t,
-				keepObject{Key: a.cand, Size: 100, SHA256: shaOf(a.cand), ETag: "e", Source: "served"},
-				keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
-			adm, err := loadAdmission(newInputSet(), a.files)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := a.files.load()
-			if err != nil {
-				t.Fatal(err)
-			}
-			// The rules alone would delete this key; only the boundary's own
-			// admission stands between it and the wire.
-			row := manifestRow{Key: a.cand, Size: 100, ETag: "e", MTime: w0, Class: deleteRawOutsideWindow}
-			if !nilSurvivor {
-				row.Survivor = &survivorRef{Store: "r2", Key: a.ke, Size: 106, SHA256: shaOf(a.ke), Kind: "same"}
-			}
-			fake := newFakeStore("stoarama", map[string]fakeObject{a.cand: {100, "e"}, a.ke: {106, keETag}})
-			var recorded []ledgerRow
-			err = deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
-				func(rows []ledgerRow) error { recorded = append(recorded, rows...); return nil })
-			if err == nil {
-				t.Fatal("the mutation boundary must refuse an unproven row")
-			}
-			if fake.deleteCount() != 0 {
-				t.Fatalf("refused row sent %d DeleteObjects", fake.deleteCount())
-			}
-			if len(recorded) != 1 || recorded[0].Outcome != outcomeSkippedSurvivor || recorded[0].Key != a.cand {
-				t.Fatalf("want one skipped_survivor row, got %+v", recorded)
-			}
-			if nilSurvivor && !strings.Contains(recorded[0].Detail, "no_survivor_proof") {
-				t.Fatalf("a nil survivor must say so, got %q", recorded[0].Detail)
-			}
-			if !nilSurvivor && !strings.Contains(recorded[0].Detail, "readmit") {
-				t.Fatalf("a K key must be refused on re-admission, got %q", recorded[0].Detail)
-			}
-		})
-	}
+	// A K key: the batch is otherwise fully valid — the rules delete it, its
+	// survivor proof and fresh identity hold — so only the keep list stands
+	// between it and the wire. The refusal must name exactly that class.
+	t.Run("keep list key", func(t *testing.T) {
+		a := newAdmissionFixture(t)
+		a.setKeep(t,
+			keepObject{Key: a.cand, Size: 100, SHA256: shaOf(a.cand), ETag: "e", Source: "served"},
+			keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
+				Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
+			keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
+		fake, r, adm, rows := boundaryBatch(t, a)
+		if rows[0].Survivor == nil {
+			t.Fatal("the control row must carry its survivor")
+		}
+		var recorded []ledgerRow
+		err := deleteBatchOnce(context.Background(), fake, r, adm, rows,
+			func(rs []ledgerRow) error { recorded = append(recorded, rs...); return nil })
+		if err == nil {
+			t.Fatal("the mutation boundary must refuse a K key")
+		}
+		if fake.deleteCount() != 0 {
+			t.Fatalf("refused row sent %d DeleteObjects", fake.deleteCount())
+		}
+		if len(recorded) != 1 || recorded[0].Outcome != outcomeSkippedSurvivor || recorded[0].Key != a.cand {
+			t.Fatalf("want one skipped_survivor row, got %+v", recorded)
+		}
+		if want := "readmit_" + string(protectKeepList); recorded[0].Detail != want {
+			t.Fatalf("a K key must be refused on re-admission as %q, got %q", want, recorded[0].Detail)
+		}
+	})
+	t.Run("nil survivor", func(t *testing.T) {
+		a := newAdmissionFixture(t)
+		adm, err := loadAdmission(newInputSet(), a.files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := a.files.load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The rules alone would delete this key; only the boundary's own
+		// refusal of a row with no survivor stands between it and the wire.
+		row := manifestRow{Key: a.cand, Size: 100, ETag: "e", MTime: w0, Class: deleteRawOutsideWindow}
+		fake := newFakeStore("stoarama", map[string]fakeObject{a.cand: {100, "e"}, a.ke: {106, keETag}})
+		var recorded []ledgerRow
+		err = deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
+			func(rows []ledgerRow) error { recorded = append(recorded, rows...); return nil })
+		if err == nil {
+			t.Fatal("the mutation boundary must refuse a row with no survivor")
+		}
+		if fake.deleteCount() != 0 {
+			t.Fatalf("refused row sent %d DeleteObjects", fake.deleteCount())
+		}
+		if len(recorded) != 1 || recorded[0].Outcome != outcomeSkippedSurvivor || recorded[0].Key != a.cand {
+			t.Fatalf("want one skipped_survivor row, got %+v", recorded)
+		}
+		if !strings.Contains(recorded[0].Detail, "no_survivor_proof") {
+			t.Fatalf("a nil survivor must say so, got %q", recorded[0].Detail)
+		}
+	})
 }
 
 // TestDuplicateKeepRowRefusesUnlessIdentical requires a repeated K key to be the
@@ -844,8 +1038,14 @@ func TestEmptyRunWritesTheHeader(t *testing.T) {
 	if len(header.AllowedPrefixes) != 2 || strings.Join(header.KeepSources, ",") != "ke-cover,ke-serve" {
 		t.Fatalf("the header must pin the prefixes and sources: %+v", header)
 	}
+	// The bucket-locked survivor prefixes are pinned here and in the summary's
+	// list digest, so a rerun cannot widen them unnoticed.
+	if len(header.SurvivorLockedPrefixes) != 1 || header.SurvivorLockedPrefixes[0] != "joined/recovery/" {
+		t.Fatalf("the header must pin the survivor lock prefixes: %+v", header)
+	}
 	if header.Inputs["allowed_prefixes"] == "" || header.Inputs["keep_sources"] == "" ||
-		header.Inputs["candidate_receipts"] == "" || header.Inputs["keep_previous"] == "" {
+		header.Inputs["candidate_receipts"] == "" || header.Inputs["keep_previous"] == "" ||
+		header.Inputs["survivor_locked_prefixes"] == "" {
 		t.Fatalf("the header must pin every new input: %+v", header.Inputs)
 	}
 	if fake.deleteCount() != 0 {

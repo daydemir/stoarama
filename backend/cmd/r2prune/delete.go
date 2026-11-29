@@ -210,6 +210,12 @@ func runDelete(ctx context.Context, args []string) error {
 		return err
 	}
 	run.FreshListingSHA256 = fresh.sha
+	// Every on-disk input this run reads is re-hashed by each batch boundary:
+	// the manifest, the reviewed summary and the fresh listing included, not
+	// just the rule files admission loads.
+	adm.pin("manifest", *manifest, run.ManifestSHA256)
+	adm.pin("summary", *summaryPath, run.SummarySHA256)
+	adm.pin("fresh_listing", *freshPath, run.FreshListingSHA256)
 	if r.Fresh, err = loadFresh(fresh, manifestFile); err != nil {
 		return err
 	}
@@ -262,10 +268,13 @@ type runHeader struct {
 	FreshListingSHA256 string   `json:"fresh_listing_sha256"`
 	PinsSHA256         string   `json:"best14_pins_sha256"`
 	AllowedPrefixes    []string `json:"allowed_prefixes"`
-	KeepSources        []string `json:"keep_sources"`
-	NASMaxAge          string   `json:"nas_max_age"`
-	Limit              int      `json:"limit"`
-	StartedAt          string   `json:"started_at"`
+	// SurvivorLockedPrefixes are the bucket-locked prefixes every R2 survivor
+	// must sit under, as the operator read them back from the lock.
+	SurvivorLockedPrefixes []string `json:"survivor_locked_prefixes"`
+	KeepSources            []string `json:"keep_sources"`
+	NASMaxAge              string   `json:"nas_max_age"`
+	Limit                  int      `json:"limit"`
+	StartedAt              string   `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -273,7 +282,8 @@ type runHeader struct {
 // recent-from is the one that plan used. Each digest comes from the bytes that
 // were read, never from a second read of the same path.
 func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expectedSummary string, files ruleFiles) (runHeader, error) {
-	run := runHeader{Type: "run", AllowedPrefixes: files.allowedPrefixes}
+	run := runHeader{Type: "run", AllowedPrefixes: files.allowedPrefixes,
+		SurvivorLockedPrefixes: files.survivorLockedPrefixes}
 	if files.keepSources != "" {
 		run.KeepSources = files.keepSourcesList()
 	}
@@ -460,6 +470,11 @@ func flushSync(w *bufio.Writer, f *os.File) error {
 // batch's wire call.
 var errPinsChanged = errors.New("best14-pins changed since the reviewed plan: no further batch is sent")
 
+// errInputsChanged is the abort for any other pinned input rewritten since the
+// reviewed plan: keep list, keep-previous, survivors, receipts, nas-keep20 or a
+// rule file. K that grew to cover a batch-two candidate must stop batch two.
+var errInputsChanged = errors.New("a pinned input changed since the reviewed plan: no further batch is sent")
+
 // errReceiptAged is the abort for a NAS readback that expired between plan and
 // a batch's wire call.
 var errReceiptAged = errors.New("a NAS survivor receipt aged out before this batch: no further batch is sent")
@@ -500,7 +515,7 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_rules_"+string(class)+":"+reason+":"+row.Key, record)
 		}
 		if c, held := adm.admit(o); held {
-			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_"+string(c)+":"+row.Key, record)
+			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_"+string(c), record)
 		}
 		if sha, ok := adm.candidateSHA(o); !ok || sha != row.SHA256 {
 			return abortBatch(rows, outcomeSkippedSurvivor, "candidate_unverified:"+row.Key, record)
@@ -521,8 +536,11 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 				fmt.Sprintf("fresh_identity_size=%d_etag=%s_mtime=%d:%s", fresh.Size, fresh.ETag, fresh.MTime, row.Key), record)
 		}
 	}
-	// (a) The opaque pins file must not have moved since the plan.
-	if err := adm.checkPins(); err != nil {
+	// (a) Every pinned input must not have moved since the plan: the keep list,
+	// the survivors and receipts a batch rests on, the NAS receipts and every
+	// rule file. K that grew between batches is the worst case, so this runs
+	// before any HEAD.
+	if err := adm.recheckInputs(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 	}
 	// (b) Every distinct R2 survivor must HEAD back exactly as kept.
@@ -536,6 +554,11 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			continue
 		}
 		proven[row.Survivor.Key] = true
+		// An R2 survivor must sit under a prefix read back from a live bucket
+		// lock; a kept copy anywhere else is not frozen while this batch runs.
+		if !adm.survivorLocked(row.Survivor.Key) {
+			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_unlocked:"+row.Survivor.Key, record)
+		}
 		k, ok := adm.keep[row.Survivor.Key]
 		if !ok {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_not_in_keep_list:"+row.Survivor.Key, record)
@@ -576,8 +599,10 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 		}
 	}
-	// (d) A sibling file may have changed while these HEADs ran: hash again.
-	if err := adm.checkPins(); err != nil {
+	// (d) A sibling file may have changed while these HEADs ran: re-hash every
+	// pinned input again, so no DeleteObjects rests on a proof made against
+	// bytes that moved during the HEADs.
+	if err := adm.recheckInputs(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 	}
 	// (e) A NAS receipt that was live at run start may have aged out.
