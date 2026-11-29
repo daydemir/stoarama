@@ -41,8 +41,8 @@ jobs:
           files=$(git diff --name-only "$BASE...$HEAD")
           hit() { if printf '%s\n' "$files" | grep -Eq "$1"; then echo true; else echo false; fi; }
           {
-            echo "backend=$(hit '^(backend/|clients/|infra/|\.github/workflows/test\.yml$)')"
-            echo "python=$(hit '^(backend/|clients/|infra/|ops/|\.github/workflows/test\.yml$)')"
+            echo "backend=$(hit '^(backend/|clients/|infra/|testdata/|\.github/workflows/(test|build-stoaramactl-worker)\.yml$)')"
+            echo "python=$(hit '^(backend/|clients/|infra/|ops/|testdata/|\.github/workflows/test\.yml$)')"
             echo "worker=$(hit '^(workers/joined-folder-zip/|\.github/workflows/test\.yml$)')"
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
