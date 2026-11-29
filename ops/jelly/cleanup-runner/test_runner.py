@@ -1875,7 +1875,7 @@ def day_names(day, folder='f'):
 # media names are epoch seconds. The fixture registers recordings/898 against
 # stream 3 so the reviewer can resolve its stream.
 FLAT = 'recordings/898/continuous'
-FLAT_KEY = 'recordings/898'
+FLAT_FOLDER = 'recordings/898'
 
 
 def day_flat_names(day, tz='Asia/Tokyo'):
@@ -1920,7 +1920,7 @@ class DayVerifyTests(unittest.TestCase):
     def verify(self, plan, catalog):
         j = self.job
         # The fixture's flat directory is registered against stream 3 for review.
-        folders = dict(j.folders, **{FLAT_KEY: 3})
+        folders = dict(j.folders, **{FLAT_FOLDER: 3})
         return r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, folders, catalog)
 
     def test_best14_comes_from_the_same_pinned_policy_the_keep20_window_uses(self):
@@ -2014,7 +2014,7 @@ class DayVerifyTests(unittest.TestCase):
         # 2026-10-08 is clear of the fixture keep window (ends 2026-09-21).
         plan, catalog = day_fixture(self.d(2026, 10, 8), folder=TOKYO)
         j = self.job
-        folders = dict(j.folders, **{FLAT_KEY: 3})
+        folders = dict(j.folders, **{FLAT_FOLDER: 3})
         self.assertEqual(r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, folders, catalog), 100)
         with self.assertRaisesRegex(r.Halt, 'Best-14'):
             r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: '2026-10-05'}, folders, catalog)
