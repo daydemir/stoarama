@@ -1,0 +1,738 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// keepObject is one row of --keep, the positive keep list K: an object whose
+// exact bytes this run must never delete, plus, optionally, the originals it is
+// a verified stitched cover of. Everything that is not named here is unknown and
+// therefore kept.
+type keepObject struct {
+	Key    string     `json:"key"`
+	Size   int64      `json:"size"`
+	SHA256 string     `json:"sha256"`
+	ETag   string     `json:"etag"`
+	Source string     `json:"source"`
+	Covers []coverRef `json:"covers,omitempty"`
+}
+
+// unlockedSurvivorsAck is the exact value --unlocked-survivors-ack accepts: a
+// pinned acknowledgement that the K deleter is the primary guard, with no bucket
+// lock behind it. It is a constant, never a configurable string, so admitting an
+// unlocked survivor takes the operator's literal word and cannot be widened by
+// a value chosen at run time.
+const unlockedSurvivorsAck = "k-deleter-primary-guard-no-bucket-lock-20261129"
+
+// K sources an unlocked R2 survivor may come from. Each names a copy the keep
+// list already holds as a protected primary — the served generation, a
+// rollback, or a stitched cover the KE roster holds — so the K deleter's own
+// rule is the guard when the bucket lock is absent. Every other source
+// (ke-sole-copy among them) is a copy with no such guarantee and is never
+// admitted unlocked.
+const (
+	keepSourceServed   = "served"
+	keepSourceRollback = "rollback"
+	keepSourceKECover  = "ke-cover"
+)
+
+// coverRef is one original whose exact bytes a keep-list object is a verified
+// stitched cover of.
+type coverRef struct {
+	Key    string `json:"key"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// covers reports whether the keep object is a verified stitched cover of the
+// exact bytes named.
+func (k keepObject) covers(key string, size int64, sha string) bool {
+	for _, c := range k.Covers {
+		if c.Key == key && c.Size == size && c.SHA256 == sha {
+			return true
+		}
+	}
+	return false
+}
+
+// sameRow reports whether two K rows for one key say exactly the same thing.
+// The covers list is compared as a multiset: its order carries no meaning, but
+// a missing, extra or duplicated cover is a different row.
+func (k keepObject) sameRow(o keepObject) bool {
+	if k.Key != o.Key || k.Size != o.Size || k.SHA256 != o.SHA256 || k.ETag != o.ETag || k.Source != o.Source {
+		return false
+	}
+	if len(k.Covers) != len(o.Covers) {
+		return false
+	}
+	left := make(map[coverRef]int, len(k.Covers))
+	for _, c := range k.Covers {
+		left[c]++
+	}
+	for _, c := range o.Covers {
+		if left[c] == 0 {
+			return false
+		}
+		left[c]--
+	}
+	return true
+}
+
+// multipartETag reports whether an ETag carries S3/R2's "-N" multipart suffix,
+// whose value is a part count digest rather than the content's MD5. Only a
+// trailing dash followed by digits is that suffix; any other dash is part of
+// the value itself.
+func multipartETag(etag string) bool {
+	etag = trimETag(etag)
+	i := strings.LastIndex(etag, "-")
+	if i <= 0 || i == len(etag)-1 {
+		return false
+	}
+	for _, c := range etag[i+1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// singlePartMD5 reports whether an ETag is a single-part object's content
+// digest: exactly 32 hex characters and no "-N" multipart suffix. Only that
+// value is a digest of the bytes; a multipart ETag digests the part layout, and
+// anything else (an opaque token, an empty string) digests nothing this run can
+// compare, so neither can prove two objects hold the same bytes.
+func singlePartMD5(etag string) bool {
+	etag = trimETag(etag)
+	if len(etag) != 32 || multipartETag(etag) {
+		return false
+	}
+	_, err := hex.DecodeString(etag)
+	return err == nil
+}
+
+// singlePartETagEquals reports whether this keep row's ETag and the given
+// candidate ETag are both a single-part MD5 and the same value. Only that
+// equality proves the two objects hold the same bytes.
+func (k keepObject) singlePartETagEquals(candidate string) bool {
+	if !singlePartMD5(candidate) || !singlePartMD5(k.ETag) {
+		return false
+	}
+	return trimETag(k.ETag) == trimETag(candidate)
+}
+
+// survivorRef is the one copy of a candidate's bytes an admission proof names:
+// an R2 keep-list key, or a NAS path with a readback receipt.
+type survivorRef struct {
+	Store        string `json:"store"`
+	Key          string `json:"key"`
+	RelativePath string `json:"relative_path"`
+	Size         int64  `json:"size"`
+	SHA256       string `json:"sha256"`
+	Kind         string `json:"kind"`
+}
+
+// survivorRow is one --survivors row: a candidate key, the SHA-256 its bytes
+// were read as, and the copy that holds them.
+type survivorRow struct {
+	Key      string      `json:"key"`
+	SHA256   string      `json:"sha256"`
+	Survivor survivorRef `json:"survivor"`
+}
+
+// candidateReceipt is one --candidate-receipts row: an independent readback of
+// the candidate object itself. It is the only place a candidate's SHA-256 may
+// come from, so the survivor proof can be checked against something that was
+// not produced by the same pass that chose what to keep.
+type candidateReceipt struct {
+	Key    string `json:"key"`
+	Size   int64  `json:"size"`
+	ETag   string `json:"etag"`
+	SHA256 string `json:"sha256"`
+	Source string `json:"source"`
+}
+
+// nasReceipt is one --nas-keep20 row: a NAS readback that verified one path's
+// exact bytes at one instant.
+type nasReceipt struct {
+	RelativePath string `json:"relative_path"`
+	Size         int64  `json:"size"`
+	SHA256       string `json:"sha256"`
+	VerifiedAt   string `json:"verified_at"`
+}
+
+// clock is the time source admission uses, so a test can place a NAS readback
+// in the future without sleeping.
+var clock = time.Now
+
+// futureReceiptSlack is how far ahead of the load-time clock a NAS readback
+// may claim to have been verified: a small clock skew, never a real future.
+const futureReceiptSlack = 2 * time.Minute
+
+// admission is every proof a delete-class key must carry before it may leave
+// R2: the keep list K, that candidate's independent receipt, its survivor, the
+// NAS readback receipts, the allowed prefixes and the digest of the opaque
+// best-14 pins. Both plan and delete load it from the same bytes, so delete
+// re-proves each admission before the wire.
+type admission struct {
+	keep      map[string]keepObject
+	survivors map[string]survivorRow
+	receipts  map[string]candidateReceipt
+	nas       map[string]nasReceipt
+	allowed   []string
+	locked    lockedPrefixes
+	// unlocked is set only by the exact --unlocked-survivors-ack constant: the
+	// run's acknowledgement that every other R2 delete path is held and that no
+	// GSS release, K write or lock change may happen while it runs.
+	unlocked bool
+	sources  []string
+	maxAge   time.Duration // --nas-max-age, re-checked before every batch
+	pins     string        // SHA-256 of the pins file as planned
+	loadedAt time.Time
+	// files is the run's own configured inputs and want their digests as
+	// loaded, so a batch boundary can re-hash every one of them and refuse on
+	// any difference from the reviewed plan.
+	files ruleFiles
+	want  map[string]string
+	// pinned are the run's other on-disk inputs (manifest, summary, fresh
+	// listing) with the digest the reviewed plan pinned, re-hashed per batch.
+	pinned []pinnedInput
+}
+
+// pinnedInput is one on-disk input with the digest the run was reviewed with.
+type pinnedInput struct {
+	name, path, sha string
+}
+
+// pin records an on-disk input the batch boundary must re-hash before every
+// DeleteObjects.
+func (a *admission) pin(name, path, sha string) {
+	if path == "" || sha == "" {
+		return
+	}
+	a.pinned = append(a.pinned, pinnedInput{name: name, path: path, sha: sha})
+}
+
+// keepSourcesList is the required sources as configured, for the ledger header.
+func (f ruleFiles) keepSourcesList() []string {
+	var out []string
+	for _, s := range strings.Split(f.keepSources, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// recheckInputs re-hashes every pinned input file from disk as it is now and
+// refuses when any digest is no longer the one the reviewed plan pinned. This is
+// a deliberate second read: a batch boundary must see each file's current bytes,
+// not the run's snapshot. Every admission and rule input is covered — all --keep
+// files, --keep-previous, survivors, candidate receipts, nas-keep20, best14 pins
+// and the Keep Everything roster/protect/identity rule files — so a file that
+// grew K or moved a roster row between batches stops the next DeleteObjects.
+func (a *admission) recheckInputs() error {
+	now, err := a.files.digestsWith(fileSHA256)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errInputsChanged, err)
+	}
+	if len(now) != len(a.want) {
+		return fmt.Errorf("%w: input set changed", errInputsChanged)
+	}
+	// Report the first differing input in a stable order, so one run always
+	// names the same file for the same change.
+	for _, name := range sortedKeysOf(a.want) {
+		got, ok := now[name]
+		if !ok || got != a.want[name] {
+			if name == "best14_pins" {
+				return errPinsChanged
+			}
+			return fmt.Errorf("%w: %s is %s, reviewed %s", errInputsChanged, name, got, a.want[name])
+		}
+	}
+	// The manifest, the reviewed summary and the fresh listing are inputs too:
+	// the batch rests on the listing's identity and the manifest's rows.
+	for _, p := range a.pinned {
+		got, err := fileSHA256(p.path)
+		if err != nil {
+			return fmt.Errorf("%w: %s: %v", errInputsChanged, p.name, err)
+		}
+		if got != p.sha {
+			return fmt.Errorf("%w: %s is %s, reviewed %s", errInputsChanged, p.name, got, p.sha)
+		}
+	}
+	return nil
+}
+
+// allowedKey reports whether a key sits under one of the run's prefixes.
+func (a *admission) allowedKey(key string) bool {
+	for _, p := range a.allowed {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// survivorLocked reports whether an R2 survivor key sits under one of the
+// prefixes an indefinite, enabled rule of the pinned bucket-lock read-back
+// names. A survivor under any other prefix can be deleted or rewritten under
+// this run's feet, so it is not a proven copy.
+func (a *admission) survivorLocked(key string) bool {
+	for _, p := range a.locked.prefixes {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// unlockedSourceOK reports whether a keep-list row's source names a copy the K
+// deleter itself protects without a bucket lock: the served generation, a
+// rollback, or a stitched cover the KE roster holds. Any other source, an empty
+// one included, is refused.
+func unlockedSourceOK(k keepObject) bool {
+	switch k.Source {
+	case keepSourceServed, keepSourceRollback, keepSourceKECover:
+		return true
+	}
+	return false
+}
+
+// survivorFrozen reports whether this run may rest on an R2 survivor copy: it
+// sits under a pinned indefinite bucket-lock prefix, or — only with the exact
+// unlocked acknowledgement — K holds it from a source that names a protected
+// primary. Everything else is not frozen while the run writes.
+func (a *admission) survivorFrozen(key string) bool {
+	if a.survivorLocked(key) {
+		return true
+	}
+	if !a.unlocked {
+		return false
+	}
+	k, ok := a.keep[key]
+	return ok && unlockedSourceOK(k)
+}
+
+// loadAdmission loads and validates every admission proof from bytes already
+// read once by in. The keep list is required; an unreadable, duplicated or
+// malformed proof refuses the run rather than admitting a key.
+func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
+	if len(f.keep) == 0 || f.survivors == "" || f.nasKeep20 == "" || f.best14Pins == "" ||
+		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 {
+		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous and --allowed-prefix are required")
+	}
+	unlocked, err := f.unlockedSurvivors()
+	if err != nil {
+		return nil, err
+	}
+	if f.lockReadback == "" {
+		// Without the acknowledgement a lock is mandatory: nothing else freezes
+		// an R2 survivor, so a run that cannot name one deletes nothing.
+		if !unlocked {
+			return nil, errors.New("--lock-readback is required unless --unlocked-survivors-ack names the accepted value")
+		}
+		if f.lockBucket != "" {
+			return nil, errors.New("--lock-bucket names a bucket but no --lock-readback was given")
+		}
+	} else if f.lockBucket == "" {
+		return nil, errors.New("--lock-bucket is required with --lock-readback")
+	}
+	a := &admission{keep: map[string]keepObject{}, survivors: map[string]survivorRow{},
+		receipts: map[string]candidateReceipt{}, nas: map[string]nasReceipt{},
+		allowed: f.allowedPrefixes, loadedAt: clock().UTC(), files: f, unlocked: unlocked}
+	if f.lockReadback != "" {
+		lockSrc, err := in.file(f.lockReadback)
+		if err != nil {
+			return nil, err
+		}
+		if a.locked, err = loadLock(lockSrc, f.lockBucket); err != nil {
+			return nil, err
+		}
+	}
+	for _, path := range f.keep {
+		src, err := in.file(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.loadKeep(src); err != nil {
+			return nil, err
+		}
+	}
+	if len(a.keep) == 0 {
+		return nil, errors.New("the keep list is empty: a run always keeps what it cannot name")
+	}
+	if err := a.loadKeepPrevious(in, f.keepPrevious); err != nil {
+		return nil, err
+	}
+	if err := a.loadKeepSources(f.keepSources); err != nil {
+		return nil, err
+	}
+	if err := a.loadSurvivors(in, f.survivors); err != nil {
+		return nil, err
+	}
+	if err := a.loadReceipts(in, f.candidateReceipts); err != nil {
+		return nil, err
+	}
+	if err := a.loadNAS(in, f.nasKeep20); err != nil {
+		return nil, err
+	}
+	if a.pins, err = in.sha256(f.best14Pins); err != nil {
+		return nil, err
+	}
+	// The baseline a batch boundary re-checks against: every input's digest as
+	// this run read it, which is exactly what the plan pinned.
+	if a.want, err = f.digests(in); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// isSHA256 reports whether s is 64 hexadecimal characters: a SHA-256 the
+// proofs may compare.
+func isSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func (a *admission) loadKeep(src sourceFile) error {
+	return src.eachLine(func(line string) error {
+		var row keepObject
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Key == "" {
+			return errors.New("empty keep key")
+		}
+		if !isSHA256(row.SHA256) {
+			return fmt.Errorf("keep %q: sha256 %q is not 64 hex characters", row.Key, row.SHA256)
+		}
+		if row.Size <= 0 {
+			return fmt.Errorf("keep %q: non-positive size %d", row.Key, row.Size)
+		}
+		for _, c := range row.Covers {
+			if c.Key == "" || !isSHA256(c.SHA256) || c.Size <= 0 {
+				return fmt.Errorf("keep %q: bad covers row for %q", row.Key, c.Key)
+			}
+		}
+		if prior, ok := a.keep[row.Key]; ok {
+			// A key may appear twice only as the exact same row: same bytes,
+			// same etag, same source and the same cover set. Accepting a
+			// partial duplicate would silently keep whichever covers list
+			// happened to come first.
+			if !prior.sameRow(row) {
+				return fmt.Errorf("keep %q appears twice with different size, sha256, etag, source or covers", row.Key)
+			}
+			return nil
+		}
+		a.keep[row.Key] = row
+		return nil
+	})
+}
+
+// loadKeepPrevious enforces that K only grows: every key the previous run kept
+// must still be kept here with identical bytes, and a previous list with no rows
+// is refused — an absence of history is not evidence that nothing was kept. The
+// file may be a copy of this run's own K on a first run.
+func (a *admission) loadKeepPrevious(in *inputSet, path string) error {
+	src, err := in.file(path)
+	if err != nil {
+		return err
+	}
+	rows := 0
+	if err := src.eachLine(func(line string) error {
+		var row keepObject
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Key == "" {
+			return errors.New("empty keep-previous key")
+		}
+		rows++
+		now, ok := a.keep[row.Key]
+		if !ok {
+			return fmt.Errorf("keep-previous key %q is missing from --keep: the keep list may only grow", row.Key)
+		}
+		if now.Size != row.Size || now.SHA256 != row.SHA256 || now.ETag != row.ETag {
+			return fmt.Errorf("keep-previous key %q changed bytes or etag in --keep", row.Key)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if rows == 0 {
+		return errors.New("--keep-previous is empty: a first run passes its current keep list as the previous one")
+	}
+	return nil
+}
+
+// loadKeepSources refuses unless every requested source names at least one K
+// row: a source nobody covers is a hole in the keep list, not an empty set.
+func (a *admission) loadKeepSources(list string) error {
+	if strings.TrimSpace(list) == "" {
+		return errors.New("--keep-sources is required: name the sources the keep list must cover")
+	}
+	covered := map[string]bool{}
+	for _, k := range a.keep {
+		if k.Source != "" {
+			covered[k.Source] = true
+		}
+	}
+	for _, s := range strings.Split(list, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return errors.New("--keep-sources has an empty entry")
+		}
+		if !covered[s] {
+			return fmt.Errorf("--keep-sources %q has no row in --keep: the keep list is incomplete", s)
+		}
+		a.sources = append(a.sources, s)
+	}
+	return nil
+}
+
+func (a *admission) loadSurvivors(in *inputSet, path string) error {
+	src, err := in.file(path)
+	if err != nil {
+		return err
+	}
+	return src.eachLine(func(line string) error {
+		var row survivorRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Key == "" {
+			return errors.New("empty survivor candidate key")
+		}
+		if prior, ok := a.survivors[row.Key]; ok {
+			if prior.SHA256 != row.SHA256 || prior.Survivor != row.Survivor {
+				return fmt.Errorf("candidate %q appears twice with different survivors", row.Key)
+			}
+			return nil
+		}
+		a.survivors[row.Key] = row
+		return nil
+	})
+}
+
+// loadReceipts reads the independent candidate readbacks. A key may appear
+// twice only with identical values; any disagreement refuses the run, because a
+// candidate with two stories has no verified bytes.
+func (a *admission) loadReceipts(in *inputSet, path string) error {
+	src, err := in.file(path)
+	if err != nil {
+		return err
+	}
+	return src.eachLine(func(line string) error {
+		var row candidateReceipt
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Key == "" || row.Size <= 0 || row.ETag == "" {
+			return fmt.Errorf("bad candidate receipt for %q", row.Key)
+		}
+		if !isSHA256(row.SHA256) {
+			return fmt.Errorf("candidate receipt %q: sha256 %q is not 64 hex characters", row.Key, row.SHA256)
+		}
+		if row.Source != "catalog" && row.Source != "full_body" {
+			return fmt.Errorf("candidate receipt %q: source %q is not catalog or full_body", row.Key, row.Source)
+		}
+		if prior, ok := a.receipts[row.Key]; ok {
+			if prior != row {
+				return fmt.Errorf("candidate %q has two receipts with different values", row.Key)
+			}
+			return nil
+		}
+		a.receipts[row.Key] = row
+		return nil
+	})
+}
+
+// loadNAS reads the readback receipts. An empty file is how a run says no
+// candidate is held on NAS. A readback claiming a future instant is refused
+// here: an unverifiable age cannot be within any age bound.
+func (a *admission) loadNAS(in *inputSet, path string) error {
+	src, err := in.file(path)
+	if err != nil {
+		return err
+	}
+	limit := a.loadedAt.Add(futureReceiptSlack)
+	return src.eachLine(func(line string) error {
+		var row nasReceipt
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.RelativePath == "" || !isSHA256(row.SHA256) || row.Size <= 0 {
+			return fmt.Errorf("bad nas-keep20 row for %q", row.RelativePath)
+		}
+		at, err := time.Parse(time.RFC3339, row.VerifiedAt)
+		if err != nil {
+			return fmt.Errorf("nas-keep20 %s: verified_at: %w", row.RelativePath, err)
+		}
+		if at.After(limit) {
+			return fmt.Errorf("nas-keep20 %s: verified_at %s is in the future", row.RelativePath, row.VerifiedAt)
+		}
+		if prior, ok := a.nas[row.RelativePath]; ok {
+			if prior != row {
+				return fmt.Errorf("nas-keep20 %q appears twice with different receipts", row.RelativePath)
+			}
+			return nil
+		}
+		a.nas[row.RelativePath] = row
+		return nil
+	})
+}
+
+// admissionReason is the one reported reason per admission protect class, so
+// summary.json counts each refusal exactly once per class.
+var admissionReason = map[class]string{
+	protectKeepList:            "keep_list",
+	protectNoSurvivor:          "no_survivor",
+	protectCandidateUnverified: "candidate_unverified",
+	protectSurvivorUnprotected: "survivor_unprotected",
+	protectSurvivorUnverified:  "survivor_unverified",
+	protectSurvivorMismatch:    "survivor_mismatch",
+	protectSurvivorUnknown:     "survivor_unknown",
+	protectCoverUnbound:        "cover_unbound",
+	protectOutsidePrefix:       "outside_allowed_prefix",
+	protectSurvivorUnlocked:    "survivor_unlocked",
+}
+
+// admit reports the protect class that keeps a delete-class row out of the
+// manifest, or ok false when its survivor proof holds. The candidate SHA-256 is
+// the receipt's, never the manifest's and never the survivors file's. Any row
+// these proofs do not cover is kept, never deleted.
+func (a *admission) admit(o object) (class, bool) {
+	if _, ok := a.keep[o.Key]; ok {
+		return protectKeepList, true
+	}
+	if !a.allowedKey(o.Key) {
+		return protectOutsidePrefix, true
+	}
+	row, ok := a.survivors[o.Key]
+	if !ok || !isSHA256(row.SHA256) {
+		return protectNoSurvivor, true
+	}
+	receipt, ok := a.receipts[o.Key]
+	if !ok || !isSHA256(receipt.SHA256) {
+		return protectCandidateUnverified, true
+	}
+	// The receipt must describe the very object the listing (and so the
+	// manifest) names, byte for byte, or it verifies some other object.
+	if receipt.Size != o.Size || receipt.ETag != o.ETag || receipt.Key != o.Key {
+		return protectCandidateUnverified, true
+	}
+	if row.SHA256 != receipt.SHA256 {
+		return protectCandidateUnverified, true
+	}
+	sha := receipt.SHA256
+	s := row.Survivor
+	switch s.Store {
+	case "r2":
+		k, kept := a.keep[s.Key]
+		switch {
+		case s.Key == o.Key, !kept, k.SHA256 != s.SHA256, k.Size != s.Size, k.ETag == "":
+			return protectSurvivorUnprotected, true
+		// An R2 survivor must also be frozen while this run writes: under a
+		// bucket-locked prefix, or — only with the exact unlocked
+		// acknowledgement — a K member from a source that names a protected
+		// primary. A kept key with neither guarantee can be rewritten or
+		// deleted by another writer, so it is not the copy this proof needs.
+		case !a.survivorFrozen(s.Key):
+			return protectSurvivorUnlocked, true
+		}
+	case "nas":
+		n, receipted := a.nas[s.RelativePath]
+		if !receipted || n.SHA256 != s.SHA256 || n.Size != s.Size {
+			return protectSurvivorUnverified, true
+		}
+	default:
+		return protectSurvivorUnknown, true
+	}
+	switch s.Kind {
+	case "same":
+		if s.SHA256 != sha || s.Size != o.Size {
+			return protectSurvivorMismatch, true
+		}
+		// An R2 "same" survivor claims the very same bytes. Only a single-part
+		// MD5 ETag on both sides proves that: the digest is the content's, so
+		// equal values mean equal bytes. A multipart ETag digests the part
+		// layout, and any non-MD5 value digests nothing, so neither may stand
+		// in for the comparison — the key stays.
+		if s.Store == "r2" && !a.keep[s.Key].singlePartETagEquals(o.ETag) {
+			return protectSurvivorMismatch, true
+		}
+	case "cover":
+		if s.Store != "r2" || !a.keep[s.Key].covers(o.Key, o.Size, sha) {
+			return protectCoverUnbound, true
+		}
+	default:
+		return protectSurvivorUnknown, true
+	}
+	return "", false
+}
+
+// candidateSHA is the SHA-256 the survivor proof was made against: the
+// independent receipt's, which is the only definition of the candidate's bytes.
+func (a *admission) candidateSHA(o object) (string, bool) {
+	r, ok := a.receipts[o.Key]
+	if !ok || !isSHA256(r.SHA256) || r.Size != o.Size || r.ETag != o.ETag || r.Key != o.Key {
+		return "", false
+	}
+	return r.SHA256, true
+}
+
+// checkNASFresh refuses the whole run when any NAS survivor a manifest row
+// names was verified longer than maxAge before at. A readback the manifest
+// needs must be live now, not one carried over from plan time.
+func (a *admission) checkNASFresh(manifest sourceFile, at time.Time, maxAge time.Duration) error {
+	checked := map[string]bool{}
+	return manifest.eachLine(func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Survivor == nil || row.Survivor.Store != "nas" {
+			return nil
+		}
+		paths := []string{row.Survivor.RelativePath}
+		if row.Survivor.Key != "" {
+			paths = append(paths, row.Survivor.Key)
+		}
+		for _, path := range paths {
+			if path == "" || checked[path] {
+				continue
+			}
+			checked[path] = true
+			if err := a.checkNASAge(path, at, maxAge); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// checkNASAge refuses one NAS survivor path whose readback is older than
+// maxAge before at, or whose receipt cannot be read. A path with no receipt is
+// not refused here: the row's own admission check records it and never deletes.
+func (a *admission) checkNASAge(path string, at time.Time, maxAge time.Duration) error {
+	n, ok := a.nas[path]
+	if !ok {
+		return nil
+	}
+	verified, err := time.Parse(time.RFC3339, n.VerifiedAt)
+	if err != nil {
+		return fmt.Errorf("nas-keep20 %s: verified_at: %w", path, err)
+	}
+	if at.Sub(verified) > maxAge {
+		return fmt.Errorf("nas-keep20 %s was verified at %s, older than %s before the batch", path, n.VerifiedAt, maxAge)
+	}
+	return nil
+}

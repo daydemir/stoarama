@@ -1,14 +1,32 @@
 // r2prune lists the R2 bucket directly, classifies every key against the
-// owner's keep rules and writes read-only plans. Deletion is disabled.
+// owner's keep rules and writes read-only plans. Deletion is admitted only
+// behind a positive keep list and a live survivor proof.
 //
 //	r2prune list   --out snapshot.tsv                      (stdout when --out is -)
 //	r2prune plan   --snapshot S --identities I --db-protect P --closure C \
-//	               --controller-protect J --picks K --out DIR
-//	r2prune delete  (disabled; always refuses)
+//	               --controller-protect J --picks K --keep F --survivors V \
+//	               --nas-keep20 N --best14-pins B --candidate-receipts R \
+//	               --keep-previous P --keep-sources L --allowed-prefix X \
+//	               --lock-readback Z --lock-bucket B --out DIR
+//	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
+//	               --expected-sha256 E --expected-summary-sha256 Y ...
 //
 // The plan inputs come from the read-only queries in sql/ (identities per
 // stream, closure per 20-day window, protect sets) plus the controller's
-// protect-for-nas-20day.jsonl and the owner's r2-picks.json.
+// protect-for-nas-20day.jsonl, the owner's r2-picks.json, the positive keep
+// list, one survivor proof per candidate key, one independent receipt per
+// candidate, the previous run's keep list and the prefixes this run may delete
+// under. Every R2 survivor must sit under a prefix of an enabled, indefinite
+// rule in the pinned --lock-readback taken right before the run from
+// --lock-bucket; a survivor anywhere else is never trusted, and lock rules must
+// not be modified while the run is in flight.
+//
+// --unlocked-survivors-ack is the one exception, and only at its single pinned
+// value: while every other R2 delete path is held and no GSS release, K write or
+// lock change happens during the run, an R2 survivor may be admitted without a
+// bucket lock when K holds it from the served, rollback or ke-cover source and
+// every other admission proof still passes. Without the acknowledgement a lock
+// read-back stays mandatory.
 //
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.
@@ -18,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
@@ -28,7 +47,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-const usage = "usage: r2prune list|plan [flags]; delete is disabled"
+const usage = "usage: r2prune list|plan|delete [flags]"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -76,11 +95,39 @@ func storeFromEnv() (store, error) {
 		UsePathStyle: true,
 		Credentials:  credentials.NewStaticCredentialsProvider(key, secret, ""),
 		Retryer:      newRetryer(),
+		HTTPClient:   noRedirectClient{},
 		// R2 accepts the checksums S3 requires; it rejects optional defaults.
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
 	return store{s3: client, bucket: bucket}, nil
+}
+
+// noRedirectClient refuses to follow a redirect and turns any 3xx into an
+// error. A redirect would send a proving HEAD or a DeleteObjects to a location
+// this run never proved; an empty 3xx body would otherwise read as a silent
+// success. Only 2xx answers get through.
+type noRedirectClient struct {
+	inner *http.Client
+}
+
+func (c noRedirectClient) Do(r *http.Request) (*http.Response, error) {
+	inner := c.inner
+	if inner == nil {
+		// ErrUseLastResponse returns the 3xx itself instead of following it.
+		inner = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
+	}
+	resp, err := inner.Do(r)
+	if err != nil {
+		return resp, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s %s: refused HTTP %d redirect", r.Method, r.URL.Path, resp.StatusCode)
+	}
+	return resp, nil
 }
 
 // newRetryer backs off on R2's 429 "Reduce your concurrent request rate"

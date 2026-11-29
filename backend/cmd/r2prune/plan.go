@@ -16,14 +16,17 @@ import (
 	"strings"
 )
 
-// manifestRow is one key to delete with the facts it was judged on.
+// manifestRow is one key to delete with the facts it was judged on, including
+// the survivor that holds its bytes and the SHA-256 those bytes were read as.
 type manifestRow struct {
-	Key    string `json:"key"`
-	Size   int64  `json:"size"`
-	ETag   string `json:"etag"`
-	MTime  int64  `json:"mtime"`
-	Class  class  `json:"class"`
-	Reason string `json:"reason"`
+	Key      string       `json:"key"`
+	Size     int64        `json:"size"`
+	ETag     string       `json:"etag"`
+	MTime    int64        `json:"mtime"`
+	Class    class        `json:"class"`
+	Reason   string       `json:"reason"`
+	SHA256   string       `json:"sha256"`
+	Survivor *survivorRef `json:"survivor"`
 }
 
 type tally struct {
@@ -39,16 +42,19 @@ func (t *tally) add(size int64) {
 }
 
 type summary struct {
-	Bucket         string                      `json:"bucket"`
-	Inputs         map[string]string           `json:"inputs_sha256"`
-	RecentFrom     string                      `json:"recent_from"`
-	Release        string                      `json:"release"`
-	Listed         tally                       `json:"listed"`
-	Delete         tally                       `json:"delete"`
-	Protected      tally                       `json:"protected"`
-	ByClass        map[class]*tally            `json:"by_class"`
-	ByReason       map[class]map[string]*tally `json:"by_class_reason"`
-	ManifestSHA256 string                      `json:"manifest_sha256"`
+	Bucket     string            `json:"bucket"`
+	Inputs     map[string]string `json:"inputs_sha256"`
+	RecentFrom string            `json:"recent_from"`
+	Release    string            `json:"release"`
+	// UnlockedSurvivorsAck records the pinned unlocked-mode acknowledgement the
+	// plan was taken under, empty when the plan required a bucket lock.
+	UnlockedSurvivorsAck string                      `json:"unlocked_survivors_ack,omitempty"`
+	Listed               tally                       `json:"listed"`
+	Delete               tally                       `json:"delete"`
+	Protected            tally                       `json:"protected"`
+	ByClass              map[class]*tally            `json:"by_class"`
+	ByReason             map[class]map[string]*tally `json:"by_class_reason"`
+	ManifestSHA256       string                      `json:"manifest_sha256"`
 }
 
 func runPlan(args []string) error {
@@ -61,21 +67,36 @@ func runPlan(args []string) error {
 	if *snapshot == "" || *out == "" {
 		return errors.New("--snapshot and --out are required")
 	}
-	r, err := files.load()
+	in := newInputSet()
+	r, err := files.loadWith(in)
 	if err != nil {
+		return err
+	}
+	adm, err := loadAdmission(in, files)
+	if err != nil {
+		return err
+	}
+	if err := adm.locked.checkBucket(r.Bucket, ""); err != nil {
 		return err
 	}
 	if err := os.Mkdir(*out, 0o700); err != nil {
 		return err
 	}
 	sum := summary{Bucket: r.Bucket, RecentFrom: files.recentFrom, Release: files.release, ByClass: map[class]*tally{}, ByReason: map[class]map[string]*tally{}}
-	if sum.Inputs, err = files.digests(); err != nil {
+	if adm.unlocked {
+		// Pinned in the plan: a delete under a different acknowledgement (or
+		// none) is a different proof and must not reuse this manifest.
+		sum.UnlockedSurvivorsAck = files.unlockedAck
+	}
+	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
 	}
-	if sum.Inputs["snapshot"], err = fileSHA256(*snapshot); err != nil {
+	snap, err := in.file(*snapshot)
+	if err != nil {
 		return err
 	}
-	if r.Outputs, err = scanOutputSizes(*snapshot, r.OutputKeys); err != nil {
+	sum.Inputs["snapshot"] = snap.sha
+	if r.Outputs, err = scanOutputSizes(snap, r.OutputKeys); err != nil {
 		return err
 	}
 	classified, err := os.OpenFile(filepath.Join(*out, "classified.tsv"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -85,8 +106,21 @@ func runPlan(args []string) error {
 	defer classified.Close()
 	cw := bufio.NewWriterSize(classified, 1<<20)
 	var rows []manifestRow
-	err = eachSnapshot(*snapshot, func(o object) error {
+	err = eachSnapshot(snap.data, func(o object) error {
 		c, reason := r.decide(o)
+		var survivor *survivorRef
+		var sha string
+		if c.deletes() {
+			// A delete class alone is not enough: the keep-list admission must
+			// also hold, or the key is protected and never enters the manifest.
+			if pc, held := adm.admit(o); held {
+				c, reason = pc, admissionReason[pc]
+			} else {
+				sha, _ = adm.candidateSHA(o)
+				s := adm.survivors[o.Key].Survivor
+				survivor = &s
+			}
+		}
 		sum.Listed.add(o.Size)
 		if sum.ByClass[c] == nil {
 			sum.ByClass[c], sum.ByReason[c] = &tally{}, map[string]*tally{}
@@ -98,7 +132,8 @@ func runPlan(args []string) error {
 		sum.ByReason[c][reason].add(o.Size)
 		if c.deletes() {
 			sum.Delete.add(o.Size)
-			rows = append(rows, manifestRow{o.Key, o.Size, o.ETag, o.MTime, c, reason})
+			rows = append(rows, manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
+				Class: c, Reason: reason, SHA256: sha, Survivor: survivor})
 		} else {
 			sum.Protected.add(o.Size)
 		}
@@ -142,9 +177,11 @@ func writeManifest(path string, rows []manifestRow) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), f.Sync()
 }
 
-func eachSnapshot(path string, fn func(object) error) error {
+// eachSnapshot walks a listing's bytes once: a duplicate key is an error, so no
+// key can be judged twice from two different rows.
+func eachSnapshot(data []byte, fn func(object) error) error {
 	seen := map[string]bool{}
-	return eachTSV(path, 4, func(c []string) error {
+	return eachTSVData("snapshot", data, 4, func(c []string) error {
 		size, err := strconv.ParseInt(c[1], 10, 64)
 		if err != nil {
 			return err
@@ -163,12 +200,12 @@ func eachSnapshot(path string, fn func(object) error) error {
 
 // scanOutputSizes records the listed size of every coverage output key found
 // in the listing being decided: plan's snapshot, or delete's fresh listing.
-func scanOutputSizes(path string, want map[string]bool) (map[string]int64, error) {
+func scanOutputSizes(listing sourceFile, want map[string]bool) (map[string]int64, error) {
 	out := map[string]int64{}
 	if len(want) == 0 {
 		return out, nil
 	}
-	err := eachSnapshot(path, func(o object) error {
+	err := eachSnapshot(listing.data, func(o object) error {
 		if want[o.Key] {
 			out[o.Key] = o.Size
 		}
@@ -177,6 +214,8 @@ func scanOutputSizes(path string, want map[string]bool) (map[string]int64, error
 	return out, err
 }
 
+// fileSHA256 hashes a file in one pass. Pinned inputs go through inputSet
+// instead, so their digest and their parsed bytes are the same read.
 func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
