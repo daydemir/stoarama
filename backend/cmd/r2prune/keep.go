@@ -228,6 +228,12 @@ type admission struct {
 	nasMutationCount int
 	completeDays     map[streamDay]bool
 	completeDayCount int
+	// lineage is the pinned --lineage rows by output key and lineageKeys how many
+	// it held: the source raws whose NAS inventory rows prove an in-window
+	// old-generation joined output. lineageDigest records the set, for the ledger.
+	lineage       map[string]lineageRow
+	lineageKeys   int
+	lineageDigest string
 	// files is the run's own configured inputs and want their digests as
 	// loaded, so a batch boundary can re-hash every one of them and refuse on
 	// any difference from the reviewed plan.
@@ -373,6 +379,11 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if basis == basisInventory && (f.nasMutations == "" || f.best14CompleteDays == "") {
 		return nil, errors.New("--nas-mutations and --best14-complete-days are required with --nas-survivor-basis inventory")
 	}
+	// The lineage rows rest on the same NAS inventory rows the basis loads, so
+	// they are refused without it rather than kept as an unused pin.
+	if f.lineage != "" && basis != basisInventory {
+		return nil, errors.New("--lineage requires --nas-survivor-basis inventory")
+	}
 	if f.lockReadback == "" {
 		// Without the acknowledgement a lock is mandatory: nothing else freezes
 		// an R2 survivor, so a run that cannot name one deletes nothing.
@@ -434,6 +445,15 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 		}
 		if err := a.loadCompleteDays(in, f.best14CompleteDays); err != nil {
 			return nil, err
+		}
+		// The lineage rows are the third keep-20 proof: they are loaded and
+		// re-hashed with every other input, so a row added or changed between
+		// batches stops the next wire call.
+		if err := a.loadLineageRows(in, f.lineage); err != nil {
+			return nil, err
+		}
+		if a.lineageKeys > 0 {
+			a.lineageDigest = digestOf(lineagePins(a.lineage))
 		}
 	}
 	// The old-generation basis is loaded before the roster: a release row is
@@ -732,6 +752,7 @@ var admissionReason = map[class]string{
 	protectBest14DayIncomplete:      "best14_day_incomplete",
 	protectBest14CoverUnserved:      "best14_cover_not_a_served_keep_row",
 	protectInventoryDerivedIdentity: "derived_identity",
+	protectLineageUnproven:          "lineage_unproven",
 }
 
 // admit reports the protect class that keeps a delete-class row out of the
@@ -753,6 +774,12 @@ func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 	}
 	if !a.allowedKey(o.Key) {
 		return protectOutsidePrefix, true
+	}
+	// The lineage class is a survivor-less delete proved by the pinned rows and
+	// the sources' NAS inventory rows: not the retirement's receipt-and-size
+	// proof, and not a survivor copy, so it is judged first and on its own.
+	if c == deleteWindow20dLineageOnNAS {
+		return a.admitLineage(r, o)
 	}
 	if a.retireWithoutSurvivor(o.Key, c) {
 		// The object is retired, not duplicated, so it carries no survivor row.
@@ -854,10 +881,19 @@ func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 // independent receipt's, which is the only definition of the candidate's bytes.
 // Under the inventory basis a NAS survivor needs no checksum at all, so the
 // empty string is that proof's own answer and a receipt, when one exists, must
-// still describe the very object the listing names.
+// still describe the very object the listing names. A lineage row is that same
+// proof without a survivor copy.
 func (a *admission) candidateSHA(o object) (string, bool) {
 	if a.nasBasis == basisInventory {
 		if row, ok := a.survivors[o.Key]; ok && row.Survivor.Store == "nas" {
+			if receipt, ok := a.receipts[o.Key]; ok {
+				if receipt.Size != o.Size || receipt.ETag != o.ETag || receipt.Key != o.Key {
+					return "", false
+				}
+			}
+			return "", true
+		}
+		if _, ok := a.lineage[o.Key]; ok && a.oldGen[o.Key] == o.Size {
 			if receipt, ok := a.receipts[o.Key]; ok {
 				if receipt.Size != o.Size || receipt.ETag != o.ETag || receipt.Key != o.Key {
 					return "", false

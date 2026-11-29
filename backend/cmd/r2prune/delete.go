@@ -197,6 +197,12 @@ func runDelete(ctx context.Context, args []string) error {
 	if err := adm.checkNASFresh(manifestFile, started, *nasMaxAge); err != nil {
 		return err
 	}
+	// A lineage row's keep-20 proof is its sources' NAS rows, so the run refuses
+	// before its first HEAD when any of them has moved: an own row the output
+	// cannot have never stands in.
+	if err := adm.checkLineageManifest(manifestFile); err != nil {
+		return err
+	}
 	st, err := newObjectStore()
 	if err != nil {
 		return err
@@ -304,6 +310,11 @@ type runHeader struct {
 	// RetireWithoutSurvivor records the pinned acknowledgement that let an
 	// old-generation release delete with no survivor row, empty when none did.
 	RetireWithoutSurvivor string `json:"retire_without_survivor,omitempty"`
+	// LineageSHA256 and LineageKeys pin the --lineage source rows this run
+	// judged in-window old-generation joined outputs against, and how many
+	// outputs they held. Empty without --lineage.
+	LineageSHA256 string `json:"lineage_sha256,omitempty"`
+	LineageKeys   int    `json:"lineage_keys"`
 	// NASSurvivorBasis records --nas-survivor-basis when the run used the
 	// inventory proof, empty under the freshness rule. NASMutationsSHA256 and
 	// NASMutations pin the operator's mutation export, and CompleteDaysSHA256 and
@@ -414,6 +425,7 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 	run.RefuseReleaseSHA256, run.RefuseReleaseKeys = adm.releaseDigest, adm.releaseCount
 	run.OldGenerationSHA256, run.OldGenerationKeys = adm.oldGenDigest, adm.oldGenCount
 	run.CurrentGenerations = adm.currentGenerations
+	run.LineageSHA256, run.LineageKeys = adm.lineageDigest, adm.lineageKeys
 	if adm.retire {
 		run.RetireWithoutSurvivor = oldGenerationBasis
 	}
@@ -521,8 +533,15 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 			return nil
 		}
 		// The batch HEAD proves the manifest's survivor; admission proves the
-		// survivors file's. They must be the same copy or the key stays.
-		if proof, ok := adm.survivors[row.Key]; !ok || row.Survivor == nil || *row.Survivor != proof.Survivor {
+		// survivors file's. They must be the same copy or the key stays. A
+		// lineage row names no survivor by design, and its proof is re-proved
+		// above: a reviewed row that carried one is not this plan's row.
+		if row.Class == deleteWindow20dLineageOnNAS {
+			if row.Survivor != nil {
+				return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
+					Detail: string(protectSurvivorUnknown) + ":lineage_row_carries_a_survivor"}})
+			}
+		} else if proof, ok := adm.survivors[row.Key]; !ok || row.Survivor == nil || *row.Survivor != proof.Survivor {
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
 				Detail: string(protectNoSurvivor) + ":survivor_differs_from_proof"}})
 		}
@@ -596,13 +615,12 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	// with no survivor proof, a K key, or a candidate whose receipt is missing
 	// or mismatched never reaches a batch, whoever the caller was.
 	for _, row := range rows {
-		if row.Survivor == nil {
-			// Only the old-generation retirement class may carry no survivor,
-			// and even then its own basis (receipt bytes plus the pinned
-			// old-generation row) is re-proved below.
-			if row.Class != deleteOldGenerationOnly {
-				return abortBatch(rows, outcomeSkippedSurvivor, "no_survivor_proof:"+row.Key, record)
-			}
+		// The lineage class carries no survivor row: the output is not on the
+		// NAS, so its keep-20 proof is the pinned --lineage rows and its
+		// sources' NAS inventory rows. It is proved by those, never by a
+		// survivor copy.
+		if row.Survivor == nil && row.Class != deleteOldGenerationOnly && row.Class != deleteWindow20dLineageOnNAS {
+			return abortBatch(rows, outcomeSkippedSurvivor, "no_survivor_proof:"+row.Key, record)
 		}
 		o := object{Key: row.Key, Size: row.Size, ETag: row.ETag, MTime: row.MTime}
 		// The rules themselves are re-decided too: the Keep Everything roster
@@ -617,11 +635,13 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		if sha, ok := adm.candidateSHA(o); !ok || sha != row.SHA256 {
 			return abortBatch(rows, outcomeSkippedSurvivor, "candidate_unverified:"+row.Key, record)
 		}
-		if adm.retireWithoutSurvivor(row.Key, row.Class) {
-			// A retirement has no copy to compare or HEAD, and a row that names
-			// one anyway is not this plan's row.
+		if adm.retireWithoutSurvivor(row.Key, row.Class) || row.Class == deleteWindow20dLineageOnNAS {
+			// A retirement or a lineage delete has no copy to compare or HEAD,
+			// and a row that names one anyway is not this plan's row. A lineage
+			// row's proof is its sources' NAS rows, re-proved by admission above
+			// and by checkLineageManifest below.
 			if row.Survivor != nil {
-				return abortBatch(rows, outcomeSkippedSurvivor, "retirement_row_carries_a_survivor:"+row.Key, record)
+				return abortBatch(rows, outcomeSkippedSurvivor, "survivorless_row_carries_a_survivor:"+row.Key, record)
 			}
 		} else if proof, ok := adm.survivors[row.Key]; !ok || *row.Survivor != proof.Survivor {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_differs_from_proof:"+row.Key, record)
@@ -848,6 +868,12 @@ func checkInventoryOwnRows(r *rules, adm *admission, rows []manifestRow) error {
 	for _, row := range rows {
 		o := object{Key: row.Key, Size: row.Size, MTime: row.MTime}
 		ids := r.Identities[row.Key]
+		// A lineage row's win cannot rest on an own NAS row: the output is not on
+		// the NAS. Its source rows are proved by admission and
+		// checkLineageManifest instead.
+		if row.Class == deleteWindow20dLineageOnNAS {
+			continue
+		}
 		if !r.inventoryWindowCandidate(ids) {
 			continue
 		}

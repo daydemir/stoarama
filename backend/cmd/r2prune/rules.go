@@ -26,6 +26,10 @@ const (
 	// that only the live delivery roster still held: with the old-generation
 	// retirement acknowledgement it leaves R2 with no copy behind it.
 	deleteOldGenerationOnly class = "delete_old_generation_only"
+	// deleteWindow20dLineageOnNAS names an in-window old-generation joined output
+	// whose every source raw is proved on the NAS by --lineage: the output is not
+	// on the NAS itself, so its sources' rows are the keep-20 evidence.
+	deleteWindow20dLineageOnNAS class = "delete_window_20d_lineage_on_nas"
 
 	protectKeepEverything class = "protect_keep_everything"
 	protectLiveSite       class = "protect_live_site"
@@ -66,12 +70,16 @@ const (
 	// inside a window its direct rows never name: nothing may delete that key on
 	// an R2 or NAS survivor without the same gates a direct identity passes.
 	protectInventoryDerivedIdentity class = "protect_inventory_derived_identity"
+	// protectLineageUnproven holds an in-window old-generation joined output
+	// whose --lineage row does not prove every source raw on the NAS. It is the
+	// lineage class's own refusal: such a key never falls through to a delete.
+	protectLineageUnproven class = "protect_window_20d_lineage_unproven"
 )
 
 func (c class) deletes() bool {
 	switch c {
 	case deleteRawOutsideWindow, deleteCollatedOutsideWindow, deleteWindowOnNAS, deleteDuplicateOfPageLink,
-		deleteBest14RawStitched, deleteOldGenerationOnly:
+		deleteBest14RawStitched, deleteOldGenerationOnly, deleteWindow20dLineageOnNAS:
 		return true
 	}
 	return false
@@ -267,6 +275,11 @@ type rules struct {
 	// Fresh is delete's listing taken right before the run, keyed like the
 	// plan snapshot: a key whose size, ETag or mtime moved is skipped.
 	Fresh map[string]object
+	// Lineage is the pinned --lineage rows by output key: the source raws an
+	// old-generation joined output was collated from, loaded only with the
+	// inventory basis. It is the third keep-20 proof, for an output whose own
+	// NAS row cannot exist.
+	Lineage map[string]lineageRow
 }
 
 type ruleFiles struct {
@@ -323,6 +336,10 @@ type ruleFiles struct {
 	// (YYYY-MM-DD) rows the live ledger says are complete. Required under the
 	// inventory basis.
 	best14CompleteDays string
+	// lineage is --lineage: the pinned JSONL rows naming an old-generation
+	// joined output's source raws, so the sources' NAS inventory rows can prove
+	// a keep-20 delete for an output that is not itself on the NAS.
+	lineage string
 }
 
 // oldGenerationBasis is the one value --retire-without-survivor accepts: the
@@ -527,6 +544,7 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.nasSurvivorBasis, "nas-survivor-basis", "", "only \""+basisInventory+"\": accept a NAS inventory row's exact relative path and size as the NAS survivor evidence, replacing --nas-max-age with the pinned --nas-mutations list")
 	fs.StringVar(&f.nasMutations, "nas-mutations", "", "TSV relative_path,at (RFC3339) of every NAS delete, replace or quarantine receipt or permit for connection 13; required with --nas-survivor-basis inventory")
 	fs.StringVar(&f.best14CompleteDays, "best14-complete-days", "", "TSV stream_id,local_date (YYYY-MM-DD) the live ledger says are complete; required with --nas-survivor-basis inventory")
+	fs.StringVar(&f.lineage, "lineage", "", "optional JSONL: {key,size,sources:[{key,size}]} naming an old-generation joined output's source raws, so their nas-keep20 rows prove the output's keep-20 delete")
 	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
 		if v == "" {
 			return errors.New("empty --allowed-prefix")
@@ -572,7 +590,7 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
 		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
 		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious,
-		"nas_mutations": f.nasMutations, "best14_complete_days": f.best14CompleteDays}
+		"nas_mutations": f.nasMutations, "best14_complete_days": f.best14CompleteDays, "lineage": f.lineage}
 	for name, p := range files {
 		if p == "" {
 			continue
@@ -768,6 +786,16 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 		if err := r.loadNASInventory(in, f); err != nil {
 			return nil, err
 		}
+		// The lineage rows are the third keep-20 proof and rest on the same
+		// inventory rows, so they are loaded with them.
+		if err := r.loadLineage(in, f.lineage); err != nil {
+			return nil, err
+		}
+	} else if f.lineage != "" {
+		// The lineage rows prove their sources against the inventory rows the
+		// basis loads. Without that basis there is nothing to prove them with, so
+		// the run refuses rather than carrying an unused pin.
+		return nil, errors.New("--lineage requires --nas-survivor-basis inventory")
 	}
 	// The old-generation retirement basis changes what a roster-only hold means,
 	// so it is loaded here too: r.Retired is nil unless the acknowledgement is
@@ -1188,7 +1216,10 @@ func (r *rules) keepEverything(key string, ids []identity) string {
 // keep-20 facts that proof rests on.
 func (r *rules) decide(o object) (class, string) {
 	c, reason := r.decideClass(o)
-	if c.deletes() {
+	// The lineage class stands on its sources' NAS rows, not on an own row the
+	// output cannot have; its proof is re-run by admission and by the batch
+	// boundary instead, exactly as the old-generation retirement's is.
+	if c.deletes() && c != deleteWindow20dLineageOnNAS {
 		if gc, greason, held := r.inventoryWindowGate(o, r.Identities[o.Key]); held {
 			return gc, greason
 		}
@@ -1276,6 +1307,12 @@ func (r *rules) decideClass(o object) (class, string) {
 		return r.decideWindowOnEvidence(o, ids[0].Kind, allOnNAS)
 	}
 	if inWindow && r.NASBasis == basisInventory {
+		// The lineage proof comes first: an old-generation joined output is not
+		// on the NAS itself, so its own row can never exist and only its source
+		// raws' rows can release it.
+		if c, reason, ok := r.decideWindowOnLineage(o, ids); ok {
+			return c, reason
+		}
 		if c, reason, ok := r.decideWindowOnInventory(o, ids[0].Kind, ids); ok {
 			return c, reason
 		}
