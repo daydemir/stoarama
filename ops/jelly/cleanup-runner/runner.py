@@ -621,7 +621,7 @@ class Runner:
         self.status = {'current_plan': None, 'last_error': None}
         self.abort_base = None
 
-    def start(self):
+    def start(self, day=False):
         # Collection sees either the old idle state or the new flock+PID, never
         # an acquired execution lock paired with the previous process identity.
         self.root = self.root.expanduser()
@@ -631,8 +631,18 @@ class Runner:
             self.initialize()
             self.check_restart()
             self.validate_owner()
-            self.admit_finish()
+            # D's admission gate, its hold and the recovery kickstart are the
+            # per-file lane's. A day start never waits on or restarts the finish
+            # verifier (its per-file switch is hard-off, so a refresh can never
+            # clear it); per_file_closed() stands in for it. Any STOP still
+            # refuses a day start, and none is released here.
+            if day:
+                if self.stopped():
+                    return False
+            else:
+                self.admit_finish()
             self._save(self.status.get('phase', 'stopped'))
+        return True
 
     def check_restart(self):
         require(not self.status.get('last_error') and not self.status.get('recovery_error')
@@ -943,11 +953,12 @@ class Runner:
             self.admission = module
         return self.admission
 
-    def enable(self, plan, day=False):
-        # D's existing gate orders attempt journals with lane-lock ownership.
-        # Acquire the tick lock only after proving no abandoned attempt. Keep
-        # the gate through the POST so a new D tick cannot mistake our lock for
-        # its own live attempt or spuriously report lane contention.
+    def enable(self, plan):
+        """Per-file enable, under D's admission gate and tick lock. D's existing
+        gate orders attempt journals with lane-lock ownership. Acquire the tick
+        lock only after proving no abandoned attempt. Keep the gate through the
+        POST so a new D tick cannot mistake our lock for its own live attempt or
+        spuriously report lane contention."""
         admission = self.finish_admission()
         while True:
             with admission.gate(self.finish_state):
@@ -961,19 +972,43 @@ class Runner:
                         require('tick' not in record['active'], 'interrupted finish tick requires reconciliation')
                         if self.stopped():
                             return False
-                        if day:
-                            self.day_control(plan['id'], 'control', {'mode': 'enabled',
-                                'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
-                                'reason': DAY_REASON}, 'enabled')
-                        else:
-                            self.api('POST', 'plans/' + str(plan['id']) + '/control', {'mode': 'enabled',
-                                'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
-                                'allow_long_approval': True, 'reason': REASON})
+                        self.api('POST', 'plans/' + str(plan['id']) + '/control', {'mode': 'enabled',
+                            'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
+                            'allow_long_approval': True, 'reason': REASON})
                         return True
             # Wait outside the gate and snapshot lock, then revalidate before
             # acquiring it again. No active cleanup is waiting here.
             with (self.finish_state / 'lock').open('a') as tick:
                 fcntl.flock(tick, fcntl.LOCK_EX)
+
+    def day_enable(self, plan):
+        """Enable a day plan with no finish-verifier handshake: the day lane never
+        touches per-file plans, so D's gate, tick lock and recovery state are not
+        consulted. per_file_closed() already proved per-file cleanup inert."""
+        if self.stopped():
+            return False
+        self.day_control(plan['id'], 'control', {'mode': 'enabled',
+            'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
+            'reason': DAY_REASON}, 'enabled')
+        return True
+
+    def per_file_closed(self):
+        """The day lane's own fail-closed proof that per-file cleanup is closed.
+
+        Per-file deletion is hard-off (#682), so its finish verifier can never
+        refresh again; gating the day lane on it would deadlock it forever. The
+        server plan is authoritative instead: every plan this owner ever issued
+        recovery for is retired, no plan reports the master deletion switch on,
+        and no recovery/shutdown latches are set. Read once per day run."""
+        require(self.status['current_plan'] is None and self.status.get('next_plan') is None,
+                'per-file cleanup ownership must close before day cleanup')
+        require(not self.status.get('recovery_error') and self.status.get('shutdown_or_recovery_failed') is not True,
+                'per-file recovery failure requires owner review before day cleanup')
+        for pid in sorted(self.status.get('recovery_history', {})):
+            p = self.plan(int(pid))
+            require(p['mode'] == 'retired', 'per-file cleanup plan is not retired')
+            require(p.get('master_deletion_enabled') is False,
+                    'per-file cleanup deletion switch is enabled')
 
     def validate_owner(self):
         # Controller pins this immutable activation manifest in owner.env.
@@ -1840,7 +1875,6 @@ class Runner:
         while True:
             require(not self.status.get('shutdown_or_recovery_failed') and not self.status.get('recovery_error'),
                     'live ownership failure requires shutdown')
-            self.finish_health()
             p = self.day_plan(pid)
             if (day_state(p, utcnow()) != 'running' or p.get('day_deletion_enabled') is not True
                     or any(u['stream_id'] in self.keep_everything for u in p['units'])):
@@ -1877,13 +1911,16 @@ class Runner:
                   day_deleted_files=final['deleted_media_files'], day_deleted_bytes=final['deleted_media_bytes'])
 
     def run_day(self):
-        """Verify a day plan without enabling; pause/drain any legacy active plan."""
+        """Verify a day plan without enabling; pause/drain any legacy active plan.
+
+        The day lane is independent of the finish verifier: per-file deletion is
+        hard-off (#682), so D can never refresh again, and waiting on it would
+        deadlock every day start. per_file_closed() proves per-file cleanup inert
+        once here, at the start; day_monitor's active() read fences the rest."""
         self.check_restart()
         if not self.owner_validated:
             self.validate_owner()
-        self.finish_health()
-        require(not self.status['current_plan'] and not self.status.get('next_plan'),
-                'per-file cleanup ownership must close before day cleanup')
+        self.per_file_closed()
         self.load_policy()
         active = self.active()
         pid = self.status.get('current_day_plan')
@@ -1920,7 +1957,7 @@ class Runner:
                 continue
             self.idle()
             self.save('day_enabling', started_day_plan_sha256=p['plan_sha256'])
-            if self.stopped() or not self.enable(p, day=True):
+            if self.stopped() or not self.day_enable(p):
                 break
             self.day_monitor(pid)
         self.save('stopped')
@@ -1997,7 +2034,8 @@ def main():
     os.umask(0o077)
     runner = Runner(args.repo, args.state, args.dry_run)
     try:
-        runner.start()
+        if not runner.start(day=args.day_plans):
+            return 0  # A STOP refuses a day start; hold, never release it.
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: setattr(runner, 'stopping', True))
         with runner.heartbeat():

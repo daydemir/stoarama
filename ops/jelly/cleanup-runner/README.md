@@ -18,6 +18,14 @@ Owner widening to the 20-day window (Deniz, 2026-11, verbatim): "lets do window 
 
 Redundancy gate (Deniz, 2026-11-27, verbatim: "yuea double check everything be 100% sure redundancy before deleting"): a NAS file leaves only against another verified copy of the same content, except the non-Keep-Everything day class the owner reopened (below; no survivor proof is required for it). In-window and guard-band days and all incident/delivery/GSS holds still stay.
 
+- **The day lane never waits on the finish verifier.** Per-file deletion is hard-off
+  (#682), so D's refresh can never succeed again and its state only latches. A day
+  start (`--day-plans`) does not admit, hold, kick or read D. It proves once,
+  fail-closed, that per-file cleanup is closed: no current or next plan, no
+  recovery/shutdown latch, and every plan in `recovery_history` retired on the server
+  with `master_deletion_enabled` false. Its 60 s monitor keeps the `active()`
+  exclusivity read (already refusing any enabled per-file plan or batch). A STOP
+  still refuses a day start, and the day path never releases one.
 - **Non-Keep-Everything day cleanup restarts, Keep Everything stays (Deniz, 2026-11-29, verbatim: "Yes, restart it").** The preparer and runner prepare/pick only non-KE day plans; a KE unit is refused at plan, enable and permit. The server issues enable and permits only when `NAS_CLEANUP_DAY_NONKE_ENABLED` is exactly `true`; the per-file master stays hard-off (#682). A non-KE unit must also be outside the stream's pinned Best-14 window, derived from the same pinned policy as keep 20 (the retained 28-day selection carries `best_start`; keep 20 is `[best-3d, best+17d)` around it, so Best-14 always sits inside keep 20 — the check is explicit and tested anyway).
 - **All GSS generations stay, completely.** A day unit is refused if any of its clips is a source of any GSS delivery generation, and a single hold row never enables deletion. `stoaramactl nas-gss-source-holds load --roster FILE --generations FILE` imports the JSONL roster against the authoritative generations index in one transaction under an exclusive advisory lock. The index carries, per generation, the registry object key under `datasets/global-street-scores-delivery/47/public/generations/`, that object's size and SHA-256, and the expected number of DISTINCT source clips; a clip named twice (by path and by id) counts once. It refuses any generation short of its expected distinct count, any index that drops a generation an earlier completed load recorded or changes a recorded SHA-256 (generations only grow), any index that omits the live `gss_public_generation_pin` generation, and any import while a day permit is still outstanding. It then records a completion row (0280) with both digests and the counts (additive, idempotent, never releases). Admission pins the index in force on the plan; enable and every permit require a completed load covering it and naming the live generation, and a later, wider load is fine while a different one refuses. The preparer, runner and server all fail closed without a completion record.
 - **Unit modes follow the client.** A non-Keep-Everything plaza day directory is a directory-mode permit (it covers that date in the directory); every other layout, and every Keep Everything unit, is an exact-names permit (name, size). This mirrors the NAS client's `cleanup_day_refusal`, which refuses the other mode. A client release that cannot take a permit mode gets no day permit.
@@ -41,8 +49,9 @@ A 60-second heartbeat keeps bounded preparation/verifier calls observable; failu
 routes active execution through owned shutdown.
 
 The same explicit D admission/recovery state is checked on startup, each execution
-poll and before enable. Problems, identity mismatch, stale/missing evidence or an
-admission failure stops cleanup as well as COPY. No success can clear a failure.
+poll and before enable of a per-file plan. Problems, identity mismatch, stale/missing
+evidence or an admission failure stops per-file cleanup as well as COPY. No success
+can clear a failure. The day lane never consults D; see its own gate below.
 
 Every plan still requires complete fresh server dry-run, independent catalog and
 109-window pinned 20-day verification, exact source identities, verified R2
@@ -133,7 +142,9 @@ the first (often boot-time) hold; a kickstart failure alerts and keeps the hold.
 is clean it removes only its own hold STOP and continues. A natural STOP holds
 quietly and stays. A foreign, empty or failure STOP, or an owned current plan or day
 plan (which may be enabled and still deleting on server permits), keeps the failure
-path: containment, drain, latch and failure STOP.
+path: containment, drain, latch and failure STOP. This whole startup handshake is
+the per-file lane's; a `--day-plans` start skips it entirely and refuses on any STOP
+present without releasing it.
 The runner reuses D's installed admission module to detect abandoned attempts and
 orphan directories under its admission gate, including before borrowing its tick
 lock. A live recovery can coexist. A stopped selected plan remains pending only
