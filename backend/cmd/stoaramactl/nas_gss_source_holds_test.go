@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/jackc/pgx/v5"
@@ -83,41 +85,26 @@ func TestNASGSSGenerationsIndexParsesExactCounts(t *testing.T) {
 	}
 }
 
-// A roster that omits a generation, adds an unpinned one, or names fewer
-// DISTINCT clips than the index expects stops the import; the message names
-// every difference. A clip named twice (by path and by id) counts once.
-func TestNASGSSLoadCountsRefuseIncompleteRosters(t *testing.T) {
-	rows := []nasGSSHoldRow{
-		{Generation: "g1", RelativePath: "a/b.mp4"},
-		{Generation: "g1", ClipID: 2},
-		{Generation: "g2", RelativePath: "c/d.mp4"},
-	}
-	resolved := map[string][]int64{"g1\x00a/b.mp4": {1}, "g1\x00clip:2": {2}, "g2\x00c/d.mp4": {3}}
+// A roster that omits a generation, adds one the index does not name, or names
+// fewer DISTINCT clips than the index expects stops the import; the message
+// names every difference. A clip named twice (by path and by id) counts once.
+func TestNASGSSCompareCountsRefusesIncompleteRosters(t *testing.T) {
 	ids, expected := []string{"g1", "g2"}, map[string]int64{"g1": 2, "g2": 1}
-	loaded, err := nasGSSLoadCounts(rows, resolved, ids, expected)
+	loaded, err := nasGSSCompareCounts(map[string]int64{"g1": 2, "g2": 1}, ids, expected)
 	if err != nil || loaded["g1"] != 2 || loaded["g2"] != 1 {
 		t.Fatalf("complete roster: %v %v", loaded, err)
 	}
-	// The same clip supplied twice, by path and by id, is one distinct clip.
-	shared := map[string][]int64{"g1\x00a/b.mp4": {1}, "g1\x00clip:2": {1}, "g2\x00c/d.mp4": {3}}
-	if loaded, err := nasGSSLoadCounts(rows, shared, ids, expected); err == nil ||
-		!strings.Contains(err.Error(), "g1 loaded 1 distinct clips of 2") {
-		t.Fatalf("a repeated clip satisfied an expected row: %v %v", loaded, err)
-	}
 	for name, tc := range map[string]struct {
-		rows     []nasGSSHoldRow
-		resolved map[string][]int64
-		want     string
+		counts map[string]int64
+		want   string
 	}{
-		"short generation": {rows[2:], map[string][]int64{"g2\x00c/d.mp4": {3}},
-			"g1 loaded 0 distinct clips of 2"},
-		"missing generation": {[]nasGSSHoldRow{rows[0], rows[1]},
-			map[string][]int64{"g1\x00a/b.mp4": {1}, "g1\x00clip:2": {2}}, "g2 loaded 0 distinct clips of 1"},
-		"unpinned generation": {append(rows, nasGSSHoldRow{Generation: "g3", RelativePath: "e/f.mp4"}),
-			map[string][]int64{"g1\x00a/b.mp4": {1}, "g1\x00clip:2": {2}, "g2\x00c/d.mp4": {3}, "g3\x00e/f.mp4": {4}},
+		"short generation": {map[string]int64{"g1": 1, "g2": 1}, "g1 loaded 1 distinct clips of 2"},
+		"missing generation": {map[string]int64{"g1": 2},
+			"g2 loaded 0 distinct clips of 1"},
+		"unpinned generation": {map[string]int64{"g1": 2, "g2": 1, "g3": 1},
 			"g3 is not in the generations index"},
 	} {
-		if _, err := nasGSSLoadCounts(tc.rows, tc.resolved, ids, expected); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := nasGSSCompareCounts(tc.counts, ids, expected); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -140,128 +127,6 @@ func TestNASGSSRosterResolvesOnlyCanonicalPaths(t *testing.T) {
 	}
 }
 
-// A roster whose identity names no account clip, or more than one, stops the
-// import; it never writes a partial hold set from a guessed mapping. The same
-// source clip may appear in several generations and resolves once.
-func TestNASGSSRosterClipIDsRequireExactlyOneAccountClip(t *testing.T) {
-	ctx := context.Background()
-	for name, q := range map[string]*gssFakeQuerier{
-		"zero matches": {rows: map[string][][]int64{}},
-		"two matches":  {rows: map[string][][]int64{"a/b.mp4": {{3, 4}}}},
-	} {
-		if _, err := nasGSSHoldClipIDs(ctx, q, []nasGSSHoldRow{{Generation: "g", RelativePath: "a/b.mp4"}}); err == nil {
-			t.Errorf("%s accepted", name)
-		}
-	}
-	if _, err := nasGSSHoldClipIDs(ctx, &gssFakeQuerier{}, []nasGSSHoldRow{{Generation: "g", ClipID: 7}}); err == nil {
-		t.Fatal("an unresolvable clip id was accepted")
-	}
-	q := &gssFakeQuerier{rows: map[string][][]int64{"a/b.mp4": {{3}}, "c/d.mp4": {{9}}}}
-	ids, err := nasGSSHoldClipIDs(ctx, q, []nasGSSHoldRow{
-		{Generation: "g1", RelativePath: "a/b.mp4"},
-		{Generation: "g2", RelativePath: "a/b.mp4"},
-		{Generation: "g2", RelativePath: "c/d.mp4"},
-	})
-	if err != nil || len(ids) != 2 || ids[0] != 3 || ids[1] != 9 {
-		t.Fatalf("shared source across generations: %v %v", ids, err)
-	}
-	// A path matching several clips names each of them.
-	if _, err := nasGSSHoldClipIDs(ctx, &gssFakeQuerier{rows: map[string][][]int64{"a/b.mp4": {{3, 4}}}},
-		[]nasGSSHoldRow{{Generation: "g", RelativePath: "a/b.mp4"}}); err == nil || !strings.Contains(err.Error(), "3, 4") {
-		t.Fatalf("ambiguous path message: %v", err)
-	}
-}
-
-// gssFakeQuerier answers the loader's resolution queries from a fixture; a
-// missing key means no row matched.
-type gssFakeQuerier struct {
-	rows map[string][][]int64
-}
-
-func (q *gssFakeQuerier) Query(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
-	key, _ := args[0].(string)
-	var ids []int64
-	if found := q.rows[key]; len(found) > 0 {
-		ids = found[0]
-	}
-	return &gssFakeRows{ids: ids}, nil
-}
-
-func (q *gssFakeQuerier) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
-	return noRow{}
-}
-
-// gssFakeRows serves the fixture's clip ids; every other pgx.Rows method is
-// unused by the resolver.
-type gssFakeRows struct {
-	pgx.Rows
-	ids  []int64
-	next int
-}
-
-func (r *gssFakeRows) Close()     {}
-func (r *gssFakeRows) Err() error { return nil }
-
-func (r *gssFakeRows) Next() bool {
-	if r.next >= len(r.ids) {
-		return false
-	}
-	r.next++
-	return true
-}
-
-func (r *gssFakeRows) Scan(dest ...any) error {
-	*dest[0].(*int64) = r.ids[r.next-1]
-	return nil
-}
-
-type noRow struct{}
-
-func (noRow) Scan(...any) error { return pgx.ErrNoRows }
-
-// gssResolveBoth resolves a roster of two identities through the resolver, as
-// the loader does per row.
-func gssResolveBoth(q nasGSSHoldQuerier, rows []nasGSSHoldRow) (map[string][]int64, []int64, error) {
-	return nasGSSResolveCounts(context.Background(), q, rows)
-}
-
-// nasGSSImportDatabase is the loader's whole transaction against a migrated
-// schema: it records one generations index and one completion row, or none.
-func nasGSSImportDatabase(t *testing.T, pool *pgxpool.Pool, roster, index, live string) (map[string]any, error) {
-	t.Helper()
-	rows, err := parseNASGSSRoster(strings.NewReader(roster))
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries, err := parseNASGSSGenerations(strings.NewReader(index))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids, expected, objects := nasGSSExpectedRows(entries)
-	ctx := context.Background()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	resolved, clipIDs, err := gssResolveBoth(tx, rows)
-	if err != nil {
-		return nil, err
-	}
-	loaded, err := nasGSSLoadCounts(rows, resolved, ids, expected)
-	if err != nil {
-		return nil, err
-	}
-	summary, err := nasGSSImport(ctx, tx, rows, ids, expected, objects, loaded, clipIDs, live, nasGSSRosterSHA([]byte(roster)), nasGSSRosterSHA([]byte(index)))
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	return summary, nil
-}
-
 // gssIndex builds a generations index body from (generation, rows) pairs, each
 // with its own registry object and a distinct SHA-256.
 func gssIndex(pairs ...[2]any) string {
@@ -275,14 +140,13 @@ func gssIndex(pairs ...[2]any) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
-// The loader imports a complete roster and records its completion row; a later
-// roster that repeats a source clip across generations dedupes it. A roster
-// short of a generation, an ambiguous path, a repeated clip posing as two rows,
-// an index that drops or rewrites a recorded generation, an index that omits
-// the live generation, and an outstanding day permit all write nothing.
-func TestNASGSSLoaderRecordsACompleteImport(t *testing.T) {
+// gssLoaderFixture is a migrated schema with the loader's account, one
+// continuous recording, three catalogued clips, and a live public generation
+// pin (0268).
+func gssLoaderFixture(t *testing.T, prefix string) *pgxpool.Pool {
+	t.Helper()
 	ctx := context.Background()
-	pool := joinedPurgeTestPool(t, "nas_gss_roster")
+	pool := joinedPurgeTestPool(t, prefix)
 	if err := db.MigrateUp(ctx, pool, joinedPurgeMigrationsDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -302,11 +166,438 @@ INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,buck
        (3,30,1,'https://storage.example.test','fixture','c',1,'etag',repeat('a',64),now(),now(),now()+interval '1 second','recordings/3/continuous/3.mp4')`); err != nil {
 		t.Fatal(err)
 	}
-	// The live pointer the index must name is gss_public_generation_pin (0268).
-	live := "549402679c9d5f158cece1c4f77bad16"
-	if _, err := pool.Exec(ctx, `UPDATE gss_public_generation_pin SET generation=$1`, live); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE gss_public_generation_pin SET generation='549402679c9d5f158cece1c4f77bad16'`); err != nil {
 		t.Fatal(err)
 	}
+	return pool
+}
+
+// gssLoaderParsed reads one roster and index the way the loader does.
+func gssLoaderParsed(t *testing.T, roster, index string) ([]nasGSSHoldRow, []string, map[string]int64, map[string]nasGSSGenerationObject) {
+	t.Helper()
+	rows, err := parseNASGSSRoster(strings.NewReader(roster))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := parseNASGSSGenerations(strings.NewReader(index))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, expected, objects := nasGSSExpectedRows(entries)
+	return rows, ids, expected, objects
+}
+
+// gssLoaderState is every committed hold and completion row, for comparison
+// between the old per-row loader and the set-based one.
+func gssLoaderState(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	ctx := context.Background()
+	var loads, holds []string
+	rows, err := pool.Query(ctx, `SELECT roster_sha256,generations_sha256,live_generation,counts::text,
+ rows_expected,rows_loaded,clips,added FROM nas_cleanup_gss_roster_loads ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var roster, index, live, counts string
+		var rowsExpected, rowsLoaded, clips, added int64
+		if err := rows.Scan(&roster, &index, &live, &counts, &rowsExpected, &rowsLoaded, &clips, &added); err != nil {
+			t.Fatal(err)
+		}
+		loads = append(loads, fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%d", roster, index, live, counts, rowsExpected, rowsLoaded, clips, added))
+	}
+	rows.Close()
+	if rows, err = pool.Query(ctx, `SELECT clip_id FROM nas_cleanup_gss_source_holds ORDER BY clip_id`); err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var clip int64
+		if err := rows.Scan(&clip); err != nil {
+			t.Fatal(err)
+		}
+		holds = append(holds, strconv.FormatInt(clip, 10))
+	}
+	rows.Close()
+	return "loads:" + strings.Join(loads, "\n") + "\nholds:" + strings.Join(holds, ",")
+}
+
+// gssLegacyResolve is the per-row resolver the loader ran before the set-based
+// rewrite, kept verbatim as the parity oracle: one query per roster row.
+func gssLegacyResolve(ctx context.Context, q nasGSSHoldQuerier, rows []nasGSSHoldRow) (map[string][]int64, []int64, error) {
+	const byPath = `SELECT c.id FROM recording_clips c JOIN recordings r ON r.id=c.recording_id
+ WHERE r.account_id=47 AND c.display_path=$1 ORDER BY c.id`
+	const byClip = `SELECT c.id FROM recording_clips c JOIN recordings r ON r.id=c.recording_id
+ WHERE r.account_id=47 AND c.id=$1 ORDER BY c.id`
+	perRow := make(map[string][]int64, len(rows))
+	order := make([]int64, 0, len(rows))
+	seen := map[int64]bool{}
+	for _, row := range rows {
+		label, sql, arg := fmt.Sprintf("clip_id %d", row.ClipID), byClip, any(row.ClipID)
+		if row.ClipID == 0 {
+			if !validNASRelativePath(row.RelativePath) {
+				return nil, nil, fmt.Errorf("%q is not a canonical relative path", row.RelativePath)
+			}
+			label, sql, arg = fmt.Sprintf("path %q", row.RelativePath), byPath, any(row.RelativePath)
+		}
+		matched, err := q.Query(ctx, sql, arg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s could not be resolved", label)
+		}
+		var found []int64
+		for matched.Next() {
+			var id int64
+			if err := matched.Scan(&id); err != nil {
+				matched.Close()
+				return nil, nil, fmt.Errorf("%s could not be resolved", label)
+			}
+			found = append(found, id)
+		}
+		matched.Close()
+		if err := matched.Err(); err != nil {
+			return nil, nil, fmt.Errorf("%s could not be resolved", label)
+		}
+		if len(found) != 1 {
+			return nil, nil, nasGSSResolutionError(label, found)
+		}
+		if !seen[found[0]] {
+			seen[found[0]] = true
+			order = append(order, found[0])
+		}
+		perRow[row.Generation+"\x00"+gssLegacyRowIdentity(row)] = found
+	}
+	return perRow, order, nil
+}
+
+func gssLegacyRowIdentity(row nasGSSHoldRow) string {
+	if row.ClipID > 0 {
+		return fmt.Sprintf("clip:%d", row.ClipID)
+	}
+	return row.RelativePath
+}
+
+// gssLegacyCounts is the old in-process distinct-clip counter.
+func gssLegacyCounts(rows []nasGSSHoldRow, resolved map[string][]int64) map[string]int64 {
+	distinct := map[string]map[int64]bool{}
+	for _, row := range rows {
+		for _, id := range resolved[row.Generation+"\x00"+gssLegacyRowIdentity(row)] {
+			if distinct[row.Generation] == nil {
+				distinct[row.Generation] = map[int64]bool{}
+			}
+			distinct[row.Generation][id] = true
+		}
+	}
+	counts := map[string]int64{}
+	for generation, set := range distinct {
+		counts[generation] = int64(len(set))
+	}
+	return counts
+}
+
+// gssLegacyImport is the whole pre-set-based loader transaction, unchanged: it
+// resolves every roster row with one query, then writes the index, the holds
+// and the completion row. It is the parity oracle for the new set path.
+func gssLegacyImport(ctx context.Context, pool *pgxpool.Pool, rows []nasGSSHoldRow, ids []string, expected map[string]int64,
+	objects map[string]nasGSSGenerationObject, live, rosterSHA, indexSHA string) (map[string]any, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	resolved, clipIDs, err := gssLegacyResolve(ctx, tx, rows)
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := nasGSSCompareCounts(gssLegacyCounts(rows, resolved), ids, expected)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_gss_roster_lock(true)`); err != nil {
+		return nil, fmt.Errorf("GSS roster lock unavailable")
+	}
+	var outstanding bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_day_units
+ WHERE state='permitted' AND permit_expires_at IS NOT NULL AND permit_expires_at + interval '30 seconds' > clock_timestamp())`).Scan(&outstanding); err != nil {
+		return nil, fmt.Errorf("day permit state unavailable")
+	}
+	if outstanding {
+		return nil, fmt.Errorf("a day permit is still outstanding; import after it is receipted or expired")
+	}
+	var prevIDs []string
+	var prevObjects []byte
+	var prevFound bool
+	if err := tx.QueryRow(ctx, `SELECT i.generations,i.objects::text FROM nas_cleanup_gss_roster_loads l
+ JOIN nas_cleanup_gss_generation_indexes i ON i.generations_sha256=l.generations_sha256
+ ORDER BY l.id DESC LIMIT 1`).Scan(&prevIDs, &prevObjects); err == nil {
+		prevFound = true
+	} else if err != pgx.ErrNoRows {
+		return nil, fmt.Errorf("GSS generations index unavailable")
+	}
+	if prevFound {
+		var recorded map[string]nasGSSGenerationObject
+		if json.Unmarshal(prevObjects, &recorded) != nil {
+			return nil, fmt.Errorf("GSS generations index unavailable")
+		}
+		if len(ids) < len(prevIDs) {
+			return nil, fmt.Errorf("GSS generations index has %d generations, fewer than the previous load's %d", len(ids), len(prevIDs))
+		}
+		for _, id := range prevIDs {
+			now, ok := objects[id]
+			was, had := recorded[id]
+			if !ok || !had {
+				return nil, fmt.Errorf("GSS generations index drops generation %s a previous load recorded", id)
+			}
+			if now != was {
+				return nil, fmt.Errorf("GSS generations index changes the recorded registry of generation %s", id)
+			}
+		}
+	}
+	if _, ok := objects[live]; !ok {
+		return nil, fmt.Errorf("GSS generations index omits the live generation %s", live)
+	}
+	expectedJSON, _ := json.Marshal(expected)
+	objectsJSON, _ := json.Marshal(objects)
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_generation_indexes(generations_sha256,generations,objects,expected)
+ VALUES($1,$2,$3::jsonb,$4::jsonb) ON CONFLICT (generations_sha256) DO NOTHING`, indexSHA, ids, string(objectsJSON), string(expectedJSON)); err != nil {
+		return nil, fmt.Errorf("GSS generations index import failed")
+	}
+	var stored []string
+	var storedExpected, storedObjects []byte
+	if err := tx.QueryRow(ctx, `SELECT generations,expected::text,objects::text FROM nas_cleanup_gss_generation_indexes
+ WHERE generations_sha256=$1`, indexSHA).Scan(&stored, &storedExpected, &storedObjects); err != nil {
+		return nil, fmt.Errorf("GSS generations index import failed")
+	}
+	var recordedExpected map[string]int64
+	var recordedObjects map[string]nasGSSGenerationObject
+	if json.Unmarshal(storedExpected, &recordedExpected) != nil || json.Unmarshal(storedObjects, &recordedObjects) != nil ||
+		fmt.Sprint(stored) != fmt.Sprint(ids) || !gssLegacyMapsEqual(recordedExpected, expected) || !gssLegacyMapsEqual(recordedObjects, objects) {
+		return nil, fmt.Errorf("a different generations index is already recorded under this digest")
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_holds(clip_id)
+ SELECT unnest($1::bigint[]) ON CONFLICT (clip_id) DO NOTHING`, clipIDs)
+	if err != nil {
+		return nil, fmt.Errorf("GSS hold import failed")
+	}
+	added := int(tag.RowsAffected())
+	countsJSON, _ := json.Marshal(loaded)
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,counts,rows_expected,rows_loaded,clips,added)
+ SELECT $1,$2,$3,$4::jsonb,s.total,s.total,$5,$6 FROM
+  (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s`,
+		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), added); err != nil {
+		return nil, fmt.Errorf("GSS roster completion record failed")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("GSS hold import failed")
+	}
+	return map[string]any{"phase": "GSS_SOURCE_HOLDS_IMPORTED", "roster_sha256": rosterSHA,
+		"generations_sha256": indexSHA, "live_generation": live, "rows": len(rows), "clips": len(clipIDs),
+		"generations": ids, "counts": loaded, "added": added}, nil
+}
+
+func gssLegacyMapsEqual[V comparable](a, b map[string]V) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if other, ok := b[k]; !ok || other != v {
+			return false
+		}
+	}
+	return true
+}
+
+// nasGSSImportDatabase runs the set-based loader's whole transaction.
+func nasGSSImportDatabase(t *testing.T, pool *pgxpool.Pool, roster, index, live string) (map[string]any, error) {
+	t.Helper()
+	rows, ids, expected, objects := gssLoaderParsed(t, roster, index)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	summary, err := nasGSSImport(ctx, tx, rows, ids, expected, objects, live, nasGSSRosterSHA([]byte(roster)), nasGSSRosterSHA([]byte(index)))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return summary, nil
+}
+
+// gssLegacyImportDatabase runs the same files through the per-row oracle.
+func gssLegacyImportDatabase(t *testing.T, pool *pgxpool.Pool, roster, index, live string) (map[string]any, error) {
+	t.Helper()
+	rows, ids, expected, objects := gssLoaderParsed(t, roster, index)
+	return gssLegacyImport(context.Background(), pool, rows, ids, expected, objects, live,
+		nasGSSRosterSHA([]byte(roster)), nasGSSRosterSHA([]byte(index)))
+}
+
+// TestNASGSSLoaderSetPathParity runs the same roster and index files through the
+// old per-row loader and the new set-based one on identical fixtures: the holds,
+// the completion row, the summary and every refusal (ambiguous, unresolved,
+// non-canonical, count mismatch, index shrink, missing live generation) must be
+// the same.
+func TestNASGSSLoaderSetPathParity(t *testing.T) {
+	setPool := gssLoaderFixture(t, "nas_gss_parity_set")
+	rowPool := gssLoaderFixture(t, "nas_gss_parity_row")
+	ctx := context.Background()
+	live := "549402679c9d5f158cece1c4f77bad16"
+	index := gssIndex([2]any{live, 2}, [2]any{"g2", 1})
+	roster := `{"generation":"` + live + `","clip_id":1}
+{"generation":"` + live + `","relative_path":"recordings/3/continuous/2.mp4"}
+{"generation":"g2","clip_id":1}
+`
+	// A second catalogued clip with the same display path makes that path
+	// ambiguous; a clip of another account is invisible to both paths; a clip
+	// id the catalog does not have is unresolved.
+	for _, pool := range []*pgxpool.Pool{setPool, rowPool} {
+		if _, err := pool.Exec(ctx, `
+INSERT INTO accounts(id,email) VALUES(48,'other@example.invalid');
+INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
+ VALUES(31,48,1,'other','https://storage.example.test','* * * * *','Asia/Tokyo','paused',3,now());
+INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,fire_at,clip_start_at,clip_end_at,display_path)
+ VALUES(4,30,1,'https://storage.example.test','fixture','d',1,'etag',repeat('a',64),now(),now(),now()+interval '1 second','recordings/3/continuous/dup.mp4'),
+       (5,30,1,'https://storage.example.test','fixture','e',1,'etag',repeat('a',64),now(),now(),now()+interval '1 second','recordings/3/continuous/dup.mp4'),
+       (6,31,1,'https://storage.example.test','fixture','f',1,'etag',repeat('a',64),now(),now(),now()+interval '1 second','recordings/3/continuous/other.mp4')`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name   string
+		roster string
+		index  string
+		live   string
+	}{
+		{"complete import", roster, index, live},
+		{"repeat import is idempotent", roster, index, live},
+		{"ambiguous path", `{"generation":"` + live + `","relative_path":"recordings/3/continuous/dup.mp4"}` + "\n", index, live},
+		{"unresolved clip id", `{"generation":"` + live + `","clip_id":9}` + "\n", index, live},
+		{"another account's clip", `{"generation":"` + live + `","clip_id":6}` + "\n", index, live},
+		{"another account's path", `{"generation":"` + live + `","relative_path":"recordings/3/continuous/other.mp4"}` + "\n", index, live},
+		{"non-canonical path", `{"generation":"` + live + `","relative_path":"/recordings/3/continuous/1.mp4"}` + "\n", index, live},
+		{"short generation", `{"generation":"` + live + `","clip_id":1}` + "\n" + `{"generation":"g2","clip_id":1}` + "\n", index, live},
+		{"narrower index", `{"generation":"g2","clip_id":1}` + "\n", gssIndex([2]any{"g2", 1}), "g2"},
+		{"changed registry", roster, strings.Replace(gssIndex([2]any{live, 2}, [2]any{"g2", 1}), strings.Repeat("b", 64), strings.Repeat("f", 64), 1), live},
+		{"missing live generation", roster, index, "g9"},
+		{"live pin is missing", roster, index, live},
+	}
+	for _, tc := range cases {
+		setSummary, setErr := nasGSSImportDatabase(t, setPool, tc.roster, tc.index, tc.live)
+		rowSummary, rowErr := gssLegacyImportDatabase(t, rowPool, tc.roster, tc.index, tc.live)
+		if (setErr == nil) != (rowErr == nil) || fmt.Sprint(setErr) != fmt.Sprint(rowErr) {
+			t.Fatalf("%s: set path %v, per-row path %v", tc.name, setErr, rowErr)
+		}
+		if setErr == nil {
+			setJSON, _ := json.Marshal(setSummary)
+			rowJSON, _ := json.Marshal(rowSummary)
+			if string(setJSON) != string(rowJSON) {
+				t.Fatalf("%s: summary\n set %s\n row %s", tc.name, setJSON, rowJSON)
+			}
+		}
+		if set, row := gssLoaderState(t, setPool), gssLoaderState(t, rowPool); set != row {
+			t.Fatalf("%s: state\n set %s\n row %s", tc.name, set, row)
+		}
+	}
+	// The parity run wrote real holds and completion rows, not only refusals.
+	if state := gssLoaderState(t, setPool); !strings.Contains(state, "holds:1,2") {
+		t.Fatalf("parity import wrote no holds: %s", state)
+	}
+	// A missing pin refuses before any import, on both fixtures.
+	for _, pool := range []*pgxpool.Pool{setPool, rowPool} {
+		if _, err := pool.Exec(ctx, `DELETE FROM gss_public_generation_pin`); err != nil {
+			t.Fatal(err)
+		}
+		before := gssLoaderState(t, pool)
+		if _, err := nasGSSLiveGeneration(ctx, pool, ""); err == nil ||
+			!strings.Contains(err.Error(), "live public generation pin is missing") {
+			t.Fatalf("a missing pin was accepted: %v", err)
+		}
+		if gssLoaderState(t, pool) != before {
+			t.Fatal("a missing pin wrote state")
+		}
+	}
+}
+
+// TestNASGSSLoaderImportsFiftyThousandRows is the size that made the per-row
+// loader unusable: 50k distinct source clips must load in one transaction in
+// seconds, not one round trip per row.
+func TestNASGSSLoaderImportsFiftyThousandRows(t *testing.T) {
+	ctx := context.Background()
+	pool := gssLoaderFixture(t, "nas_gss_fifty_thousand")
+	const clips = 50000
+	const generation = "549402679c9d5f158cece1c4f77bad16"
+	if _, err := pool.Exec(ctx, `UPDATE gss_public_generation_pin SET generation=$1`, generation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.CopyFrom(ctx, pgx.Identifier{"recording_clips"},
+		[]string{"id", "recording_id", "storage_destination_id", "endpoint", "bucket", "object_key", "size_bytes",
+			"etag", "sha256", "fire_at", "clip_start_at", "clip_end_at", "display_path"},
+		pgx.CopyFromSlice(clips, func(i int) ([]any, error) {
+			id := int64(1000 + i)
+			path := fmt.Sprintf("recordings/3/continuous/%d.mp4", id)
+			return []any{id, int64(30), int64(1), "https://storage.example.test", "fixture",
+				fmt.Sprintf("obj-%d", id), int64(1), "etag", strings.Repeat("a", 64),
+				time.Now(), time.Now(), time.Now().Add(time.Second), path}, nil
+		})); err != nil {
+		t.Fatal(err)
+	}
+	var roster strings.Builder
+	for i := 0; i < clips; i++ {
+		// Half by path, half by clip id: both identities must be set-based.
+		if i%2 == 0 {
+			fmt.Fprintf(&roster, `{"generation":%q,"clip_id":%d}`+"\n", generation, 1000+i)
+		} else {
+			fmt.Fprintf(&roster, `{"generation":%q,"relative_path":%q}`+"\n", generation,
+				fmt.Sprintf("recordings/3/continuous/%d.mp4", 1000+i))
+		}
+	}
+	index := gssIndex([2]any{generation, clips})
+	started := time.Now()
+	summary, err := nasGSSImportDatabase(t, pool, roster.String(), index, generation)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("50k import: %v", err)
+	}
+	if fmt.Sprint(summary["clips"]) != strconv.Itoa(clips) || summary["rows"] != clips {
+		t.Fatalf("summary: %+v", summary)
+	}
+	var holds int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_gss_source_holds`).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != clips {
+		t.Fatalf("holds %d of %d", holds, clips)
+	}
+	t.Logf("50k-row GSS roster imported in %s", elapsed)
+	if elapsed > 30*time.Second {
+		t.Fatalf("50k-row roster took %s; the load must be set-based, not one round trip per row", elapsed)
+	}
+	// The same roster again adds no hold: still one round trip per statement.
+	started = time.Now()
+	if _, err := nasGSSImportDatabase(t, pool, roster.String(), index, generation); err != nil {
+		t.Fatalf("repeat 50k import: %v", err)
+	}
+	t.Logf("repeat 50k-row GSS roster imported in %s", time.Since(started))
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_gss_source_holds`).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != clips {
+		t.Fatalf("repeat added holds: %d of %d", holds, clips)
+	}
+}
+
+// The loader imports a complete roster and records its completion row; a later
+// roster that repeats a source clip across generations dedupes it. A roster
+// short of a generation, an ambiguous path, a repeated clip posing as two rows,
+// an index that drops or rewrites a recorded generation, an index that omits
+// the live generation, and an outstanding day permit all write nothing.
+func TestNASGSSLoaderRecordsACompleteImport(t *testing.T) {
+	ctx := context.Background()
+	pool := gssLoaderFixture(t, "nas_gss_roster")
+	// The live pointer the index must name is gss_public_generation_pin (0268).
+	live := "549402679c9d5f158cece1c4f77bad16"
 	roster := `{"generation":"` + live + `","clip_id":1}
 {"generation":"` + live + `","relative_path":"recordings/3/continuous/2.mp4"}
 {"generation":"g2","clip_id":1}
@@ -416,5 +707,15 @@ INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,buck
 	if json.Unmarshal([]byte(raw), &recorded) != nil || recorded[live].ObjectKey != nasGSSGenerationObjectKey(live) ||
 		recorded[live].SizeBytes != 9 || len(recorded[live].SHA256) != 64 {
 		t.Fatalf("recorded registry: %s", raw)
+	}
+	// Many unresolved rows are listed up to a bound, never one per million.
+	var many strings.Builder
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&many, `{"generation":%q,"clip_id":%d}`+"\n", live, 9000+i)
+	}
+	if _, err := nasGSSImportDatabase(t, pool, many.String(), gssIndex([2]any{live, 25}), live); err == nil ||
+		!strings.Contains(err.Error(), "25 GSS roster rows do not resolve to exactly one clip") ||
+		strings.Count(err.Error(), "names no catalogued") != nasGSSResolutionListLimit {
+		t.Fatalf("many unresolved rows: %v", err)
 	}
 }

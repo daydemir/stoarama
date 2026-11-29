@@ -29,7 +29,9 @@ import (
 // per generation it carries the registry object key under the R2 generations
 // prefix, that object's size and SHA-256, and the expected number of DISTINCT
 // source clips. The import runs as one transaction under the roster's exclusive
-// advisory lock, resolves every row to exactly one clip, refuses any generation
+// advisory lock, bulk-loads the roster into a temporary table and resolves every
+// row to exactly one clip with set joins (a roster of 1.1M rows must not cost
+// one round trip per row), refuses any generation
 // whose loaded distinct-clip count differs from its expected count, refuses an
 // index that drops a generation an earlier load recorded or changes a recorded
 // registry, requires the live gss_public_generation_pin generation, refuses
@@ -193,56 +195,21 @@ type nasGSSHoldQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-// nasGSSHoldClipIDs resolves each roster row to exactly one catalogued clip id
-// and dedupes after resolution, so the same source clip may appear in several
-// generations and by more than one identity (a path and its clip id) and counts
-// once. A path naming zero clips, or more than one, stops the import and reports
-// every clip it matched rather than guessing.
-func nasGSSHoldClipIDs(ctx context.Context, q nasGSSHoldQuerier, rows []nasGSSHoldRow) ([]int64, error) {
-	const byPath = `SELECT c.id FROM recording_clips c JOIN recordings r ON r.id=c.recording_id
- WHERE r.account_id=47 AND c.display_path=$1 ORDER BY c.id`
-	const byClip = `SELECT c.id FROM recording_clips c JOIN recordings r ON r.id=c.recording_id
- WHERE r.account_id=47 AND c.id=$1 ORDER BY c.id`
-	ids := make([]int64, 0, len(rows))
-	seen := map[int64]bool{}
-	for _, row := range rows {
-		label, sql, arg := fmt.Sprintf("clip_id %d", row.ClipID), byClip, any(row.ClipID)
-		if row.ClipID == 0 {
-			if !validNASRelativePath(row.RelativePath) {
-				return nil, fmt.Errorf("%q is not a canonical relative path", row.RelativePath)
-			}
-			label, sql, arg = fmt.Sprintf("path %q", row.RelativePath), byPath, any(row.RelativePath)
-		}
-		matched, err := q.Query(ctx, sql, arg)
-		if err != nil {
-			return nil, fmt.Errorf("%s could not be resolved", label)
-		}
-		var found []int64
-		for matched.Next() {
-			var id int64
-			if err := matched.Scan(&id); err != nil {
-				matched.Close()
-				return nil, fmt.Errorf("%s could not be resolved", label)
-			}
-			found = append(found, id)
-		}
-		matched.Close()
-		if err := matched.Err(); err != nil {
-			return nil, fmt.Errorf("%s could not be resolved", label)
-		}
-		switch len(found) {
-		case 0:
-			return nil, fmt.Errorf("%s names no catalogued account clip", label)
-		case 1:
-		default:
-			return nil, fmt.Errorf("%s resolves to more than one clip: %s", label, nasGSSClipIDs(found))
-		}
-		if !seen[found[0]] {
-			seen[found[0]] = true
-			ids = append(ids, found[0])
-		}
+// nasGSSRowLabel names one roster row the way a refusal reports it.
+func nasGSSRowLabel(row nasGSSHoldRow) string {
+	if row.ClipID > 0 {
+		return fmt.Sprintf("clip_id %d", row.ClipID)
 	}
-	return ids, nil
+	return fmt.Sprintf("path %q", row.RelativePath)
+}
+
+// nasGSSResolutionError is the refusal for one row that did not match exactly
+// one catalogued account clip: zero matches, or every clip it matched.
+func nasGSSResolutionError(label string, found []int64) error {
+	if len(found) == 0 {
+		return fmt.Errorf("%s names no catalogued account clip", label)
+	}
+	return fmt.Errorf("%s resolves to more than one clip: %s", label, nasGSSClipIDs(found))
 }
 
 func nasGSSClipIDs(ids []int64) string {
@@ -253,25 +220,20 @@ func nasGSSClipIDs(ids []int64) string {
 	return strings.Join(parts, ", ")
 }
 
-// nasGSSLoadCounts counts each generation's DISTINCT source clips and refuses
-// any difference from the index, naming every generation that is missing,
-// extra or short. A generation that names the same clip twice (by path and by
-// id) counts once, so a repeated identity never satisfies an expected row.
-func nasGSSLoadCounts(rows []nasGSSHoldRow, resolved map[string][]int64, ids []string, expected map[string]int64) (map[string]int64, error) {
-	distinct := map[string]map[int64]bool{}
-	for _, row := range rows {
-		key := row.Generation + "\x00" + nasGSSRowIdentity(row)
-		for _, id := range resolved[key] {
-			if distinct[row.Generation] == nil {
-				distinct[row.Generation] = map[int64]bool{}
-			}
-			distinct[row.Generation][id] = true
-		}
-	}
-	counts := map[string]int64{}
-	for generation, set := range distinct {
-		counts[generation] = int64(len(set))
-	}
+// nasGSSResolutionListLimit bounds how many offending roster rows one refusal
+// names; a roster of a million rows may name many.
+const nasGSSResolutionListLimit = 10
+
+// nasGSSLoadStatementTimeout bounds the set statements of one import. The load
+// is set-based, so it no longer costs one round trip per roster row; a million
+// rows of joins and one COPY still need more than the pool's 120s default.
+const nasGSSLoadStatementTimeout = "15min"
+
+// nasGSSCompareCounts refuses any generation whose loaded DISTINCT clip count
+// differs from the index, naming every generation that is missing, extra or
+// short. A generation that names the same clip twice (by path and by id) counts
+// once, so a repeated identity never satisfies an expected row.
+func nasGSSCompareCounts(counts map[string]int64, ids []string, expected map[string]int64) (map[string]int64, error) {
 	var problems []string
 	for _, id := range ids {
 		if got := counts[id]; got != expected[id] {
@@ -290,14 +252,6 @@ func nasGSSLoadCounts(rows []nasGSSHoldRow, resolved map[string][]int64, ids []s
 	return counts, nil
 }
 
-// nasGSSRowIdentity is the roster row's identity as the resolver keyed it.
-func nasGSSRowIdentity(row nasGSSHoldRow) string {
-	if row.ClipID > 0 {
-		return fmt.Sprintf("clip:%d", row.ClipID)
-	}
-	return row.RelativePath
-}
-
 // validNASRelativePath mirrors the reconcile-side path rules: relative,
 // slash-separated, no empty or dot segments.
 func validNASRelativePath(path string) bool {
@@ -312,35 +266,166 @@ func nasGSSRosterSHA(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// nasGSSResolveCounts resolves the roster once and counts each generation's
-// DISTINCT clips: the same clip supplied twice, by path and by id, counts once.
-func nasGSSResolveCounts(ctx context.Context, q nasGSSHoldQuerier, rows []nasGSSHoldRow) (map[string][]int64, []int64, error) {
-	perRow := make(map[string][]int64, len(rows))
-	order := make([]int64, 0, len(rows))
-	seen := map[int64]bool{}
-	for _, row := range rows {
-		ids, err := nasGSSHoldClipIDs(ctx, q, []nasGSSHoldRow{row})
-		if err != nil {
-			return nil, nil, err
-		}
-		key := row.Generation + "\x00" + nasGSSRowIdentity(row)
-		perRow[key] = ids
-		for _, id := range ids {
-			if !seen[id] {
-				seen[id] = true
-				order = append(order, id)
-			}
-		}
+// The roster and its resolution live in two TEMP tables of the import
+// transaction: one bulk COPY of every row, then two set joins (by path and by
+// clip id) that are the per-row resolver's query, run once for the whole
+// roster. A million-row roster costs one round trip per statement, not per row.
+const (
+	nasGSSRosterTable = "nas_gss_roster_import"
+	// path_ok carries validNASRelativePath from the client, so the set-based
+	// refusal classifies a non-canonical path row exactly as the per-row
+	// resolver did (before its lookup, never by its match count).
+	nasGSSLoadRosterDDL = `CREATE TEMP TABLE nas_gss_roster_import(
+ ordinal bigint PRIMARY KEY, generation text NOT NULL, relative_path text NOT NULL, clip_id bigint NOT NULL,
+ path_ok boolean NOT NULL
+) ON COMMIT DROP`
+	nasGSSMatchDDL = `CREATE TEMP TABLE nas_gss_roster_matches(
+ ordinal bigint NOT NULL, clip_id bigint NOT NULL
+) ON COMMIT DROP`
+)
+
+// nasGSSResolveRoster bulk-loads the roster into the transaction's TEMP table
+// and resolves it with the per-row resolver's match rule, once for every row:
+// a path row matches recording_clips.display_path, a clip row matches
+// recording_clips.id, and both require the clip's recording to belong to the
+// GSS account.
+func nasGSSResolveRoster(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow) error {
+	if _, err := tx.Exec(ctx, nasGSSLoadRosterDDL); err != nil {
+		return errors.New("GSS roster import failed")
 	}
-	return perRow, order, nil
+	copied, err := tx.CopyFrom(ctx, pgx.Identifier{nasGSSRosterTable},
+		[]string{"ordinal", "generation", "relative_path", "clip_id", "path_ok"},
+		pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
+			row := rows[i]
+			pathOK := row.ClipID > 0 || validNASRelativePath(row.RelativePath)
+			return []any{int64(i + 1), row.Generation, row.RelativePath, row.ClipID, pathOK}, nil
+		}))
+	if err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	if copied != int64(len(rows)) {
+		return errors.New("GSS roster import failed")
+	}
+	if _, err := tx.Exec(ctx, nasGSSMatchDDL); err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	// Two joins rather than one OR, so each side can use its own index.
+	if _, err := tx.Exec(ctx, `
+ INSERT INTO nas_gss_roster_matches(ordinal,clip_id)
+ SELECT i.ordinal,c.id FROM nas_gss_roster_import i
+ JOIN recording_clips c ON c.display_path=i.relative_path
+ JOIN recordings r ON r.id=c.recording_id AND r.account_id=47
+ WHERE i.clip_id=0 AND i.path_ok`); err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	if _, err := tx.Exec(ctx, `
+ INSERT INTO nas_gss_roster_matches(ordinal,clip_id)
+ SELECT i.ordinal,c.id FROM nas_gss_roster_import i
+ JOIN recording_clips c ON c.id=i.clip_id
+ JOIN recordings r ON r.id=c.recording_id AND r.account_id=47
+ WHERE i.clip_id<>0`); err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	if _, err := tx.Exec(ctx, `CREATE INDEX ON nas_gss_roster_matches(ordinal);
+ CREATE INDEX ON nas_gss_roster_matches(clip_id)`); err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	return nil
+}
+
+// nasGSSRefuseUnresolved refuses a roster whose rows did not each resolve to
+// exactly one catalogued clip, naming the first offending rows in roster order
+// (a path naming zero clips, or more than one, is never guessed). Up to
+// nasGSSResolutionListLimit rows are listed; a single offender's message is
+// exactly the per-row resolver's.
+func nasGSSRefuseUnresolved(ctx context.Context, tx pgx.Tx) error {
+	var bad int64
+	if err := tx.QueryRow(ctx, `
+ SELECT count(*) FROM (
+  SELECT i.ordinal FROM nas_gss_roster_import i
+  LEFT JOIN nas_gss_roster_matches m ON m.ordinal=i.ordinal
+  GROUP BY i.ordinal,i.path_ok
+  HAVING NOT i.path_ok OR count(m.clip_id)<>1) b`).Scan(&bad); err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	if bad == 0 {
+		return nil
+	}
+	found, err := tx.Query(ctx, `
+ SELECT i.relative_path,i.clip_id,i.path_ok,coalesce(array_agg(m.clip_id ORDER BY m.clip_id)
+   FILTER (WHERE m.clip_id IS NOT NULL),'{}'::bigint[]) ids
+ FROM nas_gss_roster_import i
+ LEFT JOIN nas_gss_roster_matches m ON m.ordinal=i.ordinal
+ GROUP BY i.ordinal,i.relative_path,i.clip_id,i.path_ok
+ HAVING NOT i.path_ok OR count(m.clip_id)<>1
+ ORDER BY i.ordinal LIMIT $1`, nasGSSResolutionListLimit)
+	if err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	defer found.Close()
+	var problems []string
+	for found.Next() {
+		var relativePath string
+		var clipID int64
+		var pathOK bool
+		var ids []int64
+		if err := found.Scan(&relativePath, &clipID, &pathOK, &ids); err != nil {
+			return errors.New("GSS roster import failed")
+		}
+		if !pathOK {
+			problems = append(problems, fmt.Sprintf("%q is not a canonical relative path", relativePath))
+			continue
+		}
+		problems = append(problems, nasGSSResolutionError(nasGSSRowLabel(nasGSSHoldRow{RelativePath: relativePath, ClipID: clipID}), ids).Error())
+	}
+	if err := found.Err(); err != nil {
+		return errors.New("GSS roster import failed")
+	}
+	if len(problems) == 1 {
+		return errors.New(problems[0])
+	}
+	return fmt.Errorf("%d GSS roster rows do not resolve to exactly one clip: %s", bad, strings.Join(problems, "; "))
+}
+
+// nasGSSLoadedCounts computes each generation's DISTINCT source clips and the
+// distinct clips across the whole roster, from the resolved TEMP tables.
+func nasGSSLoadedCounts(ctx context.Context, tx pgx.Tx) (map[string]int64, int64, error) {
+	rows, err := tx.Query(ctx, `
+ SELECT i.generation,count(DISTINCT m.clip_id)
+ FROM nas_gss_roster_import i
+ JOIN nas_gss_roster_matches m ON m.ordinal=i.ordinal
+ GROUP BY i.generation`)
+	if err != nil {
+		return nil, 0, errors.New("GSS roster import failed")
+	}
+	counts := map[string]int64{}
+	for rows.Next() {
+		var generation string
+		var count int64
+		if err := rows.Scan(&generation, &count); err != nil {
+			rows.Close()
+			return nil, 0, errors.New("GSS roster import failed")
+		}
+		counts[generation] = count
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, errors.New("GSS roster import failed")
+	}
+	var clips int64
+	if err := tx.QueryRow(ctx, `SELECT count(DISTINCT clip_id) FROM nas_gss_roster_matches`).Scan(&clips); err != nil {
+		return nil, 0, errors.New("GSS roster import failed")
+	}
+	return counts, clips, nil
 }
 
 // nasGSSImport is the loader's whole transaction: one generations index, the
 // resolved holds, and one completion row whose counts must match the index. It
 // returns the summary the caller reports; any error means nothing committed.
+// Resolution runs inside the same transaction and under the same lock as the
+// write, so a permit can never be issued against a half-read roster.
 func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []string, expected map[string]int64,
-	objects map[string]nasGSSGenerationObject, loaded map[string]int64, clipIDs []int64, live string,
-	rosterSHA, indexSHA string) (map[string]any, error) {
+	objects map[string]nasGSSGenerationObject, live string, rosterSHA, indexSHA string) (map[string]any, error) {
 	// Loader exclusive, enable and permit shared: an import never races a permit.
 	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_gss_roster_lock(true)`); err != nil {
 		return nil, errors.New("GSS roster lock unavailable")
@@ -352,6 +437,26 @@ func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []st
 	}
 	if outstanding {
 		return nil, errors.New("a day permit is still outstanding; import after it is receipted or expired")
+	}
+	// The set statements below one round trip each still scan a whole roster;
+	// the pool's default statement_timeout is for small statements.
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '`+nasGSSLoadStatementTimeout+`'`); err != nil {
+		return nil, errors.New("GSS roster import failed")
+	}
+	// Every row must resolve to exactly one catalogued account clip; the count
+	// must equal the index's per generation before anything is written.
+	if err := nasGSSResolveRoster(ctx, tx, rows); err != nil {
+		return nil, err
+	}
+	if err := nasGSSRefuseUnresolved(ctx, tx); err != nil {
+		return nil, err
+	}
+	loaded, clips, err := nasGSSLoadedCounts(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := nasGSSCompareCounts(loaded, ids, expected); err != nil {
+		return nil, err
 	}
 	// Generations only grow, and a recorded generation's registry never changes.
 	var prevIDs []string
@@ -405,9 +510,11 @@ func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []st
 		fmt.Sprint(stored) != fmt.Sprint(ids) || !maps.Equal(recordedExpected, expected) || !maps.Equal(recordedObjects, objects) {
 		return nil, errors.New("a different generations index is already recorded under this digest")
 	}
-	// Append-only: the primary key makes a repeat a no-op.
+	// Append-only: the primary key makes a repeat a no-op. The hold set is the
+	// resolved roster's DISTINCT clips, read from the temp tables in the same
+	// transaction rather than shipped back from the client.
 	tag, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_holds(clip_id)
- SELECT unnest($1::bigint[]) ON CONFLICT (clip_id) DO NOTHING`, clipIDs)
+ SELECT DISTINCT clip_id FROM nas_gss_roster_matches ON CONFLICT (clip_id) DO NOTHING`)
 	if err != nil {
 		return nil, errors.New("GSS hold import failed")
 	}
@@ -419,11 +526,11 @@ func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []st
 	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,counts,rows_expected,rows_loaded,clips,added)
  SELECT $1,$2,$3,$4::jsonb,s.total,s.total,$5,$6 FROM
   (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s`,
-		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), added); err != nil {
+		rosterSHA, indexSHA, live, string(countsJSON), clips, added); err != nil {
 		return nil, errors.New("GSS roster completion record failed")
 	}
 	return map[string]any{"phase": "GSS_SOURCE_HOLDS_IMPORTED", "roster_sha256": rosterSHA,
-		"generations_sha256": indexSHA, "live_generation": live, "rows": len(rows), "clips": len(clipIDs),
+		"generations_sha256": indexSHA, "live_generation": live, "rows": len(rows), "clips": clips,
 		"generations": ids, "counts": loaded, "added": added}, nil
 }
 
@@ -546,15 +653,7 @@ func loadNASGSSRoster(ctx context.Context, cfg config.Config, rosterPath, genera
 	if err != nil {
 		return nil, err
 	}
-	resolved, clipIDs, err := nasGSSResolveCounts(ctx, tx, rows)
-	if err != nil {
-		return nil, err
-	}
-	loaded, err := nasGSSLoadCounts(rows, resolved, ids, expected)
-	if err != nil {
-		return nil, err
-	}
-	summary, err := nasGSSImport(ctx, tx, rows, ids, expected, objects, loaded, clipIDs, live, rosterSHA, indexSHA)
+	summary, err := nasGSSImport(ctx, tx, rows, ids, expected, objects, live, rosterSHA, indexSHA)
 	if err != nil {
 		return nil, err
 	}
