@@ -404,6 +404,20 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(commands[-1][commands[-1].index('-ss') + 1], '1.200')
             self.assertIn('select=eq(n\\,0),', commands[-1][commands[-1].index('-vf') + 1])
 
+    def test_check_output_decodes_without_nominal_frame_timebase_rounding(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'jitter.mp4')
+            # The actual 419 warning came from 90 kHz PTS that round to the
+            # same 25 fps tick, although every decoded presentation advances.
+            subprocess.run([C.FFMPEG, '-v', 'error', '-f', 'lavfi', '-i',
+                            'testsrc2=size=64x64:rate=25:duration=10',
+                            '-vf', "settb=1/90000,setpts='PTS+if(lt(N,160),0,if(eq(N,180),1800,if(lt(N,182),1710,1800)))'",
+                            '-fps_mode', 'passthrough', '-enc_time_base:v', '1/90000',
+                            '-c:v', 'libx264', '-bf', '0', '-video_track_timescale', '90000', path], check=True)
+            media = C.probe(path)
+            inputs = [{'local': path, 'media': dataclasses.asdict(media), 'duration_s': media.duration_s}]
+            self.assertEqual(C.check_output(path, inputs, media.frame_s), [])
+
     def test_check_output_refuses_different_decoded_video_frames(self):
         with tempfile.TemporaryDirectory() as d:
             def make(name, source):

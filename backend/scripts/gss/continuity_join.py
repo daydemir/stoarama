@@ -146,6 +146,7 @@ class KeepReason(str, enum.Enum):
 
 MEDIA_FIELDS = ('codec_name', 'profile', 'width', 'height', 'pix_fmt', 'r_frame_rate', 'time_base', 'extradata_hash')
 AUDIO_FIELDS = ('codec_name', 'sample_rate', 'channels', 'time_base', 'extradata_hash')
+VIDEO_TIME_BASE = MEDIA_FIELDS.index('time_base')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -916,10 +917,11 @@ def avcc_config(path):
     return parse_avcc(data)
 
 
-def frame_hashes(path):
+def frame_hashes(path, time_base):
     """Decoded video-frame sizes and MD5s in presentation order, not muxer timestamps."""
     p = subprocess.run([FFMPEG, '-v', 'error', '-xerror', '-nostdin', '-threads', DECODE_THREADS,
-                        '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'framemd5', '-'],
+                        '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-enc_time_base:v', time_base,
+                        '-f', 'framemd5', '-'],
                        capture_output=True, text=True, timeout=3600, check=True)
     if p.stderr.strip():
         raise ValueError('framemd5 decode emitted errors')
@@ -953,8 +955,8 @@ def check_output(path, inputs, frame_s):
         except (ValueError, KeyError, IndexError, subprocess.SubprocessError):
             problems.append('invalid or unreadable video avcC decoder configuration')
     try:
-        expected_frames = [frame for i in inputs for frame in frame_hashes(i['local'])]
-        if not expected_frames or frame_hashes(path) != expected_frames:
+        expected_frames = [frame for i in inputs for frame in frame_hashes(i['local'], media_of(i['media']).video[VIDEO_TIME_BASE])]
+        if not expected_frames or frame_hashes(path, got.video[VIDEO_TIME_BASE]) != expected_frames:
             problems.append('decoded video frames differ from inputs')
     except (ValueError, subprocess.SubprocessError):
         problems.append('framemd5 decode failed')
@@ -962,7 +964,11 @@ def check_output(path, inputs, frame_s):
     if any(b[0] <= a[0] for a, b in zip(pk, pk[1:])):
         problems.append('non-increasing video dts')
     problems += seam_timing_problems(pk, [(i['duration_s'], video_packet_times(i['local'])) for i in inputs], frame_s)
-    dec = subprocess.run([FFMPEG, '-v', 'error', '-nostdin', '-threads', DECODE_THREADS, '-i', path, '-map', '0', '-f', 'null', '-'],
+    # Decode every frame without re-quantizing its presentation timestamps to
+    # 1/nominal_fps: distinct 90 kHz ticks can round to the same nominal tick
+    # and manufacture a non-monotonic null-muxer DTS error on stream 419.
+    dec = subprocess.run([FFMPEG, '-v', 'error', '-xerror', '-nostdin', '-threads', DECODE_THREADS, '-i', path, '-map', '0',
+                          '-fps_mode', 'passthrough', '-enc_time_base:v', got.video[VIDEO_TIME_BASE], '-f', 'null', '-'],
                          capture_output=True, text=True, timeout=3600)
     if dec.returncode or dec.stderr.strip():
         problems.append('decode: ' + dec.stderr.strip()[:200])
