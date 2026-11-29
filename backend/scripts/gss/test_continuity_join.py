@@ -107,6 +107,43 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(C.parse_clock_token('2026-09-19 04:00:06 amsterdam'), (14406,False))
         self.assertEqual(C.parse_clock_token('2026-09-19 01:00:06'), (3606, False))
 
+    def test_335_trailing_glyph_and_two_agreeing_thresholds(self):
+        clean = '23-07-2026 Thi 18:08:49.'
+        marked = '23-07-2026 Thu! 18 :08 :495'
+        expected = (65329, '2026-07-23', True)
+        self.assertEqual(C.clock_frame_consensus([clean, marked, 'unreadable glyph']), expected)
+        self.assertEqual(C.clock_frame_consensus([clean, clean, '23-07-2026 Thu! 18:08:4999']), expected)
+        self.assertEqual(C.clock_frame_consensus([clean, marked, '23-07-2026 18:08:50']), (None, None, False))
+        self.assertEqual(C.clock_frame_consensus([clean, 'unreadable', '']), (None, None, False))
+
+    def test_419_named_month_ocr_forms(self):
+        cases = [('B03.Qct 2026 18:32:13', '03.0ct2026 18:32:13', '2026-10-03'),
+                 ('30,Sep 2026. 18:32:13', '30.5e0 2026 18:32:13', '2026-09-30')]
+        for first, second, day in cases:
+            self.assertEqual(C.clock_frame_consensus([first, second, '18:32:13']), (66733, day, True))
+            self.assertEqual(C.clock_frame_consensus([first, second, '2026-11-02 18:32:13']), (None, None, False))
+        self.assertEqual(C.clock_frame_consensus(['30.Se 2026 18:32:13']*3), (None, None, False))
+
+    def test_named_month_black_box_edge_uses_pixels(self):
+        # Bright scene to the left; date/time glyphs do not affect blank margins.
+        width, height = 20, 12
+        for left in (2, 5, 8):
+            image = bytearray(bytes([200] * left + [0] * (width-left)) * height)
+            image[7*width+left+1] = 255
+            self.assertEqual(C.black_clock_left(image, width, height), left)
+        self.assertEqual(C.black_clock_left(bytes([200] * width * height), width, height), width)
+
+    def test_avcc_normalizes_only_nal_trailing_zero_bytes(self):
+        header = bytes.fromhex('0142001fffe1')
+        sps = bytes.fromhex('00046742001f')
+        pps = bytes.fromhex('01000468ce06e2')
+        padded_pps = bytes.fromhex('01000568ce06e200')
+        self.assertEqual(C.parse_avcc(header+sps+pps), C.parse_avcc(header+sps+padded_pps))
+        self.assertNotEqual(C.parse_avcc(header+sps+pps), C.parse_avcc(header+sps+pps[:-1]+b'\x80'))
+        self.assertNotEqual(C.parse_avcc(header+sps+pps), C.parse_avcc(header[:4]+b'\xfd'+header[5:]+sps+pps))
+        with self.assertRaises(ValueError):
+            C.parse_avcc(header+sps+padded_pps[:-1])
+
     def test_media_and_timing_must_match(self):
         other = C.Media(VIDEO[:7] + ('SHA256:cc',), AUDIO, 0.0, 300.0, 0.04)
         self.assertEqual(C.decide(seam(nxt=other))[:2], (False, K.MEDIA_MISMATCH))
@@ -166,6 +203,7 @@ class RuleTests(unittest.TestCase):
 
     def test_clock_profiles(self):
         self.assertEqual(len(C.CLOCK_CROPS), 18)
+        self.assertEqual(C.CLOCK_CROPS[419], 'crop=260:64:1660:0')
         self.assertEqual(C.CLOCK_CROPS[433], 'crop=500:50:1420:1030')  # the pilot's crop, unchanged
         with tempfile.NamedTemporaryFile('w', suffix='.tsv', delete=False) as f:
             f.write('recording_id\tcrop\n1\tcrop=1:2:3:4,lutyuv=y=0\n')
@@ -365,6 +403,36 @@ class BuildTests(unittest.TestCase):
                 C.read_clock(p, 1.2, 'crop=100:50:0:0', d)
             self.assertEqual(commands[-1][commands[-1].index('-ss') + 1], '1.200')
             self.assertIn('select=eq(n\\,0),', commands[-1][commands[-1].index('-vf') + 1])
+
+    def test_check_output_decodes_without_nominal_frame_timebase_rounding(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'jitter.mp4')
+            # The actual 419 warning came from 90 kHz PTS that round to the
+            # same 25 fps tick, although every decoded presentation advances.
+            subprocess.run([C.FFMPEG, '-v', 'error', '-f', 'lavfi', '-i',
+                            'testsrc2=size=64x64:rate=25:duration=10',
+                            '-vf', "settb=1/90000,setpts='PTS+if(lt(N,160),0,if(eq(N,180),1800,if(lt(N,182),1710,1800)))'",
+                            '-fps_mode', 'passthrough', '-enc_time_base:v', '1/90000',
+                            '-c:v', 'libx264', '-bf', '0', '-video_track_timescale', '90000', path], check=True)
+            media = C.probe(path)
+            inputs = [{'local': path, 'media': dataclasses.asdict(media), 'duration_s': media.duration_s}]
+            self.assertEqual(C.check_output(path, inputs, media.frame_s), [])
+
+    def test_check_output_refuses_different_decoded_video_frames(self):
+        with tempfile.TemporaryDirectory() as d:
+            def make(name, source):
+                path = os.path.join(d, name)
+                subprocess.run([C.FFMPEG, '-v', 'error', '-f', 'lavfi', '-i',
+                                source + ':size=64x64:rate=25:duration=1', '-c:v', 'libx264',
+                                '-pix_fmt', 'yuv420p', path], check=True)
+                return path
+            src = make('original.mp4', 'color=c=red')
+            changed = make('changed.mp4', 'color=c=blue')
+            media = C.probe(src)
+            inputs = [{'local': src, 'media': dataclasses.asdict(media), 'duration_s': media.duration_s}]
+            self.assertEqual(C.avcc_config(src), C.avcc_config(changed))
+            self.assertEqual(C.check_output(src, inputs, media.frame_s), [])
+            self.assertEqual(C.check_output(changed, inputs, media.frame_s), ['decoded video frames differ from inputs'])
 
     def test_join_keeps_audio_and_duration_and_the_ledger_reads_its_proof(self):
         with tempfile.TemporaryDirectory() as d:

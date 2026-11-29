@@ -34,7 +34,8 @@ from R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY):
             metadata does not already keep split.
   decide    the rule, per seam: join, or the KeepReason it stays split.
   build     each run of joined seams as one ffmpeg stream copy (audio kept), checked
-            (duration = sum of inputs, packet timing at every seam, full decode),
+            (duration = sum of inputs, packet timing at every seam, exact decoded
+            video frames, parsed AVC configuration, full decode),
             written create-only under --out laid out by R2 key:
               joined/<batch>/objects/<sha256>.mp4
               joined/<batch>/proofs/<sha256>.json   (best14_ledger.py --clock-proofs)
@@ -89,7 +90,7 @@ FRAME_DIFF_HALF_S = 10.0
 TAIL_TOLERANCE_S = 0.2  # previous file's media end vs its DB span (the audit's content-vs-DB tolerance)
 OUTPUT_TOLERANCE_S = 0.1  # joined duration vs the sum of its inputs
 BATCH_PREFIX = 'clock-prestitch-'
-PASS_VERSION = 'continuity-join/4'
+PASS_VERSION = 'continuity-join/5'
 FFMPEG = os.environ.get('FFMPEG_BIN', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE_BIN', 'ffprobe')
 DECODE_THREADS = os.environ.get('FFMPEG_THREADS', '0')  # 0 = ffmpeg's choice
@@ -112,13 +113,14 @@ PROFILE_WIDTH = 1920
 CLOCK_CROPS = read_clock_profiles(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'clock-profiles.tsv'))
 CLOCK_THRESHOLDS = (190, 150, 220)
 CLOCK_RX = (
-    re.compile(r'(?<![\d:])([0-2]?\d)\s*:\s*([0-5]\d)\s*:\s*([0-5]\d)(?![\d:])(?:\s*([ap])\s*\.?\s*m\.?(?=\s*$))?', re.IGNORECASE),
+    re.compile(r'(?<![\d:])([0-2]?\d)\s*:\s*([0-5]\d)\s*:\s*([0-5]\d)(?:\d(?=\s*$))?(?![\d:])(?:\s*([ap])\s*\.?\s*m\.?(?=\s*$))?', re.IGNORECASE),
     re.compile(r'(?<![\d:])([0-2]?\d)\s*:\s*([0-5]\d)([0-5]\d)(?![\d:])(?:\s*([ap])\s*\.?\s*m\.?(?=\s*$))?', re.IGNORECASE),
 )
 DATE_ISO_RX = re.compile(r'(?<!\d)(20\d{2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})(?!\d)')
 DATE_DMY_RX = re.compile(r'(?<!\d)(\d{1,2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(20\d{2}|\d{2})(?!\d)')
-DATE_MONTH_RX = re.compile(r'(?<!\d)(\d{1,2})[.\s/-]+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[.\s/-]+(20\d{2})(?!\d)', re.IGNORECASE)
+DATE_MONTH_RX = re.compile(r'(?<!\d)(\d{1,2})[.,\s/-]+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|(?:Sep(?:tember)?|5ep|[S5]e0)|(?:Oct(?:ober)?|[0Q]ct)|Nov(?:ember)?|Dec(?:ember)?)[.,\s/-]*(20\d{2})(?!\d)', re.IGNORECASE)
 MONTHS = {v:n for n,v in enumerate(('jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'),1)}
+MONTHS.update({'5ep': 9, 'se0': 9, '5e0': 9, '0ct': 10, 'qct': 10})
 
 
 # Collation split reasons that are themselves a time or stream discontinuity.
@@ -144,6 +146,7 @@ class KeepReason(str, enum.Enum):
 
 MEDIA_FIELDS = ('codec_name', 'profile', 'width', 'height', 'pix_fmt', 'r_frame_rate', 'time_base', 'extradata_hash')
 AUDIO_FIELDS = ('codec_name', 'sample_rate', 'channels', 'time_base', 'extradata_hash')
+VIDEO_TIME_BASE = MEDIA_FIELDS.index('time_base')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -331,6 +334,16 @@ def probe(src, etag=None):
                  float(v.get('start_time', 0)), float(j['format']['duration']), 1 / fraction(v['r_frame_rate']))
 
 
+def black_clock_left(pixels, width, height):
+    """Find 419's moving black date-box edge, using only its blank margins."""
+    if len(pixels) != width * height or height < 8:
+        raise ValueError('invalid clock crop pixels')
+    edge = width - 1
+    while edge >= 0 and all(pixels[y * width + edge] < 32 for y in (0, 1, 2, 3, 4, height-2, height-1)):
+        edge -= 1
+    return edge + 1
+
+
 def read_clock(src, t, crop, tmp, etag=None, last=False, *, frame_s=None, before=False):
     """Read the selected frame (or the final presented frame through EOF).
 
@@ -343,6 +356,10 @@ def read_clock(src, t, crop, tmp, etag=None, last=False, *, frame_s=None, before
     unbounded seek. sample_distances still validates each decoded tick exactly,
     and an interior read with no frame in the window keeps failing there.
     """
+    # 419's date-box width changes with the month lettering. Read its actual
+    # left margin from pixels and widen its narrow glyphs, never infer a date.
+    named_month_box = crop == CLOCK_CROPS[419]
+    scale = '' if named_month_box else 'scale=iw*3:ih*3,'
     with tempfile.TemporaryDirectory(dir=tmp, prefix="clock-read-") as fresh:
         raw = os.path.join(fresh, "frame.png")
         # For the preceding endpoint, consume every decoded frame through EOF;
@@ -359,7 +376,7 @@ def read_clock(src, t, crop, tmp, etag=None, last=False, *, frame_s=None, before
         output = ['-update', '1'] if last else ['-frames:v', '1']
         p = subprocess.run([FFMPEG, '-v', 'info', '-xerror', '-nostdin', '-copyts', '-start_at_zero', '-ss', f'{seek:.3f}', *http_headers(etag), '-i', src,
                             '-map', '0:v:0', *output, '-fps_mode', 'passthrough', '-vf',
-                            f"{select}scale={PROFILE_WIDTH}:-2,{crop},scale=iw*3:ih*3,format=gray,showinfo", '-y', raw],
+                            f"{select}scale={PROFILE_WIDTH}:-2,{crop},{scale}format=gray,showinfo", '-y', raw],
                            capture_output=True, timeout=300, check=True)
         if not os.path.exists(raw):
             return None, None, [], None
@@ -372,10 +389,20 @@ def read_clock(src, t, crop, tmp, etag=None, last=False, *, frame_s=None, before
                 [n for n,_ in ticks] != list(range(len(ticks))) or any(a>=b for (_,a),(_,b) in zip(ticks,ticks[1:]))):
             raise ValueError('missing unique decoded frame timestamp')
         pts = [ticks[-1][1], bases[0]]
+        prefilter = ''
+        if named_month_box:
+            width, height, *_ = (int(v) for v in crop.removeprefix('crop=').split(':'))
+            pixels = subprocess.run([FFMPEG, '-v', 'error', '-nostdin', '-i', raw, '-frames:v', '1',
+                                     '-pix_fmt', 'gray', '-f', 'rawvideo', '-'],
+                                    capture_output=True, timeout=60, check=True).stdout
+            left = black_clock_left(pixels, width, height)
+            if left > 24:
+                return None, None, [], pts
+            prefilter = f'crop={width-left}:{height}:{left}:0,scale=iw*5:ih*3:flags=lanczos,'
         texts = []
         for th in CLOCK_THRESHOLDS:
             png = f'{raw}.{th}.png'
-            subprocess.run([FFMPEG, '-v', 'error', '-nostdin', '-i', raw, '-vf', f'lutyuv=y=if(gt(val\\,{th})\\,0\\,255)', '-y', png],
+            subprocess.run([FFMPEG, '-v', 'error', '-nostdin', '-i', raw, '-vf', f'{prefilter}lutyuv=y=if(gt(val\\,{th})\\,0\\,255)', '-y', png],
                            capture_output=True, timeout=60, check=True)
             texts.append(subprocess.run(['tesseract', png, '-', '--psm', '7'], capture_output=True,
                                         text=True, timeout=60, check=True).stdout)
@@ -431,22 +458,21 @@ def parse_display_date(text):
 
 
 def clock_frame_consensus(texts):
-    """A contributing frame requires >=2 matching complete readings.
-    Nonblank partial or contradictory OCR is retained and cannot be treated as absent.
-    """
+    """Require two complete agreeing thresholds; a contradictory readable field vetoes."""
     if not isinstance(texts, (list, tuple)) or len(texts) != len(CLOCK_THRESHOLDS) or not all(isinstance(t, str) for t in texts):
         return None, None, False
-    nonblank = [t for t in texts if t.strip()]
-    if len(nonblank) < 2:
-        return None, None, False
-    got = []
-    for text in nonblank:
+    readings = []
+    for text in texts:
         c, mode = parse_clock_token(text)
-        day = parse_display_date(text)
-        if c is None or day is None:
-            return None, None, False
-        got.append((c, day, mode))
-    return got[0] if len(set(got)) == 1 else (None, None, False)
+        readings.append((c, parse_display_date(text), mode))
+    complete = [r for r in readings if r[0] is not None and r[1] is not None]
+    if len(complete) < 2 or len(set(complete)) != 1:
+        return None, None, False
+    c, day, mode = complete[0]
+    if any((t is not None and (t, m) != (c, mode)) or (d is not None and d != day)
+           for t, d, m in readings):
+        return None, None, False
+    return c, day, mode
 
 
 GRID_W, GRID_H = 96, 64
@@ -838,6 +864,71 @@ def seam_timing_problems(out_packets, inputs, frame_s):
     return problems
 
 
+def parse_avcc(data):
+    """AVCDecoderConfigurationRecord: compare NALs, ignoring trailing_zero_8bits only."""
+    if len(data) < 7 or data[0] != 1:
+        raise ValueError('invalid avcC header')
+    pos = 6
+
+    def nals(count, nal_type):
+        nonlocal pos
+        result = []
+        for _ in range(count):
+            if pos + 2 > len(data):
+                raise ValueError('truncated avcC NAL length')
+            size = int.from_bytes(data[pos:pos + 2], 'big')
+            pos += 2
+            nal = data[pos:pos + size].rstrip(b'\x00')
+            if pos + size > len(data) or not nal or nal[0] & 31 != nal_type:
+                raise ValueError('invalid avcC NAL')
+            pos += size
+            result.append(nal)
+        return tuple(result)
+
+    sps = nals(data[5] & 31, 7)
+    if not sps or pos >= len(data):
+        raise ValueError('missing avcC SPS/PPS')
+    count = data[pos]
+    pos += 1
+    pps = nals(count, 8)
+    if not pps:
+        raise ValueError('missing avcC PPS')
+    extension = ()
+    if pos < len(data):
+        # High-profile records may also contain chroma/bit-depth fields and
+        # sequence parameter set extensions. Preserve all of those fields.
+        if len(data) - pos < 4:
+            raise ValueError('truncated avcC extension')
+        header = data[pos:pos + 3]
+        count = data[pos + 3]
+        pos += 4
+        extension = (header, nals(count, 13))
+    if pos != len(data):
+        raise ValueError('extra avcC bytes')
+    return data[:6], sps, pps, extension
+
+
+def avcc_config(path):
+    p = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                        'stream=extradata', '-show_data', '-of', 'json', path],
+                       capture_output=True, text=True, timeout=300, check=True)
+    dump = json.loads(p.stdout)['streams'][0]['extradata']
+    data = bytes.fromhex(''.join(line.split(': ', 1)[1].split('  ', 1)[0] for line in dump.splitlines() if line))
+    return parse_avcc(data)
+
+
+def frame_hashes(path, time_base):
+    """Decoded video-frame sizes and MD5s in presentation order, not muxer timestamps."""
+    p = subprocess.run([FFMPEG, '-v', 'error', '-xerror', '-nostdin', '-threads', DECODE_THREADS,
+                        '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-enc_time_base:v', time_base,
+                        '-f', 'framemd5', '-'],
+                       capture_output=True, text=True, timeout=3600, check=True)
+    if p.stderr.strip():
+        raise ValueError('framemd5 decode emitted errors')
+    return [tuple(field.strip() for field in line.split(',')[-2:])
+            for line in p.stdout.splitlines() if line and not line.startswith('#')]
+
+
 def check_output(path, inputs, frame_s):
     """Problems with a joined file: duration vs inputs, packet timing at every seam, a clean decode."""
     problems = []
@@ -845,13 +936,39 @@ def check_output(path, inputs, frame_s):
     got = probe(path)
     if abs(got.duration_s - want) > OUTPUT_TOLERANCE_S:
         problems.append(f'duration {got.duration_s:.3f} vs inputs {want:.3f}')
-    if got.video != media_of(inputs[0]['media']).video or got.audio != media_of(inputs[0]['media']).audio:
-        problems.append('stream parameters differ from the inputs')
+    for i in inputs:
+        expected = media_of(i['media'])
+        fields = MEDIA_FIELDS[:-1] if expected.video[0] == got.video[0] == 'h264' else MEDIA_FIELDS
+        mismatches = [f'video.{f}' for f, a, b in zip(fields, got.video, expected.video) if a != b]
+        if got.audio != expected.audio:
+            mismatches.extend(f'audio.{f}' for f, a, b in zip(AUDIO_FIELDS, got.audio, expected.audio) if a != b)
+            if bool(got.audio) != bool(expected.audio):
+                mismatches.append('audio.presence')
+        if mismatches:
+            problems.append('stream parameters differ: ' + ', '.join(mismatches))
+            break
+    if got.video[0] == 'h264':
+        try:
+            config = avcc_config(path)
+            if any(avcc_config(i['local']) != config for i in inputs):
+                problems.append('video avcC decoder configuration differs')
+        except (ValueError, KeyError, IndexError, subprocess.SubprocessError):
+            problems.append('invalid or unreadable video avcC decoder configuration')
+    try:
+        expected_frames = [frame for i in inputs for frame in frame_hashes(i['local'], media_of(i['media']).video[VIDEO_TIME_BASE])]
+        if not expected_frames or frame_hashes(path, got.video[VIDEO_TIME_BASE]) != expected_frames:
+            problems.append('decoded video frames differ from inputs')
+    except (ValueError, subprocess.SubprocessError):
+        problems.append('framemd5 decode failed')
     pk = video_packet_times(path)
     if any(b[0] <= a[0] for a, b in zip(pk, pk[1:])):
         problems.append('non-increasing video dts')
     problems += seam_timing_problems(pk, [(i['duration_s'], video_packet_times(i['local'])) for i in inputs], frame_s)
-    dec = subprocess.run([FFMPEG, '-v', 'error', '-nostdin', '-threads', DECODE_THREADS, '-i', path, '-map', '0', '-f', 'null', '-'],
+    # Decode every frame without re-quantizing its presentation timestamps to
+    # 1/nominal_fps: distinct 90 kHz ticks can round to the same nominal tick
+    # and manufacture a non-monotonic null-muxer DTS error on stream 419.
+    dec = subprocess.run([FFMPEG, '-v', 'error', '-xerror', '-nostdin', '-threads', DECODE_THREADS, '-i', path, '-map', '0',
+                          '-fps_mode', 'passthrough', '-enc_time_base:v', got.video[VIDEO_TIME_BASE], '-f', 'null', '-'],
                          capture_output=True, text=True, timeout=3600)
     if dec.returncode or dec.stderr.strip():
         problems.append('decode: ' + dec.stderr.strip()[:200])
