@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -95,15 +96,13 @@ func TestStitchMultipartExemptionRequiresAllPagesAndExactUpload(t *testing.T) {
 	}
 }
 
-func TestStitchStageDeleteChecksFenceAtQuotedUnversionedWireRequest(t *testing.T) {
+// The staging boundary is held: no DELETE reaches the provider, and the held
+// error is returned before the transport is ever built.
+func TestStitchStageDeleteIsHeldBeforeAnyWireRequest(t *testing.T) {
 	const key = "stitch-staging/00000000-0000-0000-0000-000000000001/output.mp4"
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodDelete || r.URL.Path != "/bucket/"+key ||
-			r.Header.Get("If-Match") != `"stage-etag"` || r.URL.Query().Has("versionId") {
-			t.Error("staging DELETE differs from the exact generation")
-			w.WriteHeader(http.StatusPreconditionFailed)
-			return
-		}
+		calls.Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
@@ -115,10 +114,13 @@ func TestStitchStageDeleteChecksFenceAtQuotedUnversionedWireRequest(t *testing.T
 	denied := errors.New("fake fence unavailable")
 	if err := client.deleteStitchStageExact(ctx, key, "stage-etag", func(context.Context) error {
 		return denied
-	}); !errors.Is(err, denied) {
-		t.Fatalf("staging request ignored the transport fence: %v", err)
+	}); !errors.Is(err, ErrR2DeleteHeld) {
+		t.Fatalf("staging hold did not return the shared sentinel: %v", err)
 	}
-	if err := client.deleteStitchStageExact(ctx, key, "stage-etag", func(context.Context) error { return nil }); err != nil {
-		t.Fatal(err)
+	if err := client.deleteStitchStageExact(ctx, key, "stage-etag", func(context.Context) error { return nil }); !errors.Is(err, ErrR2DeleteHeld) {
+		t.Fatalf("staging hold let a clean fence send a DELETE: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("held staging delete reached the provider: %d requests", calls.Load())
 	}
 }

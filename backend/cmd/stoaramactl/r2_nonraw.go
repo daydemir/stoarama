@@ -5,14 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 )
@@ -696,6 +693,12 @@ func (a *inverseApplier) deleteNonraw(ctx, admit context.Context, send *inverseS
 	if admit.Err() != nil {
 		return false, errInverseAdmissionClosed
 	}
+	// R2 deletion is held source-only, exactly like the RAW lane: refuse here,
+	// before the reservation, intent or attempt write, so a held collated key
+	// records nothing and never completes a receipt.
+	if err := inverseDeleteHold(); err != nil {
+		return false, &inverseStepError{inverseStepWire, e.Key, err}
+	}
 	reserving, stopReserving := context.WithCancel(ctx)
 	defer context.AfterFunc(admit, stopReserving)()
 	t, err := a.reserveNonraw(reserving, e)
@@ -910,26 +913,12 @@ func (s *inverseSDKStore) deleteNonrawOnce(ctx context.Context, a *inverseNonraw
 	return s.deleteOnceWith(ctx, a)
 }
 
-// deleteOnceWith sends one DELETE through the ONE audited transport every lane
-// shares: a fresh HTTP/1.1 connection, the batch send gate on the first request
-// byte, the first-write deadline, no redirects, and a lost-response
-// classification only after the connection is closed and any read has returned.
+// deleteOnceWith was the ONE audited transport every lane shared: a fresh
+// HTTP/1.1 connection, the batch send gate on the first request byte, the
+// first-write deadline, no redirects, and a lost-response classification only
+// after the connection closed and any read returned. It is held now, exactly
+// like deleteOnce: the non-raw collated lane sends no R2 DELETE, and a held
+// refusal is never a lost response.
 func (s *inverseSDKStore) deleteOnceWith(ctx context.Context, authority inverseWireAuthority) error {
-	if err := authority.check(ctx, s.Bucket(), s.EndpointSHA256()); err != nil {
-		return err
-	}
-	template, ok := s.transport.(*http.Transport)
-	if !ok {
-		return errors.New("inverse DELETE needs the HTTP/1.1 transport template")
-	}
-	wire := &inverseWire{gate: authority.sendGate()}
-	transport := &inverseDeleteTransport{base: wire.transport(template), authority: authority, bucket: s.Bucket(), endpoint: s.EndpointSHA256(), wire: wire}
-	_, err := s.sdk.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.Bucket()), Key: aws.String(authority.wireKey())}, func(o *s3.Options) {
-		o.Retryer = aws.NopRetryer{}
-		o.HTTPClient = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	})
-	if err != nil && wire.lostAfterClose() {
-		return fmt.Errorf("%w: %w", errInverseWireAmbiguous, err)
-	}
-	return err
+	return errInverseDeleteHeld
 }

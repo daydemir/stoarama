@@ -215,10 +215,10 @@ func keep28Durable(t *testing.T, f keep28Fixture, key string) int {
 	return n
 }
 
-// A held key, first in custody order, never stops or fills the batch; the
-// eligible key behind it is removed. A committed hold is left out at selection,
-// an open import's hold is skipped at reserve.
-func TestKeep28SkipsDurhamHeldKeysBeforeIntent(t *testing.T) {
+// A held key never sends a DELETE. A committed hold is left out at selection;
+// an open import's hold was skipped at reserve, which the source-only hold now
+// refuses before, so neither path writes state or reaches the provider.
+func TestKeep28HeldKeyNeverReachesReserve(t *testing.T) {
 	for _, committed := range []bool{true, false} {
 		t.Run(map[bool]string{true: "committed_hold", false: "open_import"}[committed], func(t *testing.T) {
 			f := newKeep28FixtureCount(t, 2)
@@ -236,23 +236,25 @@ func TestKeep28SkipsDurhamHeldKeysBeforeIntent(t *testing.T) {
 			file.Close()
 			f.options.ManifestSHA, _ = inverseFileSHA(f.options.Manifest)
 			hold := keep28Hold(t, f, held)
-			var skipped int64 = 1
 			if committed {
 				if err = hold.Commit(f.ctx); err != nil {
 					t.Fatal(err)
 				}
-				f.options.MaxItems, skipped = 1, 0
+				f.options.MaxItems = 1
 			}
 			result, err := applyInverse(f.ctx, f.pool, f.sdk, f.options)
-			if err != nil || result.Deleted != 1 || result.StitchSkipped != skipped || f.deletes() != 1 {
+			if !errors.Is(err, r2.ErrR2DeleteHeld) || result.Deleted != 0 || f.deletes() != 0 {
 				t.Fatalf("held key stopped or filled the batch: %+v %v deletes %d", result, err, f.deletes())
+			}
+			if !committed && result.Selected != 2 {
+				t.Fatalf("an open import's key was not selected for its reserve skip: %+v", result)
 			}
 			f.store.mu.Lock()
 			_, heldPresent := f.store.objects[held]
 			_, eligiblePresent := f.store.objects[f.key]
 			f.store.mu.Unlock()
-			if !heldPresent || eligiblePresent || keep28Durable(t, f, held) != 0 {
-				t.Fatalf("held key was touched or eligible key kept: held %v eligible %v", heldPresent, eligiblePresent)
+			if !heldPresent || !eligiblePresent || keep28Durable(t, f, held) != 0 || keep28Durable(t, f, f.key) != 0 {
+				t.Fatalf("held key was touched or the eligible key recorded state: held %v eligible %v", heldPresent, eligiblePresent)
 			}
 		})
 	}
@@ -272,9 +274,9 @@ func (s *keep28HeadHook) Head(ctx context.Context, key string) (r2.ObjectHead, e
 	return s.inverseSDKStore.Head(ctx, key)
 }
 
-// After the intent, the same stitch outcome is no longer a skip: it stops the
-// batch and the key stays held for reconciliation.
-func TestKeep28PostIntentStitchConflictHalts(t *testing.T) {
+// The hold refuses before any durable intent, so a stitch hold admitted after a
+// deferred HEAD is never consulted: nothing is written and no DELETE is sent.
+func TestKeep28HeldLaneWritesNoIntentBeforeStitchAdmission(t *testing.T) {
 	f := newKeep28Fixture(t)
 	admission, err := f.pool.Acquire(f.ctx)
 	if err != nil {
@@ -288,13 +290,12 @@ func TestKeep28PostIntentStitchConflictHalts(t *testing.T) {
 		}
 	}}
 	result, err := applyInverse(f.ctx, f.pool, store, f.options)
-	if err == nil || !strings.Contains(err.Error(), "hold admission is busy") || errors.Is(err, errInverseStitchConflict) ||
-		result.Deleted != 0 || result.StitchSkipped != 0 || f.deletes() != 0 {
-		t.Fatalf("post-intent stitch conflict did not stop the batch: %+v %v", result, err)
+	if !errors.Is(err, r2.ErrR2DeleteHeld) || result.Deleted != 0 || result.StitchSkipped != 0 || f.deletes() != 0 {
+		t.Fatalf("held lane consulted a post-HEAD stitch hold: %+v %v", result, err)
 	}
 	var intents int
-	if err = f.pool.QueryRow(f.ctx, `SELECT count(*) FROM r2_keep28_intents WHERE object_key=$1`, f.key).Scan(&intents); err != nil || intents != 1 {
-		t.Fatalf("post-intent key lost its durable intent: %d %v", intents, err)
+	if err = f.pool.QueryRow(f.ctx, `SELECT count(*) FROM r2_keep28_intents WHERE object_key=$1`, f.key).Scan(&intents); err != nil || intents != 0 {
+		t.Fatalf("held lane wrote a durable intent: %d %v", intents, err)
 	}
 }
 

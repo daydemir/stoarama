@@ -379,10 +379,10 @@ func (f *nonrawFixture) runBatch(t *testing.T, name string, lane inverseLane, en
 	return result, err
 }
 
-// TestR2NonrawExemptionLaneRetiresOutsideWindow proves the reviewed collated lane
-// retires an outside_window page video end to end, while the hard-closed
-// confident_repair class stays on the provider and off the wire.
-func TestR2NonrawExemptionLaneRetiresOutsideWindow(t *testing.T) {
+// The reviewed collated lane still classifies an outside_window page video as
+// collated and holds every hard-closed repair. Under the source-only hold no
+// batch sends a DELETE and no receipt is written for the exempt output.
+func TestR2NonrawExemptionLaneIsHeldBeforeAnyReceipt(t *testing.T) {
 	f := newNonrawFixture(t, "exempt_lane")
 	f.withPageKeys()
 	collated := inverseEntry{ObjectInfo: f.store.objects[f.key], Class: inverseCollated}
@@ -403,8 +403,9 @@ func TestR2NonrawExemptionLaneRetiresOutsideWindow(t *testing.T) {
 	if class, reason := classify(f.key); class != inverseDelivery || reason != "delivery_page_keep" {
 		t.Fatalf("unexempt page video classified %s (%s)", class, reason)
 	}
-	if _, err := f.runBatch(t, "unexempt", inverseNonrawCollated, collated); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
-		t.Fatalf("unexempt page video reached the wire: %v deletes=%d", err, f.deletes())
+	unexempt := f.applier(t, "unexempt")
+	if _, err := unexempt.reserveNonraw(f.ctx, collated); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
+		t.Fatalf("unexempt page video was admitted by reserve: %v deletes=%d", err, f.deletes())
 	}
 
 	f.mustSeed(t, deliveryExemptOutsideWindow, collatedRow(f))
@@ -412,29 +413,30 @@ func TestR2NonrawExemptionLaneRetiresOutsideWindow(t *testing.T) {
 		t.Fatalf("exempt page video classified %s (%s)", class, reason)
 	}
 	result, err := f.runBatch(t, "outside_window", inverseNonrawCollated, collated)
-	if err != nil || result.Deleted != 1 || f.deletes() != 1 {
+	if !errors.Is(err, r2.ErrR2DeleteHeld) || result.Deleted != 0 || f.deletes() != 0 {
 		t.Fatalf("outside_window batch: %+v %v deletes=%d", result, err, f.deletes())
 	}
 
-	// confident_repair is hard-closed, so the repair stays held and never
-	// reaches the wire.
+	// confident_repair is hard-closed, so the repair stays held before the hold
+	// even applies.
 	f.requirePageRetiredIsTheConstantContract(t)
-	if _, err := f.runBatch(t, "repair_held", inverseNonrawCollated, repair); !errors.Is(err, errInverseNonrawIneligible) {
-		t.Fatalf("a hard-closed repair reached the wire: %v", err)
+	repairApplier := f.applier(t, "repair_held")
+	if _, err := repairApplier.reserveNonraw(f.ctx, repair); !errors.Is(err, errInverseNonrawIneligible) {
+		t.Fatalf("a hard-closed repair was admitted by reserve: %v", err)
 	}
 	if _, present := f.store.objects[exemptRepairKey]; !present {
 		t.Fatal("the hard-closed confident repair was removed from the provider")
 	}
-	// The outside_window receipt is exact.
-	var kind, reason string
-	var source int64
-	if err = f.pool.QueryRow(f.ctx, `SELECT r.kind,r.source_id,r.reason FROM r2_object_retirements r
- JOIN r2_nonraw_intents i USING(bucket,object_key) JOIN r2_nonraw_attempts USING(bucket,object_key)
- JOIN r2_nonraw_events e USING(bucket,object_key) WHERE r.object_key=$1 AND i.kind=r.kind AND e.event='absent'`, f.key).Scan(&kind, &source, &reason); err != nil {
-		t.Fatal(err)
+	// The held lane wrote no receipt, intent, attempt or absence for the exempt
+	// output: nothing may claim it was deleted.
+	var rows int
+	if err = f.pool.QueryRow(f.ctx, `SELECT (SELECT count(*) FROM r2_object_retirements WHERE object_key=$1)
+ +(SELECT count(*) FROM r2_nonraw_intents WHERE object_key=$1)+(SELECT count(*) FROM r2_nonraw_attempts WHERE object_key=$1)
+ +(SELECT count(*) FROM r2_nonraw_events WHERE object_key=$1)`, f.key).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("held exempt output left %d durable rows (%v)", rows, err)
 	}
-	if kind != "collated" || source != f.outputID || reason != "owner_delivery_page_outside_window" {
-		t.Fatalf("outside_window receipt %s/%d/%s", kind, source, reason)
+	if _, present := f.store.objects[f.key]; !present {
+		t.Fatal("held exempt output left the provider")
 	}
 }
 
@@ -451,14 +453,18 @@ func TestR2NonrawExemptionRepairIdentityAndKeepEverything(t *testing.T) {
  SELECT 'stoarama',$1,'repair-etag',700,'confident_repair',id,'x',repeat('7',64) FROM r2_delivery_exemption_approvals WHERE roster_sha256=repeat('7',64)`, exemptRepairKey)
 	moved := inverseEntry{ObjectInfo: f.store.objects[exemptRepairKey], Class: inverseCollated}
 	moved.ETag = "rewritten"
-	if _, err := f.runBatch(t, "etag", inverseNonrawCollated, moved); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
+	a := f.applier(t, "etag_reserve")
+	defer a.ledger.close()
+	if _, err := a.reserveNonraw(f.ctx, moved); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
 		t.Fatalf("a hard-closed repair with another ETag reached the wire: %v", err)
 	}
 	data, _ := json.Marshal(map[string]any{"choices": map[string]any{"3": r2RetirePick{Choice: "all"}}})
 	if err := os.WriteFile(f.picks, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.runBatch(t, "keep_everything", inverseNonrawCollated, inverseEntry{ObjectInfo: f.store.objects[exemptRepairKey], Class: inverseCollated}); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
+	a2 := f.applier(t, "keep_everything_reserve")
+	defer a2.ledger.close()
+	if _, err := a2.reserveNonraw(f.ctx, inverseEntry{ObjectInfo: f.store.objects[exemptRepairKey], Class: inverseCollated}); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
 		t.Fatalf("a hard-closed repair reached the wire: %v", err)
 	}
 	var intents int
@@ -546,12 +552,6 @@ func TestR2NonrawExemptionNeverReleasesDerivedRAW(t *testing.T) {
 	if class, reason := classify(); class != inverseDelivery {
 		t.Fatalf("partition classified a derived-held RAW source %s (%s)", class, reason)
 	}
-	// The batch must fail with the RESERVE refusal itself, not merely some error:
-	// the derived RAW delivery guard is what stops it.
-	if _, err := f.runBatch(t, "raw_lane", inverseOutsideKeep28, raw); err == nil || !strings.Contains(err.Error(), "live key protection veto") || f.deletes() != 0 {
-		t.Fatalf("delivery-mode RAW batch reached the wire: %v deletes=%d", err, f.deletes())
-	}
-
 	// Live authorize, directly, under the owner fence policy.
 	picks, err := loadR2RetirePicks(f.picks)
 	if err != nil {
@@ -573,6 +573,11 @@ func TestR2NonrawExemptionNeverReleasesDerivedRAW(t *testing.T) {
 	a := &inverseApplier{pool: f.pool, store: f.sdk, protection: protection, ledger: ledger, keEpoch: epoch,
 		opts:    inverseApplyOptions{Lane: inverseOutsideKeep28, Picks: f.picks, DrainEvidence: f.drain, DrainSHA: f.drainSHA, ManifestSHA: strings.Repeat("d", 64), SummarySHA: strings.Repeat("c", 64)},
 		summary: inverseSummary{Version: 1, Bucket: "stoarama", EndpointSHA256: f.sdk.EndpointSHA256(), CreatedAt: time.Now().UTC(), PolicySHA256: f.policy, PicksSHA256: picks.SHA256, ReadOnly: true}}
+	// The derived RAW delivery guard is what stops the reserve itself.
+	if _, err := a.reserve(f.ctx, raw); err == nil || !strings.Contains(err.Error(), "live key protection veto") || f.deletes() != 0 {
+		t.Fatalf("delivery-mode RAW reserve reached the wire: %v deletes=%d", err, f.deletes())
+	}
+
 	tx, err := f.pool.Begin(f.ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -670,7 +675,9 @@ func TestR2NonrawPageStreamDivergesFromOutputStream(t *testing.T) {
 	if err := os.WriteFile(f.picks, mustPickJSON(t, f.windows[3], map[string]r2RetirePick{"4": {Choice: "all"}}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.runBatch(t, "diverged", inverseNonrawCollated, f.collatedEntry()); !errors.Is(err, errInverseNonrawIneligible) || !strings.Contains(err.Error(), "page recording stream") || f.deletes() != 0 {
+	a := f.applier(t, "diverged_reserve")
+	defer a.ledger.close()
+	if _, err := a.reserveNonraw(f.ctx, f.collatedEntry()); !errors.Is(err, errInverseNonrawIneligible) || !strings.Contains(err.Error(), "page recording stream") || f.deletes() != 0 {
 		t.Fatalf("diverged page recording stream reached the wire: %v deletes=%d", err, f.deletes())
 	}
 }
@@ -708,12 +715,12 @@ func TestR2NonrawWirePartialResponseIsHardFailure(t *testing.T) {
 			f.store.wire = map[string]string{f.key: mode}
 			f.store.mu.Unlock()
 			_, err := f.runBatch(t, "partial", inverseNonrawCollated, collatedMemberEntry(f))
-			if err == nil || errors.Is(err, errInverseWireAmbiguous) || f.deletes() != 1 {
+			if !errors.Is(err, r2.ErrR2DeleteHeld) || errors.Is(err, errInverseWireAmbiguous) || f.deletes() != 0 {
 				t.Fatalf("%s: %v deletes=%d", mode, err, f.deletes())
 			}
 			var absent int
 			if qErr := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM r2_nonraw_events WHERE object_key=$1`, f.key).Scan(&absent); qErr != nil || absent != 0 {
-				t.Fatalf("%s: absence published over a hard failure (%d, %v)", mode, absent, qErr)
+				t.Fatalf("%s: absence published over a held DELETE (%d, %v)", mode, absent, qErr)
 			}
 		})
 	}
@@ -780,7 +787,27 @@ func TestR2NonrawExemptionNeverReleasesDerivedRAWKeep28(t *testing.T) {
 	f.store.mu.Unlock()
 	raw := inverseEntry{ObjectInfo: f.store.objects[rawKey], Class: inverseKeep28}
 	// Keep-28 custody is otherwise valid; the delivery guard is the only veto.
-	if _, err := f.runBatch(t, "keep28", inverseNASKeep28, raw); err == nil || !strings.Contains(err.Error(), "live key protection veto") || f.deletes() != 0 {
+	picks, err := loadR2RetirePicks(f.picks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protection, err := loadInverseApplyProtection(f.ctx, f.pool, "stoarama", picks, f.windows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := openInverseLedger(filepath.Join(f.root, "keep28-reserve.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.close()
+	var epoch int64
+	if err = f.pool.QueryRow(f.ctx, `SELECT epoch FROM r2_inverse_ke_epoch`).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	keep28 := &inverseApplier{pool: f.pool, store: f.sdk, protection: protection, ledger: ledger, keEpoch: epoch,
+		opts:    inverseApplyOptions{Lane: inverseNASKeep28, Picks: f.picks, DrainEvidence: f.drain, DrainSHA: f.drainSHA, ManifestSHA: strings.Repeat("d", 64), SummarySHA: strings.Repeat("c", 64)},
+		summary: inverseSummary{Version: 1, Bucket: "stoarama", EndpointSHA256: f.sdk.EndpointSHA256(), CreatedAt: time.Now().UTC(), PolicySHA256: f.policy, PicksSHA256: picks.SHA256, ReadOnly: true}}
+	if _, err := keep28.reserve(f.ctx, raw); err == nil || !strings.Contains(err.Error(), "live key protection veto") || f.deletes() != 0 {
 		t.Fatalf("keep-28 custody bypassed the derived RAW delivery guard: %v deletes=%d", err, f.deletes())
 	}
 }
@@ -827,22 +854,27 @@ func TestR2NonrawOffPageDependencyFollowsOwnerScopeButPendingCopyHolds(t *testin
 	}
 	copyItem("pending", "", "waiting to be transferred")
 	guards("pending", true)
-	if _, err := f.runBatch(t, "pending_copy", inverseNonrawCollated, f.collatedEntry()); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
+	a := f.applier(t, "pending_copy_reserve")
+	if _, err := a.reserveNonraw(f.ctx, f.collatedEntry()); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
 		t.Fatalf("pending NAS copy did not hold the output: %v deletes=%d", err, f.deletes())
 	}
 	copyItem("blocked", "checksum_mismatch", "blocked")
 	guards("blocked", true)
-	if _, err := f.runBatch(t, "blocked_copy", inverseNonrawCollated, f.collatedEntry()); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
+	if _, err := a.reserveNonraw(f.ctx, f.collatedEntry()); !errors.Is(err, errInverseNonrawIneligible) || f.deletes() != 0 {
 		t.Fatalf("blocked NAS copy did not hold the output: %v deletes=%d", err, f.deletes())
 	}
 	// With the copy verified the guard is released, so this cannot pass by always
 	// holding.
 	copyItem("verified", "", "verified")
 	guards("verified", false)
-	// Verified copy: the off-page dependency then follows the owner scope.
+	// Verified copy: the off-page dependency then follows the owner scope, so
+	// reserve admits it; the source-only hold still refuses the wire.
 	copyItem("verified", "", "verified")
-	if _, err := f.runBatch(t, "verified_copy", inverseNonrawCollated, f.collatedEntry()); err != nil || f.deletes() != 1 {
-		t.Fatalf("verified off-page dependency did not follow the owner scope: %v deletes=%d", err, f.deletes())
+	if _, err := f.runBatch(t, "verified_copy", inverseNonrawCollated, f.collatedEntry()); !errors.Is(err, r2.ErrR2DeleteHeld) || f.deletes() != 0 {
+		t.Fatalf("held verified off-page dependency: %v deletes=%d", err, f.deletes())
+	}
+	if f.nonrawIntents(t) != 0 {
+		t.Fatalf("held verified off-page dependency wrote %d intents", f.nonrawIntents(t))
 	}
 }
 

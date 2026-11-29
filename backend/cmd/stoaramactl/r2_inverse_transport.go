@@ -445,24 +445,13 @@ func (s *inverseSDKStore) confirmAbsent(ctx context.Context, key string) error {
 		return inverseAbsence(err)
 	})
 }
+
+// deleteOnce is held. It performs no authority check and builds no request: no
+// RAW or keep-28 inverse lane may send an R2 DELETE until the verified
+// keep-list deleter owns every delete. A held call never reached the provider,
+// so its caller keeps the key and records no absence.
 func (s *inverseSDKStore) deleteOnce(ctx context.Context, authority *inverseDeleteAuthority) error {
-	if err := authority.requireWire(ctx, s.Bucket(), s.EndpointSHA256()); err != nil {
-		return err
-	}
-	template, ok := s.transport.(*http.Transport)
-	if !ok {
-		return errors.New("inverse DELETE needs the HTTP/1.1 transport template")
-	}
-	wire := &inverseWire{gate: authority.gate}
-	transport := &inverseDeleteTransport{base: wire.transport(template), authority: authority, bucket: s.Bucket(), endpoint: s.EndpointSHA256(), wire: wire}
-	_, err := s.sdk.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.Bucket()), Key: aws.String(authority.binding.Key)}, func(o *s3.Options) {
-		o.Retryer = aws.NopRetryer{}
-		o.HTTPClient = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	})
-	if err != nil && wire.lostAfterClose() {
-		return fmt.Errorf("%w: %w", errInverseWireAmbiguous, err)
-	}
-	return err
+	return errInverseDeleteHeld
 }
 
 // errInverseWireAmbiguous marks a DELETE whose request its own connection

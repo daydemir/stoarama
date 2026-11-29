@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -594,86 +595,43 @@ INSERT INTO nas_stitch_corpus(sha256,body) VALUES('5b2765ecb4f6483c8e48b5a6c958c
 	exec(`ALTER TABLE nas_r2_copy_items DISABLE TRIGGER nas_r2_stitch_copy_evidence_guard;
  UPDATE nas_r2_copy_items SET stitch_read_grants_until=clock_timestamp()-interval '1 second' WHERE kind='stitch_output';
  ALTER TABLE nas_r2_copy_items ENABLE TRIGGER nas_r2_stitch_copy_evidence_guard;`)
-	staleFence, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		t.Fatal(err)
+	// The staging DELETE is held source-only: every live gate still runs, then
+	// the call refuses before it commits its one-shot reservation, so no stage
+	// is ever left issued or recorded absent. No provider DELETE is sent.
+	if err := store.RetireStitchStage(ctx, 123, sha, proofExpiry, false); !errors.Is(err, r2.ErrR2DeleteHeld) {
+		t.Fatalf("staging retirement was not held: %v", err)
 	}
-	defer staleFence.Rollback(ctx)
-	var initialIntents int
-	if err := staleFence.QueryRow(ctx, `SELECT count(*) FROM nas_stitch_r2_stage_retirements`).Scan(&initialIntents); err != nil ||
-		initialIntents != 0 {
-		t.Fatal("could not establish an old snapshot before staging DELETE", err)
-	}
-	// Two real invocations race across the separately committed one-shot
-	// reservation while a RAW batch owns the executors' outer lock. The second
-	// cannot send while the first is on the wire.
-	release := holdSessionLock(t, pool, "7343226011173")
-	// Registered before any assertion: a failure above must release the session
-	// lock, the held DELETE and the staging-race transaction instead of leaving
-	// them checked out for pool.Close.
-	defer release()
-	defer func() {
-		abort.holdDelete.Store(false)
-		abort.release()
-	}()
-	abort.holdDelete.Store(true)
-	racing := make(chan error, 1)
-	go func() { racing <- store.RetireStitchStage(ctx, 123, sha, proofExpiry, false) }()
-	within(t, abort.deleteEntered, "first staging DELETE")
 	var reserved bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_stitch_r2_stage_retirements WHERE object_id=123)`).Scan(&reserved); err != nil || !reserved {
-		t.Fatal("first invocation reached the wire before its one-shot reservation committed", err)
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_stitch_r2_stage_retirements WHERE object_id=123)`).Scan(&reserved); err != nil || reserved {
+		t.Fatalf("held staging retirement committed a one-shot reservation: %v %v", reserved, err)
 	}
-	if err := store.RetireStitchStage(ctx, 123, sha, proofExpiry, false); err == nil || !strings.Contains(err.Error(), "stitch stage retirement busy") {
-		t.Fatal("a concurrent staging retirement invocation was admitted", err)
-	}
-	abort.holdDelete.Store(false)
-	abort.release()
-	if err := within(t, racing, "first staging retirement"); err == nil || !strings.Contains(err.Error(), "outcome unconfirmed") {
-		t.Fatalf("expected the provider to lose the DELETE result after both grants drained: %v", err)
-	}
-	release()
 	var stagingAbsent bool
 	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_certified_stitch_staging_absent(certificate)
  FROM nas_stitch_r2_certified_raw WHERE clip_id=901`).Scan(&stagingAbsent); err != nil || stagingAbsent {
-		t.Fatalf("unconfirmed staging DELETE became NAS unlink authority: %v %v", stagingAbsent, err)
+		t.Fatalf("held staging DELETE became NAS unlink authority: %v %v", stagingAbsent, err)
 	}
-	if _, err := staleFence.Exec(ctx, `DELETE FROM r2_retirement_writer_fences`); err == nil || !strings.Contains(err.Error(), "READ COMMITTED") {
-		t.Fatal("stale transaction snapshot removed the writer fence", err)
+	if _, err := pool.Exec(ctx, `UPDATE recording_clips SET object_key=$1,display_path='' WHERE id=901`, item.RelativePath); err != nil {
+		t.Fatalf("held staging DELETE still blocked a derived raw path: %v", err)
 	}
-	staleFence.Rollback(ctx)
-	if _, err := pool.Exec(ctx, `DELETE FROM r2_retirement_writer_fences`); err == nil || !strings.Contains(err.Error(), "have not drained") {
-		t.Fatal("unresolved staging delete allowed writer fence removal", err)
+	if _, err := pool.Exec(ctx, `UPDATE recording_clips SET object_key=$1,display_path=$2 WHERE id=901`, sourceKey, path); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind)
- VALUES('stoarama',$1,'stage-etag',100,'metadata')`, key); err == nil || !strings.Contains(err.Error(), "protects dependency admission") {
-		t.Fatal("unresolved staging delete allowed a conflicting delivery hold", err)
+	if err := store.RetireStitchStage(ctx, 123, sha, proofExpiry, false); !errors.Is(err, r2.ErrR2DeleteHeld) {
+		t.Fatalf("a second held invocation was not held: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE recording_clips SET object_key=$1,display_path='' WHERE id=901`, item.RelativePath); err == nil ||
-		!strings.Contains(err.Error(), "protects dependency admission") {
-		t.Fatal("derived raw path bypassed unresolved stage dependency", err)
+	if got := abort.deletes.Load(); got != 0 {
+		t.Fatalf("held staging retirement sent %d DELETEs", got)
 	}
-	if err := store.RetireStitchStage(ctx, 123, sha, proofExpiry, false); err == nil ||
-		!strings.Contains(err.Error(), "reconciliation") {
-		t.Fatal("ambiguous staging delete allowed a second wire attempt", err)
-	}
-	if got := abort.deletes.Load(); got != 1 {
-		t.Fatalf("staging retirement sent %d DELETEs", got)
-	}
+	// Seed the reservation history the legacy/strict paths still reconcile, so
+	// the checks below keep proving existing receipts are never reissued.
 	tx, err = pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `UPDATE nas_stitch_r2_stage_retirements
- SET absence_observed_at=statement_timestamp(),strict_absence_observed_at=statement_timestamp() WHERE object_id=123`); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_stitch_r2_stage_retirements(object_id) VALUES(123)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.QueryRow(ctx, `SELECT nas_cleanup_certified_stitch_staging_absent(certificate)
- FROM nas_stitch_r2_certified_raw WHERE clip_id=901`).Scan(&stagingAbsent); err != nil || stagingAbsent {
-		t.Fatalf("unresolved abort on the earlier attempt cleared staging: %v %v", stagingAbsent, err)
-	}
-	if err := tx.Rollback(ctx); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("certified NAS cleanup waits for exact R2 retirement", func(t *testing.T) {
@@ -714,6 +672,10 @@ INSERT INTO nas_stitch_corpus(sha256,body) VALUES('5b2765ecb4f6483c8e48b5a6c958c
 				t.Fatalf("legacy staged receipt without strict confirmation cleared NAS gate: %v %v", stagingAbsent, err)
 			}
 			stageHeadResponse.Store(0)
+			// The hold never sent a DELETE, so a provider-side absence is the
+			// only way this disposable fixture can model a stage that is gone.
+			abort.forceAbsent.Store(true)
+			defer abort.forceAbsent.Store(false)
 			if err := store.RetireStitchStage(ctx, 123, sha, time.Time{}, true); err != nil {
 				t.Fatalf("staging retirement could not reconcile exact absence: %v", err)
 			}
@@ -741,7 +703,10 @@ type durhamStageAbortProbe struct {
 	response, lists, heads atomic.Int32
 	// Object DELETEs are counted. While holdDelete is set they wait for
 	// release; the first closes deleteEntered.
-	deletes                      atomic.Int32
+	deletes atomic.Int32
+	// forceAbsent makes the provider report the staged object gone without a
+	// DELETE, modelling an absence the held wire never sent.
+	forceAbsent                  atomic.Bool
 	holdDelete                   atomic.Bool
 	deleteEntered, deleteRelease chan struct{}
 	entered, released            sync.Once
@@ -845,7 +810,7 @@ func durhamStageTestProvider(t *testing.T, media []byte, sha, abortKey string, a
 		case r.Method == http.MethodDelete && completed && !deleted && r.Header.Get("If-Match") == `"stage-etag"`:
 			deleted = true
 			w.WriteHeader(http.StatusServiceUnavailable)
-		case r.Method == http.MethodHead && deleted:
+		case r.Method == http.MethodHead && (deleted || abort.forceAbsent.Load()):
 			switch stageHeadResponse.Load() {
 			case 1:
 				w.Header().Set("x-amz-delete-marker", "true")

@@ -778,6 +778,12 @@ func (c *Client) ListPrefixWithPage(ctx context.Context, prefix string, limit in
 // interpret a no-op wire request as permission to mutate their catalog.
 var ErrLegacyDeleteRetired = errors.New("legacy object deletion is retired; use reviewed r2-retire with verified NAS stitching authority")
 
+// ErrR2DeleteHeld is the single sentinel every remaining R2 DELETE boundary
+// returns before it builds a request. Deletion is held pending the verified
+// keep-list deleter: only the r2prune CLI may ever send one. A caller must treat
+// it as a non-terminal refusal, never as an ambiguous or unanswered DELETE.
+var ErrR2DeleteHeld = errors.New("R2 deletion is held pending the verified keep-list deleter; no DELETE was sent")
+
 func (c *Client) DeleteObjects(ctx context.Context, keys []string) error {
 	return ErrLegacyDeleteRetired
 }
@@ -787,32 +793,14 @@ func (c *Client) DeleteObject(ctx context.Context, key string) error {
 	return ErrLegacyDeleteRetired
 }
 
-// DeleteObjectOnce performs exactly one unconditional wire attempt. A lost
-// response is ambiguous: retirement must retain its intent and re-HEAD on resume.
-// The caller must first commit the guarded r2_retirement_reservations row for
-// this exact key and insert its guarded r2_object_retirements receipt in the
-// still-open transaction it commits after the DELETE: both writes are where
-// owner keep holds, delivery holds and the other retirement guards refuse the
-// key, so the guards run before the wire. New lanes use the inverse executor,
-// whose wire authority is bound to the exact key and its guarded reservation.
+// DeleteObjectOnce is held. It performs no authority check and sends no
+// request: retirement must not reach the wire until the keep-list deleter
+// owns every R2 delete. A lost response was formerly ambiguous; a held call is
+// never in doubt, so callers keep their intent and record no absence.
+//
+// The signature is unchanged so existing callers still compile.
 func (c *Client) DeleteObjectOnce(ctx context.Context, key string, authority *stitchproof.Authority) error {
-	if err := authority.RequireWire(c.bucket, c.EndpointSHA256()); err != nil {
-		return err
-	}
-	if key == "" || strings.TrimSpace(key) != key {
-		return errors.New("single-attempt delete requires an exact key")
-	}
-	remaining, err := authority.Remaining()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, remaining)
-	defer cancel()
-	_, err = c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(key)}, func(o *s3.Options) {
-		o.Retryer = aws.NopRetryer{}
-		o.HTTPClient = &http.Client{Transport: retirementTransport{c.deleteTransport, authority, c.bucket, c.EndpointSHA256()}, CheckRedirect: refuseRetirementRedirect}
-	})
-	return err
+	return ErrR2DeleteHeld
 }
 
 func refuseRetirementRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

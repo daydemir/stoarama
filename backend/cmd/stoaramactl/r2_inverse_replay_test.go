@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
 func TestR2InverseRecorderReplayVeto(t *testing.T) {
@@ -37,8 +40,10 @@ func TestR2InverseRecorderReplayVeto(t *testing.T) {
 	if _, err := f.pool.Exec(f.ctx, `UPDATE recording_jobs SET status='done',completed_at=now()`); err != nil {
 		t.Fatal(err)
 	}
+	// With no recorder replay, the key is selected but the source-only hold
+	// refuses the wire: the veto never became a DELETE.
 	result, err := applyInverse(f.ctx, f.pool, f.sdk, f.options)
-	if err != nil || result.Deleted != 1 || f.deletes() != 1 {
+	if !errors.Is(err, r2.ErrR2DeleteHeld) || result.Deleted != 0 || f.deletes() != 0 {
 		t.Fatalf("inactive recorder blocked: %+v %v", result, err)
 	}
 }
