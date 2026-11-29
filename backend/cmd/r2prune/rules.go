@@ -35,6 +35,7 @@ const (
 	// The keep-list admission classes: a delete-class row whose survivor proof
 	// does not hold is protected here and never enters the manifest.
 	protectKeepList            class = "protect_keep_list"
+	protectRefuseList          class = "protect_refuse_list"
 	protectNoSurvivor          class = "protect_no_survivor"
 	protectCandidateUnverified class = "protect_candidate_unverified"
 	protectSurvivorUnprotected class = "protect_survivor_unprotected"
@@ -149,6 +150,13 @@ type ruleFiles struct {
 	candidateReceipts                                 string
 	keepPrevious                                      string
 	keepSources                                       string
+	// refuseKeys are the live GSS delivery roster files: every key a live page
+	// links, one per last TSV column. A candidate key named here is protected by
+	// key alone, whatever other proof it carries.
+	refuseKeys []string
+	// refusePrevious is the roster as the previous run saw it; every key in it
+	// must still be in --refuse-keys, so the refuse set only grows.
+	refusePrevious string
 	// allowedPrefixes are the only key prefixes this run may delete under. They
 	// are values, not a file, and are pinned into the summary like one.
 	allowedPrefixes []string
@@ -201,6 +209,14 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.candidateReceipts, "candidate-receipts", "", "independent candidate receipts JSONL: {key,size,etag,sha256,source}; the only source of a candidate's SHA-256")
 	fs.StringVar(&f.keepPrevious, "keep-previous", "", "the previous run's keep list; every key in it must still be in --keep with identical bytes")
 	fs.StringVar(&f.keepSources, "keep-sources", "", "comma-separated sources --keep must each cover at least once, e.g. served,rollback,ke-cover")
+	fs.Func("refuse-keys", "live GSS delivery roster TSV (repeatable, at least one required): the last tab-separated column of each non-empty line is an R2 key that must never be deleted", func(v string) error {
+		if v == "" {
+			return errors.New("empty --refuse-keys")
+		}
+		f.refuseKeys = append(f.refuseKeys, v)
+		return nil
+	})
+	fs.StringVar(&f.refusePrevious, "refuse-previous", "", "the previous run's refuse roster; every key in it must still be in --refuse-keys, so the refuse set only grows")
 	fs.StringVar(&f.lockReadback, "lock-readback", "", "JSON body of Cloudflare's GET bucket lock response, taken right before the run; only enabled rules with an Indefinite condition and a non-empty prefix admit an R2 survivor, and lock rules must not be modified during the run")
 	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
 	fs.StringVar(&f.unlockedAck, "unlocked-survivors-ack", "", "only valid while every other R2 delete path is held and no GSS release, K write or lock change happens during the run; the only accepted value is "+unlockedSurvivorsAck+", which admits an unlocked survivor only for a K member whose source is served, rollback or ke-cover")
@@ -238,7 +254,7 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
 		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
 		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
-		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback}
+		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious}
 	for name, p := range files {
 		if p == "" {
 			continue
@@ -255,6 +271,16 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 			return nil, err
 		}
 		out[fmt.Sprintf("keep_%d", i+1)] = sum
+	}
+	// The live delivery roster is an input like any other: each file's digest
+	// is pinned, and the previous roster's, so a batch can see the set grow or
+	// shrink before it writes.
+	for i, p := range f.refuseKeys {
+		sum, err := hash(p)
+		if err != nil {
+			return nil, err
+		}
+		out[fmt.Sprintf("refuse_%d", i+1)] = sum
 	}
 	// The allowed prefixes and required keep sources are values on the command
 	// line, pinned so a rerun cannot widen either without a fresh review. They

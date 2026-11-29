@@ -282,9 +282,13 @@ type runHeader struct {
 	// admitted unlocked survivors under, empty when every survivor needed a lock.
 	UnlockedSurvivorsAck string   `json:"unlocked_survivors_ack,omitempty"`
 	KeepSources          []string `json:"keep_sources"`
-	NASMaxAge            string   `json:"nas_max_age"`
-	Limit                int      `json:"limit"`
-	StartedAt            string   `json:"started_at"`
+	// RefuseSHA256 and RefuseKeys pin the live delivery roster this run judged
+	// candidates against, and how many distinct keys it held.
+	RefuseSHA256 string `json:"refuse_sha256"`
+	RefuseKeys   int    `json:"refuse_keys"`
+	NASMaxAge    string `json:"nas_max_age"`
+	Limit        int    `json:"limit"`
+	StartedAt    string `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -373,6 +377,7 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 	enc := json.NewEncoder(lw)
 	run.Limit, run.StartedAt = limit, clock().UTC().Format(time.RFC3339Nano)
 	run.PinsSHA256 = adm.pins
+	run.RefuseSHA256, run.RefuseKeys = adm.refuseDigest, adm.refuseCount
 	// The header is on disk before any HEAD or DeleteObjects: a crash must
 	// leave the run's own pins behind it.
 	if err := enc.Encode(run); err != nil {

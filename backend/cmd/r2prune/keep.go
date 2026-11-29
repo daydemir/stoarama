@@ -193,6 +193,12 @@ type admission struct {
 	maxAge   time.Duration // --nas-max-age, re-checked before every batch
 	pins     string        // SHA-256 of the pins file as planned
 	loadedAt time.Time
+	// refuse is the live GSS delivery roster keyed by R2 key: every key a live
+	// page links, which no run may delete even with a full survivor proof.
+	// refuseDigest and refuseCount record the set as loaded, for the ledger.
+	refuse       map[string]bool
+	refuseDigest string
+	refuseCount  int
 	// files is the run's own configured inputs and want their digests as
 	// loaded, so a batch boundary can re-hash every one of them and refuse on
 	// any difference from the reviewed plan.
@@ -323,8 +329,9 @@ func (a *admission) survivorFrozen(key string) bool {
 // malformed proof refuses the run rather than admitting a key.
 func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if len(f.keep) == 0 || f.survivors == "" || f.nasKeep20 == "" || f.best14Pins == "" ||
-		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 {
-		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous and --allowed-prefix are required")
+		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 ||
+		len(f.refuseKeys) == 0 || f.refusePrevious == "" {
+		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous, --allowed-prefix, --refuse-keys (at least one) and --refuse-previous are required")
 	}
 	unlocked, err := f.unlockedSurvivors()
 	if err != nil {
@@ -379,6 +386,9 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 		return nil, err
 	}
 	if err := a.loadNAS(in, f.nasKeep20); err != nil {
+		return nil, err
+	}
+	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious); err != nil {
 		return nil, err
 	}
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
@@ -594,6 +604,7 @@ func (a *admission) loadNAS(in *inputSet, path string) error {
 // summary.json counts each refusal exactly once per class.
 var admissionReason = map[class]string{
 	protectKeepList:            "keep_list",
+	protectRefuseList:          "refuse_list",
 	protectNoSurvivor:          "no_survivor",
 	protectCandidateUnverified: "candidate_unverified",
 	protectSurvivorUnprotected: "survivor_unprotected",
@@ -610,6 +621,12 @@ var admissionReason = map[class]string{
 // the receipt's, never the manifest's and never the survivors file's. Any row
 // these proofs do not cover is kept, never deleted.
 func (a *admission) admit(o object) (class, bool) {
+	if a.refused(o.Key) {
+		// The live delivery roster protects by key alone: most of its rows have
+		// no SHA-256 and could never be a K row, so proof of bytes is not what
+		// keeps them. Nothing admits such a key.
+		return protectRefuseList, true
+	}
 	if _, ok := a.keep[o.Key]; ok {
 		return protectKeepList, true
 	}
