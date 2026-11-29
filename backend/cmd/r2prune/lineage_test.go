@@ -428,6 +428,25 @@ func TestLineageEveryOtherHoldStillProtects(t *testing.T) {
 			t.Fatalf("without the retirement acknowledgement the page_link holds, got %s %+v", got, sum.Delete)
 		}
 	})
+	t.Run("stitch closure", func(t *testing.T) {
+		f := newLineageFixture(t, func(f *lineageFixture) {
+			addRow(t, f.files.closure, "window_output_input\t"+lineageOut)
+		})
+		all, _, sum := lineagePlanAll(t, f, lineageBench())
+		if got := all[lineageOut]; got != protectStitchClosure || sum.Delete.Objects != 0 {
+			t.Fatalf("a stitch-closure key must stay, got %s %+v", got, sum.Delete)
+		}
+	})
+	t.Run("unreleased controller prefix", func(t *testing.T) {
+		f := newLineageFixture(t, func(f *lineageFixture) {
+			addRow(t, f.files.controller,
+				`{"type":"prefix","bucket":"stoarama","prefix":"joined/goodplus-20260821-generation-1/","reasons":["delivery_repairs_and_unresolved_stitch_provenance"]}`)
+		})
+		all, _, sum := lineagePlanAll(t, f, lineageBench())
+		if got := all[lineageOut]; got != protectUnclassified || sum.Delete.Objects != 0 {
+			t.Fatalf("a key under an unreleased controller prefix must stay, got %s %+v", got, sum.Delete)
+		}
+	})
 	t.Run("raw kind", func(t *testing.T) {
 		f := newLineageFixture(t, func(f *lineageFixture) {
 			f.files.identities = writeFile(t, f.dir, "ids.tsv",
