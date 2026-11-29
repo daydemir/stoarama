@@ -154,8 +154,8 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 	we := time.Unix(w0+20*day, 0).UTC().Format(time.RFC3339)
 	controller := strings.Join([]string{
 		`{"type":"meta","bucket":"stoarama","unmapped":"protect","keep_everything_stream_ids":[20]}`,
-		`{"type":"stream_window","stream_id":10,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `"}`,
-		`{"type":"stream_window","stream_id":20,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `"}`,
+		`{"type":"stream_window","stream_id":10,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `","timezone":"UTC"}`,
+		`{"type":"stream_window","stream_id":20,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `","timezone":"UTC"}`,
 	}, "\n") + "\n"
 	keep := writeFile(t, dir, "keep.jsonl", fmt.Sprintf(
 		`{"key":%q,"size":400,"sha256":%q,"etag":%q,"source":"ke-cover","covers":[{"key":%q,"size":100,"sha256":%q}]}`+"\n"+

@@ -57,6 +57,7 @@ const (
 	// row.
 	protectNASOutsideWindow    class = "protect_nas_survivor_outside_window"
 	protectSurvivorMutated     class = "protect_survivor_mutated_at_or_after_verify"
+	protectNASOwnRowMissing    class = "protect_nas_own_inventory_row_missing"
 	protectBest14DayIncomplete class = "protect_best14_day_incomplete"
 	protectBest14CoverUnserved class = "protect_best14_cover_not_a_served_keep_row"
 )
@@ -105,6 +106,79 @@ type identity struct {
 }
 
 type window struct{ Start, End int64 } // [Start, End) unix seconds
+
+// keep20LeadDays and keep14LenDays are the pinned policy's shape: the 20-day
+// keep window opens three local days before the best-14 winner and the winner
+// covers fourteen local days. The best-14 window is therefore the keep window's
+// fourth through seventeenth local days.
+const (
+	keep20LeadDays = 3
+	keep14LenDays  = 14
+)
+
+// best14WindowFromKeep20 derives one stream's best-14 local-day window from its
+// pinned 20-day keep window. Every bound is a local midnight in the stream's
+// zone, so the days are advanced there rather than by fixed seconds: a window
+// crossing a DST change is not a whole number of UTC days.
+func best14WindowFromKeep20(w window, loc *time.Location) window {
+	s := time.Unix(w.Start, 0).In(loc)
+	e := time.Unix(w.End, 0).In(loc)
+	best := time.Date(s.Year(), s.Month(), s.Day()+keep20LeadDays, 0, 0, 0, 0, loc)
+	last := time.Date(e.Year(), e.Month(), e.Day()-keep20LeadDays, 0, 0, 0, 0, loc)
+	if !last.After(best) {
+		last = best.AddDate(0, 0, keep14LenDays)
+	}
+	return window{best.Unix(), last.Unix()}
+}
+
+// streamLocation is the zone a stream's local days are computed in: the pinned
+// policy's, or UTC for a stream the controller policy never named.
+func (r *rules) streamLocation(stream int64) *time.Location {
+	if loc, ok := r.Locations[stream]; ok && loc != nil {
+		return loc
+	}
+	return time.UTC
+}
+
+// loadWindows resolves every pinned stream window's timezone and derives its
+// best-14 local-day window from it. It runs only under the inventory basis: the
+// complete-days file names local dates, so a stream whose zone the pinned policy
+// cannot resolve has no local day this run may judge, and the run refuses rather
+// than falling back to UTC and deciding on a day the ledger never meant.
+func (r *rules) loadWindows() error {
+	for stream, w := range r.Windows {
+		name := strings.TrimSpace(r.WindowTZ[stream])
+		if name == "" {
+			return fmt.Errorf("stream %d: the pinned policy names no timezone, so no local best-14 day can be judged", stream)
+		}
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			return fmt.Errorf("stream %d: pinned timezone %q: %w", stream, name, err)
+		}
+		r.Locations[stream] = loc
+		r.Best14[stream] = best14WindowFromKeep20(w, loc)
+	}
+	return nil
+}
+
+// inBest14Window reports whether any direct catalog identity of a key lies inside
+// its stream's best-14 window. It is the gate every in-window candidate enters,
+// whatever class the rules decided for it: a roster release, an ordinary keep-20
+// delete and a covered best-14 raw all rest on the same two facts.
+func (r *rules) inBest14Window(ids []identity) bool {
+	if len(ids) == 0 || derivedOnly(ids) {
+		return false
+	}
+	for _, id := range ids {
+		if id.Start <= 0 || id.End <= id.Start {
+			continue
+		}
+		if w, ok := r.Best14[id.Stream]; ok && id.Start < w.End && id.End > w.Start {
+			return true
+		}
+	}
+	return false
+}
 
 // collationManifestPrefix holds collation manifests, which this class never touches.
 const collationManifestPrefix = "joined/nightly-collation-v2/manifests"
@@ -166,6 +240,16 @@ type rules struct {
 	NASByKey       map[string]nasReceipt
 	NASMutations   map[string][]time.Time
 	RosterReleased map[string]bool
+	// WindowTZ is each stream's IANA timezone as the pinned controller policy
+	// names it, and Locations the resolved location every local-day question is
+	// judged in (UTC when the policy names none). Best14 is each stream's
+	// best-14 local-day window, derived from that same pinned 20-day window:
+	// the policy opens a keep window three local days before the best-14 winner
+	// and runs twenty local days, so the best-14 window is its fourth through
+	// seventeenth local days. All three are filled only under basisInventory.
+	WindowTZ  map[int64]string
+	Locations map[int64]*time.Location
+	Best14    map[int64]window
 	// Fresh is delete's listing taken right before the run, keyed like the
 	// plan snapshot: a key whose size, ETag or mtime moved is skipped.
 	Fresh map[string]object
@@ -378,7 +462,7 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.identities, "identities", "", "catalog identities TSV (sql/identities.sql)")
 	fs.StringVar(&f.dbProtect, "db-protect", "", "DB protect sets TSV (sql/protect.sql)")
 	fs.StringVar(&f.closure, "closure", "", "20-day stitch input closure TSV (sql/closure.sql)")
-	fs.StringVar(&f.controller, "controller-protect", "", "controller protect-for-nas-20day.jsonl")
+	fs.StringVar(&f.controller, "controller-protect", "", "controller protect-for-nas-20day.jsonl; its stream_window rows carry each stream's pinned timezone, which the local best-14 days are computed in")
 	fs.StringVar(&f.picks, "picks", "", "owner r2-picks.json")
 	fs.StringVar(&f.recentFrom, "recent-from", "", "RFC3339: objects modified at or after this stay")
 	fs.StringVar(&f.derived, "derived-identities", "", "optional identities derived for keys with no catalog row")
@@ -574,7 +658,8 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 		return nil, fmt.Errorf("--recent-from: %w", err)
 	}
 	r := &rules{Windows: map[int64]window{}, KE: map[int64]bool{}, KEFolders: map[string]bool{}, Keys: map[string]keyRule{},
-		Closure: map[string]bool{}, Identities: map[string][]identity{}, RecentFrom: recent.Unix(), Released: map[string]bool{}}
+		Closure: map[string]bool{}, Identities: map[string][]identity{}, RecentFrom: recent.Unix(), Released: map[string]bool{},
+		WindowTZ: map[int64]string{}, Locations: map[int64]*time.Location{}, Best14: map[int64]window{}}
 	for _, name := range strings.Split(f.release, ",") {
 		if name == "" {
 			continue
@@ -654,6 +739,12 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 		return nil, err
 	}
 	if r.NASBasis == basisInventory {
+		// The complete-days file is in local days, so every stream the basis
+		// judges needs its pinned timezone: a local day computed in the wrong
+		// zone would admit a raw on a day the ledger never called complete.
+		if err := r.loadWindows(); err != nil {
+			return nil, err
+		}
 		// The inventory proof is name and size; the SHA evidence path is a
 		// different proof of the same window, so carrying both would leave the
 		// run resting on whichever branch decided first.
@@ -720,6 +811,7 @@ func (r *rules) loadController(src sourceFile) error {
 			StreamID int64    `json:"stream_id"`
 			Start    string   `json:"start_utc"`
 			End      string   `json:"end_utc_exclusive"`
+			Timezone string   `json:"timezone"`
 			Key      string   `json:"key"`
 			Prefix   string   `json:"prefix"`
 			Reasons  []string `json:"reasons"`
@@ -750,6 +842,11 @@ func (r *rules) loadController(src sourceFile) error {
 				return fmt.Errorf("stream %d: invalid window", row.StreamID)
 			}
 			r.Windows[row.StreamID] = window{s.Unix(), e.Unix()}
+			// A stream window's local days are what the best-14 gate and the
+			// complete-days file speak in, so the pinned policy's timezone is
+			// kept with it. It is resolved where it is used: the inventory basis
+			// refuses a stream whose zone the policy does not name.
+			r.WindowTZ[row.StreamID] = strings.TrimSpace(row.Timezone)
 		case "key", "prefix":
 			if row.Bucket != r.Bucket || !meta || len(row.Reasons) == 0 {
 				return errors.New("controller key/prefix row before meta, without reasons or for another bucket")

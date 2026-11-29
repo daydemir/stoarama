@@ -316,10 +316,18 @@ func (a *admission) loadCompleteDays(in *inputSet, path string) error {
 // admitNASInventory is the inventory-basis admission of a candidate whose
 // survivor is a NAS copy: the same relative path and the same size on the NAS
 // are proof enough, provided the path was not mutated at or after its readback,
-// the candidate is inside the keep-20 window, and - for a best-14 candidate -
-// its stream-day is complete and its covering output is a served keep row. No
-// candidate SHA-256 is required; a receipt, when the run carries one, must
-// still describe the listed object.
+// the candidate is inside the keep-20 window, and - for a candidate inside its
+// stream's best-14 window - its stream-days are complete and a covering output
+// is a served keep row. No candidate SHA-256 is required; a receipt, when the
+// run carries one, must still describe the listed object.
+//
+// The requirement is the candidate's OWN row, not the survivor's: a NAS
+// inventory row proves the bytes of the path it names, so a candidate may only
+// rest on the row mapping its own key (key == "managed/acct-47/" +
+// relative_path at the candidate's size). An R2 survivor - a cover, a page key
+// - never stands in for that: the survivor may be an R2 cover, but the
+// candidate's own NAS row is still what the keep-20 proof names, and the R2
+// survivor's proof is re-run separately below.
 func (a *admission) admitNASInventory(r *rules, o object, row survivorRow) (class, bool) {
 	s := row.Survivor
 	if s.RelativePath == "" || s.Kind != "same" || s.Size != o.Size {
@@ -341,8 +349,9 @@ func (a *admission) admitNASInventory(r *rules, o object, row survivorRow) (clas
 	if !r.inKeep20Window(r.Identities[o.Key]) {
 		return protectNASOutsideWindow, true
 	}
-	// A best-14 raw leaves R2 because a served stitched output already holds its
-	// bytes: that claim was re-proved by admit above, and again by its cover's HEAD.
+	// A candidate receipt, when the run carries one, still has to describe the
+	// listed object: the NAS proof is name and size, not a licence for another
+	// size or ETag.
 	if receipt, ok := a.receipts[o.Key]; ok {
 		if receipt.Size != o.Size || receipt.ETag != o.ETag || receipt.Key != o.Key {
 			return protectCandidateUnverified, true
@@ -351,28 +360,97 @@ func (a *admission) admitNASInventory(r *rules, o object, row survivorRow) (clas
 	return "", false
 }
 
-// best14Gate requires the two best-14 facts the owner's conditions name: the
-// candidate's stream-day is complete in the live ledger, and a covering output
-// is a keep-list row the live generation serves.
-func (a *admission) best14Gate(r *rules, o object, rows []coverageRow) (class, bool) {
+// inventoryGates applies the inventory basis's two per-candidate proofs to any
+// in-window key, whatever survivor its row names: the candidate's own NAS
+// inventory row (the owner's keep-20-on-NAS rule) and, when the candidate is
+// inside its stream's best-14 window, the two best-14 facts. It is a no-op for a
+// key the pinned policy does not put inside its keep-20 window; such a key is an
+// ordinary outside-window delete that no NAS evidence is needed for.
+func (a *admission) inventoryGates(r *rules, o object) (class, bool) {
 	ids := r.Identities[o.Key]
-	if len(ids) == 0 || len(a.completeDays) == 0 {
-		return protectBest14DayIncomplete, true
+	if !r.inKeep20Window(ids) {
+		return "", false
 	}
+	if c, held := a.admitOwnNASRow(o); held {
+		return c, true
+	}
+	if f := a.best14GateFor(r, o); f != nil {
+		return f.class, true
+	}
+	return "", false
+}
+
+// admitOwnNASRow proves the candidate's own NAS inventory row: the row mapping
+// exactly this key (managed/acct-47/<relative_path>) at exactly its listed size,
+// unrestated by any mutation at or after that row's readback. It is the keep-20
+// evidence the owner approved, and an R2 survivor is never a substitute for it.
+func (a *admission) admitOwnNASRow(o object) (class, bool) {
+	if !strings.HasPrefix(o.Key, managedNASPrefix) {
+		return protectNASOwnRowMissing, true
+	}
+	path := strings.TrimPrefix(o.Key, managedNASPrefix)
+	if path == "" {
+		return protectNASOwnRowMissing, true
+	}
+	n, ok := a.nas[path]
+	if !ok {
+		return protectNASOwnRowMissing, true
+	}
+	if n.Size != o.Size {
+		return protectNASOwnRowMissing, true
+	}
+	verified, err := time.Parse(time.RFC3339, n.VerifiedAt)
+	if err != nil {
+		return protectSurvivorUnverified, true
+	}
+	if nasMutatedAtOrAfter(a.nasMutations, path, verified) {
+		return protectSurvivorMutated, true
+	}
+	return "", false
+}
+
+// gateFailure is one best-14 gate refusal: the class to report and which half of
+// the proof failed, for the boundary's error detail.
+type gateFailure struct {
+	class  class
+	detail string
+}
+
+// best14GateFor applies the best-14 gate to a candidate the rules and the pinned
+// policy put inside its stream's best-14 window: both facts the owner's
+// conditions name must hold, or the candidate is protected. A candidate outside
+// its stream's window needs neither, because the best-14 claim is not what holds
+// it. It returns nil when the gate does not apply or both facts hold.
+func (a *admission) best14GateFor(r *rules, o object) *gateFailure {
+	ids := r.Identities[o.Key]
+	if !r.inBest14Window(ids) {
+		return nil
+	}
+	if f := a.best14DayFailure(r, ids); f != nil {
+		return f
+	}
+	if len(a.best14ServedCovers(o, r.Best14Coverage[o.Key])) == 0 {
+		return &gateFailure{protectBest14CoverUnserved, "no served K cover"}
+	}
+	return nil
+}
+
+// best14DayFailure reports the first best-14 window day of a key's direct
+// catalog rows that the live ledger does not call complete. A row with no
+// interval cannot name a day at all, so it fails the day half.
+func (a *admission) best14DayFailure(r *rules, ids []identity) *gateFailure {
 	for _, id := range ids {
 		if id.Start <= 0 || id.End <= id.Start {
-			return protectBest14DayIncomplete, true
+			return &gateFailure{protectBest14DayIncomplete, "identity without an interval"}
 		}
-		for _, day := range clipDays(id.Start, id.End) {
+		loc := r.streamLocation(id.Stream)
+		for _, day := range localDays(id.Start, id.End, loc) {
 			if !a.completeDays[streamDay{id.Stream, day}] {
-				return protectBest14DayIncomplete, true
+				return &gateFailure{protectBest14DayIncomplete, fmt.Sprintf("stream %d day %s", id.Stream, day)}
 			}
 		}
 	}
-	if len(a.best14ServedCovers(o, rows)) == 0 {
-		return protectBest14CoverUnserved, true
-	}
-	return "", false
+	return nil
 }
 
 // best14ServedCovers returns the distinct covering outputs of a best-14
@@ -395,20 +473,21 @@ func (a *admission) best14ServedCovers(o object, rows []coverageRow) []keepObjec
 	return out
 }
 
-// clipDays names each calendar day a clip's span touches, in UTC: the complete
-// days file names the ledger's local dates, and a clip crossing local midnight
-// is only admitted when both days it touches are complete there.
-func clipDays(start, end int64) []string {
-	out := []string{utcDay(start)}
-	// A clip ending exactly at midnight on the next day holds no bytes on it.
-	last := utcDay(end - 1)
-	if last != out[0] {
+// localDay is the calendar day an instant falls on in loc, and localDays every
+// local calendar day a clip's span touches there. The complete-days file names
+// the ledger's local dates, so both are computed in the stream's own timezone
+// from the pinned policy, never in UTC: a Seoul clip at 08:00 local is on that
+// local day, not the UTC one before it.
+func localDay(unix int64, loc *time.Location) string {
+	return time.Unix(unix, 0).In(loc).Format("2006-01-02")
+}
+
+// localDays names each local day a clip's span touches. A clip ending exactly at
+// local midnight holds no bytes on the next day, so it names one day only.
+func localDays(start, end int64, loc *time.Location) []string {
+	out := []string{localDay(start, loc)}
+	if last := localDay(end-1, loc); last != out[0] {
 		out = append(out, last)
 	}
 	return out
-}
-
-// utcDay is the calendar day an instant falls on.
-func utcDay(unix int64) string {
-	return time.Unix(unix, 0).UTC().Format("2006-01-02")
 }

@@ -728,6 +728,7 @@ var admissionReason = map[class]string{
 	protectSurvivorUnlocked:    "survivor_unlocked",
 	protectNASOutsideWindow:    "nas_survivor_outside_window",
 	protectSurvivorMutated:     "survivor_mutated_at_or_after_verify",
+	protectNASOwnRowMissing:    "nas_own_inventory_row_missing",
 	protectBest14DayIncomplete: "best14_day_incomplete",
 	protectBest14CoverUnserved: "best14_cover_not_a_served_keep_row",
 }
@@ -766,13 +767,12 @@ func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 		}
 		return "", false
 	}
-	if a.nasBasis == basisInventory && c == deleteBest14RawStitched {
-		// A best-14 raw leaves R2 because a served stitched output already holds
-		// its bytes. Under this mode that claim is gated on the owner's two
-		// facts whatever holds the survivor: the stream-day is complete in the
-		// live ledger, and a covering output is a served keep-list row. Its HEAD
-		// is proved again at the batch boundary.
-		if c, held := a.best14Gate(r, o, r.Best14Coverage[o.Key]); held {
+	if a.nasBasis == basisInventory {
+		// The owner's keep-20-on-NAS rule and the best-14 gate hold for every
+		// in-window candidate, not only for the class whose name mentions them
+		// and not only for a candidate whose survivor is a NAS row: a survivor
+		// names a copy of the bytes, never the candidate's own inventory row.
+		if c, held := a.inventoryGates(r, o); held {
 			return c, true
 		}
 	}

@@ -714,11 +714,19 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 		}
 	}
-	// (c2) A best-14 candidate rests on a covering output the live generation
-	// serves. Under the inventory basis that cover is HEADed here too: it must
-	// still be the K row's exact bytes, or the raw's bytes are not proven to be
-	// in any served output and the batch never goes out.
+	// (c2) A candidate inside its stream's best-14 window rests on a covering
+	// output the live generation serves. Under the inventory basis that cover is
+	// HEADed here too, and every such candidate must have one: it must still be
+	// the K row's exact bytes, or the raw's bytes are not proven to be in any
+	// served output and the batch never goes out.
 	if err := checkBest14Covers(ctx, st, r, adm, rows); err != nil {
+		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+	}
+	// (c3) The owner's keep-20-on-NAS rule names the candidate's own inventory
+	// row, so it is proved again here for every in-window row: an R2 survivor
+	// (a cover, a page key) never stands on that row's behalf, and a mutation of
+	// the candidate's own path since the plan stops the batch.
+	if err := checkInventoryOwnRows(r, adm, rows); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 	}
 	// (d) A sibling file may have changed while these HEADs ran: re-hash every
@@ -780,19 +788,28 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 }
 
 // checkBest14Covers proves a best-14 candidate's covering output before the
-// wire. It runs only under --nas-survivor-basis inventory: the raw leaves R2
-// because a served stitched output already holds its bytes, so that output must
-// HEAD back as the exact K row - size and ETag equal - in addition to the NAS
-// survivor's own checks. Every candidate with a coverage row is checked whether
-// or not its own survivor is on the NAS. Any failure aborts the batch.
+// wire. It runs only under --nas-survivor-basis inventory: a candidate inside
+// its stream's best-14 window leaves R2 because a served stitched output already
+// holds its bytes, so that output must HEAD back as the exact K row - size and
+// ETag equal - in addition to the NAS survivor's own checks. Every in-window
+// candidate is checked whether or not its own survivor is on the NAS, and a row
+// with no serving cover aborts the batch rather than passing silently. Any
+// failure aborts the batch.
 func checkBest14Covers(ctx context.Context, st objectStore, r *rules, adm *admission, rows []manifestRow) error {
 	if r.NASBasis != basisInventory {
 		return nil
 	}
 	proven := map[string]bool{}
 	for _, row := range rows {
-		covers := adm.best14ServedCovers(object{Key: row.Key, Size: row.Size}, r.Best14Coverage[row.Key])
+		o := object{Key: row.Key, Size: row.Size}
+		covers := adm.best14ServedCovers(o, r.Best14Coverage[row.Key])
+		// Any candidate the rules call covered rests on that cover, and any
+		// candidate inside its best-14 window needs one whether or not the
+		// rules named the covered class.
 		if len(covers) == 0 {
+			if row.Class == deleteBest14RawStitched || r.inBest14Window(r.Identities[row.Key]) {
+				return fmt.Errorf("best14_cover_unproven:%s:no served K cover", row.Key)
+			}
 			continue
 		}
 		for _, k := range covers {
@@ -803,6 +820,27 @@ func checkBest14Covers(ctx context.Context, st objectStore, r *rules, adm *admis
 			if err := headProves(ctx, st, k.Key, k.Size, trimETag(k.ETag)); err != nil {
 				return fmt.Errorf("best14_cover_unproven:%s:%w", row.Key, err)
 			}
+		}
+	}
+	return nil
+}
+
+// checkInventoryOwnRows re-proves the candidate's own NAS inventory row for
+// every in-window row of a batch. The survivor row names a copy of the bytes;
+// the keep-20 proof is the mapping from the candidate's own key to its own NAS
+// path, which no cover can stand in for. A candidate whose row is absent, at
+// another size, or mutated at or after its readback aborts the batch.
+func checkInventoryOwnRows(r *rules, adm *admission, rows []manifestRow) error {
+	if r.NASBasis != basisInventory {
+		return nil
+	}
+	for _, row := range rows {
+		o := object{Key: row.Key, Size: row.Size}
+		if !r.inKeep20Window(r.Identities[row.Key]) {
+			continue
+		}
+		if c, held := adm.admitOwnNASRow(o); held {
+			return fmt.Errorf("nas_own_row_unproven:%s:%s:%s", string(c), admissionReason[c], row.Key)
 		}
 	}
 	return nil

@@ -20,11 +20,13 @@ type inventoryFixture struct {
 	*admissionFixture
 	inWindow  string // in-window raw: the inventory proof's ordinary case
 	outWindow string // raw outside every window: no NAS survivor may admit it
+	probe     string // the candidate a plan assertion reads ("" means inWindow)
 }
 
 const (
 	inventInWindow  = "managed/acct-47/a_folder/inwin.mp4"
 	inventOutWindow = "managed/acct-47/a_folder/outwin.mp4"
+	inventBest14    = "managed/acct-47/a_folder/best14.mp4"
 	inventCover     = "joined/recovery/objects/out.mp4"
 )
 
@@ -70,7 +72,8 @@ func newInventoryFixture(t *testing.T, mutate func(*inventoryFixture)) *inventor
 
 // inventoryBench is a listing holding every fixture key at its planned size.
 func inventoryBench() map[string]int64 {
-	return map[string]int64{inventInWindow: 100, inventOutWindow: 200, inventCover: 500, inventCoverKey(): 500}
+	return map[string]int64{inventInWindow: 100, inventOutWindow: 200, inventBest14: 100,
+		inventCover: 500, inventCoverKey(): 500}
 }
 
 // inventCoverKey is the fixture's Keep Everything key, re-exported for listings.
@@ -107,9 +110,17 @@ func (f *inventoryFixture) deleteAgainst(t *testing.T, fake *fakeStore, fresh, s
 	return ledger, runDelete(context.Background(), args)
 }
 
-// inventoryPlan plans the fixture listing and returns the in-window candidate's
+// inventoryPlan plans the fixture listing and returns the probe candidate's
 // classified row.
 func inventoryPlan(t *testing.T, f *inventoryFixture, listing map[string]int64) (class, string, summary) {
+	t.Helper()
+	got, reason, sum, _ := inventoryPlanAll(t, f, listing)
+	return got, reason, sum
+}
+
+// inventoryPlanAll also returns every classified row, keyed, so a test can assert
+// what a candidate other than the probe was decided.
+func inventoryPlanAll(t *testing.T, f *inventoryFixture, listing map[string]int64) (class, string, summary, map[string]class) {
 	t.Helper()
 	dir := t.TempDir()
 	rows := &strings.Builder{}
@@ -129,15 +140,22 @@ func inventoryPlan(t *testing.T, f *inventoryFixture, listing map[string]int64) 
 	if err := jsonUnmarshal(raw, &sum); err != nil {
 		t.Fatal(err)
 	}
+	probe := f.probe
+	if probe == "" {
+		probe = f.inWindow
+	}
+	all := map[string]class{}
 	var got class
 	var reason string
 	eachFileLine(t, filepath.Join(outDir, "classified.tsv"), func(line string) error {
-		if c := strings.Split(line, "\t"); c[0] == f.inWindow {
+		c := strings.Split(line, "\t")
+		all[c[0]] = class(c[2])
+		if c[0] == probe {
 			got, reason = class(c[2]), c[3]
 		}
 		return nil
 	})
-	return got, reason, sum
+	return got, reason, sum, all
 }
 
 // TestInventoryBasisAdmitsWithoutChecksums proves the owner's name-and-size
@@ -360,16 +378,61 @@ func appendNAS(t *testing.T, path string, rows ...nasReceipt) {
 	}
 }
 
+// appendSurvivor appends survivor rows to an existing file.
+func appendSurvivor(t *testing.T, path string, rows ...survivorRow) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	for _, r := range rows {
+		if err := enc.Encode(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// appendReceipt appends candidate receipts to an existing file.
+func appendReceipt(t *testing.T, path string, rows ...candidateReceipt) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	for _, r := range rows {
+		if err := enc.Encode(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // best14InventoryFixture adds a covered best-14 raw, its served K cover and the
-// coverage row. The raw is inside its window, so the rules decide
-// delete_best14_raw_stitched and admission gates on the owner's two best-14
-// facts.
+// coverage row. The raw sits inside its stream's derived best-14 local-day
+// window, so the rules decide delete_best14_raw_stitched and admission gates on
+// the owner's two best-14 facts.
 func best14InventoryFixture(t *testing.T) *inventoryFixture {
 	t.Helper()
 	return newInventoryFixture(t, func(f *inventoryFixture) {
 		dir := t.TempDir()
+		// The policy opens the keep window three local days before the best-14
+		// winner, so day four of the window is its first best-14 day.
+		f.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1",
+			inventBest14, w0+4*day, w0+4*day+60))
+		f.probe = inventBest14
 		f.files.best14Coverage = writeFile(t, dir, "coverage.tsv",
-			fmt.Sprintf("%s\t100\t%s\t500\n", f.inWindow, inventCover))
+			fmt.Sprintf("%s\t100\t%s\t500\n", inventBest14, inventCover))
+		f.files.best14CompleteDays = writeFile(t, dir, "days.tsv", "10\t2026-09-05\n")
+		// The best-14 raw carries its own NAS inventory row and survivor proof:
+		// the cover is a copy of its bytes, never a substitute for that row.
+		verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+		appendNAS(t, f.files.nasKeep20, nasReceipt{RelativePath: nasPath(inventBest14), Size: 100, VerifiedAt: verified})
+		appendSurvivor(t, f.files.survivors, survivorRow{Key: inventBest14, Survivor: survivorRef{
+			Store: "nas", RelativePath: nasPath(inventBest14), Size: 100, Kind: "same"}})
+		appendReceipt(t, f.files.candidateReceipts, candidateReceipt{Key: inventBest14, Size: 100, ETag: "e", Source: "catalog"})
 		f.setKeep(t,
 			keepObject{Key: inventCover, Size: 500, SHA256: shaOf(inventCover), ETag: "cover-etag", Source: "served"},
 			keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
@@ -436,12 +499,12 @@ func TestInventoryBest14RequiresCompleteDayAndServedCover(t *testing.T) {
 			tc.mutate(t, f)
 			f.files.refuseKeys = []string{writeRefuse(t, t.TempDir(), "refuse.tsv", f.ke)}
 			f.files.refusePrevious = f.files.refuseKeys[0]
-			got, reason, sum := inventoryPlan(t, f, inventoryBench())
+			got, reason, _, all := inventoryPlanAll(t, f, inventoryBench())
 			if got != tc.want {
 				t.Fatalf("got %s (%s), want %s", got, reason, tc.want)
 			}
-			if sum.Delete.Objects != 0 {
-				t.Fatalf("a refused best-14 candidate must not delete: %+v", sum.Delete)
+			if all[inventBest14].deletes() {
+				t.Fatalf("a refused best-14 candidate must not delete: %+v", all)
 			}
 		})
 	}
@@ -454,38 +517,45 @@ func TestInventoryBest14CoverHeadGatesTheBatch(t *testing.T) {
 	f := best14InventoryFixture(t)
 	f.files.refuseKeys = []string{writeRefuse(t, t.TempDir(), "refuse.tsv", f.ke)}
 	f.files.refusePrevious = f.files.refuseKeys[0]
-	got, reason, sum := inventoryPlan(t, f, inventoryBench())
+	got, reason, sum, all := inventoryPlanAll(t, f, inventoryBench())
 	if got != deleteBest14RawStitched {
 		t.Fatalf("a complete day with a served cover must delete, got %s (%s)", got, reason)
 	}
-	if sum.Delete.Objects != 1 {
-		t.Fatalf("only the covered raw may delete, got %+v (%+v)", sum.Delete, sum.ByClass)
+	// The fixture's other in-window raw is an ordinary keep-20 row on its own
+	// NAS inventory row; only the out-of-window and KE keys are held.
+	if sum.Delete.Objects != 2 || all[inventOutWindow].deletes() || all[f.ke].deletes() {
+		t.Fatalf("only the two in-window raws may delete, got %+v (%+v)", sum.Delete, sum.ByClass)
 	}
 	fresh, summaryPath, manifest, _ := f.planWith(t, inventoryBench())
 
 	// The cover no longer answers as the K row: the batch never goes out.
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		inventInWindow: {100, "e"}, inventOutWindow: {200, "e"}, f.ke: {106, keETag}, inventCover: {499, "cover-etag"}})
+		inventInWindow: {100, "e"}, inventBest14: {100, "e"}, inventOutWindow: {200, "e"}, f.ke: {106, keETag},
+		inventCover: {499, "cover-etag"}})
 	ledger, err := f.deleteAgainst(t, fake, fresh, summaryPath, manifest)
 	if err == nil {
 		t.Fatal("a cover that is not the K row must abort the batch")
 	}
-	if fake.deleteCount() != 0 || !fake.keeps(inventInWindow) {
+	if fake.deleteCount() != 0 || !fake.keeps(inventBest14, inventInWindow) {
 		t.Fatalf("an unproven cover sent %d DeleteObjects", fake.deleteCount())
 	}
 	_, rows := ledgerRows(t, ledger)
-	if len(rows) != 1 || rows[0].Outcome != outcomeSkippedSurvivor || !strings.Contains(rows[0].Detail, "best14_cover_unproven") {
+	if len(rows) == 0 || rows[0].Outcome != outcomeSkippedSurvivor || !strings.Contains(rows[0].Detail, "best14_cover_unproven") {
 		t.Fatalf("want the batch recorded best14_cover_unproven, got %+v", rows)
 	}
 
 	// With the cover exactly as kept, the raw goes and the cover stays.
 	fake = newFakeStore("stoarama", map[string]fakeObject{
-		inventInWindow: {100, "e"}, inventOutWindow: {200, "e"}, f.ke: {106, keETag}, inventCover: {500, "cover-etag"}})
+		inventInWindow: {100, "e"}, inventBest14: {100, "e"}, inventOutWindow: {200, "e"}, f.ke: {106, keETag},
+		inventCover: {500, "cover-etag"}})
 	if _, err := f.deleteAgainst(t, fake, fresh, summaryPath, manifest); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if fake.deleteCount() != 1 || fake.keeps(inventInWindow) || !fake.keeps(inventCover, f.ke) {
-		t.Fatalf("want exactly the raw deleted and its cover kept, got %d", fake.deleteCount())
+	if fake.deleteCount() != 1 || !fake.keeps(inventOutWindow, inventCover, f.ke) {
+		t.Fatalf("want exactly the best-14 raw deleted and its cover kept, got %d", fake.deleteCount())
+	}
+	if fake.keeps(inventBest14) {
+		t.Fatal("the admitted best-14 raw must be deleted")
 	}
 	if got := fake.headCount(inventCover); got != 1 {
 		t.Fatalf("the cover must be HEADed once, got %d", got)
@@ -643,3 +713,437 @@ func TestInventoryRosterReleaseRefusesWithoutTheNASProof(t *testing.T) {
 
 // jsonUnmarshal is json.Unmarshal without the import in every test file.
 func jsonUnmarshal(raw []byte, v any) error { return json.Unmarshal(raw, v) }
+
+// TestInventoryCandidateNeedsItsOwnNASRow proves the owner's rule that keep-20
+// is "on r2 but also on nas via keep 20": every in-window candidate needs the
+// NAS inventory row its OWN key names, at its own size. A survivor that points
+// at another same-size NAS row - even a valid one - is refused, and so is a key
+// with no row at all, whatever survivor it names.
+func TestInventoryCandidateNeedsItsOwnNASRow(t *testing.T) {
+	t.Run("survivor names another same-size NAS row", func(t *testing.T) {
+		const other = "managed/acct-47/a_folder/other.mp4"
+		f := newInventoryFixture(t, func(f *inventoryFixture) {
+			// A second in-window raw whose own key has no inventory row maps its
+			// survivor to the first raw's path: same size, same bytes claim, but
+			// not the row its own key names.
+			f.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1",
+				other, w0+day, w0+day+60))
+			appendSurvivor(t, f.files.survivors, survivorRow{Key: other,
+				Survivor: survivorRef{Store: "nas", RelativePath: nasPath(inventInWindow), Size: 100, Kind: "same"}})
+			appendReceipt(t, f.files.candidateReceipts, candidateReceipt{Key: other, Size: 100, ETag: "e", Source: "catalog"})
+			f.probe = other
+			f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+		})
+		dir := t.TempDir()
+		f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+		f.files.refusePrevious = f.files.refuseKeys[0]
+		listing := inventoryBench()
+		listing[other] = 100
+		got, reason, _, all := inventoryPlanAll(t, f, listing)
+		// The rules refuse it before admission (no row maps to its own key); the
+		// admission class names why when reached directly.
+		if got.deletes() || all[other].deletes() {
+			t.Fatalf("a candidate resting on another key's NAS row must be refused, got %s (%s)", got, reason)
+		}
+		if !all[inventInWindow].deletes() {
+			t.Fatal("the row's own key must still admit")
+		}
+		r, err := f.files.load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		adm, err := loadAdmission(newInputSet(), f.files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c, held := adm.admit(r, object{Key: other, Size: 100, ETag: "e", MTime: w0}, deleteWindowOnNAS); !held || c != protectNASOwnRowMissing {
+			t.Fatalf("admission must refuse the candidate for its missing own row, got %s %v", c, held)
+		}
+	})
+	t.Run("own row at another size", func(t *testing.T) {
+		f := newInventoryFixture(t, nil)
+		dir := t.TempDir()
+		verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+		// The own row lists a different size from the candidate listing.
+		writeJSONL(t, f.files.nasKeep20,
+			nasReceipt{RelativePath: nasPath(inventInWindow), Size: 99, VerifiedAt: verified},
+			nasReceipt{RelativePath: nasPath(inventOutWindow), Size: 200, VerifiedAt: verified})
+		f.files.nasMutations = writeFile(t, dir, "nas-mutations.tsv", "")
+		f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+		f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+		f.files.refusePrevious = f.files.refuseKeys[0]
+		got, reason, _, _ := inventoryPlanAll(t, f, inventoryBench())
+		if got.deletes() {
+			t.Fatalf("a candidate whose own row is at another size must be refused, got %s (%s)", got, reason)
+		}
+	})
+	t.Run("no row at all", func(t *testing.T) {
+		f := newInventoryFixture(t, nil)
+		dir := t.TempDir()
+		verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+		writeJSONL(t, f.files.nasKeep20,
+			nasReceipt{RelativePath: nasPath(inventOutWindow), Size: 200, VerifiedAt: verified})
+		f.files.nasMutations = writeFile(t, dir, "nas-mutations.tsv", "")
+		f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+		f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+		f.files.refusePrevious = f.files.refuseKeys[0]
+		got, reason, _, _ := inventoryPlanAll(t, f, inventoryBench())
+		if got.deletes() {
+			t.Fatalf("a candidate with no NAS row must be refused, got %s (%s)", got, reason)
+		}
+		// And admission names the missing own row, not just a generic hold.
+		r, err := f.files.load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		adm, err := loadAdmission(newInputSet(), f.files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c, held := adm.admit(r, object{Key: inventInWindow, Size: 100, ETag: "e", MTime: w0}, deleteWindowOnNAS); !held || c != protectNASOwnRowMissing {
+			t.Fatalf("admission must report the missing own row, got %s %v", c, held)
+		}
+	})
+}
+
+// TestInventoryRosterReleasedBest14RawNeedsCompleteDay proves the best-14 gate
+// reaches a roster-released keep-20 key, not only the covered class: a key the
+// rules release from the roster still cannot delete while its stream-day is
+// incomplete or its cover is unlisted.
+func TestInventoryRosterReleasedBest14RawNeedsCompleteDay(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(t *testing.T, f *inventoryFixture)
+		want   class
+	}{
+		"day incomplete": {
+			mutate: func(t *testing.T, f *inventoryFixture) {
+				f.files.best14CompleteDays = writeFile(t, t.TempDir(), "days.tsv", "10\t2026-09-06\n")
+			},
+			want: protectBest14DayIncomplete,
+		},
+		"cover unlisted": {
+			mutate: func(t *testing.T, f *inventoryFixture) {
+				f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+			},
+			want: protectBest14CoverUnserved,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := best14InventoryFixture(t)
+			dir := t.TempDir()
+			tc.mutate(t, f)
+			// The best-14 raw is on the roster and released on the inventory
+			// basis, so the rules decide delete_window_20d_on_nas for it. The
+			// best-14 gate must still hold it.
+			appendDBProtect(t, f.files.dbProtect, "page_link\t"+inventBest14)
+			f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+			f.files.refusePrevious = writeRefuse(t, dir, "refuse-previous.tsv", f.ke, inventBest14)
+			f.files.refuseRelease = []string{writeFile(t, dir, "release.txt", inventBest14+"\n")}
+			r, err := f.files.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c, reason := r.decide(object{Key: inventBest14, Size: 100, MTime: w0}); c != deleteWindowOnNAS {
+				t.Fatalf("the release must decide the keep-20 delete, got %s (%s)", c, reason)
+			}
+			got, reason, _, all := inventoryPlanAll(t, f, inventoryBench())
+			if all[inventBest14] != tc.want {
+				t.Fatalf("got %s (%s), want %s", got, reason, tc.want)
+			}
+		})
+	}
+}
+
+// TestInventoryLocalDaysCrossMidnight proves a clip crossing local midnight
+// names both local days, and that the day judgement is the stream's zone and not
+// UTC: a Seoul clip 23:55-00:05 spans two Seoul days while its UTC day is a
+// single one, and a Los Angeles clip does the opposite.
+func TestInventoryLocalDaysCrossMidnight(t *testing.T) {
+	for _, name := range []string{"Asia/Seoul", "America/Los_Angeles"} {
+		t.Run(name, func(t *testing.T) {
+			loc, err := time.LoadLocation(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Date(2026, 9, 5, 23, 55, 0, 0, loc)
+			end := time.Date(2026, 9, 6, 0, 5, 0, 0, loc)
+			got := localDays(start.Unix(), end.Unix(), loc)
+			want := []string{"2026-09-05", "2026-09-06"}
+			if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+				t.Fatalf("%s: days %v, want %v", name, got, want)
+			}
+			// The UTC span of that clip is a single day in both zones.
+			utc := localDays(start.Unix(), end.Unix(), time.UTC)
+			if len(utc) != 1 {
+				t.Fatalf("%s: the UTC span of the clip is one day, got %v", name, utc)
+			}
+			// A clip ending exactly at local midnight holds no bytes on the next
+			// local day.
+			midnight := time.Date(2026, 9, 6, 0, 0, 0, 0, loc)
+			if days := localDays(start.Unix(), midnight.Unix(), loc); len(days) != 1 || days[0] != "2026-09-05" {
+				t.Fatalf("%s: a clip ending at local midnight names one day, got %v", name, days)
+			}
+		})
+	}
+}
+
+// TestInventoryBest14RefusesUTCOnlyCompleteDay proves the gate does not fall back
+// to the UTC day: a Seoul clip at 08:00 local is on local day 2026-09-05 while
+// its UTC day is 2026-09-04, so a complete-days file naming only the UTC day must
+// refuse it.
+func TestInventoryBest14RefusesUTCOnlyCompleteDay(t *testing.T) {
+	f := newInventoryFixture(t, nil)
+	dir := t.TempDir()
+	seoul, err := time.LoadLocation("Asia/Seoul")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "managed/acct-47/a_folder/seoul.mp4"
+	start := time.Date(2026, 9, 5, 8, 0, 0, 0, seoul)
+	if start.UTC().Format("2006-01-02") != "2026-09-04" {
+		t.Fatalf("fixture instant is not the UTC day this test needs: %s", start.UTC())
+	}
+	ws := time.Date(2026, 9, 5, 0, 0, 0, 0, seoul).AddDate(0, 0, -keep20LeadDays)
+	we := ws.AddDate(0, 0, 20)
+	// Only stream 10 is a Seoul stream; stream 20 is the fixture's KE stream and
+	// its window is a plain UTC one.
+	controller := strings.Join([]string{
+		`{"type":"meta","bucket":"stoarama","unmapped":"protect","keep_everything_stream_ids":[20]}`,
+		`{"type":"stream_window","stream_id":10,"timezone":"Asia/Seoul","start_utc":"` + ws.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + we.UTC().Format(time.RFC3339) + `"}`,
+		`{"type":"stream_window","stream_id":20,"timezone":"UTC","start_utc":"` + ws.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + we.UTC().Format(time.RFC3339) + `"}`,
+	}, "\n") + "\n"
+	f.files.controller = writeFile(t, dir, "controller.jsonl", controller)
+	f.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", key, start.Unix(), start.Unix()+60))
+	verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	appendNAS(t, f.files.nasKeep20, nasReceipt{RelativePath: nasPath(key), Size: 100, VerifiedAt: verified})
+	appendSurvivor(t, f.files.survivors, survivorRow{Key: key,
+		Survivor: survivorRef{Store: "nas", RelativePath: nasPath(key), Size: 100, Kind: "same"}})
+	appendReceipt(t, f.files.candidateReceipts, candidateReceipt{Key: key, Size: 100, ETag: "e", Source: "catalog"})
+	f.files.best14Coverage = writeFile(t, dir, "coverage.tsv", fmt.Sprintf("%s\t100\t%s\t500\n", key, inventCover))
+	// Only the UTC day is complete; the local day is not.
+	f.files.best14CompleteDays = writeFile(t, dir, "days.tsv", "10\t2026-09-04\n")
+	f.setKeep(t,
+		keepObject{Key: inventCover, Size: 500, SHA256: shaOf(inventCover), ETag: "cover-etag", Source: "served"},
+		keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := adm.best14DayFailure(r, r.Identities[key]); f == nil || f.class != protectBest14DayIncomplete {
+		t.Fatalf("a UTC-only complete day must refuse a Seoul local day, got %+v", f)
+	}
+	if c, held := adm.admit(r, object{Key: key, Size: 100, ETag: "e", MTime: w0}, deleteWindowOnNAS); !held {
+		t.Fatalf("the candidate must not admit on a UTC-only day, got %s", c)
+	}
+}
+
+// TestInventoryBest14GateUsesLocalStreamDay proves the gate judges a stream-day
+// in the stream's own timezone from the pinned policy, not UTC: a Seoul clip at
+// 08:00 local on 2026-09-05 is the 2026-09-05 local day (23:00Z on the 4th), and
+// a Los Angeles clip at 20:00 local on 2026-09-05 is that same local day (03:00Z
+// on the 5th), while their UTC days differ.
+func TestInventoryBest14GateUsesLocalStreamDay(t *testing.T) {
+	f := newInventoryFixture(t, nil)
+	dir := t.TempDir()
+	seoul, err := time.LoadLocation("Asia/Seoul")
+	if err != nil {
+		t.Fatal(err)
+	}
+	la, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seoul 2026-09-05 08:00 local is 2026-09-04T23:00Z: a UTC judgement would
+	// call it September 4th.
+	seoulStart := time.Date(2026, 9, 5, 8, 0, 0, 0, seoul)
+	// Los Angeles 2026-09-05 20:00 local is 2026-09-06T03:00Z: a UTC judgement
+	// would call it September 6th.
+	laStart := time.Date(2026, 9, 5, 20, 0, 0, 0, la)
+	if seoulStart.UTC().Format("2006-01-02") != "2026-09-04" || laStart.UTC().Format("2006-01-02") != "2026-09-06" {
+		t.Fatalf("fixture instants are not the UTC days this test needs: %s %s", seoulStart.UTC(), laStart.UTC())
+	}
+	// Both clips sit in the best-14 window of their own stream: the pinned
+	// windows below open three local days before the winner, so their best-14
+	// spans start at the local midnight of 2026-09-05.
+	ws := time.Date(2026, 9, 5, 0, 0, 0, 0, seoul).AddDate(0, 0, -keep20LeadDays)
+	we := ws.AddDate(0, 0, 20)
+	laWS := time.Date(2026, 9, 5, 0, 0, 0, 0, la).AddDate(0, 0, -keep20LeadDays)
+	laWE := laWS.AddDate(0, 0, 20)
+	controller := strings.Join([]string{
+		`{"type":"meta","bucket":"stoarama","unmapped":"protect","keep_everything_stream_ids":[20]}`,
+		`{"type":"stream_window","stream_id":10,"timezone":"Asia/Seoul","start_utc":"` + ws.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + we.UTC().Format(time.RFC3339) + `"}`,
+		`{"type":"stream_window","stream_id":30,"timezone":"America/Los_Angeles","start_utc":"` + laWS.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + laWE.UTC().Format(time.RFC3339) + `"}`,
+		`{"type":"stream_window","stream_id":20,"timezone":"UTC","start_utc":"` + ws.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + we.UTC().Format(time.RFC3339) + `"}`,
+	}, "\n") + "\n"
+	f.files.controller = writeFile(t, dir, "controller.jsonl", controller)
+	seoulKey, laKey := "managed/acct-47/a_folder/seoul.mp4", "managed/acct-47/a_folder/la.mp4"
+	f.addIdentities(t,
+		fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", seoulKey, seoulStart.Unix(), seoulStart.Unix()+60),
+		fmt.Sprintf("raw\t%s\t30\t%d\t%d\t100\tf\t0\ta_folder\t1", laKey, laStart.Unix(), laStart.Unix()+60))
+	verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	appendNAS(t, f.files.nasKeep20,
+		nasReceipt{RelativePath: nasPath(seoulKey), Size: 100, VerifiedAt: verified},
+		nasReceipt{RelativePath: nasPath(laKey), Size: 100, VerifiedAt: verified})
+	appendSurvivor(t, f.files.survivors,
+		survivorRow{Key: seoulKey, Survivor: survivorRef{Store: "nas", RelativePath: nasPath(seoulKey), Size: 100, Kind: "same"}},
+		survivorRow{Key: laKey, Survivor: survivorRef{Store: "nas", RelativePath: nasPath(laKey), Size: 100, Kind: "same"}})
+	appendReceipt(t, f.files.candidateReceipts,
+		candidateReceipt{Key: seoulKey, Size: 100, ETag: "e", Source: "catalog"},
+		candidateReceipt{Key: laKey, Size: 100, ETag: "e", Source: "catalog"})
+	f.files.best14Coverage = writeFile(t, dir, "coverage.tsv",
+		fmt.Sprintf("%s\t100\t%s\t500\n%s\t100\t%s\t500\n", seoulKey, inventCover, laKey, inventCover))
+	// The local day 2026-09-05 is complete for both streams; neither 09-04 nor
+	// 09-06 is. A UTC judgement would refuse both clips.
+	f.files.best14CompleteDays = writeFile(t, dir, "days.tsv", "10\t2026-09-05\n30\t2026-09-05\n")
+	f.setKeep(t,
+		keepObject{Key: inventCover, Size: 500, SHA256: shaOf(inventCover), ETag: "cover-etag", Source: "served"},
+		keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The coverage output is listed at its recorded size, as plan's own scan
+	// records it, so both clips decide the covered best-14 class.
+	r.Outputs = map[string]int64{inventCover: 500}
+	for _, key := range []string{seoulKey, laKey} {
+		if got, why := r.decide(object{Key: key, Size: 100, MTime: w0}); got != deleteBest14RawStitched {
+			t.Fatalf("%s: got %s (%s), want the covered best-14 delete", key, got, why)
+		}
+	}
+	// The local-day judgement admits both clips, so the gate is not what holds
+	// them, whatever the UTC day says.
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{seoulKey, laKey} {
+		ids := r.Identities[key]
+		if f := adm.best14DayFailure(r, ids); f != nil {
+			t.Fatalf("%s: the local day 2026-09-05 is complete, got %s (%s)", key, f.class, f.detail)
+		}
+	}
+	// And the UTC day is what the run would otherwise have judged: it is not
+	// complete, so the same gate must refuse these clips if the zone is read as
+	// UTC.
+	for _, key := range []string{seoulKey, laKey} {
+		ids := r.Identities[key]
+		for _, id := range ids {
+			for _, day := range localDays(id.Start, id.End, time.UTC) {
+				if adm.completeDays[streamDay{id.Stream, day}] {
+					t.Fatalf("%s: UTC day %s must not be complete in this fixture", key, day)
+				}
+			}
+		}
+	}
+}
+
+// TestInventoryBest14CoverUnlistedRefused proves a best-14 raw whose cover names
+// no served K row cannot delete, at plan and at the batch boundary.
+func TestInventoryBest14CoverUnlistedRefused(t *testing.T) {
+	f := best14InventoryFixture(t)
+	dir := t.TempDir()
+	// The coverage row still names the output, but K no longer holds it as a
+	// served row: no cover can be proven.
+	f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+	got, reason, _, all := inventoryPlanAll(t, f, inventoryBench())
+	if got != protectBest14CoverUnserved {
+		t.Fatalf("an unlisted cover must protect the raw, got %s (%s)", got, reason)
+	}
+	if all[inventBest14].deletes() {
+		t.Fatal("a best-14 raw with no listed cover must not delete")
+	}
+	fresh, summaryPath, manifest, _ := f.planWith(t, inventoryBench())
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		inventInWindow: {100, "e"}, inventBest14: {100, "e"}, inventOutWindow: {200, "e"}, f.ke: {106, keETag}})
+	if _, err := f.deleteAgainst(t, fake, fresh, summaryPath, manifest); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if !fake.keeps(inventBest14) {
+		t.Fatal("an unlisted cover must leave the best-14 raw in R2")
+	}
+}
+
+// TestInventoryOwnRowRecheckedAtBatch proves the candidate's own NAS row is
+// re-proved at the batch boundary, not only at admission: a mutation of its own
+// path recorded after the plan stops the batch before the wire.
+func TestInventoryOwnRowRecheckedAtBatch(t *testing.T) {
+	f := newInventoryFixture(t, nil)
+	dir := t.TempDir()
+	f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []manifestRow{{Key: inventInWindow, Size: 100, ETag: "e", MTime: w0, Class: deleteWindowOnNAS}}
+	if err := checkInventoryOwnRows(r, adm, rows); err != nil {
+		t.Fatalf("a fresh own row must prove: %v", err)
+	}
+	path := nasPath(inventInWindow)
+	verified, err := time.Parse(time.RFC3339, adm.nas[path].VerifiedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm.nasMutations[path] = []time.Time{verified.Add(time.Second)}
+	if err := checkInventoryOwnRows(r, adm, rows); err == nil ||
+		!strings.Contains(err.Error(), "nas_own_row_unproven") {
+		t.Fatalf("a mutation of the candidate's own path must refuse the batch, got %v", err)
+	}
+}
+
+// TestInventoryOwnRowBoundaryRefusesR2Survivor proves the batch rule that an R2
+// survivor never stands in for the candidate's own NAS row: a row whose survivor
+// is an R2 cover still needs its own inventory row, and its absence refuses the
+// batch.
+func TestInventoryOwnRowBoundaryRefusesR2Survivor(t *testing.T) {
+	f := newInventoryFixture(t, nil)
+	dir := t.TempDir()
+	// The in-window raw's survivor is an R2 cover held in K, not a NAS row.
+	f.setKeep(t,
+		keepObject{Key: inventCover, Size: 100, SHA256: shaOf(inventCover), ETag: "cover-etag", Source: "served",
+			Covers: []coverRef{{Key: inventInWindow, Size: 100, SHA256: shaOf(inventInWindow)}}},
+		keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+	verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	writeJSONL(t, f.files.nasKeep20,
+		nasReceipt{RelativePath: nasPath(inventOutWindow), Size: 200, VerifiedAt: verified})
+	writeJSONL(t, f.files.survivors, survivorRow{Key: inventInWindow,
+		Survivor: survivorRef{Store: "r2", Key: inventCover, Size: 100, Kind: "cover"}})
+	f.files.nasMutations = writeFile(t, dir, "nas-mutations.tsv", "")
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := object{Key: inventInWindow, Size: 100, ETag: "e", MTime: w0}
+	// Admission refuses it already: the R2 survivor is a copy, not the row.
+	if c, held := adm.admit(r, o, deleteWindowOnNAS); !held || c != protectNASOwnRowMissing {
+		t.Fatalf("an R2 survivor must not replace the own NAS row, got %s %v", c, held)
+	}
+	// And a batch that carries it never goes out.
+	if err := checkInventoryOwnRows(r, adm, []manifestRow{{Key: inventInWindow, Size: 100, ETag: "e",
+		MTime: w0, Class: deleteWindowOnNAS}}); err == nil {
+		t.Fatal("the batch boundary must refuse an in-window row with no own NAS inventory row")
+	}
+}
