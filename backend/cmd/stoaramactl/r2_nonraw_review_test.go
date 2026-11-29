@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,15 @@ func TestR2NonrawHeadLastModifiedSecondPrecision(t *testing.T) {
 	f.store.mu.Unlock()
 	a := f.applier(t, "run1")
 	defer a.ledger.close()
-	if ok, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry()); err != nil || !ok || f.deletes() != 1 {
+	// The whole-second HEAD comparison still runs inside reserve; the hold then
+	// refuses the wire, so a second-precision match never becomes a DELETE.
+	if _, err := a.reserveNonraw(f.ctx, f.collatedEntry()); err != nil {
+		t.Fatalf("millisecond listing time was not admitted by reserve: %v", err)
+	}
+	f.fixture(`DELETE FROM r2_nonraw_intents`)
+	f.fixture(`DELETE FROM r2_retirement_reservations`)
+	f.fixture(`DELETE FROM r2_inverse_budget_minutes`)
+	if ok, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry()); !errors.Is(err, r2.ErrR2DeleteHeld) || ok || f.deletes() != 0 {
 		t.Fatalf("millisecond listing time: ok=%v err=%v deletes=%d", ok, err, f.deletes())
 	}
 }
@@ -63,15 +72,23 @@ func TestR2NonrawJoinedDryRunScopeHoldsSource(t *testing.T) {
  VALUES('00000000-0000-0000-0000-00000000000a',30,1,'2026-06-01',1,8000001,$1)`, tc.highWater)
 			a := f.applier(t, "run1")
 			defer a.ledger.close()
-			ok, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry())
+			// The dry-run veto is decided inside reserve; the source-only hold
+			// then refuses the wire for the unrelated key too.
+			_, reserveErr := a.reserveNonraw(f.ctx, f.collatedEntry())
 			if tc.held {
-				if err == nil || ok || f.deletes() != 0 || f.nonrawIntents(t) != 0 {
-					t.Fatalf("dry-run scope did not hold: ok=%v err=%v deletes=%d", ok, err, f.deletes())
+				if !errors.Is(reserveErr, errInverseNonrawIneligible) || f.nonrawIntents(t) != 0 {
+					t.Fatalf("dry-run scope did not hold: reserve=%v", reserveErr)
+				}
+				if ok, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry()); !errors.Is(err, r2.ErrR2DeleteHeld) || ok || f.deletes() != 0 {
+					t.Fatalf("held lane sent a DELETE: ok=%v err=%v deletes=%d", ok, err, f.deletes())
 				}
 				return
 			}
-			if err != nil || !ok || f.deletes() != 1 {
-				t.Fatalf("unrelated scope held: ok=%v err=%v deletes=%d", ok, err, f.deletes())
+			if reserveErr != nil || f.nonrawIntents(t) != 1 {
+				t.Fatalf("unrelated scope held: reserve=%v intents=%d", reserveErr, f.nonrawIntents(t))
+			}
+			if ok, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry()); !errors.Is(err, r2.ErrR2DeleteHeld) || ok || f.deletes() != 0 {
+				t.Fatalf("unrelated scope: ok=%v err=%v deletes=%d", ok, err, f.deletes())
 			}
 		})
 	}
@@ -95,8 +112,12 @@ func TestR2NonrawRequiresOwnerFenceProof(t *testing.T) {
 	f.drainSHA, _ = inverseFileSHA(f.drain)
 	a := f.applier(t, "run1")
 	defer a.ledger.close()
-	if _, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry()); err == nil || !strings.Contains(err.Error(), "owner fence policy proof") || f.deletes() != 0 || f.nonrawIntents(t) != 0 {
+	// The lane refuses the completion proof at reserve, before it holds the wire.
+	if _, err := a.reserveNonraw(f.ctx, f.collatedEntry()); err == nil || !strings.Contains(err.Error(), "owner fence policy proof") || f.deletes() != 0 || f.nonrawIntents(t) != 0 {
 		t.Fatalf("completion proof authorized the collated lane: %v deletes=%d", err, f.deletes())
+	}
+	if _, err := a.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, f.collatedEntry()); !errors.Is(err, r2.ErrR2DeleteHeld) || f.deletes() != 0 || f.nonrawIntents(t) != 0 {
+		t.Fatalf("completion proof reached the wire: %v deletes=%d", err, f.deletes())
 	}
 }
 

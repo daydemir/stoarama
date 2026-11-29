@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -231,25 +232,24 @@ func TestR2NonrawExecutorLane(t *testing.T) {
 	applier := f.applier(t, "run1")
 	entry := inverseEntry{ObjectInfo: r2.ObjectInfo{Key: f.key, ETag: "collated-etag", SizeBytes: 900, LastModified: inverseRetirementCutoff().Add(-time.Second)}, Class: inverseCollated}
 
-	t.Run("positive", func(t *testing.T) {
+	// A fully eligible collated key is admitted by reserve but the source-only
+	// hold refuses the wire: no receipt, no attempt and no absent event.
+	t.Run("positive_is_held_before_any_receipt", func(t *testing.T) {
 		before := f.deletes()
+		if _, err := applier.reserveNonraw(f.ctx, entry); err != nil {
+			t.Fatalf("eligible collated key was not admitted by reserve: %v", err)
+		}
+		f.fixture(`DELETE FROM r2_nonraw_intents`)
+		f.fixture(`DELETE FROM r2_retirement_reservations`)
+		f.fixture(`DELETE FROM r2_inverse_budget_minutes`)
 		ok, err := applier.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, entry)
-		if err != nil || !ok || f.deletes() != before+1 {
+		if !errors.Is(err, r2.ErrR2DeleteHeld) || ok || f.deletes() != before {
 			t.Fatalf("ok=%v err=%v deletes=%d", ok, err, f.deletes())
 		}
-		var kind string
-		if err = f.pool.QueryRow(f.ctx, `SELECT kind FROM r2_object_retirements WHERE object_key=$1`, f.key).Scan(&kind); err != nil || kind != "collated" {
-			t.Fatalf("receipt %q %v", kind, err)
-		}
-		var events int
-		if err = f.pool.QueryRow(f.ctx, `SELECT count(*) FROM r2_nonraw_events WHERE object_key=$1`, f.key).Scan(&events); err != nil || events != 1 {
-			t.Fatal(events, err)
-		}
-	})
-
-	t.Run("prior_attempt_never_redeletes", func(t *testing.T) {
-		if _, err := applier.deleteNonraw(f.ctx, f.ctx, &inverseSendGate{}, entry); err == nil {
-			t.Fatal("already-issued key was retransmitted")
+		var rows int
+		if err = f.pool.QueryRow(f.ctx, `SELECT (SELECT count(*) FROM r2_object_retirements WHERE object_key=$1)
+ +(SELECT count(*) FROM r2_nonraw_attempts WHERE object_key=$1)+(SELECT count(*) FROM r2_nonraw_events WHERE object_key=$1)`, f.key).Scan(&rows); err != nil || rows != 0 {
+			t.Fatalf("held collated key left %d receipt/attempt/event rows (%v)", rows, err)
 		}
 	})
 
@@ -279,13 +279,17 @@ func TestR2NonrawExecutorLane(t *testing.T) {
 		g := newNonrawFixture(t, "nonraw_delivery_scope")
 		g.exec(`INSERT INTO delivery_keep_output_dependencies(output_id,recording_id) VALUES($1,30)`, g.outputID)
 		a := g.applier(t, "run1")
-		ok, err := a.deleteNonraw(g.ctx, g.ctx, &inverseSendGate{}, inverseEntry{ObjectInfo: r2.ObjectInfo{Key: g.key, ETag: "collated-etag", SizeBytes: 900, LastModified: inverseRetirementCutoff().Add(-time.Second)}, Class: inverseCollated})
-		if err != nil || !ok || g.deletes() != 1 {
-			t.Fatalf("reviewed delivery output not retired: ok=%v err=%v deletes=%d", ok, err, g.deletes())
+		// The dependency is not a protection, so reserve admits the output; the
+		// source-only hold then refuses the wire.
+		if _, err := a.reserveNonraw(g.ctx, inverseEntry{ObjectInfo: r2.ObjectInfo{Key: g.key, ETag: "collated-etag", SizeBytes: 900, LastModified: inverseRetirementCutoff().Add(-time.Second)}, Class: inverseCollated}); err != nil {
+			t.Fatalf("reviewed delivery output was not admitted by reserve: %v", err)
 		}
-		var kind string
-		if err = g.pool.QueryRow(g.ctx, `SELECT kind FROM r2_object_retirements WHERE object_key=$1`, g.key).Scan(&kind); err != nil || kind != "collated" {
-			t.Fatalf("receipt %q %v", kind, err)
+		g.fixture(`DELETE FROM r2_nonraw_intents`)
+		g.fixture(`DELETE FROM r2_retirement_reservations`)
+		g.fixture(`DELETE FROM r2_inverse_budget_minutes`)
+		ok, err := a.deleteNonraw(g.ctx, g.ctx, &inverseSendGate{}, inverseEntry{ObjectInfo: r2.ObjectInfo{Key: g.key, ETag: "collated-etag", SizeBytes: 900, LastModified: inverseRetirementCutoff().Add(-time.Second)}, Class: inverseCollated})
+		if !errors.Is(err, r2.ErrR2DeleteHeld) || ok || g.deletes() != 0 {
+			t.Fatalf("reviewed delivery output reached the wire: ok=%v err=%v deletes=%d", ok, err, g.deletes())
 		}
 	})
 
@@ -1263,12 +1267,17 @@ func TestR2NonrawSourceClosureLockedThroughWire(t *testing.T) {
 			}
 			release, errs := tc.apply(t, f)
 			release()
-			// The DELETE happens while the wire transaction still holds the closure.
+			// The wire boundary is held source-only: it refuses without a request,
+			// while the wire transaction still holds the closure below.
 			wireErr := f.sdk.deleteNonrawOnce(f.ctx, authority)
 			competitorErr := <-errs
-			if wireErr != nil {
+			if !errors.Is(wireErr, r2.ErrR2DeleteHeld) {
 				tx.Rollback(f.ctx)
-				t.Fatalf("wire failed under a competing source writer: %v", wireErr)
+				t.Fatalf("held wire boundary did not refuse: %v", wireErr)
+			}
+			if f.deletes() != 0 {
+				tx.Rollback(f.ctx)
+				t.Fatalf("held wire boundary sent %d DELETEs", f.deletes())
 			}
 			// The competitor must have been blocked until this transaction ends.
 			if competitorErr == nil {

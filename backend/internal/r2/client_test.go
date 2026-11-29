@@ -428,12 +428,30 @@ func TestR2LegacyDeletesAndMissingStitchAuthorityNeverReachWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, authority := range []*stitchproof.Authority{nil, new(stitchproof.Authority)} {
-		if err := c.DeleteObjectOnce(ctx, "managed/a.mp4", authority); err == nil {
-			t.Fatal("missing/zero authority accepted")
+		if err := c.DeleteObjectOnce(ctx, "managed/a.mp4", authority); !errors.Is(err, ErrR2DeleteHeld) {
+			t.Fatalf("missing/zero authority accepted: %v", err)
 		}
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("unauthorized wire requests=%d", calls.Load())
+	}
+}
+
+// The single-attempt retirement boundary is held too: even a fully wired
+// authority sends nothing, so no DELETE can reach the provider.
+func TestR2DeleteObjectOnceIsHeldBeforeAnyWireRequest(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(204) }))
+	defer server.Close()
+	c, err := New(context.Background(), Config{UngatedWriter: true, AccessKey: "fake", SecretKey: "fake", Region: "auto", Bucket: "stoarama", Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteObjectOnce(context.Background(), "managed/a.mp4", new(stitchproof.Authority)); !errors.Is(err, ErrR2DeleteHeld) {
+		t.Fatalf("single-attempt delete was not held: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("held single-attempt delete reached the provider: %d requests", calls.Load())
 	}
 }
 

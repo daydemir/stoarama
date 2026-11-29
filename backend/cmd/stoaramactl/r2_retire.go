@@ -1100,6 +1100,12 @@ func (a *r2RetireApplier) applyOne(ctx context.Context, it r2RetireItem) (string
 			return "", "", r2RetireAnomalyf("unresolved prior intent for present object; reviewed recovery required, no automatic retransmission")
 		}
 	}
+	if !absent {
+		// R2 deletion is held source-only: until the verified keep-list deleter
+		// owns the wire, no apply may send a DELETE. Refuse before the
+		// reservation, intent and receipt, so no write records a deletion.
+		return "", "", fmt.Errorf("R2 retirement is held; no DELETE was sent: %w", r2.ErrR2DeleteHeld)
+	}
 	if err := authority.Check(); err != nil {
 		return "", "", err
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -37,11 +38,9 @@ func (b *beginTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.
 }
 func (*beginTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// The wire step acquires its connection under a bound of its own: it never
-// spends the reservation's. A reservation that took 5s still leaves the wire
-// connection nearly the full inverseDBTimeout, so reverting to the reservation's
-// context would leave it about 5s short.
-func TestKeep28WireConnectionGetsItsOwnFreshBound(t *testing.T) {
+// The executor refuses the held lane before it begins any transaction, so the
+// reservation's bound is never spent and no wire connection is opened.
+func TestKeep28HeldDeleteBeginsNoTransaction(t *testing.T) {
 	f := newKeep28Fixture(t)
 	tracer := &beginTrace{delaySQL: `SELECT clock_timestamp()`, delay: 5 * time.Second}
 	config := f.pool.Config()
@@ -53,18 +52,16 @@ func TestKeep28WireConnectionGetsItsOwnFreshBound(t *testing.T) {
 	defer pool.Close()
 	a := f.applier(t)
 	a.pool = pool
-	if ok, err := a.delete(f.ctx, f.ctx, &inverseSendGate{}, f.entry(t)); err != nil || !ok {
+	if ok, err := a.delete(f.ctx, f.ctx, &inverseSendGate{}, f.entry(t)); ok || !errors.Is(err, r2.ErrR2DeleteHeld) {
 		t.Fatalf("delete: %v %v", ok, err)
 	}
 	tracer.mu.Lock()
 	defer tracer.mu.Unlock()
-	// Begin 0 is the reservation's transaction; begin 1 is the wire connection.
-	if len(tracer.at) < 3 {
-		t.Fatalf("%d transaction begins, want reservation, wire and publication", len(tracer.at))
+	if len(tracer.at) != 0 {
+		t.Fatalf("held delete began %d transactions, want none", len(tracer.at))
 	}
-	left := tracer.deadline[1].Sub(tracer.at[1])
-	if left < inverseDBTimeout-2*time.Second {
-		t.Fatalf("wire connection began with %v left of %v: it spent the reservation's bound", left, inverseDBTimeout)
+	if f.deletes() != 0 {
+		t.Fatalf("held delete sent %d DELETEs", f.deletes())
 	}
 }
 

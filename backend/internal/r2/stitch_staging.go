@@ -393,24 +393,11 @@ func (c *Client) RetireStitchStage(ctx context.Context, objectID int64, sha stri
 	if _, err := c.stitchStageDeleteFence(ctx, tx); err != nil {
 		return err
 	}
-	// Commit the one-shot reservation on a second connection while the
-	// outer lock and dependency epoch remain held through the wire attempt.
-	if _, err = c.writerDB.Exec(ctx, `INSERT INTO nas_stitch_r2_stage_retirements(object_id) VALUES($1)`, objectID); err != nil {
-		return err
-	}
-	if err := c.deleteStitchStageExact(ctx, key, etag, func(wireCtx context.Context) error {
-		now, err := c.stitchStageDeleteFence(wireCtx, tx)
-		if err != nil {
-			return err
-		}
-		if !proofExpires.After(now) {
-			return errors.New("conditional staging delete proof expired before transport")
-		}
-		return nil
-	}); err != nil {
-		return errors.New("stitch stage delete outcome unconfirmed; reconcile only")
-	}
-	return c.confirmStitchStageRetirement(ctx, tx, objectID, key)
+	// R2 deletion is held source-only. Refuse here, after every live fence and
+	// drain check but before the one-shot reservation commits on its own
+	// connection, so no stage is ever left issued, absent or receipted. Only the
+	// verified keep-list deleter re-enables the wire below.
+	return ErrR2DeleteHeld
 }
 
 func (c *Client) confirmStitchStageRetirement(ctx context.Context, tx pgx.Tx, objectID int64, key string) error {
@@ -516,15 +503,10 @@ func (c *Client) stitchStageDeleteFence(ctx context.Context, tx pgx.Tx) (time.Ti
 	return now, nil
 }
 
+// deleteStitchStageExact is held. It builds no request: staging deletion waits
+// on the keep-list deleter, so the caller never records absence.
 func (c *Client) deleteStitchStageExact(ctx context.Context, key, etag string, check func(context.Context) error) error {
-	in := &s3.DeleteObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(key),
-		IfMatch: aws.String(`"` + cleanETag(etag) + `"`)}
-	_, err := c.s3.DeleteObject(ctx, in, func(o *s3.Options) {
-		noStitchStageRetries(o)
-		o.HTTPClient = &http.Client{Transport: &stitchStageDeleteTransport{base: c.deleteTransport, check: check},
-			CheckRedirect: refuseRetirementRedirect}
-	})
-	return err
+	return ErrR2DeleteHeld
 }
 
 type stitchStageDeleteTransport struct {

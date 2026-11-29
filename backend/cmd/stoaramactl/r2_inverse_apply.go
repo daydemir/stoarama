@@ -1038,6 +1038,17 @@ var errKeep28CustodyShort = errors.New("NAS custody too short to finish a DELETE
 // already stopped the batch. It is never a failure of its own.
 var errInverseAdmissionClosed = errors.New("batch stopped before this key was reserved")
 
+// errInverseDeleteHeld reports a key whose DELETE is held source-only. It is
+// decided before reserve, so it writes nothing: no intent, no attempt, no
+// receipt, and no absence. It wraps the shared r2.ErrR2DeleteHeld so every
+// boundary agrees, and is never a lost response.
+var errInverseDeleteHeld = fmt.Errorf("inverse DELETE held; nothing written: %w", r2.ErrR2DeleteHeld)
+
+// inverseDeleteHold is the one source-only hold both inverse lanes consult
+// before they reserve a key. Only the verified keep-list deleter may ever send
+// an R2 DELETE, so this returns the shared sentinel for all callers.
+func inverseDeleteHold() error { return errInverseDeleteHeld }
+
 // delete runs one key. admit closes on any sibling failure: a key not yet
 // reserved, or still waiting on its reservation locks, writes nothing and stops.
 // send closes on a hard failure only: a reserved key then stops before its
@@ -1046,6 +1057,13 @@ var errInverseAdmissionClosed = errors.New("batch stopped before this key was re
 func (a *inverseApplier) delete(ctx, admit context.Context, send *inverseSendGate, e inverseEntry) (bool, error) {
 	if admit.Err() != nil {
 		return false, errInverseAdmissionClosed
+	}
+	// R2 deletion is held source-only. Refuse here, before the reservation,
+	// intent or attempt write, so a held key records nothing durable: it can
+	// never look deleted, absent or issued. The executor below is the reviewed
+	// path for the keep-list deleter re-enable.
+	if err := inverseDeleteHold(); err != nil {
+		return false, &inverseStepError{inverseStepWire, e.Key, err}
 	}
 	fail := func(step inverseStep, err error) (bool, error) {
 		return false, &inverseStepError{step, e.Key, err}
