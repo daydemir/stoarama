@@ -115,7 +115,8 @@ func cleanupDayGSSSources(ctx context.Context, q cleanupDayQuerier, clips []int6
 
 // cleanupDayGSSVerdictOf compares one HEAD answer with the registry identity.
 // The etag is compared only when the registry recorded a single-part MD5; a
-// multipart etag can only be checked by size.
+// multipart etag can only be checked by size. The delete-authority HEAD never
+// follows a redirect, so a 3xx is an error like any other unproven answer.
 func cleanupDayGSSVerdictOf(o cleanupDayGSSOutput, status int, size int64, etag string) string {
 	switch {
 	case status == http.StatusNotFound:
@@ -149,7 +150,8 @@ func cleanupDayHeadStatus(err error) int {
 // cleanupDayGSSVerdicts is the whole proof: which live or rollback outputs each
 // clip sources, one bounded HEAD per distinct key, and one verdict per output.
 // A failed HEAD is a verdict for its own output, never a failure of the check,
-// so one unreachable key cannot hide the rest.
+// so one unreachable key cannot hide the rest. Each HEAD is the delete-authority
+// read: it never follows a redirect, and a 3xx is an error verdict.
 func cleanupDayGSSVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64) ([]cleanupDayGSSVerdict, error) {
 	sources, err := cleanupDayGSSSources(ctx, q, clips)
 	if err != nil {
@@ -178,7 +180,7 @@ func cleanupDayGSSVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.C
 		for key := range keys {
 			key := key
 			group.Go(func() error {
-				answer, err := store.Head(groupCtx, key)
+				answer, err := store.HeadRefusingRedirect(groupCtx, key)
 				h := head{status: cleanupDayHeadStatus(err), etag: strings.Trim(answer.ETag, `"`)}
 				if err == nil {
 					h.size = answer.SizeBytes

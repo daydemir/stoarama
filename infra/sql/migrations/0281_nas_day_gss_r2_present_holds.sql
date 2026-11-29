@@ -84,14 +84,39 @@ CREATE TRIGGER nas_cleanup_gss_load_rollback_guard BEFORE INSERT ON nas_cleanup_
 -- etag the proof compares, or one unattributed row (object_known false) when
 -- the roster names the clip a source of a live or rollback generation but
 -- records no output for it, when a 0261 hold has no recorded generation at all,
--- or when no completed load exists. No rows at all means the clip sources only
--- older generations, so the GSS rule no longer holds it.
+-- when no completed load exists, or when the public delivery no longer serves
+-- the generation the load proved complete. No rows at all means the clip
+-- sources only older generations, so the GSS rule no longer holds it.
+--
+-- Three fail-open holes are closed here:
+--  * rolloutback. Every load 0280 recorded predates this column, so those rows
+--    keep its default '' and the previous live generation would look like any
+--    other older generation, releasing its sources. When the column is empty
+--    the rollback is derived: the most recent live generation a completed load
+--    recorded that is not this one. Generations only ever grow (0280), so the
+--    index always still names it.
+--  * the pin moved. A completed load is proof of the roster it imported, not of
+--    what the public delivery serves now. When gss_public_generation_pin names
+--    another generation (or no row at all, which fails closed), no generation a
+--    clip sources can be called old: every 0261 hold and every recorded
+--    generation source answers one unattributed row and stays held.
+--  * an unprovable source. A clip stays held unless every generation it is
+--    recorded as a source of is provably neither live nor rollback.
 CREATE FUNCTION nas_cleanup_day_gss_live(clip bigint)
 RETURNS TABLE (generation text, object_key text, size_bytes bigint, etag text, object_known boolean)
 LANGUAGE sql STABLE AS $$
  WITH live AS (
-  SELECT l.live_generation AS live, l.rollback_generation AS rollback
+  SELECT l.id, l.live_generation AS live,
+   coalesce(nullif(l.rollback_generation, ''), coalesce((
+    SELECT p.live_generation FROM nas_cleanup_gss_roster_loads p
+    WHERE p.id < l.id AND p.live_generation <> l.live_generation
+    ORDER BY p.id DESC LIMIT 1), '')) AS rollback
   FROM nas_cleanup_gss_roster_loads l ORDER BY l.id DESC LIMIT 1
+ ), unproven AS (
+  -- No completed load, or a public delivery pinned to a generation that load
+  -- did not serve live: nothing this clip sources can be proven old.
+  SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM live l WHERE EXISTS(
+   SELECT 1 FROM gss_public_generation_pin p WHERE p.generation = l.live))
  ), generations AS (
   SELECT g.generation FROM live l CROSS JOIN LATERAL (VALUES (l.live), (l.rollback)) g(generation)
   WHERE g.generation <> ''
@@ -106,13 +131,22 @@ LANGUAGE sql STABLE AS $$
   SELECT s.generation, o.object_key, o.size_bytes, o.etag
   FROM sourced s
   JOIN nas_cleanup_gss_source_outputs o ON o.clip_id=clip AND o.generation=s.generation
+ ), held_without_proof AS (
+  SELECT true WHERE EXISTS(SELECT 1 FROM unproven)
+   AND (EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds h WHERE h.clip_id=clip)
+     OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id=clip))
  )
  SELECT generation, object_key, size_bytes, etag, true FROM known
+ WHERE NOT EXISTS(SELECT 1 FROM held_without_proof)
  UNION ALL
- -- A sourced live/rollback generation with no recorded output: no HEAD can
- -- prove it, so the clip stays held.
+ -- A sourced live/rollback generation with no recorded output, or a clip whose
+ -- attribution the current pin no longer proves: no HEAD can prove it, so the
+ -- clip stays held.
  SELECT s.generation, '', 0::bigint, '', false
  FROM sourced s WHERE NOT EXISTS(SELECT 1 FROM known k WHERE k.generation=s.generation)
+  AND NOT EXISTS(SELECT 1 FROM held_without_proof)
+ UNION ALL
+ SELECT '', '', 0::bigint, '', false FROM held_without_proof
  ORDER BY 1,2
 $$;
 

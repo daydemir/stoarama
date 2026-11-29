@@ -10,6 +10,7 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -152,8 +153,8 @@ func TestNASCleanupDayGSSReleasedWhenTheLiveOutputIsPresent(t *testing.T) {
 }
 
 // TestNASCleanupDayGSSHeldOnEveryUnprovenOutput: a 404, a wrong size, an etag
-// mismatch, a transport error and a 5xx all keep the clip held, and each is
-// receipted with its verdict.
+// mismatch, a redirect, a real 5xx and a real transport failure all keep the
+// clip held, and each is receipted with its verdict.
 func TestNASCleanupDayGSSHeldOnEveryUnprovenOutput(t *testing.T) {
 	pool, exec, bucket, store := dayGSSReady(t, "gss_unproven")
 	ctx := context.Background()
@@ -163,9 +164,18 @@ func TestNASCleanupDayGSSHeldOnEveryUnprovenOutput(t *testing.T) {
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	dayGSSSeed(t, exec, live, "", map[string][]int64{live: {1}}, map[string][]dayGSSOutput{live: {out}})
 	u := dayGSSUnit("2026-09-12", []int64{1}, 100)
-	check := func(phase string) (string, error) {
+	// A real transport failure: the listener is closed, so the connection is
+	// refused and no answer arrives at all.
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	unreachable, err := r2.New(ctx, r2.Config{AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "fixture", Endpoint: deadURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(phase string, at *r2.Client) (string, error) {
 		t.Helper()
-		held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{Phase: phase})
+		held, err := cleanupDayGSSHeld(ctx, pool, at, []int64{1}, cleanupDayGSSProof{Phase: phase})
 		var verdict string
 		_ = pool.QueryRow(ctx, `SELECT verdict FROM nas_cleanup_day_gss_receipts
  WHERE clip_id=1 AND object_key=$1 AND phase=$2 ORDER BY id DESC LIMIT 1`, key, phase).Scan(&verdict)
@@ -177,24 +187,36 @@ func TestNASCleanupDayGSSHeldOnEveryUnprovenOutput(t *testing.T) {
 	for _, tc := range []struct {
 		label string
 		setup func()
+		at    *r2.Client
 		want  string
 	}{
-		{"404", func() { delete(bucket.objects, key); bucket.etags = map[string]string{} }, cleanupDayGSSMissing},
-		{"wrong size", func() { bucket.put(key, bytes.Repeat([]byte{3}, 499)) }, cleanupDayGSSSize},
+		{"404", func() { delete(bucket.objects, key); bucket.etags = map[string]string{} }, nil, cleanupDayGSSMissing},
+		{"wrong size", func() { bucket.put(key, bytes.Repeat([]byte{3}, 499)) }, nil, cleanupDayGSSSize},
 		{"etag mismatch", func() {
 			bucket.put(key, out.body)
 			bucket.etags = map[string]string{key: strings.Repeat("f", 32)}
-		}, cleanupDayGSSETag},
-		{"5xx", func() {
+		}, nil, cleanupDayGSSETag},
+		// A redirect to the very object that exists must never be followed: a
+		// followed 307 would answer 200 and release the clip on another
+		// location's word.
+		{"redirect", func() {
+			bucket.etags = map[string]string{}
 			bucket.put(key, out.body)
-			bucket.headFailures = 1
-		}, cleanupDayGSSError},
-		{"transport error", func() {
-			bucket.headFailures = 1
-		}, cleanupDayGSSError},
+			bucket.headStatus, bucket.redirectKey = http.StatusTemporaryRedirect, key
+		}, nil, cleanupDayGSSError},
+		// A real 5xx, not the fake bucket's 403.
+		{"5xx", func() {
+			bucket.headStatus, bucket.redirectKey = http.StatusServiceUnavailable, ""
+		}, nil, cleanupDayGSSError},
+		// A real transport failure, not a status the store answered with.
+		{"transport error", func() { bucket.headStatus, bucket.redirectKey = 0, "" }, unreachable, cleanupDayGSSError},
 	} {
 		tc.setup()
-		verdict, err := check("permit")
+		at := store
+		if tc.at != nil {
+			at = tc.at
+		}
+		verdict, err := check("permit", at)
 		if err != nil && tc.want != cleanupDayGSSError {
 			t.Fatalf("%s: %v", tc.label, err)
 		}
@@ -203,6 +225,7 @@ func TestNASCleanupDayGSSHeldOnEveryUnprovenOutput(t *testing.T) {
 		}
 	}
 	// The unit itself is refused while any output is unproven.
+	delete(bucket.objects, key)
 	if _, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), nasCleanupDayGSSBlock) {
 		t.Fatalf("an unproven output did not refuse the unit: %v", err)
 	}
@@ -271,6 +294,135 @@ func TestNASCleanupDayGSSUnattributedSourceIsHeld(t *testing.T) {
 	if verdict != "" {
 		t.Fatalf("a read-only check wrote a receipt: %q", verdict)
 	}
+}
+
+// TestNASCleanupDayGSSLegacyLoadDerivesItsRollback: every 0280 load predates
+// rollback_generation, so its column stays ”. The generation the previous load
+// served live is still the rollback ("Live + 1 rollback"), never an older one
+// whose sources could be released.
+func TestNASCleanupDayGSSLegacyLoadDerivesItsRollback(t *testing.T) {
+	pool, exec, bucket, store := dayGSSReady(t, "gss_legacy_rollback")
+	ctx := context.Background()
+	first, second, older := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("0", 32)
+	rollbackOut := dayGSSOutput{generation: first, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("c", 64) + "/manifest", body: []byte{5, 5}}
+	olderOut := dayGSSOutput{generation: older, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("d", 64) + "/manifest", body: []byte{6, 6}}
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
+	// One completed index naming every generation, and two loads like 0280
+	// wrote them: no rollback column at all, the first serving `first` live and
+	// the second `second`.
+	digest := dayGSSIndexOnly(exec, []string{first, second, older})
+	dayGSSLoad(exec, digest, []string{first, second, older}, 1, first)
+	dayGSSLoad(exec, digest, []string{first, second, older}, 1, second)
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, second)
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1),($2,2)`, first, older)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1),(2) ON CONFLICT DO NOTHING`)
+	for _, o := range []dayGSSOutput{rollbackOut, olderOut} {
+		for _, clip := range []int64{1, 2} {
+			exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,$3,$4,$5)`, o.generation, o.key, clip, o.size(), o.etag())
+		}
+	}
+	if rollback := dayGSSCurrentRollback(t, pool); rollback != first {
+		t.Fatalf("a legacy load derived rollback %q, want the previous live %q", rollback, first)
+	}
+	// The derived rollback's source is held until its output is proven present.
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("a derived-rollback source was released: %v %v", held, err)
+	}
+	// The older generation is genuinely older and is not held.
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{2}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("an older-generation-only source is held: %v %v", held, err)
+	}
+	bucket.put(rollbackOut.key, rollbackOut.body)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a present derived-rollback output did not release: %v %v", held, err)
+	}
+}
+
+// TestNASCleanupDayGSSHeldWhileThePinMoved: a completed load is proof of what it
+// imported, not of what the public delivery serves now. A pin that moved to
+// another indexed generation no longer proves any clip's attribution old, so
+// every 0261 hold and every recorded generation source stays held.
+func TestNASCleanupDayGSSHeldWhileThePinMoved(t *testing.T) {
+	pool, exec, bucket, store := dayGSSReady(t, "gss_pin_moved")
+	ctx := context.Background()
+	live, older := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	olderOut := dayGSSOutput{generation: older, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("e", 64) + "/manifest", body: []byte{7, 7}}
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
+	dayGSSSeed(t, exec, live, "", map[string][]int64{older: {1}, live: {2}}, map[string][]dayGSSOutput{older: {olderOut}})
+	// Clause 1 is not held while the pin is the load's live generation.
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("an older-generation source is held while the pin holds: %v %v", held, err)
+	}
+	// The pin moves to another indexed generation: that load no longer proves
+	// which generation is old, so clause 1's hold comes back unattributed.
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, older)
+	bucket.put(olderOut.key, olderOut.body)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("a moved pin released an unprovable source: %v %v", held, err)
+	}
+	// The conservative SQL predicate the preparer and runner use holds it too.
+	var heldSQL bool
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false)`).Scan(&heldSQL); err != nil || !heldSQL {
+		t.Fatalf("the SQL predicate released a moved-pin source: %v %v", heldSQL, err)
+	}
+	// No pin row at all fails closed the same way.
+	exec(`DELETE FROM gss_public_generation_pin`)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("an absent pin released an unprovable source: %v %v", held, err)
+	}
+}
+
+// TestNASCleanupDayGSSPreviousLiveSourceIsHeld: a source of the previous live
+// generation stays held even when the load that superseded it recorded no
+// rollback, which is what a load written before 0281 does.
+func TestNASCleanupDayGSSPreviousLiveSourceIsHeld(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_prev_live")
+	ctx := context.Background()
+	prev, live := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	// One index naming both generations, and two legacy loads as 0280 wrote
+	// them: each names no rollback generation of its own.
+	digest := dayGSSIndexOnly(exec, []string{prev, live})
+	dayGSSLoad(exec, digest, []string{prev, live}, 1, prev)
+	dayGSSLoad(exec, digest, []string{prev, live}, 1, live)
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1)`, prev)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1) ON CONFLICT DO NOTHING`)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("a previous-live source was released: %v %v", held, err)
+	}
+	var generation string
+	var known bool
+	if err := pool.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+		t.Fatal(err)
+	}
+	if generation != prev || known {
+		t.Fatalf("previous-live source answered %q known=%v, want an unattributed %q row", generation, known, prev)
+	}
+}
+
+// dayGSSIndexOnly records one generations index that names every generation,
+// without a completion row, and returns its digest.
+func dayGSSIndexOnly(exec func(string, ...any), gens []string) string {
+	digest := cleanupSHA([]byte(strings.Join(gens, ",")))
+	dayGSSIndex(exec, digest, gens, 1)
+	return digest
+}
+
+// dayGSSCurrentRollback reads the rollback generation the load in force derives.
+func dayGSSCurrentRollback(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var rollback string
+	if err := pool.QueryRow(context.Background(), `SELECT coalesce(nullif(l.rollback_generation,''), coalesce((
+ SELECT p.live_generation FROM nas_cleanup_gss_roster_loads p
+ WHERE p.id<l.id AND p.live_generation<>l.live_generation ORDER BY p.id DESC LIMIT 1),''))
+ FROM nas_cleanup_gss_roster_loads l ORDER BY l.id DESC LIMIT 1`).Scan(&rollback); err != nil {
+		t.Fatal(err)
+	}
+	return rollback
 }
 
 // clip catalogues one NAS file of the fixture stream in the directory named for

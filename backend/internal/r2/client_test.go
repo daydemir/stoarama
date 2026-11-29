@@ -455,6 +455,38 @@ func TestR2DeleteObjectOnceIsHeldBeforeAnyWireRequest(t *testing.T) {
 	}
 }
 
+func TestR2HeadRefusingRedirectNeverFollows(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/bucket/managed/a.mp4" {
+			w.Header().Set("Location", "/bucket/managed/b.mp4")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("ETag", `"`+strings.Repeat("a", 32)+`"`)
+		w.Header().Set("Content-Length", "3")
+	}))
+	defer server.Close()
+	client, err := New(context.Background(), Config{UngatedWriter: true, AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "bucket", Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := client.HeadRefusingRedirect(context.Background(), "managed/a.mp4")
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("delete-authority HEAD followed a redirect: %v calls=%d", err, calls.Load())
+	}
+	if head.ETag != "" {
+		t.Fatalf("a redirected HEAD answered an identity: %+v", head)
+	}
+	// The same key answers directly when the store does not redirect.
+	calls.Store(0)
+	head, err = client.HeadRefusingRedirect(context.Background(), "managed/b.mp4")
+	if err != nil || calls.Load() != 1 || head.ETag != strings.Repeat("a", 32) || head.SizeBytes != 3 {
+		t.Fatalf("direct HEAD: %+v err=%v calls=%d", head, err, calls.Load())
+	}
+}
+
 func TestR2StitchTransportRefusesAtWireAndNeverRedirects(t *testing.T) {
 	transport := retirementTransport{authority: new(stitchproof.Authority), bucket: "stoarama", endpoint: strings.Repeat("a", 64)}
 	req, err := http.NewRequest(http.MethodDelete, "https://storage.example.test/stoarama/managed/a.mp4", nil)
