@@ -142,6 +142,9 @@ func admissionArgs(f ruleFiles) []string {
 	for _, r := range f.refuseKeys {
 		out = append(out, "--refuse-keys", r)
 	}
+	for _, r := range f.refuseRelease {
+		out = append(out, "--refuse-release", r)
+	}
 	return out
 }
 

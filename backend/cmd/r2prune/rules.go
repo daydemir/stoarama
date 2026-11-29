@@ -155,8 +155,13 @@ type ruleFiles struct {
 	// key alone, whatever other proof it carries.
 	refuseKeys []string
 	// refusePrevious is the roster as the previous run saw it; every key in it
-	// must still be in --refuse-keys, so the refuse set only grows.
+	// must still be in --refuse-keys or in the pinned release set, so a key
+	// leaves the roster only by explicit, serviced-cover-bound release.
 	refusePrevious string
+	// refuseRelease are the pinned one-key-per-line lists of roster keys the
+	// owner explicitly released. Each is bound to a served generation's cover
+	// and to no generation registry, and is checked again before every batch.
+	refuseRelease []string
 	// allowedPrefixes are the only key prefixes this run may delete under. They
 	// are values, not a file, and are pinned into the summary like one.
 	allowedPrefixes []string
@@ -216,7 +221,14 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 		f.refuseKeys = append(f.refuseKeys, v)
 		return nil
 	})
-	fs.StringVar(&f.refusePrevious, "refuse-previous", "", "the previous run's refuse roster; every key in it must still be in --refuse-keys, so the refuse set only grows")
+	fs.StringVar(&f.refusePrevious, "refuse-previous", "", "the previous run's refuse roster; every key in it must still be in --refuse-keys or in --refuse-release, so the refuse set only grows except by explicit release")
+	fs.Func("refuse-release", "pinned one-key-per-line list of roster keys the owner released (repeatable): each must be covered byte for byte by a served keep-list row and held by no keep-list row of its own, or the run refuses", func(v string) error {
+		if v == "" {
+			return errors.New("empty --refuse-release")
+		}
+		f.refuseRelease = append(f.refuseRelease, v)
+		return nil
+	})
 	fs.StringVar(&f.lockReadback, "lock-readback", "", "JSON body of Cloudflare's GET bucket lock response, taken right before the run; only enabled rules with an Indefinite condition and a non-empty prefix admit an R2 survivor, and lock rules must not be modified during the run")
 	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
 	fs.StringVar(&f.unlockedAck, "unlocked-survivors-ack", "", "only valid while every other R2 delete path is held and no GSS release, K write or lock change happens during the run; the only accepted value is "+unlockedSurvivorsAck+", which admits an unlocked survivor only for a K member whose source is served, rollback or ke-cover")
@@ -281,6 +293,15 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 			return nil, err
 		}
 		out[fmt.Sprintf("refuse_%d", i+1)] = sum
+	}
+	// The explicit release list is a pinned input too: the keys that may leave
+	// the roster are exactly the ones the reviewed plan named.
+	for i, p := range f.refuseRelease {
+		sum, err := hash(p)
+		if err != nil {
+			return nil, err
+		}
+		out[fmt.Sprintf("refuse_release_%d", i+1)] = sum
 	}
 	// The allowed prefixes and required keep sources are values on the command
 	// line, pinned so a rerun cannot widen either without a fresh review. They

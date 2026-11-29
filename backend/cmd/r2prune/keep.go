@@ -199,6 +199,13 @@ type admission struct {
 	refuse       map[string]bool
 	refuseDigest string
 	refuseCount  int
+	// release is the pinned set of roster keys the owner explicitly released:
+	// each is bound to a served cover and held by no K row, so it leaves the
+	// roster protection and becomes an ordinary candidate. releaseDigest and
+	// releaseCount record the set as loaded, for the ledger.
+	release       map[string]bool
+	releaseDigest string
+	releaseCount  int
 	// files is the run's own configured inputs and want their digests as
 	// loaded, so a batch boundary can re-hash every one of them and refuse on
 	// any difference from the reviewed plan.
@@ -388,7 +395,7 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err := a.loadNAS(in, f.nasKeep20); err != nil {
 		return nil, err
 	}
-	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious); err != nil {
+	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious, f.refuseRelease); err != nil {
 		return nil, err
 	}
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {

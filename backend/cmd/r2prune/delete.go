@@ -286,9 +286,13 @@ type runHeader struct {
 	// candidates against, and how many distinct keys it held.
 	RefuseSHA256 string `json:"refuse_sha256"`
 	RefuseKeys   int    `json:"refuse_keys"`
-	NASMaxAge    string `json:"nas_max_age"`
-	Limit        int    `json:"limit"`
-	StartedAt    string `json:"started_at"`
+	// RefuseReleaseSHA256 and RefuseReleaseKeys pin the explicit release list:
+	// the exact roster keys the owner approved to leave, and how many.
+	RefuseReleaseSHA256 string `json:"refuse_release_sha256,omitempty"`
+	RefuseReleaseKeys   int    `json:"refuse_release_keys"`
+	NASMaxAge           string `json:"nas_max_age"`
+	Limit               int    `json:"limit"`
+	StartedAt           string `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -378,6 +382,7 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 	run.Limit, run.StartedAt = limit, clock().UTC().Format(time.RFC3339Nano)
 	run.PinsSHA256 = adm.pins
 	run.RefuseSHA256, run.RefuseKeys = adm.refuseDigest, adm.refuseCount
+	run.RefuseReleaseSHA256, run.RefuseReleaseKeys = adm.releaseDigest, adm.releaseCount
 	// The header is on disk before any HEAD or DeleteObjects: a crash must
 	// leave the run's own pins behind it.
 	if err := enc.Encode(run); err != nil {
@@ -571,6 +576,14 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	// before any HEAD.
 	if err := adm.recheckInputs(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+	}
+	// (a2) Every released roster key must still satisfy both release conditions
+	// against the K and receipts now loaded: a served cover binding and no K row
+	// of its own. A release that no longer holds refuses the whole run.
+	for _, key := range sortedKeys(adm.release) {
+		if err := adm.checkRelease(key); err != nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, "release_invalid:"+err.Error(), record)
+		}
 	}
 	// (b) Every distinct R2 survivor must HEAD back exactly as kept.
 	proven := map[string]bool{}
