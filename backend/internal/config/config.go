@@ -47,6 +47,7 @@ type Config struct {
 	NASUploadProbeInterval           time.Duration
 	NASBenchmarkEnabled              bool
 	NASCleanupDeletionEnabled        bool
+	NASCleanupDayNonKEEnabled        bool
 	NASR2CopyEnabled                 bool
 	NASR2FastCopyBatchSize           int
 	NASStitchProofTaskID             int
@@ -409,6 +410,13 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("MIT_SCL_RECORDINGS_READ_PASSWORD must contain at least 8 characters")
 	}
 	if err := cfg.ValidateJoined(); err != nil {
+		return Config{}, err
+	}
+	// The non-Keep-Everything day lane accepts only the exact words "true" and
+	// "false" (empty means false). Anything else fails startup rather than
+	// silently choosing a deletion state. It gates only that day lane; the
+	// per-file master stays hard-off (#682).
+	if cfg.NASCleanupDayNonKEEnabled, err = strictBoolEnv("NAS_CLEANUP_DAY_NONKE_ENABLED"); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -1071,6 +1079,19 @@ func boolEnv(key string, def bool) bool {
 		return false
 	default:
 		panic(fmt.Sprintf("invalid bool env %s=%q", key, v))
+	}
+}
+
+// strictBoolEnv accepts only "" (false), "true" or "false" and reports any
+// other value as an error, so a typo in a deletion switch fails startup.
+func strictBoolEnv(key string) (bool, error) {
+	switch v := os.Getenv(key); v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid %s=%q: must be exactly \"true\" or \"false\"", key, v)
 	}
 }
 

@@ -48,37 +48,24 @@ Pilot (one stream, a few GB):
   prepare_keep28_plans.py --stream 3 --max-bytes 5e9 --max-plans 1 --out pilot
   prepare_keep28_plans.py --stream 3 --max-bytes 5e9 --max-plans 1 --out pilot --submit
 
---day-plans prepares NAS-only day-directory plans instead (owner, verbatim:
-"if its outside of keep everything, then a nas copy only needs to be checked
-if its in the keep 20? otherwise it can be deleted right?"; "yes, delete").
-A unit is one stream-day of raw NAS footage in one directory: the reviewed
-folder map names the stream, the path names the local day, the whole day lies
-outside the pinned window with a one-day guard band, and no catalogued clip of
+--day-plans prepares NAS-only day-directory plans instead. Owner decision
+(Deniz, Nov 29, verbatim: "Yes, restart it"): non-Keep-Everything days restart;
+Keep Everything stays. A unit is one stream-day of raw NAS footage in one
+directory: the reviewed folder map names the stream, the path names the local
+day, the whole day lies outside the pinned 20-day window with a one-day guard
+band AND outside the stream's pinned Best-14 window, and no catalogued clip of
 it is held. Its files and bytes are the present NAS inventory of that day; each
 plan carries those totals and the day digest, which the server recomputes
 before admitting it (dry run only). Labels: <prefix>-s<stream>-day-<n>.
+--max-units (default 5) and --max-bytes (default 10e9) bound the trial: only
+that much work is prepared and admitted per run.
 
-Redundancy (Deniz, 2026-11-27, verbatim: "yuea double check everything be 100%
-sure redundancy before deleting"): a NAS file is named only against another
-verified copy of the same content. Only Keep Everything streams have one, their
-raw R2 object, so day plans are prepared only for them; a non-Keep-Everything
-stream refuses.
-
-Keep Everything streams (Deniz, verbatim: "nas shoul dnot have any of the keep
-everything (except the keep 20)"; "if its the same size and same file name or
-whatever checks we have already?"). A KE unit names its exact media files. A file
-is named only when all of these hold:
-- its NAS size is the catalogued clip size;
-- the clip's own raw R2 object is live in the catalogue (neither purged nor
-  retired);
-- a fresh read-only R2 listing (`r2prune list`, --r2prune) shows that key at that
-  size;
-- the catalogue and the present NAS inventory record the same valid sha256.
-A stitched output is not the same content and never counts. Every other file
-stays on the NAS and is counted as excluded (`excluded_no_r2_*`, or
-`excluded_hash_mismatch_*`). `excluded_hashless_*` counts missing hashes among
-otherwise matching listed copies; `observed_hashless_*` counts all eligible
-present files without both valid hashes, including ones with no listed copy.
+No survivor proof is needed for this class (non-Keep-Everything days). Keep
+Everything day units are never prepared: they stay on the NAS, whole in R2.
+Every GSS delivery generation's source objects stay on the NAS too: the
+nas_cleanup_gss_source_holds roster (0261) must be loaded
+(`stoaramactl nas-gss-source-holds load --roster FILE`) or the preparer refuses
+(fail closed).
 
 Environment: DATABASE_URL (read-only use) and, for --submit, SERVICE_TOKEN.
 """
@@ -216,7 +203,7 @@ def load_policy(path, legacy=None):
         if row['start_at'] < legacy[sid]['keep_start_utc'] or row['end_at'] > legacy[sid]['keep_end_utc']:
             raise SystemExit('keep20 stream %d window exceeds the legacy window' % sid)
         out[sid] = dict(row, tz=tz, keep_start_utc=row['start_at'], keep_end_utc=row['end_at'],
-                        keep_everything=bool(row['keep_everything']))
+                        best_start=legacy[sid]['best_start'], keep_everything=bool(row['keep_everything']))
     return out
 
 
@@ -399,90 +386,53 @@ def day_digest(units):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def r2_live_raw(clip, bucket):
-    """A raw object has neither retired nor pending retirement identity."""
-    bucket_sql = "'" + bucket.replace("'", "''") + "'"
-    same_key = f'x.bucket={clip}.bucket AND x.object_key={clip}.object_key'
-    raw_id = f"x.kind='raw' AND x.source_id={clip}.id"
-    clauses = [f'{clip}.bucket={bucket_sql}', f'{clip}.purged_at IS NULL',
-               f"{clip}.object_key<>''", f"{clip}.etag<>''"]
-    for table in ('r2_object_retirements', 'r2_retirement_reservations'):
-        clauses.append(f'NOT EXISTS(SELECT 1 FROM {table} x WHERE ({same_key}) OR ({raw_id}))')
-    for table in ('r2_inverse_intents', 'r2_keep28_intents'):
-        clauses.append(f'NOT EXISTS(SELECT 1 FROM {table} x WHERE ({same_key}) OR x.source_id={clip}.id)')
-    return '(' + ' AND '.join(clauses) + ')'
-
-
-def day_stream_rows(w, psql, bucket=R2_BUCKET):
-    """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
-    catalogued size, live raw R2 key (or null), when the NAS last reported it, the catalogued sha256 and
-    the present NAS inventory sha256 (each null when unrecorded)."""
+def day_stream_rows(w, psql):
+    """Every catalogued clip of one non-Keep-Everything stream: path, bounds, held flag, present NAS size
+    (-1 if absent), id, and when the NAS last reported it, plus whether the GSS source-hold roster is loaded."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
-  nas_cleanup_day_clip_held(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,c.size_bytes,CASE WHEN """ + r2_live_raw('c', bucket) + """ THEN c.object_key END,
-  (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
-  lower(nullif(c.sha256,'')),lower(nullif(f.sha256,'')))),'[]')
+  nas_cleanup_day_clip_held(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
+  (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path))),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
  'claimed',(SELECT coalesce(json_agg(json_build_array(u.relative_dir,u.local_date::text,u.state,u.names,u.updated_at)),'[]') FROM nas_cleanup_day_units u
   WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
-  FROM delivery_keep_holds h WHERE """ + ke + """ AND h.relative_path<>''),
+  FROM delivery_keep_holds h WHERE h.relative_path<>''),
+ 'keep_gss_loaded',EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
 
 
-def list_roots(keys):
-    """The r2prune lane's listing roots: each key's folder three levels deep; nested roots collapse to the outer."""
-    roots = []
-    for d in sorted({'/'.join(k.split('/')[:3]) + '/' if k.count('/') >= 3 else k.rsplit('/', 1)[0] + '/' for k in keys}):
-        if not roots or not d.startswith(roots[-1]):
-            roots.append(d)
-    return roots
+def day_outside_best14(w, date):
+    """The whole local day lies outside the stream's pinned Best-14 window (best_start, +14 local days)."""
+    if not w.get('best_start'):
+        return False
+    zone = zoneinfo.ZoneInfo(w['tz'])
+    first = datetime.date.fromisoformat(w['best_start'])
+    last = first + datetime.timedelta(days=13)
+    return date < first or date > last
 
 
-def r2_listing(r2prune, out):
-    """A read-only R2 lister: {key: size} for the wanted keys, from `r2prune list` (lane TSV:
-    key, size, etag, mtime) over their roots, kept at `out`. R2 credentials come from the environment."""
-    def listed(keys):
-        if not keys:
-            return {}
-        args = [a for r in list_roots(keys) for a in ('--prefix', r)]
-        subprocess.run([r2prune, 'list', '--workers', '8', '--out', str(out)] + args, check=True, timeout=3600)
-        sizes = {}
-        with open(out) as f:
-            for line in f:
-                key, size, _etag, _mtime = line.rstrip('\n').split('\t')
-                if key in keys:
-                    sizes[key] = int(size)
-        return sizes
-    return listed
-
-
-def day_units(w, folders, facts, listed=None):
-    """Admissible units of one stream, the server's rule applied to the same catalogue, the Keep Everything
-    media excluded for lacking a listed raw R2 copy (files, bytes) or for a sha256 that differs from it
-    (hash_mismatch_*), and excluded files without both valid hashes (hashless_*): (units, excluded)."""
+def day_units(w, folders, facts):
+    """Admissible units of one non-Keep-Everything stream, the server's rule applied to the same catalogue:
+    directory-days outside keep 20 (with the guard band) and outside the stream's pinned Best-14 window, with
+    no held clip. Keep Everything is refused; the day lane never touches it. (units, excluded)."""
     sid, ke = w['stream_id'], w['keep_everything']
-    excluded = {'files': 0, 'bytes': 0, 'hash_mismatch_files': 0, 'hash_mismatch_bytes': 0,
-                'hashless_files': 0, 'hashless_bytes': 0, 'observed_hashless_files': 0, 'observed_hashless_bytes': 0}
+    excluded = {'files': 0, 'bytes': 0}
+    if ke:
+        raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
+    if not facts['keep_gss_loaded']:
+        raise SystemExit('GSS delivery source holds are not loaded: run stoaramactl nas-gss-source-holds load')
     if not facts['keep20_active']:
         return [], excluded
     zone = zoneinfo.ZoneInfo(w['tz'])
     start = datetime.datetime.fromisoformat(w['keep_start_utc'])
     end = datetime.datetime.fromisoformat(w['keep_end_utc'])
-    # Live units, and deleted ones: the inventory lists deleted files as present until the next NAS rescan.
-    # A KE directory-day is replanned once deleted: a deleted unit's name stays out only until the NAS
-    # reports that file again after the deletion (a kept size mismatch or a file restored later).
-    claimed = {(d, day) for d, day, state, _, _ in facts['claimed'] if not ke or state != 'deleted'}
-    deleted_names = {}
-    for d, _, state, names, at in facts['claimed']:
-        for n in names or ():
-            if state == 'deleted':
-                deleted_names[d, n['name']] = max(pg_timestamp(at), deleted_names.get((d, n['name']), pg_timestamp(at)))
+    claimed = {(d, day) for d, day, _state, _, _ in facts['claimed']}
     held_dirs = set(facts['held_dirs'])
     groups, refused = defaultdict(list), set()
-    for path, a, b, held, size, cid, catalogued, raw_key, seen, cat_sha, nas_sha in facts['clips']:
+    for path, a, b, held, size, cid, seen in facts['clips']:
         directory, name = path.rsplit('/', 1) if '/' in path else ('', path)
         if not (DAY_PLAZA_DIR.fullmatch(directory) or DAY_FLAT_DIR.fullmatch(directory)) or folders.get(folder_key(directory)) != sid:
             continue
@@ -490,49 +440,25 @@ def day_units(w, folders, facts, listed=None):
         if date is None:
             refused.add(directory)  # The server refuses a directory with an undated catalogued name.
             continue
-        if seen is not None and (directory, name) in deleted_names and pg_timestamp(seen) <= deleted_names[directory, name]:
-            size = -1  # Unlinked by a deleted unit; the inventory has not rescanned it since.
-        groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, catalogued, raw_key, cat_sha, nas_sha))
+        groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen))
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
-                        or not any(c[3] >= 0 for c in clips) or not day_outside(w, date)
+                        or not any(c[3] >= 0 for c in clips) or not day_outside(w, date) or not day_outside_best14(w, date)
                         or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in clips))]
-    if ke:
-        sizes = listed({c[7] for _, clips in eligible for c in clips if c[3] >= 0 and c[7]})
     units = []
     for (directory, date), clips in eligible:
         present = [c for c in clips if c[3] >= 0]
-        names = present
-        if ke:
-            hashless = [c for c in present if not all(re.fullmatch('[0-9a-f]{64}', h or '') for h in c[8:10])]
-            excluded['observed_hashless_files'] += len(hashless)
-            excluded['observed_hashless_bytes'] += sum(c[3] for c in hashless)
-            copied = [c for c in present if c[3] == c[6] and c[7] and sizes.get(c[7]) == c[6]]
-            hashed = [c for c in copied if all(re.fullmatch('[0-9a-f]{64}', h or '') for h in c[8:10])]
-            names = sorted((c for c in hashed if c[8] == c[9]), key=lambda c: c[5])
-            excluded['hash_mismatch_files'] += len(hashed) - len(names)
-            excluded['hash_mismatch_bytes'] += sum(c[3] for c in hashed) - sum(c[3] for c in names)
-            excluded['files'] += len(present) - len(copied)
-            excluded['bytes'] += sum(c[3] for c in present) - sum(c[3] for c in copied)
-            excluded['hashless_files'] += len(copied) - len(hashed)
-            excluded['hashless_bytes'] += sum(c[3] for c in copied) - sum(c[3] for c in hashed)
-        if not names:
+        if not present:
             continue
-        unit = {'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
-                'files': len(names), 'bytes': sum(c[3] for c in names)}
-        if ke:
-            unit['names'] = [{'name': c[5], 'size_bytes': c[3]} for c in names]
-        units.append(unit)
+        units.append({'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
+                      'files': len(present), 'bytes': sum(c[3] for c in present)})
     return units, excluded
 
 
 def redundancy_counts(excluded):
-    """The day_units exclusion counts under their summary names (all zero for no stream)."""
+    """The day_units exclusion counts under their summary names (all zero when there is nothing to exclude)."""
     get = lambda k: excluded.get(k, 0)
-    return {'excluded_no_r2_files': get('files'), 'excluded_no_r2_bytes': get('bytes'),
-            'excluded_hash_mismatch_files': get('hash_mismatch_files'), 'excluded_hash_mismatch_bytes': get('hash_mismatch_bytes'),
-            'excluded_hashless_files': get('hashless_files'), 'excluded_hashless_bytes': get('hashless_bytes'),
-            'observed_hashless_files': get('observed_hashless_files'), 'observed_hashless_bytes': get('observed_hashless_bytes')}
+    return {'excluded_files': get('files'), 'excluded_bytes': get('bytes')}
 
 
 def day_plans(units, prefix, max_units):
@@ -604,26 +530,34 @@ def day_admit(api, plan, psql):
 
 
 def day_main(a, policy):
-    """Prepare (and with --submit admit) NAS-only day-directory plans."""
+    """Prepare (and with --submit admit) NAS-only day-directory plans for non-Keep-Everything streams."""
     if a.max_units < 1 or a.max_units > MAX_DAY_UNITS:
         raise SystemExit('--max-units must be 1..%d' % MAX_DAY_UNITS)
+    if a.max_bytes <= 0:
+        raise SystemExit('--max-bytes must be positive')
     folders = load_folders()
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     units, excluded = [], {}
-    if any(not policy[sid]['keep_everything'] for sid in a.stream):
-        raise SystemExit('non-Keep-Everything day plans are disabled: no second copy of their files is proven')
-    streams = sorted(a.stream or (sid for sid in policy if policy[sid]['keep_everything']))
-    if not a.r2prune:
-        raise SystemExit('Keep Everything day plans need --r2prune for the read-only R2 listing')
+    if any(policy[sid]['keep_everything'] for sid in a.stream):
+        raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
+    streams = sorted(a.stream or (sid for sid in policy if not policy[sid]['keep_everything']))
     for sid in streams:
-        listed = r2_listing(a.r2prune, out / ('r2-listing-s%d.tsv' % sid))
-        part, missing = day_units(policy[sid], folders, day_stream_rows(policy[sid], a.psql, a.bucket), listed)
+        part, missing = day_units(policy[sid], folders, day_stream_rows(policy[sid], a.psql))
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
-        print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': True, 'units': len(part),
+        print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': False, 'units': len(part),
                           'files': sum(u['files'] for u in part), 'bytes': sum(u['bytes'] for u in part),
                           **redundancy_counts(missing)}), file=sys.stderr, flush=True)
+    # Trial bound: the first plans carry at most --max-units/--max-bytes of work,
+    # across streams in order, so a small pilot is possible before scaling.
+    bounded, total = [], 0
+    for u in units:
+        if len(bounded) >= a.max_units or total + u['bytes'] > a.max_bytes:
+            break
+        bounded.append(u)
+        total += u['bytes']
+    units = bounded
     plans = []
     for sid in streams:
         plans += day_plans([u for u in units if u['stream_id'] == sid], a.label_prefix, a.max_units)
@@ -730,7 +664,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--stream', type=int, action='append', default=[], help='limit to stream id (repeatable)')
     ap.add_argument('--max-items', type=int, default=MAX_PLAN_ITEMS, help='items per plan (1..20000)')
-    ap.add_argument('--max-bytes', type=float, default=MAX_PLAN_BYTES, help='byte cap per plan (<=2e12, the backend cap; e.g. 5e9 for a pilot)')
+    ap.add_argument('--max-bytes', type=float, default=None, help='byte cap per plan (<=2e12, the backend cap; e.g. 5e9 for a pilot; --day-plans: the trial bound, default 10e9)')
     ap.add_argument('--batch-by', choices=('stream', 'all'), default='stream', help='--submit: group admitted plans into batch manifests')
     ap.add_argument('--i-understand-large-batch', action='store_true', help='required with --batch-by all (one approval spanning every stream)')
     ap.add_argument('--max-plans', type=int, default=0, help='stop after N plans (0 = all)')
@@ -744,10 +678,11 @@ def main():
     ap.add_argument('--atomic-admission', action='store_true', help='stop on admission rejection; never split one proposal into several plans')
     ap.add_argument('--api', default='https://stoarama.com')
     ap.add_argument('--scope-cache', help='content-addressed cache of pinned reviewed-scope objects (re-verified on every read)')
-    ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans (Keep Everything streams last, names only)')
-    ap.add_argument('--r2prune', help='--day-plans: r2prune binary for the read-only R2 listing Keep Everything streams need')
-    ap.add_argument('--max-units', type=int, default=500, help='--day-plans: directory-days per plan (1..1000)')
+    ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans (non-Keep-Everything only)')
+    ap.add_argument('--max-units', type=int, default=5, help='--day-plans: directory-days per plan, and the trial bound (1..1000)')
     a = ap.parse_args()
+    if a.max_bytes is None:
+        a.max_bytes = 10e9 if a.day_plans else MAX_PLAN_BYTES
     if a.summary_only and (a.submit or len(a.stream) != 1):
         raise SystemExit('--summary-only requires exactly one stream and no --submit')
     if not 1 <= a.max_items <= MAX_PLAN_ITEMS or not 0 < a.max_bytes <= MAX_PLAN_BYTES or a.max_plans < 0 or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}', a.label_prefix):

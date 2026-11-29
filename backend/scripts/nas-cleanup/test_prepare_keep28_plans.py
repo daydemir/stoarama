@@ -286,40 +286,36 @@ def plaza(date, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9'):
         folder, month, date.day, weekday, date.year, month, (date.day - 1) // 7 + 1, weekday, hhmmss)
 
 
-def clip(date, size=10, held=False, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9', cid=0, catalogued=None, raw_key=None,
-         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', cat_sha='c' * 64, nas_sha='c' * 64):
+def clip(date, size=10, held=False, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9', cid=0,
+         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00'):
     start = k.datetime.datetime.combine(date, k.datetime.time(10, 30), k.zoneinfo.ZoneInfo(zone))
     end = start + k.datetime.timedelta(minutes=1)
-    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid,
-            size if catalogued is None else catalogued, raw_key, seen, cat_sha, nas_sha]
+    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen]
 
 
-SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78, Keep Everything: Seoul [2026-08-24, 2026-09-13).
-
-
-def ke_clip(date, cid, size=10, hhmmss='103000', **kw):
-    return clip(date, size, hhmmss=hhmmss, folder=SEOUL, cid=cid, zone='Asia/Seoul', **kw)
+SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78 is Keep Everything.
 
 
 class DayPlanTests(unittest.TestCase):
     def setUp(self):
-        self.policy = k.load_policy(k.POLICY_PATH)  # Stream 3 keeps Tokyo [2026-09-16, 2026-10-06).
+        self.policy = k.load_policy(k.POLICY_PATH)  # Stream 3 keeps Tokyo [2026-09-16, 2026-10-06), Best-14 [2026-09-19, 2026-10-03).
         self.folders = k.load_folders()
         self.d = k.datetime.date
 
-    def facts(self, *clips, claimed=(), held_dirs=()):
-        return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs), keep20_active=True)
+    def facts(self, *clips, claimed=(), held_dirs=(), gss=True):
+        return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs),
+                    keep20_active=True, keep_gss_loaded=gss)
 
-    def units(self, w, facts, listed=None):
-        return k.day_units(w, self.folders, facts, listed)[0]
+    def units(self, w, facts):
+        return k.day_units(w, self.folders, facts)[0]
 
-    def test_units_are_outside_unheld_non_keep_everything_directory_days(self):
+    def test_units_are_outside_keep20_and_best14_and_unheld(self):
         out = self.d(2026, 9, 12)
         facts = self.facts(clip(out, 10), clip(out, 20, hhmmss='113000'), clip(out, -1, hhmmss='123000'),
                            clip(self.d(2026, 9, 15)), clip(self.d(2026, 9, 20)), clip(self.d(2026, 10, 6)),
-                           clip(self.d(2026, 10, 7), 5), clip(self.d(2026, 10, 10), held=True))
+                           clip(self.d(2026, 10, 8), 5), clip(self.d(2026, 10, 10), held=True))
         units = self.units(self.policy[3], facts)
-        self.assertEqual([(u['local_date'], u['files'], u['bytes']) for u in units], [('2026-09-12', 2, 30), ('2026-10-07', 1, 5)])
+        self.assertEqual([(u['local_date'], u['files'], u['bytes']) for u in units], [('2026-09-12', 2, 30), ('2026-10-08', 1, 5)])
         self.assertEqual(units[0]['relative_dir'], '99991_asia_japan_tokyo_shinjuku9/September/12-Saturday')
         self.assertNotIn('names', units[0])
         for state in ('pending', 'permitted', 'deleted'):
@@ -327,60 +323,29 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual(self.units(self.policy[3], self.facts(clip(out), held_dirs=[units[0]['relative_dir']])), [])
         self.assertEqual(self.units(self.policy[3], dict(self.facts(clip(out)), keep20_active=False)), [])
 
+    def test_best14_days_are_never_planned(self):
+        # Stream 3's Best-14 window is the 14 local days [2026-09-19, 2026-10-02]; keep 20 covers [2026-09-16, 2026-10-06).
+        w = self.policy[3]
+        self.assertEqual(w['best_start'], '2026-09-19')
+        for day, ok in {self.d(2026, 9, 18): True, self.d(2026, 9, 19): False, self.d(2026, 10, 2): False,
+                        self.d(2026, 10, 3): True, self.d(2026, 10, 8): True}.items():
+            self.assertEqual(k.day_outside_best14(w, day), ok, day)
+        # 2026-10-03 is outside Best-14 but inside keep 20, so it is still never planned.
+        facts = self.facts(*[clip(d) for d in (self.d(2026, 9, 13), self.d(2026, 9, 19), self.d(2026, 10, 2),
+                                               self.d(2026, 10, 3), self.d(2026, 10, 8))])
+        self.assertEqual(sorted(u['local_date'] for u in self.units(w, facts)), ['2026-09-13', '2026-10-08'])
+        # An unset Best-14 pin refuses every day.
+        self.assertFalse(k.day_outside_best14(dict(w, best_start=None), self.d(2026, 10, 8)))
+
+    def test_keep_everything_and_an_unloaded_gss_roster_refuse(self):
+        with self.assertRaisesRegex(SystemExit, 'Keep Everything day units are never prepared'):
+            self.units(self.policy[78], self.facts(clip(self.d(2026, 9, 20), folder=SEOUL)))
+        with self.assertRaisesRegex(SystemExit, 'GSS delivery source holds are not loaded'):
+            self.units(self.policy[3], self.facts(clip(self.d(2026, 9, 12)), gss=False))
+
     def test_foreign_folders_yield_nothing(self):
-        facts = self.facts(clip(self.d(2026, 10, 10), folder=SEOUL))
+        facts = self.facts(clip(self.d(2026, 10, 8), folder=SEOUL))
         self.assertEqual(self.units(self.policy[3], facts), [])
-
-    def test_keep_everything_units_name_only_media_with_a_listed_raw_copy_of_the_same_content(self):
-        ke = self.policy[78]
-        self.assertTrue(ke['keep_everything'])
-        out = self.d(2026, 9, 20)
-        facts = self.facts(
-            ke_clip(out, 1, raw_key='managed/a/1.mp4'),                         # raw listed, same size and sha: named
-            ke_clip(out, 2, hhmmss='113000'),                                   # no raw (a stitched output is not a copy): stays
-            ke_clip(out, 3, hhmmss='123000', raw_key='managed/a/3.mp4'),        # raw listed with another size: stays
-            ke_clip(out, 4, hhmmss='133000', raw_key='managed/a/4.mp4', nas_sha=None),  # raw not listed and hashless: stays
-            ke_clip(out, 5, hhmmss='143000', raw_key='managed/a/5.mp4', nas_sha=None),   # no NAS hash: stays, counted hashless
-            ke_clip(out, 6, hhmmss='153000', raw_key='managed/a/6.mp4', catalogued=11),  # NAS size differs from the clip
-            ke_clip(out, 7, hhmmss='163000', size=-1, raw_key='managed/a/7.mp4'),        # not on the NAS
-            ke_clip(out, 8, hhmmss='173000', raw_key='managed/a/8.mp4', nas_sha='d' * 64),  # NAS sha differs: stays
-            ke_clip(out, 9, hhmmss='183000', raw_key='managed/a/9.mp4', cat_sha=None))      # no catalogue hash: stays, hashless
-        listing = {'managed/a/1.mp4': 10, 'managed/a/3.mp4': 99, 'managed/a/5.mp4': 10, 'managed/a/6.mp4': 11,
-                   'managed/a/8.mp4': 10, 'managed/a/9.mp4': 10}
-        asked = []
-        units, excluded = k.day_units(ke, self.folders, facts, lambda keys: asked.append(keys) or {x: listing[x] for x in keys if x in listing})
-        [unit] = units
-        self.assertEqual([n['name'] for n in unit['names']], [plaza(out, h, SEOUL).rsplit('/', 1)[1] for h in ('103000',)])
-        self.assertEqual((unit['files'], unit['bytes'], unit['names'][0]['size_bytes']), (1, 10, 10))
-        self.assertEqual(excluded, {'files': 4, 'bytes': 40, 'hash_mismatch_files': 1, 'hash_mismatch_bytes': 10,
-                                    'hashless_files': 2, 'hashless_bytes': 20, 'observed_hashless_files': 3,
-                                    'observed_hashless_bytes': 30})
-        self.assertEqual(len(asked), 1)
-        self.assertEqual(asked[0], {'managed/a/%d.mp4' % n for n in (1, 3, 4, 5, 6, 8, 9)})
-        # A deleted KE unit's name stays out until the NAS reports the file again after the deletion
-        # (a kept size mismatch); its other names are planned again.
-        lister = lambda keys: {x: listing[x] for x in keys if x in listing}
-        deleted = lambda at: dict(facts, claimed=[[unit['relative_dir'], '2026-09-20', 'deleted', unit['names'][:1], at]])
-        again = self.units(ke, deleted('2026-11-02T00:00:00Z'), lister)
-        self.assertEqual(again, [])
-        self.assertEqual(self.units(ke, deleted('2026-10-31T00:00:00Z'), lister), units)
-        self.assertEqual(self.units(ke, dict(facts, claimed=[[unit['relative_dir'], '2026-09-20', 'pending', unit['names'][:1],
-                                                             '2026-11-02T00:00:00Z']]), lister), [])
-
-    def test_keep_everything_window_and_boundary_days_are_never_planned(self):
-        ke, everything = self.policy[78], (lambda keys: {x: 10 for x in keys})
-        days = {self.d(2026, 8, 22): True, self.d(2026, 8, 23): False, self.d(2026, 8, 24): False, self.d(2026, 9, 1): False,
-                self.d(2026, 9, 12): False, self.d(2026, 9, 13): False, self.d(2026, 9, 14): True}
-        facts = self.facts(*[ke_clip(d, n, raw_key='managed/a/%d.mp4' % n) for n, d in enumerate(days)])
-        self.assertEqual(sorted(u['local_date'] for u in self.units(ke, facts, everything)),
-                         sorted(d.isoformat() for d, ok in days.items() if ok))
-
-    def test_keep_everything_plans_split_under_the_name_cap(self):
-        unit = {'relative_dir': SEOUL + '/September/20-Sunday', 'local_date': '2026-09-20', 'stream_id': 78, 'files': 2, 'bytes': 20,
-                'names': [{'name': 'a.mp4', 'size_bytes': 10}, {'name': 'b.mp4', 'size_bytes': 10}]}
-        with patch.object(k, 'MAX_DAY_NAMES', 3):
-            plans = k.day_plans([unit, dict(unit, local_date='2026-09-21'), dict(unit, local_date='2026-09-22')], 'kday', 1000)
-        self.assertEqual([len(p['units']) for p in plans], [1, 1, 1])
 
     def test_undated_catalogue_name_refuses_its_directory(self):
         out = self.d(2026, 9, 12)
@@ -392,7 +357,6 @@ class DayPlanTests(unittest.TestCase):
         unit = {'relative_dir': 'a/September/12-Saturday', 'local_date': '2026-09-12', 'stream_id': 3, 'files': 2, 'bytes': 300}
         # Golden digest shared with backend cleanupDayDigest.
         self.assertEqual(k.day_digest([unit]), '9116c84bd7061b32fa4560b4d0eeafafb47928ed9482772d4ae6d6e2cca5feb3')
-        self.assertEqual(k.day_digest([dict(relative_dir='a/September/12-Saturday', local_date='2026-09-12', stream_id=78, files=2, bytes=300, names=[dict(name='a.mp4', size_bytes=100), dict(name='b.mp4', size_bytes=200)])]), 'e49626b3909930c3726bae74feccaae438249f9a49dc43c9ada3a2877e8e98f9')
         units = [dict(unit, local_date='2026-09-%02d' % n, files=n, bytes=10 * n) for n in range(1, 6)]
         plans = k.day_plans(units, 'kday', 2)
         self.assertEqual([p['label'] for p in plans], ['kday-s3-day-0001', 'kday-s3-day-0002', 'kday-s3-day-0003'])
@@ -460,50 +424,38 @@ class DayAdmissionReconcileTests(unittest.TestCase):
     def test_day_main_adopts_and_records_the_receipt(self):
         detail = dict(id=11, label=self.plan['label'], plan_sha256=self.plan['plan_sha256'], mode='dry_run', policy_sha256=k.POLICY_SHA,
                       files=2, bytes=300, units=[dict(u, state='pending', receipts=[]) for u in self.plan['units']])
-        a = SimpleNamespace(max_units=1000, out=None, stream=[293], psql='psql', summary_only=False, max_plans=1,
-                            label_prefix='kday-x', submit=True, api='https://example.invalid', r2prune='/bin/false', bucket='stoarama')
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[293], psql='psql', summary_only=False, max_plans=1,
+                            label_prefix='kday-x', submit=True, api='https://example.invalid', r2prune=None, bucket='stoarama')
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', return_value={}), \
              patch.object(k, 'day_units', return_value=(self.plan['units'], {'files': 0, 'bytes': 0})), \
              patch.object(k, 'service', side_effect=[self.err(502), detail]), \
              patch.object(k, 'query', return_value=[[11, self.plan['plan_sha256']]]), patch('builtins.print'):
             a.out = out
-            self.assertEqual(k.day_main(a, {293: {'keep_everything': True}}), 0)
+            self.assertEqual(k.day_main(a, {293: {'keep_everything': False}}), 0)
             summary = json.loads((Path(out) / 'summary.json').read_text())
         self.assertEqual([x['id'] for x in summary['receipts']], [11])
 
-    def test_day_main_prepares_only_keep_everything_streams_with_a_lister(self):
-        a = SimpleNamespace(max_units=1000, out=None, stream=[], psql='psql', summary_only=True, max_plans=0,
+    def test_day_main_prepares_only_non_keep_everything_streams_under_the_trial_bound(self):
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, r2prune=None, bucket='stoarama')
-        policy = {5: {'keep_everything': True}, 9: {'keep_everything': False}, 6: {'keep_everything': True}}
+        policy = {5: {'keep_everything': True}, 9: {'keep_everything': False}, 6: {'keep_everything': False}}
         seen = []
+        units = [{'relative_dir': 'a/x', 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
+                 for n in range(1, 9)]
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
-             patch.object(k, 'day_stream_rows', side_effect=lambda w, psql, bucket: w), patch('builtins.print'), \
-             patch.object(k, 'day_units', side_effect=lambda w, f, facts, listed: seen.append((facts, listed)) or ([], {'files': 0, 'bytes': 0})):
+             patch.object(k, 'day_stream_rows', side_effect=lambda w, psql: w), patch('builtins.print'), \
+             patch.object(k, 'day_units', side_effect=lambda w, f, facts: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
             a.out = out
-            with self.assertRaisesRegex(SystemExit, 'need --r2prune'):
-                k.day_main(a, policy)
-            self.assertEqual(seen, [])
-            a.r2prune = '/bin/false'
             self.assertEqual(k.day_main(a, policy), 0)
-            self.assertEqual([facts for facts, _ in seen], [policy[5], policy[6]])  # Stream 9 is never read.
-            self.assertTrue(all(callable(listed) for _, listed in seen))
+            self.assertEqual(seen, [policy[9], policy[6]])  # Keep Everything (5) is never read.
             summary = json.loads((Path(out) / 'summary.json').read_text())
-            self.assertEqual((summary['streams'], summary['excluded_hashless_files']), ([5, 6], 0))
-            a.stream = [9]
-            with self.assertRaisesRegex(SystemExit, 'non-Keep-Everything day plans are disabled'):
+            self.assertEqual(summary['streams'], [6, 9])
+            self.assertEqual(summary['candidate_units'], 5)  # The trial bound keeps five units.
+            a.stream = [5]
+            with self.assertRaisesRegex(SystemExit, 'Keep Everything day units are never prepared'):
                 k.day_main(a, policy)
 
-    def test_r2_listing_lists_only_the_wanted_roots(self):
-        with tempfile.TemporaryDirectory() as out:
-            path = Path(out) / 'listing.tsv'
-            def run(argv, **kw):
-                self.assertEqual(argv[argv.index('--out') + 1], str(path))
-                self.assertEqual([argv[i + 1] for i, x in enumerate(argv) if x == '--prefix'], ['joined/g/objects/', 'managed/a/b/'])
-                path.write_text('managed/a/b/c/1.mp4\t10\t"e"\t1\nmanaged/a/b/c/2.mp4\t5\t"e"\t1\njoined/g/objects/x.mp4\t9\t"e"\t1\n')
-            with patch.object(k.subprocess, 'run', side_effect=run):
-                sizes = k.r2_listing('r2prune', path)({'managed/a/b/c/1.mp4', 'joined/g/objects/x.mp4'})
-        self.assertEqual(sizes, {'managed/a/b/c/1.mp4': 10, 'joined/g/objects/x.mp4': 9})
 
 
 if __name__ == '__main__':

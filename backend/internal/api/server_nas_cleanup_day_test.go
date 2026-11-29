@@ -388,6 +388,9 @@ func TestNASCleanupDayPermitsDirectoriesAndAccountsReceipts(t *testing.T) {
 	}
 
 	units := []nasCleanupDayUnit{unit("2026-09-12", 2, 300), unit("2026-10-10", 1, 500)}
+	// The GSS roster (0261) must be loaded or the preparer and day lane fail
+	// closed; the loader is stoaramactl nas-gss-source-holds.
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(999999)`)
 	// The preparer's shipping query and unit rule select exactly these units.
 	python := os.Getenv("STOARAMA_TEST_PYTHON")
 	if python == "" {
@@ -451,12 +454,12 @@ job.day_catalog(json.loads(sys.argv[1]))`, string(plan)).Output()
 		}
 		return string(raw)
 	}
-	if got := runnerCatalog(); !strings.Contains(got, `"local_date" : "2026-09-12", "held" : 0, "overlap" : 0, "dir_held" : false, "unlive" : 0`) ||
+	if got := runnerCatalog(); !strings.Contains(got, `"local_date" : "2026-09-12", "held" : 0, "overlap" : 0, "dir_held" : false, "gss" : 0`) ||
 		!strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1`) ||
 		!strings.Contains(got, `"local_date" : "2026-10-12", "held" : 1`) {
 		t.Fatalf("runner catalog: %s", got)
 	}
-	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, R2Bucket: "fixture"}}
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true, R2Bucket: "fixture"}}
 	sha := cleanupDayDigest(units)
 	create := map[string]any{"label": "kday-s3-0001", "policy_sha256": cleanupPolicySHA, "plan_sha256": sha, "files": 3, "bytes": 800, "units": units}
 	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-s3-bad", "policy_sha256": cleanupPolicySHA,
@@ -485,33 +488,26 @@ job.day_catalog(json.loads(sys.argv[1]))`, string(plan)).Output()
 		json.Unmarshal(w.Body.Bytes(), &out)
 		return w.Code, out.Unit
 	}
+	enable := func() *httptest.ResponseRecorder {
+		return dayCall(s.handleServiceNASCleanupDayControl, planID, map[string]any{"plan_sha256": sha, "mode": "enabled", "reason": "fixture", "approval_hours": 1})
+	}
+	// The day lane's own flag gates enable and permit; the per-file master is
+	// irrelevant here and stays off.
+	s.cfg.NASCleanupDayNonKEEnabled = false
+	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayNonKEBlock) {
+		t.Fatalf("flag-off non-KE enable: %d %s", w.Code, w.Body)
+	}
 	for _, version := range nasCleanupDayVersions {
 		exec(`UPDATE connections SET client_version=$1 WHERE id=13`, version)
 		if code, p := permit(version); code != 200 || p != nil {
-			t.Fatalf("dry-run plan issued %s a permit: %d %+v", version, code, p)
+			t.Fatalf("flag-off dry-run plan issued %s a permit: %d %+v", version, code, p)
 		}
 	}
-	if w := dayCall(s.handleServiceNASCleanupDayControl, planID, map[string]any{"plan_sha256": sha, "mode": "enabled", "reason": "fixture", "approval_hours": 1}); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayNonKEBlock) {
+	s.cfg.NASCleanupDayNonKEEnabled = true
+	if w := enable(); w.Code != 200 {
 		t.Fatalf("non-KE enable: %d %s", w.Code, w.Body)
 	}
-	// A plan enabled by the old API must not receive another permit either.
-	// Seed old issued receipts explicitly to keep testing reconciliation.
-	exec(`UPDATE nas_cleanup_day_plans SET mode='enabled',approval_reason='legacy fixture',approved_until=now()+interval '1 hour' WHERE id=$1`, admitted.ID)
-	for _, version := range nasCleanupDayVersions {
-		exec(`UPDATE connections SET client_version=$1 WHERE id=13`, version)
-		if code, p := permit(version); code != 409 || p != nil {
-			t.Fatalf("legacy non-KE permit %s: %d %+v", version, code, p)
-		}
-	}
-	legacyPermit := func(ordinal int, attempt int) *nasCleanupDayPermit {
-		t.Helper()
-		p := &nasCleanupDayPermit{Attempt: attempt, Token: strings.Repeat("a", 64)}
-		if err := pool.QueryRow(ctx, `UPDATE nas_cleanup_day_units SET state='permitted',attempt=$3,permit_token_sha256=$4,permit_expires_at=now()+interval '10 minutes'
-		 WHERE plan_id=$1 AND ordinal=$2 RETURNING id`, admitted.ID, ordinal, attempt, cleanupSHA([]byte(p.Token))).Scan(&p.UnitID); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
+	// Releases outside the day lane never get a permit.
 	for _, older := range []string{nasFastCopyClientVersion, nasKeep20CleanupClientVersion} {
 		exec(`UPDATE connections SET client_version=$1 WHERE id=13`, older)
 		if code, p := permit(older); code != 409 || p != nil {
@@ -528,7 +524,14 @@ job.day_catalog(json.loads(sys.argv[1]))`, string(plan)).Output()
 		}
 		return cleanupCall(t, s.handleAccountNASCleanupDayReceipt, 47, 47, "", "", body, "fixture-boot "+nasTunableDayClientVersion)
 	}
-	first := legacyPermit(1, 1)
+	// A real permit for the first unit: partial, an identical retry, then a
+	// contradictory receipt that unlinks nothing.
+	code, first := permit(nasTunableDayClientVersion)
+	if code != 200 || first == nil || first.StreamID != 3 || first.RelativeDir != units[0].RelativeDir ||
+		first.Files != 2 || first.Bytes != 300 || first.Timezone != "Asia/Tokyo" || first.Attempt != 1 ||
+		(first.Mode != "" && first.Mode != nasCleanupDayDir && first.Mode != nasCleanupDayNames) {
+		t.Fatalf("non-KE permit: %d %+v", code, first)
+	}
 	if w := receipt(first, nasCleanupDayPartial, 1, 100, 1); w.Code != 200 {
 		t.Fatalf("partial receipt: %d %s", w.Code, w.Body)
 	}
@@ -538,11 +541,19 @@ job.day_catalog(json.loads(sys.argv[1]))`, string(plan)).Output()
 	if w := receipt(first, nasCleanupDayDeleted, 2, 300, 0); w.Code != 409 {
 		t.Fatalf("contradictory receipt accepted: %d", w.Code)
 	}
-	again := legacyPermit(1, 2)
+	// The next permit resumes the same unit at attempt 2 and finishes it.
+	code, again := permit(nasTunableDayClientVersion)
+	if code != 200 || again == nil || again.UnitID != first.UnitID || again.Attempt != 2 {
+		t.Fatalf("resuming permit: %d %+v", code, again)
+	}
 	if w := receipt(again, nasCleanupDayDeleted, 1, 200, 0); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	second := legacyPermit(2, 1)
+	// The second unit is refused by the client and closes the plan's work.
+	code, second := permit(nasTunableDayClientVersion)
+	if code != 200 || second == nil || second.RelativeDir != units[1].RelativeDir || second.Attempt != 1 {
+		t.Fatalf("second unit permit: %d %+v", code, second)
+	}
 	if w := receipt(second, nasCleanupDayRefused, 0, 0, 0); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
@@ -720,7 +731,8 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 		{RelativeDir: flatDir, LocalDate: "2026-09-12", StreamID: 3, Files: 2, Bytes: 203},
 		{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-10-10")), LocalDate: "2026-10-10", StreamID: 3, Files: 1, Bytes: 500},
 	}
-	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true}}
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}}
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(999999)`)
 	sha := cleanupDayDigest(units)
 	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-modes", "policy_sha256": cleanupPolicySHA,
 		"plan_sha256": sha, "files": 3, "bytes": 703, "units": units}); w.Code != 200 {
@@ -730,11 +742,17 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT id FROM nas_cleanup_day_plans WHERE label='kday-modes'`).Scan(&planID); err != nil {
 		t.Fatal(err)
 	}
-	if w := dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(planID), map[string]any{"plan_sha256": sha, "mode": "enabled", "reason": "fixture", "approval_hours": 1}); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayNonKEBlock) {
+	// A Keep Everything unit is refused at enable even though the non-KE lane
+	// is on; the day lane never touches KE.
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasTunableCopyClientVersion)
+	enable := func() *httptest.ResponseRecorder {
+		return dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(planID), map[string]any{"plan_sha256": sha, "mode": "enabled", "reason": "fixture", "approval_hours": 1})
+	}
+	if w := enable(); w.Code != 200 {
 		t.Fatalf("non-KE enable: %d %s", w.Code, w.Body)
 	}
 	// Preserve the offline layout/entry assertions without issuing deletion
-	// authority. The NAS-only path is now disabled for either layout.
+	// authority beyond the unit permit below.
 	entries, err := cleanupDayCheck(ctx, pool, units[0], nil)
 	want := []nasCleanupDayEntry{{Name: a, SizeBytes: 101}, {Name: a + ".stoarama.json", SizeBytes: 50, Sidecar: true}, {Name: b, SizeBytes: 102}}
 	if err != nil || cleanupDayModeOf(units[0]) != nasCleanupDayNames || fmt.Sprint(entries) != fmt.Sprint(want) {
@@ -905,82 +923,9 @@ COMMIT`, dir))
 	}
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_keep_holds WHERE object_key='delivery/ke'; COMMIT`)
 
-	// The preparer, given an R2 listing of every counterpart at its catalogued
-	// size, names exactly the server-evidenced files; the runner finds them live.
-	python := os.Getenv("STOARAMA_TEST_PYTHON")
-	if python == "" {
-		python = "python3"
-	}
-	script := `import json, os, sys
-sys.path.insert(0, "../../scripts/nas-cleanup")
-import prepare_keep28_plans as k
-w = k.load_policy(k.POLICY_PATH)[78]
-if sys.argv[1] == "sql":
-    k.query = lambda sql, psql: print(sql)
-    k.day_stream_rows(w, "psql")
-else:
-    facts = json.load(sys.stdin)
-    sizes = {c[7]: c[6] for c in facts["clips"] if c[7]}
-    print(json.dumps(k.day_units(w, k.load_folders(), facts, lambda keys: {x: sizes[x] for x in keys if x in sizes})))`
-	env := append(os.Environ(), "R2_BUCKET=fixture")
-	sqlCmd := osexec.Command(python, "-B", "-c", script, "sql")
-	sqlCmd.Env = env
-	sql, err := sqlCmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var facts []byte
-	if err := pool.QueryRow(ctx, string(sql)).Scan(&facts); err != nil {
-		t.Fatal(err)
-	}
-	prepare := osexec.Command(python, "-B", "-c", script, "units")
-	prepare.Env, prepare.Stdin = env, bytes.NewReader(facts)
-	prepared, err := prepare.Output()
-	if err != nil {
-		t.Fatalf("preparer: %v", err)
-	}
-	var out []json.RawMessage
-	var preparedUnits []nasCleanupDayUnit
-	var excluded struct{ Files, Bytes int64 }
-	if json.Unmarshal(prepared, &out) != nil || json.Unmarshal(out[0], &preparedUnits) != nil || json.Unmarshal(out[1], &excluded) != nil {
-		t.Fatalf("preparer output %s", prepared)
-	}
+	s := &Server{pool: pool, r2: store, cfg: config.Config{NASCleanupDayNonKEEnabled: true, R2Bucket: "fixture"}}
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(999999)`)
 	want := unit(named(11))
-	if fmt.Sprint(preparedUnits) != fmt.Sprint([]nasCleanupDayUnit{want}) || excluded.Files != 4 || excluded.Bytes != 399 {
-		t.Fatalf("preparer KE units %s, want %v and 4 files / 399 bytes excluded", prepared, want)
-	}
-	runnerUnlive := func(u nasCleanupDayUnit) string {
-		t.Helper()
-		plan, _ := json.Marshal(map[string]any{"units": []nasCleanupDayUnit{u}})
-		cmd := osexec.Command(python, "-B", "-c", `import json, sys
-from pathlib import Path
-sys.path.insert(0, "../../../ops/jelly/cleanup-runner")
-import runner as r
-job = r.Runner(Path("../../.."), Path("."))
-job.windows = {78: (r.timestamp("2026-08-23T15:00:00+00:00"), r.timestamp("2026-09-12T15:00:00+00:00"))}
-job.timezones = {78: "Asia/Seoul"}
-job.keep_everything = {78}
-job.query = lambda sql, step=None: print(sql)
-job.day_catalog(json.loads(sys.argv[1]))`, string(plan))
-		cmd.Env = env
-		sql, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var raw []byte
-		if err := pool.QueryRow(ctx, string(sql)).Scan(&raw); err != nil {
-			t.Fatal(err)
-		}
-		return string(raw)
-	}
-	if got := runnerUnlive(want); !strings.Contains(got, `"unlive" : 0`) {
-		t.Fatalf("runner KE catalog: %s", got)
-	}
-	if got := runnerUnlive(all); !strings.Contains(got, `"unlive" : 4`) {
-		t.Fatalf("runner missed KE names without a live counterpart: %s", got)
-	}
-
-	s := &Server{pool: pool, r2: store, cfg: config.Config{NASCleanupDeletionEnabled: true, R2Bucket: "fixture"}}
 	admit := func(label string, u nasCleanupDayUnit) *httptest.ResponseRecorder {
 		units := []nasCleanupDayUnit{u}
 		return dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": label, "policy_sha256": cleanupPolicySHA,
@@ -1009,70 +954,17 @@ job.day_catalog(json.loads(sys.argv[1]))`, string(plan))
 		return dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(admitted.ID), map[string]any{"plan_sha256": admitted.PlanSHA256,
 			"mode": "enabled", "reason": "fixture", "approval_hours": 1})
 	}
-	// The blocked enable path must not re-read storage while it holds the
-	// plan lock; even deliberate unavailability is still an integration refusal.
-	delete(bucket.objects, raw11)
-	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), "shared persistent survivor reservation") {
-		t.Fatalf("missing survivor enable: %d %s", w.Code, w.Body)
+	// A Keep Everything unit is refused at enable even with the non-KE day lane
+	// on; the day lane never touches Keep Everything.
+	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayKEBlock) {
+		t.Fatalf("KE enable: %d %s", w.Code, w.Body)
 	}
-	bucket.put(raw11, make([]byte, 100))
-	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), "shared persistent survivor reservation") {
-		t.Fatalf("unfenced enable: %d %s", w.Code, w.Body)
-	}
-	etag := fmt.Sprintf("%x", md5.Sum(make([]byte, 100)))
-	// Existing enabled rows (e.g. older binaries) cannot get KE permits once
-	// this check is installed. This fixture simulates that legacy state only.
+	// A KE plan enabled by an older binary is still refused a permit here.
 	exec(`UPDATE nas_cleanup_day_plans SET mode='enabled',approved_until=now()+interval '1 hour',approval_reason='fixture' WHERE id=$1`, admitted.ID)
 	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasCleanupDayKEClientVersion)
 	w = cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasCleanupDayKEClientVersion}, "fixture-boot "+nasCleanupDayKEClientVersion)
-	if w.Code != 409 || !strings.Contains(w.Body.String(), "shared persistent survivor reservation") {
+	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayKEBlock) {
 		t.Fatalf("legacy KE permit: %d %s", w.Code, w.Body)
-	}
-
-	// Execute the runner's actual random selector against the migrated schema.
-	// The Python fixture separately exercises each selected object's conditional
-	// full read and SHA, including timeout, replacement and short-read failures.
-	var sampleNames []nasCleanupDayName
-	for n := 0; n < 30; n++ {
-		hhmmss := fmt.Sprintf("1600%02d", n)
-		keClip(int64(100+n), hhmmss, 100, 100, false)
-		sampleNames = append(sampleNames, nasCleanupDayName{Name: name(hhmmss), SizeBytes: 100})
-	}
-	for _, count := range []int{30, 3} {
-		candidate := unit(sampleNames[:count])
-		units := []nasCleanupDayUnit{candidate}
-		plan, _ := json.Marshal(map[string]any{"id": admitted.ID, "mode": "dry_run", "plan_sha256": cleanupDayDigest(units), "units": units})
-		cmd := osexec.Command(python, "-B", "-c", `import json, sys
-from pathlib import Path
-sys.path.insert(0, "../../../ops/jelly/cleanup-runner")
-import runner as r
-job = r.Runner(Path("../../.."), Path("."))
-def query(sql, step):
-    print(sql)
-    raise SystemExit(0)
-job.query = query
-job.day_sample(json.loads(sys.argv[1]))`, string(plan))
-		cmd.Env = env
-		sql, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("sample selector: %v %s", err, sql)
-		}
-		var raw []byte
-		if err = pool.QueryRow(ctx, string(sql)).Scan(&raw); err != nil {
-			t.Fatal(err)
-		}
-		var sampled [][]any
-		if err = json.Unmarshal(raw, &sampled); err != nil || len(sampled) != min(20, count) {
-			t.Fatalf("sample count %s: %v", raw, err)
-		}
-		seen := map[string]bool{}
-		for _, row := range sampled {
-			key, ok := row[0].(string)
-			if !ok || seen[key] || row[1] != float64(100) || row[2] != cleanupSHA(make([]byte, 100)) || row[3] != row[2] || row[4] != etag {
-				t.Fatalf("sample evidence %v", row)
-			}
-			seen[key] = true
-		}
 	}
 
 }
@@ -1099,5 +991,146 @@ func TestNASCleanupDayDeletedMediaCountsEachUnitOnce(t *testing.T) {
 	})
 	if files != 441+2+7+2 || bytes != 4410+20+70+300 {
 		t.Fatalf("deleted media %d files %d bytes", files, bytes)
+	}
+}
+
+// The day lane never touches Keep Everything, whatever release asks, and only
+// the day lane's own flag admits a non-Keep-Everything unit. The per-file
+// cleanup master stays hard-off (#682) and never gates a day permit.
+func TestNASCleanupDayFlagGatesOnlyNonKeepEverything(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	clip(1, "2026-09-12", "103000", 100, dayAt("2026-09-12", "103000"), dayAt("2026-09-12", "103100"))
+	units := []nasCleanupDayUnit{{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12",
+		StreamID: 3, Files: 1, Bytes: 100}}
+	sha := cleanupDayDigest(units)
+	// Per-file master ON, day lane OFF, GSS roster loaded: enable refuses.
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(999999)`)
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true}}
+	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-flag", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": sha, "files": 1, "bytes": 100, "units": units}); w.Code != 200 {
+		t.Fatalf("admission: %d %s", w.Code, w.Body)
+	}
+	var id int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM nas_cleanup_day_plans WHERE label='kday-flag'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	enable := func() *httptest.ResponseRecorder {
+		return dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(id), map[string]any{"plan_sha256": sha, "mode": "enabled",
+			"reason": "fixture", "approval_hours": 1})
+	}
+	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayNonKEBlock) {
+		t.Fatalf("day lane off enable: %d %s", w.Code, w.Body)
+	}
+	// The flag turns a non-KE plan on even though the per-file master is off.
+	s.cfg.NASCleanupDayNonKEEnabled = true
+	if w := enable(); w.Code != 200 {
+		t.Fatalf("day lane on enable: %d %s", w.Code, w.Body)
+	}
+	// Permit with the per-file master still off.
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasTunableCopyClientVersion)
+	w := cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasTunableCopyClientVersion}, "fixture-boot "+nasTunableCopyClientVersion)
+	var out struct {
+		Unit *nasCleanupDayPermit `json:"unit"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out.Unit == nil || out.Unit.StreamID != 3 {
+		t.Fatalf("day permit: %d %s", w.Code, w.Body)
+	}
+	// Turning the day lane off refuses an already-enabled plan's next unit.
+	exec(`UPDATE nas_cleanup_day_units SET permit_expires_at=now()-interval '1 minute' WHERE plan_id=$1`, id)
+	s.cfg.NASCleanupDayNonKEEnabled = false
+	w = cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasTunableCopyClientVersion}, "fixture-boot "+nasTunableCopyClientVersion)
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out.Unit != nil || !strings.Contains(w.Body.String(), "day cleanup off") {
+		t.Fatalf("day lane off permit: %d %s", w.Code, w.Body)
+	}
+}
+
+// An empty GSS roster (0261) fails closed: no day plan is created or enabled
+// until the loader fills it, because the lane cannot prove which sources a
+// delivery generation still needs.
+func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	clip(1, "2026-09-12", "103000", 100, dayAt("2026-09-12", "103000"), dayAt("2026-09-12", "103100"))
+	units := []nasCleanupDayUnit{{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12",
+		StreamID: 3, Files: 1, Bytes: 100}}
+	sha := cleanupDayDigest(units)
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
+	var id int64
+	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-gss", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": sha, "files": 1, "bytes": 100, "units": units}); w.Code != 200 {
+		t.Fatalf("admission: %d %s", w.Code, w.Body)
+	}
+	if err := pool.QueryRow(ctx, `SELECT id FROM nas_cleanup_day_plans WHERE label='kday-gss'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if w := dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(id), map[string]any{"plan_sha256": sha, "mode": "enabled",
+		"reason": "fixture", "approval_hours": 1}); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayGSSHoldsBlock) {
+		t.Fatalf("empty GSS roster enable: %d %s", w.Code, w.Body)
+	}
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasTunableCopyClientVersion)
+	exec(`UPDATE nas_cleanup_day_plans SET mode='enabled',approved_until=now()+interval '1 hour',approval_reason='legacy' WHERE id=$1`, id)
+	w := cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasTunableCopyClientVersion}, "fixture-boot "+nasTunableCopyClientVersion)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayGSSHoldsBlock) {
+		t.Fatalf("empty GSS roster permit: %d %s", w.Code, w.Body)
+	}
+	// A GSS-held source refuses the unit that contains it.
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
+	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-gss-held", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": sha, "files": 1, "bytes": 100, "units": units}); w.Code != 409 || !strings.Contains(w.Body.String(), "held") {
+		t.Fatalf("GSS-held unit admitted: %d %s", w.Code, w.Body)
+	}
+	exec(`DELETE FROM nas_cleanup_gss_source_holds WHERE clip_id=1`)
+}
+
+// The pinned Best-14 window is derived from the same policy row as keep 20; a
+// non-Keep-Everything day that touches it is refused even when keep 20 is long
+// past. The keep-20 window is Best-14 shifted by three days either side, so
+// every such day is inside keep 20 too; this check is still explicit.
+func TestNASCleanupDayRefusesBest14Window(t *testing.T) {
+	policy, err := cleanupEmbeddedPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stream 3 keeps Tokyo [2026-09-16, 2026-10-06) and its Best-14 winner is
+	// 2026-09-19, so its 14 Best-14 local days are [2026-09-18, 2026-10-01] in UTC.
+	w := policy.Streams[3]
+	if w.KeepEverything || w.BestStart != "2026-09-19" {
+		t.Fatalf("stream 3 pin changed: %+v", w)
+	}
+	start, end, ok := cleanupDayBest14Window(w)
+	if !ok || start.Format(time.DateOnly) != "2026-09-18" || end.Format(time.DateOnly) != "2026-10-02" {
+		t.Fatalf("Best-14 window: %v %v %v", start, end, ok)
+	}
+	// Every keep-20 window contains its Best-14 window.
+	for id, stream := range policy.Streams {
+		s, e, ok := cleanupDayBest14Window(stream)
+		if !ok || s.Before(stream.start) || e.After(stream.end) {
+			t.Fatalf("stream %d Best-14 %v..%v escapes keep-20 %v..%v", id, s, e, stream.start, stream.end)
+		}
+	}
+	// A day inside Best-14 (2026-09-25) is inside keep 20 and refused by both.
+	if cleanupDayOutsideBest14(w, dayDate("2026-09-25")) {
+		t.Fatal("Best-14 day judged outside")
+	}
+	// The first and last Best-14 local days are inside; the days just outside
+	// are refusable only by the keep check here because keep 20 is wider.
+	for day, outside := range map[string]bool{"2026-09-18": true, "2026-09-19": false, "2026-10-02": false, "2026-10-03": true} {
+		if cleanupDayOutsideBest14(w, dayDate(day)) != outside {
+			t.Errorf("%s: wrong side of Best-14", day)
+		}
+	}
+	// The Best-14 check itself refuses a day that a divergent keep window would
+	// leave open: prove its semantics on a synthetic row.
+	synthetic := w
+	synthetic.BestStart = "2026-10-20"
+	synthetic.start, synthetic.end = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
+	if !cleanupDayOutside(synthetic, dayDate("2026-10-25")) {
+		t.Fatal("synthetic keep window unexpectedly covers the day")
+	}
+	if cleanupDayOutsideBest14(synthetic, dayDate("2026-10-25")) {
+		t.Fatal("Best-14 check let a Best-14 day through")
 	}
 }

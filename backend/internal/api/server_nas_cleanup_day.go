@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,14 +24,14 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Day-directory NAS cleanup is currently verification-only. Deniz's Nov 27
-// rule requires a proven second copy, and non-Keep-Everything day cleanup is
-// finished/disabled. For Keep Everything, only the same raw bytes qualify:
-// exact NAS size and SHA256, catalogue identity, and a live matching R2 object.
-// A stitched output cannot stand in for the raw file. Keep20, boundary days,
-// folder/stream checks, incident and delivery holds are still enforced.
-// Existing receipts remain reconcilable, but enable and permit are blocked
-// until every R2 remover/replacer shares the durable survivor reservation.
+// Day-directory NAS cleanup. Owner decision (Deniz, Nov 29, verbatim: "Yes,
+// restart it"): non-Keep-Everything days outside keep 20 and Best-14 restart,
+// behind their own flag (NAS_CLEANUP_DAY_NONKE_ENABLED). The per-file cleanup
+// master stays hard-off (#682). For Keep Everything, only the same raw bytes
+// qualify: exact NAS size and SHA256, catalogue identity, and a live matching R2
+// object. A stitched output cannot stand in for the raw file. Keep20, Best-14,
+// boundary days, folder/stream checks, incident, delivery and GSS holds are
+// enforced. Nothing deletes while the 0276 database interlock refuses authority.
 
 //go:embed nas_cleanup_folder_streams.json
 var cleanupFolderStreamsJSON []byte
@@ -40,12 +42,16 @@ const cleanupFolderStreamsSHA = "94efc6fe9f0b83db55be31d4c2fad7f47cff781fd01d88b
 const (
 	nasCleanupDayMaxUnits  = 1000
 	nasCleanupDayMaxNames  = 100000
+	nasCleanupDayPermitTTL = 10 * time.Minute
 	nasCleanupDayDigestTag = "stoarama-nas-cleanup-day-v1"
 	// nasCleanupDayHeads bounds the live R2 HEADs of one KE unit check.
-	nasCleanupDayHeads            = 32
-	nasCleanupDayHeadTimeout      = 2 * time.Minute
-	nasCleanupDayIntegrationBlock = "day cleanup blocked: no shared persistent survivor reservation at the R2 wire boundary"
-	nasCleanupDayNonKEBlock       = "non-Keep-Everything NAS-only day cleanup is disabled"
+	nasCleanupDayHeads         = 32
+	nasCleanupDayHeadTimeout   = 2 * time.Minute
+	nasCleanupDayKEBlock       = "Keep Everything day units stay on the NAS"
+	nasCleanupDayNonKEBlock    = "non-Keep-Everything day cleanup is disabled"
+	nasCleanupDayBest14Block   = "day is inside or adjacent to the pinned Best-14 window"
+	nasCleanupDayGSSHoldsBlock = "GSS delivery source holds are not loaded"
+	cleanupBest14Days          = 14
 )
 
 type nasCleanupDayOutcome string
@@ -171,6 +177,42 @@ func cleanupDayOutside(w cleanupKeepWindow, day time.Time) bool {
 	return !day.After(first.AddDate(0, 0, -2)) || !day.Before(last.AddDate(0, 0, 2))
 }
 
+// cleanupDayBest14Window is the stream's pinned Best-14 window, derived from the
+// same pinned policy row the keep-20 window uses: the 14 local days the ranking
+// scores, [best_start, best_start+14d) in the stream's canonical timezone. The
+// keep-20 window is that period shifted by three days either way, so Best-14 is
+// always inside it; the check below is exact and still fails closed.
+func cleanupDayBest14Window(w cleanupKeepWindow) (time.Time, time.Time, bool) {
+	loc, err := time.LoadLocation(w.Timezone)
+	if err != nil || w.BestStart == "" {
+		return time.Time{}, time.Time{}, false
+	}
+	best, err := time.ParseInLocation(time.DateOnly, w.BestStart, loc)
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	return best.UTC(), best.AddDate(0, 0, cleanupBest14Days).UTC(), true
+}
+
+// cleanupDayOutsideBest14 is true only when the whole local day lies outside the
+// stream's pinned Best-14 window (14 local days from BestStart, inclusive). An
+// unavailable window refuses the unit.
+func cleanupDayOutsideBest14(w cleanupKeepWindow, day time.Time) bool {
+	start, end, ok := cleanupDayBest14Window(w)
+	if !ok {
+		return false
+	}
+	loc, err := time.LoadLocation(w.Timezone)
+	if err != nil {
+		return false
+	}
+	first := start.In(loc)
+	last := end.Add(-time.Microsecond).In(loc)
+	firstDay := time.Date(first.Year(), first.Month(), first.Day(), 0, 0, 0, 0, time.UTC)
+	lastDay := time.Date(last.Year(), last.Month(), last.Day(), 0, 0, 0, 0, time.UTC)
+	return day.Before(firstDay) || day.After(lastDay)
+}
+
 type nasCleanupDayUnit struct {
 	RelativeDir string `json:"relative_dir"`
 	LocalDate   string `json:"local_date"`
@@ -255,6 +297,9 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 	}
 	if !cleanupDayOutside(w, day) {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("day is inside or adjacent to the pinned keep window")
+	}
+	if !w.KeepEverything && !cleanupDayOutsideBest14(w, day) {
+		return cleanupKeepWindow{}, time.Time{}, nil, errors.New(nasCleanupDayBest14Block)
 	}
 	loc, err := time.LoadLocation(w.Timezone)
 	if err == nil && w.KeepEverything {
@@ -642,7 +687,10 @@ func (s *Server) handleServiceNASCleanupDayStatus(w http.ResponseWriter, r *http
 		return
 	}
 	out["deleted_media_files"], out["deleted_media_bytes"] = cleanupDayDeletedMedia(plan.Units)
+	// The per-file master stays hard-off (#682). A day plan's own switch is the
+	// non-KE day lane flag; the runner gates its day execution on that field.
 	out["master_deletion_enabled"] = s.cfg.NASCleanupDeletionEnabled
+	out["day_deletion_enabled"] = s.cfg.NASCleanupDayNonKEEnabled
 	util.WriteJSON(w, 200, out)
 }
 
@@ -681,7 +729,7 @@ func (s *Server) handleServiceNASCleanupDayControl(w http.ResponseWriter, r *htt
 		}
 		_, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_plans SET mode='paused',approval_reason=$2,updated_at=now() WHERE id=$1`, id, req.Reason)
 	} else {
-		err = cleanupDayEnable(ctx, tx, id, mode)
+		err = s.cleanupDayEnable(ctx, tx, id, mode, req.Reason, req.ApprovalHours)
 	}
 	if err != nil {
 		util.WriteError(w, 409, err.Error())
@@ -694,36 +742,84 @@ func (s *Server) handleServiceNASCleanupDayControl(w http.ResponseWriter, r *htt
 	util.WriteJSON(w, 200, map[string]any{"id": id, "plan_sha256": req.PlanSHA, "mode": req.Mode})
 }
 
-// Day execution is disabled. Do not hold database locks across R2 network
-// checks for an enable request that cannot issue authority; verification
-// remains on the dry-run admission path.
-func cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode string) error {
+// cleanupDayGSSHoldsLoaded reports whether the GSS delivery-source hold roster
+// is loaded (0261). An empty table means the roster was never imported, so no
+// day plan may be created or enabled until it is (fail closed).
+func cleanupDayGSSHoldsLoaded(ctx context.Context, q cleanupDayQuerier) (bool, error) {
+	var loaded bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds)`).Scan(&loaded)
+	return loaded, err
+}
+
+// cleanupDayEnable re-checks every pending unit; units that no longer qualify
+// are refused, never deleted. Keep Everything units are refused unconditionally.
+// Non-Keep-Everything units need the day lane's own flag; the 0276 database
+// interlock still refuses authority while maintenance is active or a survivor
+// reservation exists.
+func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode, reason string, hours int) error {
 	if mode != "dry_run" && mode != "paused" {
 		return errors.New("only a dry-run or paused day cleanup plan can enable")
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT stream_id FROM nas_cleanup_day_units WHERE plan_id=$1 AND state='pending'`, id)
+	if err := cleanupMaintenanceCheck(ctx, tx); err != nil {
+		return errors.New("cleanup maintenance gate unavailable or active")
+	}
+	var busy bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_plans WHERE mode='enabled')
+ OR EXISTS(SELECT 1 FROM nas_cleanup_batches WHERE mode='enabled')
+ OR EXISTS(SELECT 1 FROM nas_cleanup_day_plans WHERE mode='enabled')`).Scan(&busy); err != nil || busy {
+		return errors.New("another cleanup plan is enabled")
+	}
+	loaded, err := cleanupDayGSSHoldsLoaded(ctx, tx)
+	if err != nil {
+		return errors.New("GSS delivery source holds unavailable")
+	}
+	if !loaded {
+		return errors.New(nasCleanupDayGSSHoldsBlock)
+	}
+	rows, err := tx.Query(ctx, `SELECT id,stream_id,relative_dir,local_date::text,files,bytes,names FROM nas_cleanup_day_units
+ WHERE plan_id=$1 AND state='pending' ORDER BY ordinal FOR UPDATE`, id)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	seen := false
+	type pending struct {
+		id   int64
+		unit nasCleanupDayUnit
+	}
+	var units []pending
 	for rows.Next() {
-		var stream int64
-		if err := rows.Scan(&stream); err != nil {
+		var p pending
+		if err := rows.Scan(&p.id, &p.unit.StreamID, &p.unit.RelativeDir, &p.unit.LocalDate, &p.unit.Files, &p.unit.Bytes, &p.unit.Names); err != nil {
+			rows.Close()
 			return err
 		}
-		seen = true
-		if !cleanupEmbeddedPolicyWindow(stream).KeepEverything {
-			return errors.New(nasCleanupDayNonKEBlock)
-		}
+		units = append(units, p)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !seen {
+	eligible := 0
+	for _, p := range units {
+		if cleanupEmbeddedPolicyWindow(p.unit.StreamID).KeepEverything {
+			return errors.New(nasCleanupDayKEBlock)
+		}
+		if !s.cfg.NASCleanupDayNonKEEnabled {
+			return errors.New(nasCleanupDayNonKEBlock)
+		}
+		if _, err := cleanupDayCheck(ctx, tx, p.unit, s.r2); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, p.id, err.Error()); err != nil {
+				return err
+			}
+			continue
+		}
+		eligible++
+	}
+	if eligible == 0 {
 		return errors.New("no pending unit still qualifies")
 	}
-	return errors.New(nasCleanupDayIntegrationBlock)
+	_, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_plans SET mode='enabled',approval_reason=$2,
+ approved_until=now()+$3::int*interval '1 hour',updated_at=now() WHERE id=$1`, id, reason, hours)
+	return err
 }
 
 func (s *Server) handleServiceNASCleanupDayClose(w http.ResponseWriter, r *http.Request) {
@@ -812,8 +908,8 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if !s.cfg.NASCleanupDeletionEnabled {
-		util.WriteJSON(w, 200, map[string]any{"unit": nil, "reason": "deletion master off"})
+	if !s.cfg.NASCleanupDayNonKEEnabled {
+		util.WriteJSON(w, 200, map[string]any{"unit": nil, "reason": "day cleanup off"})
 		return
 	}
 	ctx := r.Context()
@@ -832,29 +928,85 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		util.WriteError(w, 409, "cleanup maintenance gate unavailable or active")
 		return
 	}
-	// Do not issue or re-issue a permit, including for a plan enabled by an
-	// older binary. Existing permit receipts can still reconcile via the
-	// receipt endpoint. A disabled lane with no pending work stays idle.
-	var stream int64
-	err = tx.QueryRow(ctx, `SELECT u.stream_id
+	loaded, err := cleanupDayGSSHoldsLoaded(ctx, tx)
+	if err != nil {
+		util.WriteError(w, 500, "GSS delivery source holds unavailable")
+		return
+	}
+	if !loaded {
+		util.WriteError(w, 409, nasCleanupDayGSSHoldsBlock)
+		return
+	}
+	for range 25 {
+		var unitID int64
+		var permit nasCleanupDayPermit
+		var until time.Time
+		var names []nasCleanupDayName
+		// A Keep Everything unit goes only to a release that accepts it; the day
+		// lane never issues one at all (refused below).
+		err = tx.QueryRow(ctx, `SELECT u.id,u.plan_id,p.plan_sha256,u.stream_id,u.relative_dir,u.local_date::text,u.files,u.bytes,u.names,p.approved_until
  FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
  WHERE p.mode='enabled' AND p.approved_until>clock_timestamp()+interval '1 minute' AND p.connection_id=$1
   AND (u.state='pending' OR (u.state='permitted' AND u.permit_expires_at<=clock_timestamp())) AND (u.names IS NULL OR $2)
- ORDER BY u.plan_id,u.ordinal LIMIT 1`, cid, slices.Contains(nasCleanupDayKEVersions, req.ClientVersion)).Scan(&stream)
-	if errors.Is(err, pgx.ErrNoRows) {
-		util.WriteJSON(w, 200, map[string]any{"unit": nil})
+ ORDER BY u.plan_id,u.ordinal LIMIT 1 FOR UPDATE OF u SKIP LOCKED FOR SHARE OF p`, cid, slices.Contains(nasCleanupDayKEVersions, req.ClientVersion)).Scan(&unitID, &permit.PlanID, &permit.PlanSHA,
+			&permit.StreamID, &permit.RelativeDir, &permit.LocalDate, &permit.Files, &permit.Bytes, &names, &until)
+		if errors.Is(err, pgx.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			util.WriteError(w, 500, "day cleanup unit unavailable")
+			return
+		}
+		if cleanupEmbeddedPolicyWindow(permit.StreamID).KeepEverything || len(names) > 0 {
+			util.WriteError(w, 409, nasCleanupDayKEBlock)
+			return
+		}
+		unit := nasCleanupDayUnit{RelativeDir: permit.RelativeDir, LocalDate: permit.LocalDate, StreamID: permit.StreamID, Files: permit.Files, Bytes: permit.Bytes, Names: names}
+		entries, err := cleanupDayCheck(ctx, tx, unit, s.r2)
+		if err != nil {
+			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
+				util.WriteError(w, 500, "day cleanup refusal failed")
+				return
+			}
+			continue
+		}
+		secret := make([]byte, 32)
+		if _, err = rand.Read(secret); err != nil {
+			util.WriteError(w, 500, "day cleanup permit unavailable")
+			return
+		}
+		permit.UnitID, permit.Token = unitID, hex.EncodeToString(secret)
+		permit.Timezone = cleanupEmbeddedPolicyWindow(permit.StreamID).Timezone
+		if slices.Contains(nasCleanupDayModeVersions, req.ClientVersion) {
+			permit.Mode = cleanupDayModeOf(unit)
+			if permit.Mode == nasCleanupDayNames {
+				permit.Entries = entries
+			}
+		}
+		// A fresh session is required to receive the permit, but its expiry is
+		// not tied to that heartbeat: the unlink pass runs inside the permit
+		// even when the next heartbeat lands later than five minutes.
+		expires := time.Now().Add(nasCleanupDayPermitTTL)
+		if until.Before(expires) {
+			expires = until
+		}
+		if err = tx.QueryRow(ctx, `UPDATE nas_cleanup_day_units SET state='permitted',attempt=attempt+1,permit_token_sha256=$2,
+ permit_expires_at=$3,dropped_names=$4,updated_at=now() WHERE id=$1 RETURNING attempt,permit_expires_at`, unitID, cleanupSHA([]byte(permit.Token)), expires, permit.DroppedNames).Scan(&permit.Attempt, &permit.ExpiresAt); err != nil {
+			util.WriteError(w, 500, "day cleanup permit failed")
+			return
+		}
+		if err = tx.Commit(ctx); err != nil {
+			util.WriteError(w, 500, "day cleanup permit failed")
+			return
+		}
+		util.WriteJSON(w, 200, map[string]any{"unit": permit})
 		return
 	}
-	if err != nil {
-		util.WriteError(w, 500, "day cleanup unit unavailable")
+	if err = tx.Commit(ctx); err != nil {
+		util.WriteError(w, 500, "day cleanup refusal failed")
 		return
 	}
-	if !cleanupEmbeddedPolicyWindow(stream).KeepEverything {
-		util.WriteError(w, 409, nasCleanupDayNonKEBlock)
-		return
-	}
-	util.WriteError(w, 409, nasCleanupDayIntegrationBlock)
-
+	util.WriteJSON(w, 200, map[string]any{"unit": nil})
 }
 
 func cleanupEmbeddedPolicyWindow(stream int64) cleanupKeepWindow {

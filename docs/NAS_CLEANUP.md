@@ -63,7 +63,13 @@ does not satisfy enable: every item must finish a fresh, permitting dry run.
 
 Two independent gates remain OFF during preparation:
 
-1. Backend `NAS_CLEANUP_DELETION_ENABLED` defaults false.
+1. Backend `NAS_CLEANUP_DELETION_ENABLED` defaults false, and the router holds
+   the per-file master hard-off (#682) whatever that env says. The day lane has
+   its own switch, `NAS_CLEANUP_DAY_NONKE_ENABLED` (default false, accepts only
+   the exact words `true`/`false`), which gates only non-Keep-Everything day
+   units; per-file stays off regardless (see
+   [cleanup-runner/README.md](../ops/jelly/cleanup-runner/README.md) for the
+   owner decision and the day-lane bounds).
 2. A plan defaults `dry_run`. Explicit `nas-cleanup enable` requires its exact
    `--expected-plan-sha256`, `--reason`, a complete matching dry run less than 24 hours
    old, and full R2 recovery (with ETag evidence) for every item. Approval

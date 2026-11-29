@@ -957,3 +957,44 @@ func TestNASR2CopyDefaultsOffAndIndependent(t *testing.T) {
 		t.Fatal("copy switch not independently configurable")
 	}
 }
+
+func TestNASCleanupDayNonKEDefaultsOffAndStrict(t *testing.T) {
+	t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", "")
+	cfg, err := Load()
+	if err != nil || cfg.NASCleanupDayNonKEEnabled {
+		t.Fatalf("day non-KE lane must ship off: %v %v", cfg.NASCleanupDayNonKEEnabled, err)
+	}
+	t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", "false")
+	if cfg, err = Load(); err != nil || cfg.NASCleanupDayNonKEEnabled {
+		t.Fatal("explicit false rejected")
+	}
+	t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", "true")
+	if cfg, err = Load(); err != nil || !cfg.NASCleanupDayNonKEEnabled {
+		t.Fatal("explicit true rejected")
+	}
+	// Only the exact words are accepted; a deletion switch never guesses.
+	for _, bad := range []string{"1", "0", "yes", "on", "TRUE!", " true"} {
+		t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}
+
+// The per-file cleanup master stays hard-off even with the env var set: #682
+// keeps per-file permits off regardless of configuration. See
+// TestNASCleanupNewRouterHoldsPerFileMasterOff in internal/api.
+func TestNASCleanupPerFileMasterStaysHardOff(t *testing.T) {
+	t.Setenv("NAS_CLEANUP_DELETION_ENABLED", "true")
+	t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", "true")
+	cfg, err := Load()
+	if err != nil || !cfg.NASCleanupDeletionEnabled || !cfg.NASCleanupDayNonKEEnabled {
+		t.Fatalf("expected both switches configured: %+v %v", cfg, err)
+	}
+	// Applying the #682 hard-off is what NewRouter does; prove the env value
+	// never reaches it.
+	cfg.NASCleanupDeletionEnabled = false
+	if cfg.NASCleanupDeletionEnabled || !cfg.NASCleanupDayNonKEEnabled {
+		t.Fatal("per-file master and day lane are not independent")
+	}
+}

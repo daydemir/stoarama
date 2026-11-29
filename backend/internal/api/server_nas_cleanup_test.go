@@ -652,3 +652,21 @@ func deliveryHoldSchemaOnly(raw []byte) []byte {
 	}
 	return []byte(text)
 }
+
+// #682 stays: the per-file cleanup master is hard-off in the router even when
+// the environment asks for it, and that does not disturb the day lane's own
+// switch (which the caller supplies separately).
+func TestNASCleanupNewRouterHoldsPerFileMasterOff(t *testing.T) {
+	h, err := NewRouter(config.Config{ServiceToken: "fixture", NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}, nil, nil, nil)
+	if err != nil || h == nil {
+		t.Fatalf("router: %v", err)
+	}
+	body := fmt.Sprintf(`{"mode":"enabled","plan_sha256":%q,"reason":"fixture"}`, strings.Repeat("a", 64))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/service/nas-cleanup/plans/1/control", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "master switch is off") {
+		t.Fatalf("per-file public route enable: %d %s", w.Code, w.Body.String())
+	}
+}
