@@ -234,13 +234,17 @@ func (r *rules) decideWindowOnLineage(o object, ids []identity) (class, string, 
 	if reason, bad := r.lineageSourcesProven(row); bad {
 		return protectLineageUnproven, reason, true
 	}
-	// The output is still held by every other rule: a stitch-closure member, a
-	// served generation or any other key hold, and a recent write. Only the
-	// roster page_link row is released, exactly as the old-generation case
+	// The output is still held by every other rule: a raw-input stitch-closure
+	// member, a served generation or any other key hold, and a recent write.
+	// The closure's output_window_input row (this output is in the window) is
+	// exactly the case the lineage proof answers: keep-20 stitching runs from
+	// the NAS copies its sources were just proven to be, so that row does not
+	// hold it (owner-approved lineage basis, 2026-11-29). Only the roster
+	// page_link row is otherwise released, exactly as the old-generation case
 	// releases it: lineaged already required that row to be the key's only one,
 	// so any other hold - a served key, a controller row - makes it no candidate
 	// at all and the ordinary window protection below keeps it.
-	if r.Closure[o.Key] {
+	if r.ClosureInputs[o.Key] {
 		return protectStitchClosure, string(kindCollated), true
 	}
 	if o.MTime >= r.RecentFrom {

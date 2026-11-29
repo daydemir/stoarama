@@ -230,17 +230,22 @@ type keyRule struct {
 // rules is every protection input. plan and delete load it from the same
 // files and run the same decide, so delete re-proves each key before the wire.
 type rules struct {
-	Bucket     string
-	Windows    map[int64]window
-	KE         map[int64]bool
-	KEFolders  map[string]bool
-	Keys       map[string]keyRule
-	Prefixes   []prefixRule
-	Closure    map[string]bool
-	Identities map[string][]identity
-	RecentFrom int64 // objects modified at or after this instant are protected
-	Released   map[string]bool
-	Evidence   map[string]evidence // nil unless nas_keep_20 is released
+	Bucket    string
+	Windows   map[int64]window
+	KE        map[int64]bool
+	KEFolders map[string]bool
+	Keys      map[string]keyRule
+	Prefixes  []prefixRule
+	Closure   map[string]bool
+	// ClosureInputs are the closure's window_output_input rows alone: the raw
+	// inputs of in-window outputs. The output_window_input rows (in-window
+	// outputs themselves) hold every class except the lineage basis, whose
+	// whole proof is that those outputs' inputs are on the NAS.
+	ClosureInputs map[string]bool
+	Identities    map[string][]identity
+	RecentFrom    int64 // objects modified at or after this instant are protected
+	Released      map[string]bool
+	Evidence      map[string]evidence // nil unless nas_keep_20 is released
 	// Retired is --old-generation-keys keyed by R2 key with its listed size,
 	// populated only under --retire-without-survivor old-generation. A key here
 	// whose only hold is its page_link row is retired, not protected for it.
@@ -690,7 +695,7 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 		return nil, fmt.Errorf("--recent-from: %w", err)
 	}
 	r := &rules{Windows: map[int64]window{}, KE: map[int64]bool{}, KEFolders: map[string]bool{}, Keys: map[string]keyRule{},
-		Closure: map[string]bool{}, Identities: map[string][]identity{}, RecentFrom: recent.Unix(), Released: map[string]bool{},
+		Closure: map[string]bool{}, ClosureInputs: map[string]bool{}, Identities: map[string][]identity{}, RecentFrom: recent.Unix(), Released: map[string]bool{},
 		WindowTZ: map[int64]string{}, Locations: map[int64]*time.Location{}, Best14: map[int64]window{}}
 	for _, name := range strings.Split(f.release, ",") {
 		if name == "" {
@@ -752,7 +757,17 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := closure.eachTSV(2, func(c []string) error { r.Closure[c[1]] = true; return nil }); err != nil {
+	if err := closure.eachTSV(2, func(c []string) error {
+		switch c[0] {
+		case "window_output_input":
+			r.ClosureInputs[c[1]] = true
+		case "output_window_input":
+		default:
+			return fmt.Errorf("unknown closure row kind %q", c[0])
+		}
+		r.Closure[c[1]] = true
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	if err := r.loadIdentities(in, f.identities, f.derived); err != nil {
