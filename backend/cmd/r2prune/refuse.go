@@ -67,9 +67,19 @@ func parseRefuse(src sourceFile, set map[string]bool) (int, error) {
 	rows := 0
 	err := src.eachLine(func(line string) error {
 		cols := strings.Split(line, "\t")
+		// Exactly one or two columns: a tab inside a key would otherwise leave
+		// only its tail refused and the real object deletable.
+		if len(cols) > 2 {
+			return fmt.Errorf("refuse row has %d tab-separated columns, want 1 or 2", len(cols))
+		}
 		key := cols[len(cols)-1]
 		if key == "" {
 			return errors.New("empty refuse key")
+		}
+		// A padded, CR-terminated or BOM-prefixed key is a different string from
+		// the object it means to protect: refuse the run instead of guessing.
+		if strings.TrimSpace(key) != key || strings.HasPrefix(key, "\uFEFF") {
+			return fmt.Errorf("refuse key %q has surrounding whitespace or a byte-order mark", key)
 		}
 		set[key] = true
 		rows++

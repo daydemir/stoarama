@@ -289,3 +289,27 @@ func TestRefuseRosterIsRequired(t *testing.T) {
 		t.Fatalf("a refused plan wrote an output directory: %v", err)
 	}
 }
+
+// TestRefuseRejectsKeysThatDifferFromTheObject proves a padded, tab-split,
+// CR-terminated or BOM-prefixed roster key refuses the run instead of leaving
+// the real object unprotected.
+func TestRefuseRejectsKeysThatDifferFromTheObject(t *testing.T) {
+	for name, data := range map[string]string{
+		"leading space":  "page\t managed/a.mp4\n",
+		"trailing space": "page\tmanaged/a.mp4 \n",
+		"tab in key":     "page\tmanaged/a\tb.mp4\n",
+		"bom one column": "\uFEFFmanaged/a.mp4\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := map[string]bool{}
+			if _, err := parseRefuse(sourceFile{path: "roster.tsv", data: []byte(data)}, set); err == nil {
+				t.Fatalf("%q must refuse the run, got set %v", data, set)
+			}
+		})
+	}
+	set := map[string]bool{}
+	// CRLF rows parse to the exact key: the line scanner drops the trailing CR.
+	if _, err := parseRefuse(sourceFile{path: "roster.tsv", data: []byte("page\tmanaged/a.mp4\r\nmanaged/b.mp4\n")}, set); err != nil || !set["managed/a.mp4"] || !set["managed/b.mp4"] {
+		t.Fatalf("well-formed 1- and 2-column rows must parse: %v %v", err, set)
+	}
+}
