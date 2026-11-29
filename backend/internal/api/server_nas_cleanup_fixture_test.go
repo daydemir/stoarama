@@ -40,6 +40,12 @@ type fakeCleanupBucket struct {
 	getDelay      time.Duration
 	getFailures   int
 	getShortReads int
+	// headStatus, when set, is the exact status a HEAD answers with (a real
+	// 5xx, or a 3xx the delete-authority read must never follow).
+	headStatus int
+	// redirectKey is the key a 3xx HEAD redirects to on the same store: a key
+	// that does hold the object, so a followed redirect would release the clip.
+	redirectKey string
 	// etags overrides the reported ETag of a key (multipart-style or a lying
 	// store) while the body stays as stored.
 	etags map[string]string
@@ -51,6 +57,8 @@ func (b *fakeCleanupBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, ok := b.objects[key]
 	delay := b.headDelay
 	fail, short := false, false
+	status := 0
+	redirectKey := ""
 	if r.Method == http.MethodGet {
 		b.gets++
 		delay = b.getDelay
@@ -72,6 +80,8 @@ func (b *fakeCleanupBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if b.headFailures > 0 {
 			b.headFailures--
 		}
+		status = b.headStatus
+		redirectKey = b.redirectKey
 	}
 	started, release := b.headStarted, b.headRelease
 	if r.Method != http.MethodHead {
@@ -95,6 +105,21 @@ func (b *fakeCleanupBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-time.After(delay):
 	case <-r.Context().Done():
+		return
+	}
+	if status != 0 {
+		// A same-host redirect, as the SDK's default client would follow it: the
+		// delete-authority read must never send the second request. It is
+		// one-shot, so a client that did follow it gets a real 200 and would
+		// wrongly release the clip.
+		if redirectKey != "" {
+			_, bucketName, _ := strings.Cut(r.URL.Path, "/")
+			w.Header().Set("Location", "/"+bucketName+"/"+redirectKey)
+		}
+		b.mu.Lock()
+		b.headStatus, b.redirectKey = 0, ""
+		b.mu.Unlock()
+		w.WriteHeader(status)
 		return
 	}
 	if !ok {

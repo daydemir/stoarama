@@ -287,10 +287,10 @@ def plaza(date, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9'):
 
 
 def clip(date, size=10, held=False, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9', cid=0,
-         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00'):
+         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False):
     start = k.datetime.datetime.combine(date, k.datetime.time(10, 30), k.zoneinfo.ZoneInfo(zone))
     end = start + k.datetime.timedelta(minutes=1)
-    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen]
+    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live]
 
 
 SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78 is Keep Everything.
@@ -306,8 +306,8 @@ class DayPlanTests(unittest.TestCase):
         return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs),
                     keep20_active=True, keep_gss_loaded=gss)
 
-    def units(self, w, facts):
-        return k.day_units(w, self.folders, facts)[0]
+    def units(self, w, facts, gss_held=None):
+        return k.day_units(w, self.folders, facts, gss_held)[0]
 
     def test_units_are_outside_keep20_and_best14_and_unheld(self):
         out = self.d(2026, 9, 12)
@@ -334,7 +334,7 @@ class DayPlanTests(unittest.TestCase):
         start = k.datetime.datetime(2026, 9, 12, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         flat_clip = lambda stamp, size: [flat + '/%d.mp4' % int(stamp.timestamp()), stamp.isoformat(),
                                          (stamp + k.datetime.timedelta(minutes=1)).isoformat(), False, size, 0,
-                                         '2026-11-01T00:00:00+00:00']
+                                         '2026-11-01T00:00:00+00:00', False]
         a = start + k.datetime.timedelta(hours=1)
         b = k.datetime.datetime(2026, 9, 11, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         facts = self.facts(flat_clip(start, 10), flat_clip(a, 20), flat_clip(b, 5))
@@ -368,6 +368,35 @@ class DayPlanTests(unittest.TestCase):
     def test_foreign_folders_yield_nothing(self):
         facts = self.facts(clip(self.d(2026, 10, 8), folder=SEOUL))
         self.assertEqual(self.units(self.policy[3], facts), [])
+
+    def test_a_live_gss_source_is_held_unless_the_server_proves_its_outputs(self):
+        # A clip flagged as a live or rollback GSS source is held; only the
+        # server's live R2 proof releases it. No proof taken (None) holds every
+        # such source, an answer that names the clip holds it, and an answer that
+        # names none releases it.
+        out = self.d(2026, 9, 12)
+        facts = self.facts(clip(out, 10, cid=1), clip(out, 20, cid=2, hhmmss='113000', gss_live=True))
+        self.assertEqual(self.units(self.policy[3], facts), [])
+        self.assertEqual(self.units(self.policy[3], facts, gss_held=frozenset({2})), [])
+        self.assertEqual([(u['local_date'], u['files'], u['bytes']) for u in self.units(self.policy[3], facts, gss_held=frozenset())],
+                         [('2026-09-12', 2, 30)])
+        # A day whose only GSS clip the server still holds stays out.
+        other = self.d(2026, 10, 8)
+        facts = self.facts(clip(other, 5, cid=3, gss_live=True))
+        self.assertEqual(self.units(self.policy[3], facts, gss_held=frozenset({3})), [])
+
+    def test_the_gss_prefilter_holds_every_clip_on_any_failure(self):
+        # A 5xx, transport error or malformed body holds every clip, so a
+        # transient failure never plans a unit the server would refuse.
+        err = urllib.error.HTTPError('/day-gss-held', 503, 'x', {}, io.BytesIO(b''))
+        bad = lambda api, method, path, body=None: {'held': [999], 'released': []}
+        for side_effect, want in ((err, {1, 2}), (urllib.error.URLError('x'), {1, 2}), (bad, {1, 2})):
+            with patch.object(k, 'service', side_effect=[side_effect] if isinstance(side_effect, BaseException) else side_effect):
+                self.assertEqual(k.day_gss_held('https://example.invalid', [1, 2]), want)
+        # An empty request makes no call at all.
+        with patch.object(k, 'service') as service:
+            self.assertEqual(k.day_gss_held('https://example.invalid', []), set())
+        self.assertFalse(service.called)
 
     def test_undated_catalogue_name_refuses_its_directory(self):
         out = self.d(2026, 9, 12)
@@ -536,7 +565,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', side_effect=lambda w, psql: w), patch('builtins.print'), \
              patch.object(k, 'day_pilot_balance', return_value=(5, 10e9)), \
-             patch.object(k, 'day_units', side_effect=lambda w, f, facts: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
+             patch.object(k, 'day_units', side_effect=lambda w, f, facts, gss_held=None: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
             a.out = out
             self.assertEqual(k.day_main(a, policy), 0)
             self.assertEqual(seen, [policy[9], policy[6]])  # Keep Everything (5) is never read.

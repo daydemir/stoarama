@@ -627,6 +627,18 @@ func (c *Client) Head(ctx context.Context, key string) (ObjectHead, error) {
 	return c.HeadWithOptions(ctx, key, ReadOptions{})
 }
 
+// HeadRefusingRedirect is the delete-authority read: one bounded attempt on the
+// retirement transport, which never follows a redirect. A 3xx is an answer the
+// caller must judge as a failure, never a request to another location: a
+// followed redirect can describe a different object than the key this proof is
+// about.
+func (c *Client) HeadRefusingRedirect(ctx context.Context, key string) (ObjectHead, error) {
+	return c.HeadWithOptions(ctx, key, ReadOptions{
+		HTTPClient: &http.Client{Transport: c.deleteTransport, CheckRedirect: refuseRetirementRedirect},
+		Retryer:    aws.NopRetryer{},
+	})
+}
+
 // HeadExact resolves one immutable generation and refuses a changed ETag.
 func (c *Client) HeadExact(ctx context.Context, key, etag, versionID string) (ObjectHead, error) {
 	clean := cleanETag(etag)

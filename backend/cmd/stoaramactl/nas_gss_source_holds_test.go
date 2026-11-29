@@ -1,15 +1,25 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/db"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -378,18 +388,50 @@ func gssLegacyImport(ctx context.Context, pool *pgxpool.Pool, rows []nasGSSHoldR
 		return nil, fmt.Errorf("GSS hold import failed")
 	}
 	added := int(tag.RowsAffected())
+	// The same per-generation source rows and attributed outputs the set path
+	// records, so the two paths are still compared whole.
+	for _, row := range rows {
+		id := resolved[row.Generation+"\x00"+gssLegacyRowIdentity(row)][0]
+		if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id)
+ VALUES($1,$2) ON CONFLICT DO NOTHING`, row.Generation, id); err != nil {
+			return nil, fmt.Errorf("GSS source generation import failed")
+		}
+		if row.OutputKey != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, row.Generation, row.OutputKey, id, row.OutputSizeBytes, row.OutputETag); err != nil {
+				return nil, fmt.Errorf("GSS source output import failed")
+			}
+		}
+	}
+	var rollback string
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT prev.live_generation FROM nas_cleanup_gss_roster_loads prev
+ WHERE prev.live_generation<>$1 ORDER BY prev.id DESC LIMIT 1),'')`, live).Scan(&rollback); err != nil {
+		return nil, fmt.Errorf("GSS roster completion record failed")
+	}
+	if rollback != "" {
+		known := false
+		for _, id := range ids {
+			if id == rollback {
+				known = true
+			}
+		}
+		if !known {
+			rollback = ""
+		}
+	}
 	countsJSON, _ := json.Marshal(loaded)
-	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,counts,rows_expected,rows_loaded,clips,added)
- SELECT $1,$2,$3,$4::jsonb,s.total,s.total,$5,$6 FROM
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
+ SELECT $1,$2,$3,$6,$4::jsonb,s.total,s.total,$5,$7 FROM
   (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s`,
-		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), added); err != nil {
+		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), rollback, added); err != nil {
 		return nil, fmt.Errorf("GSS roster completion record failed")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("GSS hold import failed")
 	}
 	return map[string]any{"phase": "GSS_SOURCE_HOLDS_IMPORTED", "roster_sha256": rosterSHA,
-		"generations_sha256": indexSHA, "live_generation": live, "rows": len(rows), "clips": len(clipIDs),
+		"generations_sha256": indexSHA, "live_generation": live, "rollback_generation": rollback,
+		"rows": len(rows), "clips": len(clipIDs),
 		"generations": ids, "counts": loaded, "added": added}, nil
 }
 
@@ -517,6 +559,342 @@ INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,buck
 		if gssLoaderState(t, pool) != before {
 			t.Fatal("a missing pin wrote state")
 		}
+	}
+}
+
+// A roster line may attribute its clip to the stitched delivery output it was
+// stitched into. A malformed attribution is refused before any lookup, and a
+// key outside every root a generation's outputs can live under is never
+// accepted; which output a valid-shaped key actually names is the pinned
+// registry's call (TestNASGSSAttributionFollowsThePinnedRegistry).
+func TestNASGSSRosterOutputAttributionIsExact(t *testing.T) {
+	key := "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("c", 64) + "/manifest"
+	good := `{"generation":"g","clip_id":1,"output_key":"` + key + `","output_size_bytes":900,"output_etag":"` + strings.Repeat("d", 32) + `"}`
+	rows, err := parseNASGSSRoster(strings.NewReader(good + "\n" + `{"generation":"g","clip_id":2}` + "\n"))
+	if err != nil || len(rows) != 2 || rows[0].OutputKey != key || rows[0].OutputSizeBytes != 900 ||
+		rows[0].OutputETag != strings.Repeat("d", 32) || rows[1].OutputKey != "" {
+		t.Fatalf("attributed roster: %+v %v", rows, err)
+	}
+	for name, body := range map[string]string{
+		"size without key":         `{"generation":"g","clip_id":1,"output_size_bytes":900}`,
+		"etag without key":         `{"generation":"g","clip_id":1,"output_etag":"` + strings.Repeat("d", 32) + `"}`,
+		"zero size":                `{"generation":"g","clip_id":1,"output_key":"` + key + `","output_size_bytes":0}`,
+		"outside every root":       `{"generation":"g","clip_id":1,"output_key":"managed/other/objects/x.mp4","output_size_bytes":9}`,
+		"padded key":               `{"generation":"g","clip_id":1,"output_key":" ` + key + `","output_size_bytes":9}`,
+		"uppercase etag":           `{"generation":"g","clip_id":1,"output_key":"` + key + `","output_size_bytes":9,"output_etag":"` + strings.ToUpper(strings.Repeat("d", 32)) + `"}`,
+		"repeated clip and output": good + "\n" + good,
+	} {
+		if _, err := parseNASGSSRoster(strings.NewReader(body)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+// gssRegistryBody marshals one generation registry with the given outputs as its
+// files (and assets for keys under the assets prefix).
+func gssRegistryBody(t *testing.T, generation string, outputs ...map[string]any) []byte {
+	t.Helper()
+	files, assets := map[string]any{}, map[string]any{}
+	for i, o := range outputs {
+		if key, _ := o["key"].(string); strings.HasPrefix(key, nasGSSOutputPrefix+"assets/") {
+			assets[fmt.Sprintf("/asset-%d", i)] = o
+			continue
+		}
+		files[fmt.Sprint(i+1)] = o
+	}
+	raw, err := json.Marshal(map[string]any{"generation": generation, "schema_version": 1, "account_id": 47, "files": files, "assets": assets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// gssRegistryStore is an in-memory registry store keyed by object key.
+type gssRegistryStore struct {
+	objects map[string][]byte
+	etags   map[string]string
+}
+
+func (s *gssRegistryStore) Head(_ context.Context, key string) (r2.ObjectHead, error) {
+	raw, ok := s.objects[key]
+	if !ok {
+		return r2.ObjectHead{}, errors.New("not found")
+	}
+	return r2.ObjectHead{ETag: s.etags[key], SizeBytes: int64(len(raw))}, nil
+}
+
+func (s *gssRegistryStore) OpenExact(_ context.Context, key, etag, _ string) (io.ReadCloser, error) {
+	raw, ok := s.objects[key]
+	if !ok || s.etags[key] != etag {
+		return nil, errors.New("changed")
+	}
+	return io.NopCloser(bytes.NewReader(raw)), nil
+}
+
+func gssRegistryIndexLine(gen string, rows int64, raw []byte, shaOverride, sizeOverride string) string {
+	size := fmt.Sprint(len(raw))
+	if sizeOverride != "" {
+		size = sizeOverride
+	}
+	sha := nasGSSRosterSHA(raw)
+	if shaOverride != "" {
+		sha = shaOverride
+	}
+	return fmt.Sprintf(`{"generation":%q,"rows":%d,"object_key":%q,"size_bytes":%s,"sha256":%q}`,
+		gen, rows, nasGSSGenerationObjectKey(gen), size, sha)
+}
+
+// An attributed roster line is accepted only when its output is a files (or
+// assets) entry of its generation's pinned registry, at the registry's
+// size_bytes and its etag (or at none when the registry's etag is a multipart
+// upload). A joined/ output and an experimental/ output are both accepted: the
+// served live and rollback rows live under those, not the delivery prefix.
+func TestNASGSSAttributionFollowsThePinnedRegistry(t *testing.T) {
+	gen := "549402679c9d5f158cece1c4f77bad16"
+	single := "0123456789abcdef0123456789abcdef"
+	joined := "joined/recovery-best14-20261125/objects/" + strings.Repeat("a", 64) + ".mp4"
+	experimental := "experimental/stitching-confident-repairs/objects/" + strings.Repeat("b", 64) + ".mp4"
+	delivery := nasGSSOutputPrefix + "assets/" + strings.Repeat("c", 64) + "/manifest"
+	multipart := "joined/nightly-collation-v2/objects/" + strings.Repeat("d", 64) + ".mp4"
+	raw := gssRegistryBody(t, gen,
+		map[string]any{"key": joined, "etag": single, "sha256": strings.Repeat("1", 64), "size_bytes": 900, "verified": true},
+		map[string]any{"key": experimental, "etag": strings.Repeat("e", 32), "sha256": strings.Repeat("2", 64), "size_bytes": 901, "verified": true},
+		map[string]any{"key": delivery, "etag": strings.Repeat("f", 32), "sha256": strings.Repeat("3", 64), "size_bytes": 902, "verified": true},
+		map[string]any{"key": multipart, "etag": strings.Repeat("0", 32) + "-7", "sha256": strings.Repeat("4", 64), "size_bytes": 903, "verified": true},
+	)
+	store := &gssRegistryStore{objects: map[string][]byte{nasGSSGenerationObjectKey(gen): raw},
+		etags: map[string]string{nasGSSGenerationObjectKey(gen): "registry-etag"}}
+	index := "[" + gssRegistryIndexLine(gen, 1, raw, "", "") + "]"
+	entries, err := parseNASGSSGenerations(strings.NewReader(index))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registries, err := nasGSSGenerationRegistries(context.Background(), store, entries)
+	if err != nil || len(registries) != 1 {
+		t.Fatalf("registries: %v %v", registries, err)
+	}
+	line := func(key string, size int64, etag string) string {
+		row := fmt.Sprintf(`{"generation":%q,"clip_id":1,"output_key":%q,"output_size_bytes":%d`, gen, key, size)
+		if etag != "" {
+			row += fmt.Sprintf(`,"output_etag":%q`, etag)
+		}
+		return row + "}"
+	}
+	for name, body := range map[string]string{
+		"joined output":       line(joined, 900, single),
+		"experimental output": line(experimental, 901, strings.Repeat("e", 32)),
+		"delivery asset":      line(delivery, 902, strings.Repeat("f", 32)),
+		// A multipart registry etag has no content digest: the roster must name
+		// none, and naming one is refused.
+		"multipart output without etag": line(multipart, 903, ""),
+		"no output":                     `{"generation":"` + gen + `","clip_id":1}`,
+	} {
+		rows, err := parseNASGSSRoster(strings.NewReader(body))
+		if err != nil {
+			t.Errorf("%s: roster refused: %v", name, err)
+			continue
+		}
+		if err := nasGSSAttributeOutputs(rows, registries); err != nil {
+			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"output not in the registry": line("joined/other-20260101/objects/"+strings.Repeat("9", 64)+".mp4", 900, single),
+		"wrong size":                 line(joined, 901, single),
+		"wrong etag":                 line(joined, 900, strings.Repeat("9", 32)),
+		"etag on a multipart upload": line(multipart, 903, strings.Repeat("0", 32)),
+		"wrong generation":           strings.Replace(line(joined, 900, single), gen, "g9", 1),
+	} {
+		rows, err := parseNASGSSRoster(strings.NewReader(body))
+		if err != nil {
+			t.Errorf("%s: roster refused before the registry check: %v", name, err)
+			continue
+		}
+		err = nasGSSAttributeOutputs(rows, registries)
+		if err == nil {
+			t.Errorf("%s accepted", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "roster line 1") {
+			t.Errorf("%s: refusal does not name the line: %v", name, err)
+		}
+	}
+}
+
+// The registry content the attributions are checked against is the content the
+// index pinned: a registry at the wrong size or SHA-256, or one that is
+// unreadable, refuses before any roster line is attributed.
+func TestNASGSSRegistriesMustMatchThePinnedIndex(t *testing.T) {
+	gen := "549402679c9d5f158cece1c4f77bad16"
+	joined := "joined/goodplus-20260911-generation-1/objects/" + strings.Repeat("a", 64) + ".mp4"
+	raw := gssRegistryBody(t, gen, map[string]any{"key": joined, "etag": strings.Repeat("a", 32), "sha256": strings.Repeat("1", 64), "size_bytes": 900, "verified": true})
+	key := nasGSSGenerationObjectKey(gen)
+	store := &gssRegistryStore{objects: map[string][]byte{key: raw}, etags: map[string]string{key: "registry-etag"}}
+	ctx := context.Background()
+	parsed := func(body string) []nasGSSGenerationsEntry {
+		entries, err := parseNASGSSGenerations(strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	if _, err := nasGSSGenerationRegistries(ctx, store, parsed("["+gssRegistryIndexLine(gen, 1, raw, "", "")+"]")); err != nil {
+		t.Fatalf("pinned registry refused: %v", err)
+	}
+	for name, body := range map[string]string{
+		"different sha256": "[" + gssRegistryIndexLine(gen, 1, raw, strings.Repeat("f", 64), "") + "]",
+		"different size":   "[" + gssRegistryIndexLine(gen, 1, raw, "", fmt.Sprint(len(raw)+1)) + "]",
+	} {
+		if _, err := nasGSSGenerationRegistries(ctx, store, parsed(body)); err == nil ||
+			!strings.Contains(err.Error(), gen) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A gzipped registry is the same content, and its decoded outputs are what
+	// an attribution is proved against.
+	var gz bytes.Buffer
+	writer := gzip.NewWriter(&gz)
+	if _, err := writer.Write(raw); err != nil || writer.Close() != nil {
+		t.Fatal("gzip")
+	}
+	gzStore := &gssRegistryStore{objects: map[string][]byte{key: gz.Bytes()}, etags: map[string]string{key: "gz-etag"}}
+	registries, err := nasGSSGenerationRegistries(ctx, gzStore, parsed("["+gssRegistryIndexLine(gen, 1, gz.Bytes(), "", "")+"]"))
+	if err != nil {
+		t.Fatalf("gzipped registry: %v", err)
+	}
+	rows, err := parseNASGSSRoster(strings.NewReader(fmt.Sprintf(`{"generation":%q,"clip_id":1,"output_key":%q,"output_size_bytes":900,"output_etag":%q}`,
+		gen, joined, strings.Repeat("a", 32))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nasGSSAttributeOutputs(rows, registries); err != nil {
+		t.Fatalf("gzipped registry attribution: %v", err)
+	}
+}
+
+// gssRegistryBucket is a read-only S3 endpoint serving registry objects, so the
+// loader's real R2 client path (HEAD, then If-Match GET) is exercised.
+type gssRegistryBucket struct{ objects map[string][]byte }
+
+func (b *gssRegistryBucket) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	key := strings.TrimPrefix(req.URL.Path, "/bucket/")
+	body, ok := b.objects[key]
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	etag := `"` + nasGSSRosterSHA(body)[:32] + `"`
+	if m := req.Header.Get("If-Match"); m != "" && strings.Trim(m, `"`) != strings.Trim(etag, `"`) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	if req.Method == http.MethodGet {
+		_, _ = w.Write(body)
+	}
+}
+
+// gssLoaderConfig is the command config the loader opens its own pool and R2
+// client from: the test schema through the DSN's search_path, and the fake
+// endpoint the registry objects are served from.
+func gssLoaderConfig(t *testing.T, pool *pgxpool.Pool, endpoint string) config.Config {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("STOARAMA_TEST_DATABASE_URL"))
+	var schema string
+	if err := pool.QueryRow(context.Background(), `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	option := "options=-c%20search_path%3D" + schema
+	if strings.Contains(dsn, "?") {
+		dsn += "&" + option
+	} else {
+		dsn += "?" + option
+	}
+	return config.Config{DatabaseURL: dsn, R2AccountID: "account", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
+		R2Region: "auto", R2Bucket: "bucket", R2Endpoint: endpoint}
+}
+
+// A joined/ output and an experimental/ output are both attributed by the
+// pinned registry of their own generation; an output the registry does not
+// serve, or one at the wrong size or etag, refuses the whole load before the
+// transaction writes anything.
+func TestNASGSSLoaderAttributesOutputsByRegistry(t *testing.T) {
+	ctx := context.Background()
+	pool := gssLoaderFixture(t, "nas_gss_registry")
+	live := "549402679c9d5f158cece1c4f77bad16"
+	other := "g2"
+	joinedKey := "joined/recovery-best14-20261125/objects/" + strings.Repeat("a", 64) + ".mp4"
+	experimentalKey := "experimental/stitching-confident-repairs/objects/" + strings.Repeat("b", 64) + ".mp4"
+	shared := "0123456789abcdef0123456789abcdef"
+	liveRaw := gssRegistryBody(t, live, map[string]any{"key": joinedKey, "etag": shared, "sha256": strings.Repeat("1", 64), "size_bytes": 700, "verified": true})
+	otherRaw := gssRegistryBody(t, other, map[string]any{"key": experimentalKey, "etag": strings.Repeat("e", 32), "sha256": strings.Repeat("2", 64), "size_bytes": 800, "verified": true})
+	bucket := &gssRegistryBucket{objects: map[string][]byte{
+		nasGSSGenerationObjectKey(live): liveRaw, nasGSSGenerationObjectKey(other): otherRaw}}
+	server := httptest.NewServer(bucket)
+	defer server.Close()
+	cfg := gssLoaderConfig(t, pool, server.URL)
+	index := "[" + gssRegistryIndexLine(live, 2, liveRaw, "", "") + "," + gssRegistryIndexLine(other, 1, otherRaw, "", "") + "]"
+	write := func(name, body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	attributed := `{"generation":"` + live + `","clip_id":1,"output_key":"` + joinedKey + `","output_size_bytes":700,"output_etag":"` + shared + `"}
+{"generation":"` + live + `","relative_path":"recordings/3/continuous/2.mp4"}
+{"generation":"` + other + `","clip_id":1,"output_key":"` + experimentalKey + `","output_size_bytes":800,"output_etag":"` + strings.Repeat("e", 32) + `"}
+`
+	indexPath := write("generations.json", index)
+	summary, err := loadNASGSSRoster(ctx, cfg, write("roster.jsonl", attributed), indexPath, live, "", "")
+	if err != nil {
+		t.Fatalf("attributed load: %v", err)
+	}
+	if summary["live_generation"] != live || fmt.Sprint(summary["clips"]) != "2" {
+		t.Fatalf("summary: %+v", summary)
+	}
+	var recorded int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_gss_source_outputs`).Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded != 2 {
+		t.Fatalf("recorded outputs %d, want 2", recorded)
+	}
+	before := gssLoaderState(t, pool)
+	for name, body := range map[string]string{
+		"output the registry does not serve": `{"generation":"` + live + `","clip_id":1,"output_key":"joined/other-20260101/objects/` + strings.Repeat("9", 64) + `.mp4","output_size_bytes":700}
+{"generation":"` + other + `","clip_id":1,"output_key":"` + experimentalKey + `","output_size_bytes":800,"output_etag":"` + strings.Repeat("e", 32) + `"}
+`,
+		"wrong size": `{"generation":"` + live + `","clip_id":1,"output_key":"` + joinedKey + `","output_size_bytes":701}
+{"generation":"` + other + `","clip_id":1,"output_key":"` + experimentalKey + `","output_size_bytes":800,"output_etag":"` + strings.Repeat("e", 32) + `"}
+`,
+		"wrong etag": `{"generation":"` + live + `","clip_id":1,"output_key":"` + joinedKey + `","output_size_bytes":700,"output_etag":"` + strings.Repeat("9", 32) + `"}
+{"generation":"` + other + `","clip_id":1,"output_key":"` + experimentalKey + `","output_size_bytes":800,"output_etag":"` + strings.Repeat("e", 32) + `"}
+`,
+	} {
+		if _, err := loadNASGSSRoster(ctx, cfg, write("roster.jsonl", body), indexPath, live, "", ""); err == nil ||
+			!strings.Contains(err.Error(), "roster line 1") {
+			t.Fatalf("%s accepted: %v", name, err)
+		}
+		if gssLoaderState(t, pool) != before {
+			t.Fatalf("%s wrote state", name)
+		}
+	}
+	// A registry that differs from the pinned size or SHA-256 refuses before any
+	// roster line is attributed.
+	tampered := &gssRegistryBucket{objects: map[string][]byte{nasGSSGenerationObjectKey(live): liveRaw,
+		nasGSSGenerationObjectKey(other): gssRegistryBody(t, other, map[string]any{"key": experimentalKey, "etag": strings.Repeat("e", 32), "sha256": strings.Repeat("2", 64), "size_bytes": 801, "verified": true})}}
+	repinned := "[" + gssRegistryIndexLine(live, 2, liveRaw, "", "") + "," + gssRegistryIndexLine(other, 1, otherRaw, "", "") + "]"
+	tamperedSrv := httptest.NewServer(tampered)
+	defer tamperedSrv.Close()
+	if _, err := loadNASGSSRoster(ctx, gssLoaderConfig(t, pool, tamperedSrv.URL), write("roster.jsonl", attributed),
+		write("generations.json", repinned), live, "", ""); err == nil || !strings.Contains(err.Error(), "registry") {
+		t.Fatalf("a repinned registry was accepted: %v", err)
+	}
+	if gssLoaderState(t, pool) != before {
+		t.Fatal("a repinned registry wrote state")
 	}
 }
 

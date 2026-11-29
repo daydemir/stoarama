@@ -26,6 +26,7 @@ import time
 import threading
 import tempfile
 from contextlib import contextmanager
+from collections import defaultdict
 from enum import Enum
 from fractions import Fraction
 from datetime import date, datetime, timedelta, timezone
@@ -60,8 +61,11 @@ RECOVERY = {'r2_sha_verified', 'r2_md5_etag_matched', 'r2_name_size_matched'}
 # 100% sure redundancy before deleting"): a NAS file leaves only against another
 # verified copy of the same content. Non-Keep-Everything day units have none, so
 # they are only admitted outside keep 20 and Best-14, with no survivor proof
-# required for that class. Every GSS delivery generation's source objects stay:
-# the nas_cleanup_gss_source_holds roster (0261) must be loaded (fail closed).
+# required for that class. A GSS delivery source stays only while it feeds a
+# live or rollback stitched output that is not present in R2 ("Live + 1
+# rollback"); the roster (0261) must be loaded (fail closed), older-generation
+# sources are released, and the release of a live/rollback source is the
+# server's live HEAD proof (0281), which the day catalog asks for read-only.
 R2PRUNE = Path.home() / 'stoarama-r2prune-lane' / 'r2prune'
 # First plans are small trials; the server re-checks every unit regardless.
 TRIAL_MAX_UNITS = 5
@@ -1665,8 +1669,9 @@ class Runner:
 
     def day_catalog(self, plan):
         """Read-only per directory-day: held and in-window catalogued clips, delivery path holds, the Keep
-        Everything name copies (kept intact for the later KE change, unused here), and whether any catalogued
-        clip of the day is a source of a GSS delivery generation."""
+        Everything name copies (kept intact for the later KE change, unused here), and which catalogued clips
+        of the day are GSS delivery sources (a live or rollback generation, held unless the server's live R2
+        proof covers their outputs)."""
         rows = [{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'], 'tz': self.timezones[u['stream_id']],
                  'ws': self.windows[u['stream_id']][0].isoformat(), 'we': self.windows[u['stream_id']][1].isoformat(),
                  'names': u.get('names') or [], 'ke': u['stream_id'] in self.keep_everything} for u in plan['units']]
@@ -1674,7 +1679,7 @@ class Runner:
         # Per Keep Everything name, against the stream's catalogued clips of that path and size (the preparer's
         # rule): unlive, none whose own raw R2 object is live (a stitched output is not the same content);
         # mismatch, one whose catalogued and present NAS inventory sha256 differ; hashless, none with both.
-        return self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
+        catalog = self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
             (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
           c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside FROM u
@@ -1687,7 +1692,7 @@ class Runner:
               (count(k.object_key)=1 AND coalesce(bool_and(k.cat_sha ~ '^[0-9a-f]{64}$' AND k.nas_sha ~ '^[0-9a-f]{64}$'),false)) hashed
             FROM n LEFT JOIN k ON k.dir=n.dir AND k.d=n.d AND k.name=n.name GROUP BY n.dir,n.d,n.name)
           SELECT coalesce(json_agg(json_build_object('relative_dir',u.dir,'local_date',u.d::text,
-            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held(c.id,u.ke)),
+            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held_base(c.id,u.ke)),
             'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
             'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
@@ -1695,6 +1700,40 @@ class Runner:
             'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed),
             'gss',(SELECT count(*) FROM c JOIN nas_cleanup_gss_source_holds h ON h.clip_id=c.id
               WHERE c.dir=u.dir AND c.d=u.d))),'[]') FROM u""", 'day catalog query')
+        # A live or rollback GSS source is held by SQL; only the server's own live R2 HEAD proof may release it,
+        # so ask the read-only pre-filter and hold every clip it names (or every clip on any failure). The
+        # server's admission, enable and permit checks stay the authority.
+        live = self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz
+          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
+          c AS (SELECT u.dir,u.d,c.id FROM u JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid
+            JOIN recording_clips c ON c.recording_id=r.id
+            WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
+              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0)
+          SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
+          WHERE EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))""", 'day GSS source query') or []
+        gss_held = self.day_gss_held([clip for _dir, _day, clip in live])
+        gss_by_day = defaultdict(set)
+        for directory, day, clip in live:
+            if clip in gss_held:
+                gss_by_day[directory, day].add(clip)
+        for row in catalog:
+            row['gss'] = len(gss_by_day.get((row['relative_dir'], row['local_date']), ()))
+        return catalog
+
+    def day_gss_held(self, clips):
+        """The clips the server's own live R2 HEAD proof still holds. A pre-filter failure holds every clip, so
+        a transient error never plans a unit the server would refuse. The server stays the authority."""
+        clips = sorted(set(int(c) for c in clips))
+        if not clips:
+            return set()
+        try:
+            body = self.call('POST', 'day-gss-held', {'clips': clips})
+            held = body['held']
+            if not isinstance(held, list) or any(type(c) is not int or c not in set(clips) for c in held):
+                return set(clips)
+            return set(held)
+        except (Halt, ReadFailure, MutationUnconfirmed, RequestConflict, KeyError, TypeError, ValueError):
+            return set(clips)
 
     def ke_name_copies(self):
         prepare = self.preparer()
