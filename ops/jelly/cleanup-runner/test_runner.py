@@ -2055,6 +2055,9 @@ class FakeDayRunner(FakeRunner):
         self.folders = {'f': 3}
         self.day, self.day_cat = day_fixture(r.date(2026, 8, 12))
         self.day_picks = [77]
+        # A closed per-file record: the day lane's own gate (per_file_closed).
+        self.p.update(mode='retired', master_deletion_enabled=False)
+        self.status.update(recovery_history={'42': dict(sha256='b'*64, issued=1)}, recovery_plan_id=42)
 
     def active(self):
         return {'plans': [], 'batches': 0, 'day_plans': [77] if self.day['mode'] == 'enabled' else []}
@@ -2063,6 +2066,7 @@ class FakeDayRunner(FakeRunner):
     def day_gss_loaded(self): return True
     def day_pilot_balance(self): return (r.TRIAL_MAX_UNITS, r.TRIAL_MAX_BYTES)
     def day_pick(self): return self.day_picks.pop(0) if self.day_picks else None
+    def finish_health(self): raise AssertionError('the day lane must not read finish health')
     def idle(self): self.events.append('idle')
     def plan(self, pid): return dict(copy.deepcopy(self.p), id=pid)
     def api(self, method, path, body=None):
@@ -2236,8 +2240,41 @@ class DayLaneDecoupleTests(unittest.TestCase):
     def job(self, root, **status):
         job = FakeDayRunner(root)
         job.p.update(mode='retired', master_deletion_enabled=False)
-        job.status.update(recovery_history={'42': dict(sha256='b'*64, issued=1)}, **status)
+        job.status.update(recovery_history={'42': dict(sha256='b'*64, issued=1)}, recovery_plan_id=42, **status)
         return job
+
+    def test_refuses_a_malformed_recovery_history(self):
+        for history in (None, {}, 'x42', {'1_440': {}}, {' 42': {}}, {'043': {}}, {'43': {}}):
+            with self.subTest(history=history), tempfile.TemporaryDirectory() as root, \
+                    patch.object(r, 'utcnow', return_value=NOW):
+                job = self.job(root)
+                job.status['recovery_history'] = history
+                with self.assertRaisesRegex(r.Halt, 'not a closed plan record'):
+                    job.run_day()
+                self.assertNotIn('day-plans/77/control', job.events)
+
+    def test_a_stop_with_an_owned_enabled_day_plan_drains_it_and_keeps_the_stop(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
+            job = self.job(root)
+            job.day.update(mode='enabled', day_deletion_enabled=False,
+                           approved_until=(NOW + timedelta(hours=1)).isoformat())
+            job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'])
+            (Path(root) / 'status.json').write_text(json.dumps(job.status))
+            saved = json.dumps({'schema': 'stoarama.cleanup-stop.v1', 'owner_id': OWNER_ID,
+                                'reason': 'owner', 'created_at': NOW.isoformat()})
+            (Path(root) / 'STOP').write_text(saved)
+            job.owner_validated = False
+            job.validate_owner = lambda: setattr(job, 'owner_validated', True)
+            job.admit_finish = lambda: self.fail('a day start must not admit finish')
+            job.notify = lambda subject: job.events.append(('alert', subject))
+            with patch.object(r, 'Runner', return_value=job), patch.object(r, 'command') as command, \
+                    patch.object(r.sys, 'argv', ['runner', '--day-plans']), patch.object(r.signal, 'signal'), \
+                    patch.object(r.sys, 'stderr', new=io.StringIO()):
+                self.assertEqual(r.main(), 0)
+            self.assertEqual(job.day['mode'], 'retired')
+            self.assertIn('day-plans/77/control', job.events)
+            self.assertEqual((Path(root) / 'STOP').read_text(), saved)
+            command.assert_not_called()
 
     def test_a_day_run_proceeds_while_the_finish_verifier_is_latched_and_stale(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):

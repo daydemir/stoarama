@@ -634,10 +634,11 @@ class Runner:
             # D's admission gate, its hold and the recovery kickstart are the
             # per-file lane's. A day start never waits on or restarts the finish
             # verifier (its per-file switch is hard-off, so a refresh can never
-            # clear it); per_file_closed() stands in for it. Any STOP still
-            # refuses a day start, and none is released here.
+            # clear it); per_file_closed() stands in for it. A STOP refuses a new
+            # day plan and is never released here; an owned day plan that may be
+            # enabled still runs run_day, which drains it under the STOP.
             if day:
-                if self.stopped():
+                if self.stopped() and not self.status.get('current_day_plan'):
                     return False
             else:
                 self.admit_finish()
@@ -1004,7 +1005,12 @@ class Runner:
                 'per-file cleanup ownership must close before day cleanup')
         require(not self.status.get('recovery_error') and self.status.get('shutdown_or_recovery_failed') is not True,
                 'per-file recovery failure requires owner review before day cleanup')
-        for pid in sorted(self.status.get('recovery_history', {})):
+        history = self.status.get('recovery_history')
+        require(isinstance(history, dict) and history
+                and all(isinstance(k, str) and re.fullmatch('[1-9][0-9]*', k) for k in history)
+                and str(self.status.get('recovery_plan_id')) in history,
+                'per-file recovery history is not a closed plan record')
+        for pid in sorted(history, key=int):
             p = self.plan(int(pid))
             require(p['mode'] == 'retired', 'per-file cleanup plan is not retired')
             require(p.get('master_deletion_enabled') is False,
