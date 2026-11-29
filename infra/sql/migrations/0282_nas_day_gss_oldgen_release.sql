@@ -13,7 +13,7 @@
 -- unattributed row for "a 0261 hold the roster has not yet attributed to any
 -- generation", so every clip stayed held.
 --
--- Two corrections, both fail-closed:
+-- Three corrections, all fail-closed:
 --  * The rollback is in the index. Every load written before 0281 keeps
 --    rollback_generation '' and derives the rollback from the previous live
 --    generation. When there is no distinct previous live either - a reload of
@@ -31,6 +31,13 @@
 --    GSS rule does not hold it. Every other case - no completed load, an index
 --    naming more generations, a load that does not prove them, a pin that moved
 --    - keeps today's unattributed, fail-closed row.
+--  * A load's counts are not its attribution. Two recorded counts of the live
+--    and rollback generations describe a roster the import counted, not rows it
+--    actually recorded, and a load written before 0281 never backfilled
+--    nas_cleanup_gss_source_generation_clips. Requiring that table to hold at
+--    least the counted rows per protected generation is what makes "a hold the
+--    roster did not attribute" mean older: without it a complete-looking load
+--    releases every hold, including its own live and rollback sources.
 --
 -- Every other refusal is unchanged: incident, delivery source, delivery path,
 -- Keep Everything, keep 20 and Best-14 all still decide on their own, and the
@@ -77,12 +84,25 @@ LANGUAGE sql STABLE AS $$
   -- did not serve live: nothing this clip sources can be proven old.
   SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM load l
    JOIN gss_public_generation_pin p ON p.generation = l.live)
+ ), clipped AS (
+  -- The distinct source clips the roster import actually recorded for every
+  -- protected generation (0281). A load that predates 0281 never backfilled
+  -- this table, so the load's counts alone prove nothing about attribution.
+  SELECT pr.generation, (SELECT count(*) FROM nas_cleanup_gss_source_generation_clips sc
+   WHERE sc.generation = pr.generation) AS rows
+  FROM protected pr
  ), covered AS (
   -- The load proves the roster complete over exactly the live and rollback
   -- generations - today's index is exactly live + rollback - with the distinct
   -- clip count of each, and the pin still serves its live generation. A complete
   -- roster then attributes every live or rollback source, so a 0261 hold it did
   -- not attribute is provably an older generation's.
+  --
+  -- The recorded attribution must exist, too: each protected generation needs at
+  -- least the number of generation_clips rows the load counted. A roster whose
+  -- latest load predates 0281 has recorded counts but no per-generation rows, so
+  -- its 0261 holds are not proven older and it never covers anything. A
+  -- non-numeric count fails closed through the CASE, never a cast.
   SELECT 1 FROM indexed i
   JOIN gss_public_generation_pin p ON p.generation = i.live
   WHERE cardinality(i.generations) = 2
@@ -92,6 +112,10 @@ LANGUAGE sql STABLE AS $$
    AND NOT EXISTS(SELECT 1 FROM protected pr WHERE NOT (pr.generation = ANY(i.generations)))
    AND NOT EXISTS(SELECT 1 FROM protected pr
     WHERE coalesce(i.counts ->> pr.generation, '') !~ '^[1-9][0-9]{0,8}$')
+   AND NOT EXISTS(SELECT 1 FROM clipped c
+    WHERE CASE WHEN coalesce(i.counts ->> c.generation, '') ~ '^[1-9][0-9]{0,8}$'
+     THEN c.rows < (i.counts ->> c.generation)::bigint
+     ELSE true END)
  ), sourced AS (
   SELECT sc.generation FROM protected
   JOIN nas_cleanup_gss_source_generation_clips sc ON sc.generation = protected.generation AND sc.clip_id = clip
