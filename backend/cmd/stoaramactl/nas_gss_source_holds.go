@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -48,7 +51,10 @@ const nasGSSHoldsUsage = `usage:
       {"generation":"<id>","clip_id":N}, optionally attributed to the stitched
       delivery output it was stitched into with
       "output_key", "output_size_bytes" and (single-part MD5) "output_etag".
-      A line with no output is a generation source the day lane keeps held.
+      An attribution is accepted only for a files or assets entry of that
+      line's pinned generation registry, at its size and (when single-part) its
+      etag; any mismatch refuses the load. A line with no output is a
+      generation source the day lane keeps held.
       The generations file is a JSON list of
       {"generation":"<id>","rows":<expected distinct source clips>,
        "object_key":"datasets/.../public/generations/<id>.json",
@@ -103,7 +109,8 @@ type nasGSSGenerationObject struct {
 // more than one generation (the later resolution dedupes it); one generation
 // may not name the same identity and output twice. A line that names an output
 // must name its registry key, size and (single-part MD5) etag; a line that
-// names none is a generation source with no recorded output.
+// names none is a generation source with no recorded output. The key's shape is
+// checked here and its identity against the pinned registry before the load.
 func parseNASGSSRoster(r io.Reader) ([]nasGSSHoldRow, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
@@ -153,8 +160,10 @@ func parseNASGSSRoster(r io.Reader) ([]nasGSSHoldRow, error) {
 // nasGSSOutputIdentity validates a line's optional output attribution: an
 // output key and a positive size, or neither; an empty etag means the registry
 // records a multipart upload, and otherwise it must be one lowercase 32-hex MD5.
-// It also refuses an output key outside the reviewed delivery prefix, so a
-// roster can never point the day lane's HEAD at an object it does not own.
+// The key must also lie under a root a GSS generation's outputs can live under,
+// so a roster can never point the day lane's HEAD at an unrelated object; which
+// output a line actually names is decided by the pinned generation registry
+// (nasGSSAttributeOutputs), never by this prefix.
 func nasGSSOutputIdentity(row nasGSSHoldRow, line int) error {
 	if row.OutputKey == "" {
 		if row.OutputSizeBytes != 0 || row.OutputETag != "" {
@@ -165,8 +174,8 @@ func nasGSSOutputIdentity(row nasGSSHoldRow, line int) error {
 	if row.OutputKey != strings.TrimSpace(row.OutputKey) || len(row.OutputKey) > 1024 {
 		return fmt.Errorf("roster line %d has a padded or overlong output key", line)
 	}
-	if !strings.HasPrefix(row.OutputKey, nasGSSOutputPrefix) || len(row.OutputKey) == len(nasGSSOutputPrefix) {
-		return fmt.Errorf("roster line %d names an output outside %s", line, nasGSSOutputPrefix)
+	if !nasGSSOutputUnderRoot(row.OutputKey) {
+		return fmt.Errorf("roster line %d names an output outside %s", line, strings.Join(nasGSSOutputRoots, ", "))
 	}
 	if row.OutputSizeBytes < 1 || row.OutputSizeBytes > 1<<40 {
 		return fmt.Errorf("roster line %d has an invalid output size", line)
@@ -179,9 +188,185 @@ func nasGSSOutputIdentity(row nasGSSHoldRow, line int) error {
 	return nil
 }
 
-// nasGSSOutputPrefix is where a GSS generation's stitched delivery outputs live
-// in R2: the assets prefix (build_generation.py) and the joined collation keys.
+// nasGSSOutputPrefix is the delivery prefix: a generation's public registry
+// object and its assets live under it.
 const nasGSSOutputPrefix = "datasets/global-street-scores-delivery/47/"
+
+// nasGSSOutputRoots are the R2 prefixes a GSS generation's stitched outputs can
+// live under: the public delivery assets (build_generation.py), the joined
+// collation keys the served live and rollback rows point at, and the
+// experimental stitching keys. It is only a sanity pre-check on shape; the
+// pinned registry decides which objects a generation actually has.
+var nasGSSOutputRoots = []string{nasGSSOutputPrefix, "joined/", "experimental/"}
+
+func nasGSSOutputUnderRoot(key string) bool {
+	for _, root := range nasGSSOutputRoots {
+		if strings.HasPrefix(key, root) && len(key) > len(root) {
+			return true
+		}
+	}
+	return false
+}
+
+// nasGSSRegistryObject is one files or assets entry of a generation registry.
+type nasGSSRegistryObject struct {
+	Key       string `json:"key"`
+	ETag      string `json:"etag"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// nasGSSGenerationRegistry is one generation's registry object: the outputs it
+// serves. Only the identities the loader proves attributions against are kept.
+type nasGSSGenerationRegistry struct {
+	Files  map[string]nasGSSRegistryObject `json:"files"`
+	Assets map[string]nasGSSRegistryObject `json:"assets"`
+}
+
+// outputs indexes every files and assets entry by its R2 key. A registry entry
+// that omits its key falls back to the name it is filed under.
+func (r nasGSSGenerationRegistry) outputs() map[string]nasGSSRegistryObject {
+	out := make(map[string]nasGSSRegistryObject, len(r.Files)+len(r.Assets))
+	for _, byName := range []map[string]nasGSSRegistryObject{r.Assets, r.Files} {
+		for name, o := range byName {
+			key := o.Key
+			if key == "" {
+				key = name
+			}
+			o.Key = key
+			out[key] = o
+		}
+	}
+	return out
+}
+
+// nasGSSRegistryStore reads one immutable registry object.
+type nasGSSRegistryStore interface {
+	Head(context.Context, string) (r2.ObjectHead, error)
+	OpenExact(context.Context, string, string, string) (io.ReadCloser, error)
+}
+
+// nasGSSDecodeRegistry returns a registry body as stored, decoded when it is a
+// gzipped registry (the publisher may gzip the 20-30 MB object).
+func nasGSSDecodeRegistry(raw []byte) ([]byte, error) {
+	if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+		return raw, nil
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, errors.New("registry compression invalid")
+	}
+	defer reader.Close()
+	out, err := io.ReadAll(io.LimitReader(reader, (64<<20)+1))
+	if err != nil || len(out) > 64<<20 {
+		return nil, errors.New("registry decompression failed")
+	}
+	return out, nil
+}
+
+// nasGSSGenerationRegistries reads every generation's registry object and
+// proves it is the one the reviewed index pinned: its size and its SHA-256 must
+// be the entry's. The same verified content is what the attributions are
+// checked against, so a pinned index can never describe a different registry.
+func nasGSSGenerationRegistries(ctx context.Context, store nasGSSRegistryStore, entries []nasGSSGenerationsEntry) (map[string]nasGSSGenerationRegistry, error) {
+	registries := make(map[string]nasGSSGenerationRegistry, len(entries))
+	for _, entry := range entries {
+		head, err := store.Head(ctx, entry.ObjectKey)
+		if err != nil || head.SizeBytes != entry.SizeBytes || head.ETag == "" {
+			return nil, fmt.Errorf("generation %s registry is unavailable", entry.Generation)
+		}
+		body, err := store.OpenExact(ctx, entry.ObjectKey, head.ETag, head.VersionID)
+		if err != nil {
+			return nil, fmt.Errorf("generation %s registry changed", entry.Generation)
+		}
+		raw, err := io.ReadAll(io.LimitReader(body, entry.SizeBytes+1))
+		body.Close()
+		if err != nil || int64(len(raw)) != entry.SizeBytes {
+			return nil, fmt.Errorf("generation %s registry length differs", entry.Generation)
+		}
+		if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != entry.SHA256 {
+			return nil, fmt.Errorf("generation %s registry digest differs", entry.Generation)
+		}
+		if raw, err = nasGSSDecodeRegistry(raw); err != nil {
+			return nil, fmt.Errorf("generation %s registry is unreadable", entry.Generation)
+		}
+		var registry nasGSSGenerationRegistry
+		if json.Unmarshal(raw, &registry) != nil {
+			return nil, fmt.Errorf("generation %s registry is unreadable", entry.Generation)
+		}
+		registries[entry.Generation] = registry
+	}
+	return registries, nil
+}
+
+// nasGSSSinglePartETag reports whether a registry etag is a plain 32-hex MD5, a
+// single-part upload whose ETag is the content MD5. A multipart etag
+// ("<hex>-N") is not a content digest, so only its size can be matched.
+func nasGSSSinglePartETag(etag string) (string, bool) {
+	clean := strings.ToLower(strings.Trim(etag, `"`))
+	decoded, err := hex.DecodeString(clean)
+	return clean, err == nil && len(decoded) == 16
+}
+
+// nasGSSAttributedGenerations lists, once and in roster order, the generations
+// some roster line attributes an output to. Only those registries need reading:
+// a generation no line attributes an output to has nothing to check.
+func nasGSSAttributedGenerations(rows []nasGSSHoldRow) map[string]bool {
+	needed := map[string]bool{}
+	for _, row := range rows {
+		if row.OutputKey != "" {
+			needed[row.Generation] = true
+		}
+	}
+	return needed
+}
+
+// nasGSSAttributeOutputs proves every attributed roster line against its
+// generation's pinned registry: the output key must be a files or assets entry
+// of that generation, at the registry's size_bytes, and at its etag when that
+// etag is a single-part MD5 (a multipart upload has no content digest, so the
+// roster must then name none). Any mismatch refuses the load and names the
+// line. An unattributed line is left alone: it is a generation source the day
+// lane keeps held until a later load attributes it.
+func nasGSSAttributeOutputs(rows []nasGSSHoldRow, registries map[string]nasGSSGenerationRegistry) error {
+	index := make(map[string]map[string]nasGSSRegistryObject, len(registries))
+	for generation, registry := range registries {
+		index[generation] = registry.outputs()
+	}
+	for i, row := range rows {
+		if row.OutputKey == "" {
+			continue
+		}
+		outputs, ok := index[row.Generation]
+		if !ok {
+			return fmt.Errorf("roster line %d names generation %s with no pinned registry", i+1, row.Generation)
+		}
+		output, ok := outputs[row.OutputKey]
+		if !ok {
+			return fmt.Errorf("roster line %d names output %s, which generation %s's registry does not serve", i+1, row.OutputKey, row.Generation)
+		}
+		if output.SizeBytes != row.OutputSizeBytes {
+			return fmt.Errorf("roster line %d names output %s at %d bytes, the registry records %d", i+1, row.OutputKey, row.OutputSizeBytes, output.SizeBytes)
+		}
+		if etag, single := nasGSSSinglePartETag(output.ETag); single {
+			if !strings.EqualFold(strings.Trim(row.OutputETag, `"`), etag) {
+				return fmt.Errorf("roster line %d names output %s at etag %q, the registry records %s", i+1, row.OutputKey, row.OutputETag, etag)
+			}
+		} else if row.OutputETag != "" {
+			return fmt.Errorf("roster line %d names output %s at etag %q, but the registry records a multipart upload", i+1, row.OutputKey, row.OutputETag)
+		}
+	}
+	return nil
+}
+
+// nasGSSRegistryClient opens the read-only R2 client the loader proves registry
+// objects and attributions with.
+func nasGSSRegistryClient(ctx context.Context, cfg config.Config) (*r2.Client, error) {
+	if err := cfg.ValidateR2(); err != nil {
+		return nil, errors.New("dataset storage unavailable")
+	}
+	return r2.New(ctx, r2.Config{AccountID: cfg.R2AccountID, AccessKey: cfg.R2AccessKeyID, SecretKey: cfg.R2SecretAccessKey,
+		Region: cfg.R2Region, Bucket: cfg.R2Bucket, Endpoint: cfg.R2Endpoint})
+}
 
 // nasGSSGenerationObjectKey is the registry object of one generation under the
 // R2 generations prefix.
@@ -735,6 +920,31 @@ func loadNASGSSRoster(ctx context.Context, cfg config.Config, rosterPath, genera
 		return nil, errors.New("database unavailable")
 	}
 	defer pool.Close()
+	// The pinned registries are the authority on which output a line names: the
+	// index pins each registry's size and SHA-256, and the same verified content
+	// decides every attribution. Read before the transaction opens, so a 20-30 MB
+	// registry is never held against a connection; only a generation an
+	// attributed line names needs its registry read.
+	attributed := nasGSSAttributedGenerations(rows)
+	var needed []nasGSSGenerationsEntry
+	for _, entry := range entries {
+		if attributed[entry.Generation] {
+			needed = append(needed, entry)
+		}
+	}
+	registries := map[string]nasGSSGenerationRegistry{}
+	if len(needed) > 0 {
+		store, err := nasGSSRegistryClient(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if registries, err = nasGSSGenerationRegistries(ctx, store, needed); err != nil {
+			return nil, err
+		}
+	}
+	if err := nasGSSAttributeOutputs(rows, registries); err != nil {
+		return nil, err
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, errors.New("database unavailable")
