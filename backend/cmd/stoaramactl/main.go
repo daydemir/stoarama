@@ -131,6 +131,10 @@ func main() {
 		runNASRestore(ctx, cfg, os.Args[2:])
 	case "nas-day-inventory":
 		runNASDayInventory(ctx, cfg, os.Args[2:])
+	case "nas-gss-source-holds":
+		runNASGSSSourceHolds(ctx, cfg, os.Args[2:])
+	case "nas-cleanup-day-pilot":
+		runNASCleanupDayPilot(ctx, cfg, os.Args[2:])
 	case "nas-stitch":
 		runNASStitch(ctx, cfg, os.Args[2:])
 	case "nas-cleanup":
@@ -280,6 +284,8 @@ func usage() {
 	  stoaramactl nas-restore status [--label L --json] | cancel --label L
 	  stoaramactl nas-day-inventory scope --days-file TSV --reason TEXT [--recording-ids 1,2 --dry-run]
 	  stoaramactl nas-day-inventory request --days-file TSV --label L [--recording-ids 1,2 --dry-run --json] | status --label L [--json] | cancel --label L
+	  stoaramactl nas-gss-source-holds load --roster FILE --generations FILE [--live-generation ID] [--expected-roster-sha256 SHA --expected-generations-sha256 SHA --json] | status [--json]
+	  stoaramactl nas-cleanup-day-pilot show [--json] | raise --max-units N --max-bytes N --actor NAME --reason TEXT [--json]
 	  stoaramactl nas-stitch status|approve|pause|import-corpus|backlog|mint-durham-key
   stoaramactl nas-cleanup prepare --input PLAN.json | report --plan-id ID | verify-recovery --plan-id ID | pause|enable|close --plan-id ID --expected-plan-sha256 SHA --reason TEXT | retire-superseded --reason TEXT [--expected-plans N] | enable-batch --batch-input BATCH.json --expected-batch-sha256 SHA --reason TEXT --approval-hours H | pause-batch|batch-report --batch-id ID
 	  stoaramactl nas-cleanup recheck --plan-id ID --expected-plan-sha256 SHA --reason TEXT [--all]

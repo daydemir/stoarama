@@ -39,6 +39,10 @@ from cli_binding import bound_launcher, ContractError as CLIBindingError
 API = 'https://stoarama-api.onrender.com'
 POLICY = 'backend/internal/api/nas_cleanup_keep20_policy.json'
 POLICY_SHA = 'bcc670a34024c2f8e2ba3df2566397f370d03e93ff33a7bb828c4b83eb123393'
+# The superseded 28-day selection keeps each stream's pinned Best-14 winner;
+# the active keep-20 manifest is derived from it, so Best-14 comes from here.
+LEGACY_POLICY = 'backend/internal/api/nas_cleanup_keep28_policy.json'
+LEGACY_POLICY_SHA = '060aa7070c7909d78013415f83b76bd0c027a885caf91c67c8b709ac1f4b5811'
 # Mirrors the server's nasCleanupMaxPlanBytes; the server re-checks every plan.
 PLAN_CAP = 2_000_000_000_000
 # Client-aborted execution groups tolerated without a new settled item. A
@@ -46,27 +50,26 @@ PLAN_CAP = 2_000_000_000_000
 # otherwise re-leases and aborts the same files every minute until approval ends.
 ABORT_LIMIT = 3
 RECOVERY = {'r2_sha_verified', 'r2_md5_etag_matched', 'r2_name_size_matched'}
-# Day-directory NAS-only cleanup (--day-plans). Owner, verbatim: "yes, delete";
-# "if its outside of keep everything, then a nas copy only needs to be checked
-# if its in the keep 20? otherwise it can be deleted right?"; "lift nas cleanup
-# dialy limit please".
+# Day-directory NAS-only cleanup (--day-plans). Owner decision (Deniz, Nov 29,
+# verbatim: "Yes, restart it"): non-Keep-Everything days outside keep 20 and
+# outside the stream's pinned Best-14 window restart, with small trial bounds.
 # Keep Everything (verbatim: "nas shoul dnot have any of the keep everything
-# (except the keep 20)"): a KE unit names only media whose own raw R2 object is
-# live and listed with the same size.
+# (except the keep 20)"): the day lane never touches a Keep Everything unit; a
+# KE unit is refused outright at prepare, enable and pick.
 # Redundancy gate (Deniz, 2026-11-27, verbatim: "yuea double check everything be
 # 100% sure redundancy before deleting"): a NAS file leaves only against another
-# verified copy of the same content. A KE name's raw R2 object is that copy: live
-# at the same size, the same valid sha256 in both the catalogue and present NAS inventory,
-# and before any activation RESTORE_SAMPLE random hashed names are
-# fetched from R2 and hash-matched. A stitched output is not the same content.
-# Non-KE day units prove no second copy: they are never planned, enabled or left
-# running.
+# verified copy of the same content. Non-Keep-Everything day units have none, so
+# they are only admitted outside keep 20 and Best-14, with no survivor proof
+# required for that class. Every GSS delivery generation's source objects stay:
+# the nas_cleanup_gss_source_holds roster (0261) must be loaded (fail closed).
 R2PRUNE = Path.home() / 'stoarama-r2prune-lane' / 'r2prune'
+# First plans are small trials; the server re-checks every unit regardless.
+TRIAL_MAX_UNITS = 5
+TRIAL_MAX_BYTES = 10 * 10**9
 AWS = Path.home() / 'aws-cli' / 'aws'
 RESTORE_SAMPLE = 20
 # Bound the entire sample, not just reads which produce output.
 RESTORE_TIMEOUT_SEC = 900
-DAY_INTEGRATION_BLOCK = 'day cleanup blocked: no shared persistent survivor reservation at the R2 wire boundary'
 FOLDERS = 'backend/internal/api/nas_cleanup_folder_streams.json'
 FOLDERS_SHA = '94efc6fe9f0b83db55be31d4c2fad7f47cff781fd01d88bc33c4c90cae0e7ab8'
 DAY_MAX_UNITS = 1000
@@ -91,7 +94,10 @@ _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
            'August', 'September', 'October', 'November', 'December')
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
 DAY_PLAZA_DIR = re.compile(r'(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
-DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(?:continuous|[1-9][0-9]*)')
+DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)')
+DAY_PLAZA_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
+DAY_SECONDS = re.compile(r'([1-9][0-9]{9})\.mp4')
+DAY_MILLIS = re.compile(r'([1-9][0-9]{12})\.mp4')
 STOP_SCHEMA = 'stoarama.cleanup-stop.v1'
 # Read-only finish recovery, kicked once per unlatched hold, never on the first hold.
 RECOVERY_LABEL = 'com.stoarama.finish-recovery'
@@ -105,12 +111,20 @@ class StopReason(str, Enum):
     # network" must "not write a failure STOP that blocks recovery; it should
     # hold with a distinct reason the collector accepts".
     FINISH_ADMISSION_HOLD = 'finish_admission_hold'
+    # The small day-cleanup pilot finished inside its cumulative trial bound. The
+    # runner stops itself here and an operator clears the STOP with an explicit,
+    # larger bound before any further day unit is prepared or admitted.
+    PILOT_COMPLETE_AWAITING_REVIEW = 'pilot_complete_awaiting_review'
 
 
-IDLE_STOPS = frozenset((StopReason.NATURAL_BOUNDARY, StopReason.FINISH_ADMISSION_HOLD))
+IDLE_STOPS = frozenset((StopReason.NATURAL_BOUNDARY, StopReason.FINISH_ADMISSION_HOLD,
+                        StopReason.PILOT_COMPLETE_AWAITING_REVIEW))
 REASON = ('Deniz standing approval (window 20): NAS files outside the pinned 20-day window only; '
           'server dry run + independent verification PASS; verified R2 copies retained; '
           'one owned plan; controller-managed global master.')
+DAY_REASON = ('Deniz approval (verbatim: "Yes, restart it", Nov 29): non-Keep-Everything NAS day directories outside the pinned 20-day '
+              'window and outside the stream\'s pinned Best-14 window; server and independent folder/window/Best-14/hold check PASS; '
+              'Keep Everything and all GSS delivery generations stay; small trial bounds.')
 
 
 class Halt(Exception):
@@ -305,7 +319,63 @@ def day_outside(window, tz, day):
     return day <= first - timedelta(days=2) or day >= last + timedelta(days=2)
 
 
-def day_verify(plan, windows, timezones, keep_everything, folders, catalog):
+def day_best14(best_start):
+    """The stream's pinned Best-14 local days, inclusive [best_start, best_start+13d]."""
+    start = date.fromisoformat(best_start)
+    return start, start + timedelta(days=13)
+
+
+def day_outside_best14(best_start, tz, day):
+    """Whole local day outside the pinned Best-14 window; an unset pin refuses."""
+    if not best_start:
+        return False
+    first, last = day_best14(best_start)
+    return day < first or day > last
+
+
+def day_file_date(directory, name, zone):
+    """Local date a raw media name in directory names, or None (server and client share the rule)."""
+    plaza = DAY_PLAZA_DIR.fullmatch(directory)
+    if plaza:
+        named = DAY_PLAZA_FILE.fullmatch(name)
+        if not named or named.group(2) != plaza.group(1) or named.group(4) != plaza.group(3):
+            return None
+        day = int(plaza.group(2))
+        try:
+            date_value = date(int(named.group(1)), _MONTHS.index(plaza.group(1)) + 1, day)
+        except ValueError:
+            return None
+        return date_value if _WEEKDAYS[date_value.weekday()] == plaza.group(3) and (day - 1) // 7 + 1 == int(named.group(3)) else None
+    flat = DAY_FLAT_DIR.fullmatch(directory)
+    named = flat and (DAY_SECONDS if flat.group(1) == 'continuous' else DAY_MILLIS).fullmatch(name)
+    if not named:
+        return None
+    return datetime.fromtimestamp(int(named.group(1)) / (1 if flat.group(1) == 'continuous' else 1000), zone).date()
+
+
+def day_names_ok(directory, day, tz, names, files, size):
+    """A names-mode unit names its exact media: ascending, distinct, of the day, summing to the totals."""
+    zone = ZoneInfo(tz)
+    total = 0
+    for n, entry in enumerate(names):
+        name, size_bytes = entry.get('name'), entry.get('size_bytes')
+        if not isinstance(name, str) or type(size_bytes) is not int or size_bytes <= 0:
+            return False
+        if day_file_date(directory, name, zone) != day:
+            return False
+        if n and not name > names[n - 1]['name']:
+            return False
+        total += size_bytes
+    return len(names) == files and total == size
+
+
+def day_mode(directory, keep_everything):
+    """The permit mode the NAS client requires (cleanup_day_refusal): a non-Keep-Everything plaza
+    day directory is directory mode; every other layout is an exact-names list."""
+    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) else 'names'
+
+
+def day_verify(plan, windows, timezones, keep_everything, best14, folders, catalog):
     """Independent per-directory check of an admitted, never-started day plan."""
     require(plan['mode'] == 'dry_run' and plan['policy_sha256'] == POLICY_SHA, 'day plan mode or policy differs')
     units = plan['units']
@@ -321,13 +391,8 @@ def day_verify(plan, windows, timezones, keep_everything, folders, catalog):
         require(u['state'] == 'pending' and u['attempt'] == 0 and u['receipts'] == [], 'day unit already started')
         sid, directory = u['stream_id'], u['relative_dir']
         require(sid in windows, 'day unit stream is unpinned')
-        require(sid in keep_everything, 'a non-Keep-Everything day unit has no proven second copy')
+        require(sid not in keep_everything, 'a Keep Everything day unit stays on the NAS')
         names = u.get('names') or []
-        require((sid in keep_everything) == bool(names), 'a Keep Everything unit names its media; any other unit names none')
-        require(all(type(n['size_bytes']) is int and n['size_bytes'] > 0 for n in names)
-                and [n['name'] for n in names] == sorted({n['name'] for n in names})
-                and (not names or (len(names), sum(n['size_bytes'] for n in names)) == (u['files'], u['bytes'])),
-                'Keep Everything names are not distinct ascending media totalling the unit')
         require(folders.get(day_folder_key(directory)) == sid, 'reviewed folder map does not assign the directory')
         day = date.fromisoformat(u['local_date'])
         plaza = DAY_PLAZA_DIR.fullmatch(directory)
@@ -335,12 +400,20 @@ def day_verify(plan, windows, timezones, keep_everything, folders, catalog):
         require(not plaza or (plaza[1], int(plaza[2]), plaza[3]) == (_MONTHS[day.month - 1], day.day, _WEEKDAYS[day.weekday()]),
                 'directory does not name the local date')
         require(day_outside(windows[sid], timezones[sid], day), 'directory-day is inside or adjacent to the pinned keep window')
+        require(day_outside_best14(best14.get(sid), timezones[sid], day),
+                'directory-day is inside the pinned Best-14 window')
+        # A unit's names follow the permit mode the NAS client requires: a
+        # non-Keep-Everything plaza day is directory mode and names none; every
+        # other layout names its exact inventoried media.
+        require((day_mode(directory, sid in keep_everything) == 'names') == bool(names),
+                'a names-mode unit names its exact media; a directory-mode unit names none')
+        if names:
+            require(day_names_ok(directory, day, timezones[sid], names, u['files'], u['bytes']),
+                    'day unit names differ from its exact media')
         row = rows.get((directory, u['local_date']))
         require(row is not None and row['held'] == 0 and row['overlap'] == 0 and row['dir_held'] is False,
                 'directory-day has a held or in-window catalogued clip')
-        require(row['unlive'] == 0, 'a Keep Everything name lacks its live same-size raw R2 object in the catalogue')
-        require(row['mismatch'] == 0, 'a Keep Everything name differs in sha256 from its raw R2 object')
-        require(row['hashless'] == 0, 'a Keep Everything name lacks both valid sha256 hashes')
+        require(row.get('gss', 0) == 0, 'directory-day has a GSS delivery source clip')
     require(len({u['stream_id'] for u in units}) == 1, 'day plan must be one stream')
     return plan['bytes']
 
@@ -544,6 +617,7 @@ class Runner:
         self.ownership_unreadable = False
         self.owner_validated = False
         self.windows = {}
+        self.best14 = {}
         self.status = {'current_plan': None, 'last_error': None}
         self.abort_base = None
 
@@ -616,6 +690,14 @@ class Runner:
         self.keep_everything = {r['stream_id'] for r in rows if r['keep_everything'] is True}
         require(len(self.windows) == 109, 'incomplete pinned policy')
         require((repo / POLICY).read_bytes() == raw, 'checkout keep20 policy differs from origin/main')
+        # The Best-14 winner rides in the retained 28-day selection the active
+        # window is derived from; the server validates exactly that provenance.
+        legacy = command(['git', '-C', str(repo), 'show', 'origin/main:' + LEGACY_POLICY])
+        require(hashlib.sha256(legacy).hexdigest() == LEGACY_POLICY_SHA, 'origin/main keep28 policy differs')
+        legacy_rows = json.loads(legacy)
+        require(len(legacy_rows) == 109, 'incomplete retained policy')
+        self.best14 = {r['stream_id']: r['best_start'] for r in legacy_rows}
+        require(set(self.best14) == set(self.windows), 'Best-14 pin covers different streams than keep 20')
         folders = command(['git', '-C', str(repo), 'show', 'origin/main:' + FOLDERS])
         require(hashlib.sha256(folders).hexdigest() == FOLDERS_SHA, 'origin/main reviewed folder map differs')
         self.folders = json.loads(folders)
@@ -862,7 +944,6 @@ class Runner:
         return self.admission
 
     def enable(self, plan, day=False):
-        require(not day, DAY_INTEGRATION_BLOCK)
         # D's existing gate orders attempt journals with lane-lock ownership.
         # Acquire the tick lock only after proving no abandoned attempt. Keep
         # the gate through the POST so a new D tick cannot mistake our lock for
@@ -880,9 +961,14 @@ class Runner:
                         require('tick' not in record['active'], 'interrupted finish tick requires reconciliation')
                         if self.stopped():
                             return False
-                        self.api('POST', 'plans/' + str(plan['id']) + '/control', {'mode': 'enabled',
-                            'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
-                            'allow_long_approval': True, 'reason': REASON})
+                        if day:
+                            self.day_control(plan['id'], 'control', {'mode': 'enabled',
+                                'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
+                                'reason': DAY_REASON}, 'enabled')
+                        else:
+                            self.api('POST', 'plans/' + str(plan['id']) + '/control', {'mode': 'enabled',
+                                'plan_sha256': plan['plan_sha256'], 'approval_hours': 24,
+                                'allow_long_approval': True, 'reason': REASON})
                         return True
             # Wait outside the gate and snapshot lock, then revalidate before
             # acquiring it again. No active cleanup is waiting here.
@@ -1537,7 +1623,9 @@ class Runner:
         return p
 
     def day_catalog(self, plan):
-        """Read-only per directory-day: held and in-window catalogued clips, delivery path holds."""
+        """Read-only per directory-day: held and in-window catalogued clips, delivery path holds, the Keep
+        Everything name copies (kept intact for the later KE change, unused here), and whether any catalogued
+        clip of the day is a source of a GSS delivery generation."""
         rows = [{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'], 'tz': self.timezones[u['stream_id']],
                  'ws': self.windows[u['stream_id']][0].isoformat(), 'we': self.windows[u['stream_id']][1].isoformat(),
                  'names': u.get('names') or [], 'ke': u['stream_id'] in self.keep_everything} for u in plan['units']]
@@ -1563,7 +1651,9 @@ class Runner:
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
             'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
             'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
-            'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed))),'[]') FROM u""", 'day catalog query')
+            'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed),
+            'gss',(SELECT count(*) FROM c JOIN nas_cleanup_gss_source_holds h ON h.clip_id=c.id
+              WHERE c.dir=u.dir AND c.d=u.d))),'[]') FROM u""", 'day catalog query')
 
     def ke_name_copies(self):
         prepare = self.preparer()
@@ -1650,66 +1740,43 @@ class Runner:
             require(size == expected_size and request('head-object') == version, 'R2 restore sample version or size differs')
         return size, digest.hexdigest(), version
 
-    def unproven(self, p):
-        """The plan has a unit no second copy is proven for: any non-Keep-Everything unit."""
-        return any(u['stream_id'] not in self.keep_everything for u in p['units'])
-
-    def ke_plan_held(self, p):
-        return self.ke_held() and any(u['stream_id'] in self.keep_everything for u in p['units'])
+    def day_gss_loaded(self):
+        """Fail closed: without a completed GSS roster import (0280) no unit may be planned or permitted.
+        One hold row is not a roster; only a completion record proves completeness."""
+        return self.query("SELECT EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads)", 'GSS roster query') is True
 
     def day_checked(self, p):
-        """day_verify's bytes, or None after closing a never-started plan whose Keep Everything name
-        lost its live raw R2 copy, that the Keep Everything hold covers, or that proves no second copy (a
-        non-Keep-Everything unit); its directory-days are replanned. A plan that passes is also restore-sampled."""
-        if p['mode'] == 'dry_run' and self.unproven(p):
-            require(not self.dry_run, 'a plan without a proven second copy cannot be closed by a dry run')
+        """day_verify's bytes, or None after closing a never-started plan that names a Keep
+        Everything unit (the day lane never touches KE) or whose every unit is gone."""
+        if p['mode'] == 'dry_run' and any(u['stream_id'] in self.keep_everything for u in p['units']):
+            require(not self.dry_run, 'a Keep Everything plan cannot be closed by a dry run')
             closed = self.day_control(p['id'], 'close', {'plan_sha256': p['plan_sha256'],
-                                      'reason': 'No second copy proven: non-Keep-Everything day cleanup is disabled.'}, 'retired')
-            require(closed['id'] == p['id'] and closed['mode'] == 'retired', 'day close was not confirmed')
-            self.save('day_replan', current_day_plan=None)
-            return None
-        if p['mode'] == 'dry_run' and self.ke_plan_held(p):
-            require(not self.dry_run, 'a held Keep Everything plan cannot be closed by a dry run')
-            closed = self.day_control(p['id'], 'close', {'plan_sha256': p['plan_sha256'],
-                                      'reason': 'Keep Everything hold: waiting for live R2 verification; replanning.'}, 'retired')
+                                      'reason': 'Keep Everything day units stay on the NAS; replanning.'}, 'retired')
             require(closed['id'] == p['id'] and closed['mode'] == 'retired', 'day close was not confirmed')
             self.save('day_replan', current_day_plan=None)
             return None
         catalog = self.day_catalog(p)
-        self.save(self.status.get('phase', 'day_dry_run'), day_hashless_names=sum(c['hashless'] for c in catalog))
-        if not self.dry_run and p['mode'] == 'dry_run' and any(c.get('unlive') for c in catalog):
-            closed = self.day_control(p['id'], 'close', {'plan_sha256': p['plan_sha256'],
-                                      'reason': 'Keep Everything name lost its live R2 counterpart; replanning.'}, 'retired')
-            require(closed['id'] == p['id'] and closed['mode'] == 'retired', 'day close was not confirmed')
-            self.save('day_replan', current_day_plan=None)
-            return None
-        size = day_verify(p, self.windows, self.timezones, self.keep_everything, self.folders, catalog)
-        self.day_sample(p)
-        return size
-
-    def ke_held(self):
-        # Owner hold (2026-11-26): Keep Everything day cleanup waits until permits verify R2 live.
-        return (self.root / 'KE_HOLD').exists()
+        return day_verify(p, self.windows, self.timezones, self.keep_everything, self.best14, self.folders, catalog)
 
     def day_pick(self):
-        # Only Keep Everything plans prove a second copy; while KE_HOLD exists there is nothing to pick.
-        if self.ke_held() or not self.keep_everything:
+        # The day lane is non-Keep-Everything only; a complete GSS roster is
+        # required, and the pilot's remaining balance comes from the server.
+        require(self.day_gss_loaded(), 'a complete GSS roster is not loaded')
+        if self.day_trial_bound() is None:
             return None
-        ke = ','.join(str(int(sid)) for sid in sorted(self.keep_everything))
-        ids = self.query("SELECT coalesce(json_agg(p.id ORDER BY p.id),'[]') FROM nas_cleanup_day_plans p WHERE p.account_id=47 "
-                         "AND p.connection_id=13 AND p.mode='dry_run' AND p.policy_sha256='" + POLICY_SHA + "'"
-                         " AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_units u WHERE u.plan_id=p.id AND u.stream_id NOT IN (" + ke + "))",
-                         'day plan query')
-        if ids:
-            return ids[0]
-        for sid in sorted(self.keep_everything & set(self.windows)):
+        # The preparer sizes its own selection from the same authoritative
+        # balance (and min()s it with its own bound), so the runner hands it the
+        # operator's bound as a separate ceiling, never its own arithmetic.
+        units, max_bytes = self.trial_bound_override()
+        for sid in sorted(set(self.windows) - self.keep_everything):
             if self.stopped():
                 return None
             if not self.stream_ready(sid, DAY_EXCLUSIONS):
                 continue
             prefix = 'kday-' + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
-            if not self.prepare_stream(sid, ['--day-plans', '--max-plans', '1', '--label-prefix', prefix, '--r2prune', str(R2PRUNE),
+            if not self.prepare_stream(sid, ['--day-plans', '--max-plans', '1', '--max-units', str(units),
+                                             '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
                                      DAY_EXCLUSIONS):
                 continue
@@ -1719,21 +1786,70 @@ class Runner:
                 return receipts[0]['id']
         return None
 
+    def day_pilot_balance(self):
+        """The server's authoritative 0280 pilot balance: units and bytes left.
+
+        The day plan status carries it too, but a pick runs before any plan
+        exists, so the small read-only endpoint is the one source both the runner
+        and the preparer size their selections from."""
+        body = self.api('GET', 'day-pilot')
+        left_units = body.get('remaining_units') if isinstance(body, dict) else None
+        left_bytes = body.get('remaining_bytes') if isinstance(body, dict) else None
+        require(type(left_units) is int and type(left_bytes) is int and left_units >= 0 and left_bytes >= 0,
+                'day pilot balance is invalid')
+        return left_units, left_bytes
+
+    def trial_bound_override(self):
+        """The operator's explicit day bound, or the small defaults. An override may
+        only raise a bound; a lower one needs a new bound anyway, so it is refused."""
+        bound = self.status.get('day_trial_bound') or {}
+        if not bound:
+            return TRIAL_MAX_UNITS, TRIAL_MAX_BYTES
+        units, max_bytes = bound.get('max_units'), bound.get('max_bytes')
+        require(type(units) is int and type(max_bytes) is int and units >= 1 and max_bytes > 0,
+                'day trial bound override is invalid')
+        return units, max_bytes
+
+    def day_trial_bound(self):
+        """(units left, bytes left) remaining under the server's authoritative pilot
+        balance (0280), min()ed with this runner's own bound. The runner never
+        counts work itself: the server charges a unit at its first permit whether
+        that unit was claimed, resumed, retired or expired. A completed pilot
+        latches its own STOP so nothing more is prepared until an operator raises
+        the bound."""
+        units, max_bytes = self.trial_bound_override()
+        left_units, left_bytes = self.day_pilot_balance()
+        left_units, left_bytes = min(left_units, units), min(left_bytes, max_bytes)
+        if left_units == 0 or left_bytes == 0:
+            self.pilot_complete()
+            return None
+        return left_units, left_bytes
+
+    def pilot_complete(self):
+        """Stop the day lane at the end of the pilot's bound with its own latch; only
+        an operator clears it, with an explicit new bound. Never rewrites a STOP."""
+        with (self.root / 'ownership.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._save('day_complete')
+            published = self.publish_stop(StopReason.PILOT_COMPLETE_AWAITING_REVIEW)
+        if published:
+            self.alert('Day cleanup pilot complete inside its trial bound; owner review and an explicit new bound required')
+        self.stopping = True
+
     def day_monitor(self, pid):
         while True:
             require(not self.status.get('shutdown_or_recovery_failed') and not self.status.get('recovery_error'),
                     'live ownership failure requires shutdown')
             self.finish_health()
             p = self.day_plan(pid)
-            if day_state(p, utcnow()) != 'running' or self.ke_plan_held(p) or self.unproven(p):
+            if (day_state(p, utcnow()) != 'running' or p.get('day_deletion_enabled') is not True
+                    or any(u['stream_id'] in self.keep_everything for u in p['units'])):
                 self.day_finish(p)
                 return
-            require(p['master_deletion_enabled'] is True, 'master switch mismatch during execution')
             active = self.active()
             require(not active['plans'] and active['batches'] == 0 and active['day_plans'] in ([], [pid]),
                     'concurrent cleanup execution')
-            self.save('day_running', day_deleted_files=p['deleted_media_files'], day_deleted_bytes=p['deleted_media_bytes'],
-                      day_dropped_names=sum(u.get('dropped_names', 0) for u in p['units']))
+            self.save('day_running', day_deleted_files=p['deleted_media_files'], day_deleted_bytes=p['deleted_media_bytes'])
             time.sleep(60)
 
     def day_finish(self, p):
@@ -1776,10 +1892,9 @@ class Runner:
         if active['day_plans']:
             require(not self.dry_run, 'enabled day plan cannot be resumed by a dry run')
             p = self.day_plan(pid)
-            require(self.status.get('started_day_plan_sha256') == p['plan_sha256'] and p['master_deletion_enabled'] is True,
-                    'saved enabled day plan is unhealthy; owner review required')
-            self.day_finish(p)
-            raise Halt(DAY_INTEGRATION_BLOCK)
+            require(self.status.get('started_day_plan_sha256') == p['plan_sha256'], 'saved enabled day plan is unhealthy; owner review required')
+            self.day_monitor(pid)
+            return
         elif pid and self.day_plan(pid)['mode'] == 'paused':
             self.day_finish(self.day_plan(pid))
         self.check_delivery()
@@ -1794,11 +1909,20 @@ class Runner:
             if size is None:
                 continue
             if self.dry_run:
-                names = sum(len(u.get('names') or ()) for u in p['units'])
-                self.save('day_dry_run_pass', proposed_bytes=size, verification_only=True,
-                          restore_sampled=min(RESTORE_SAMPLE, names), restore_sample_minimum_met=names >= RESTORE_SAMPLE)
+                self.save('day_dry_run_pass', proposed_bytes=size)
                 return
-            raise Halt(DAY_INTEGRATION_BLOCK)
+            self.idle()
+            require(p.get('day_deletion_enabled') is True, 'controller must enable the day deletion switch before activation')
+            if self.stopped():
+                break
+            p = self.day_plan(pid)
+            if self.day_checked(p) is None:
+                continue
+            self.idle()
+            self.save('day_enabling', started_day_plan_sha256=p['plan_sha256'])
+            if self.stopped() or not self.enable(p, day=True):
+                break
+            self.day_monitor(pid)
         self.save('stopped')
 
     def fail(self, error):
