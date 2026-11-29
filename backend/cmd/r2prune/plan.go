@@ -127,8 +127,10 @@ func runPlan(args []string) error {
 				sha, _ = adm.candidateSHA(o)
 				// An old-generation retirement carries no survivor row at all:
 				// the object is retired, not duplicated, so there is no copy to
-				// name here or to HEAD before the wire.
-				if adm.retireWithoutSurvivor(o.Key, c) {
+				// name here or to HEAD before the wire. A lineage delete is the
+				// same: the output is not on the NAS, so its sources' rows are
+				// its proof and no copy of the output is named either.
+				if adm.retireWithoutSurvivor(o.Key, c) || c == deleteWindow20dLineageOnNAS {
 					survivor = nil
 				} else if _, ok := adm.survivors[o.Key]; ok {
 					s := adm.survivors[o.Key].Survivor

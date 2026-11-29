@@ -64,6 +64,50 @@ covered raw: being such a source is what the coverage row proves. Tests:
 go -C backend test ./cmd/r2prune
 ```
 
+### Old-generation joined outputs: the lineage NAS basis
+
+Owner, Nov 29: "the lineage basis for the 0.826 TB of in-window old-gen joined
+outputs (every source raw on the NAS by path+size, with the freshness rule)", and
+"file name plus size exact same is fine enough for dupe check".
+
+An old-generation collated output inside its stream's keep-20 window has no
+`nas_inventory_files` row of its own — the output itself is not on the NAS — so
+today it is `protect_window_20d_not_on_nas`. `--lineage` names the raws it was
+collated from, and `r2prune` decides `delete_window_20d_lineage_on_nas` only when
+all of these hold:
+
+- `--nas-survivor-basis inventory` is set and the pinned old-generation list
+  names the key under `--retire-without-survivor old-generation`;
+- every catalog identity is a direct `col` row and the object is in-window;
+- the `--lineage` row lists the output at the listed size;
+- every source's `--nas-keep20` row maps that raw's exact path at the source's
+  size, its `verified_at` parses, and no `--nas-mutations` row on the path is at
+  or after that readback. The output's own mtime is not compared to the source
+  readback: the source rows prove the raws, not the output;
+- it is not Keep Everything, not in K or keep-previous, not served, not a recent
+  write, not in the stitch closure, not under an unreleased controller prefix,
+  no other key hold applies, and #689's best-14 gate passes.
+
+Any failing fact protects the key with its own reason (`lineage_size_differs`,
+`lineage_source_nas_row_missing`, `lineage_source_size_differs`,
+`lineage_source_nas_mutated`, `lineage_source_verified_at_invalid`) under the
+class `protect_window_20d_lineage_unproven`; nothing falls through to a delete
+class. The file is pinned and re-hashed per batch like every other input. Keep
+Everything stitched outputs always stay. Without `--lineage` behaviour is
+unchanged.
+
+`kbuild/build_lineage.py` builds the row set from the collation lineage TSV
+(`output_key`, `output_size`, `source_key`, `source_size`; one row per source),
+refusing an output whose rows disagree on its size:
+
+```sh
+/usr/bin/python3 -I ops/jelly/r2prune/kbuild/build_lineage.py \
+  lineage-sources.tsv /work/plan/lineage.jsonl
+/usr/bin/python3 -I ops/jelly/r2prune/kbuild/test_build_lineage.py -q
+```
+
+The deletion hold above still governs whether any plan may execute.
+
 ### Served-generation gate
 
 The read-only gate reads the
