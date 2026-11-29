@@ -1,3 +1,6 @@
 
 # Public Go identifier in the immutable delivery registry asset-prefix check.
 358745a6977d98909bd8b96e9c12c48b2f64b1e8:backend/internal/api/server_global_delivery.go:generic-api-key:92
+
+# A test folder-path constant in the cleanup runner tests, renamed in bb515f63; not a secret.
+207946f4b62f65ee664173d4a569cc255a2bf04c:ops/jelly/cleanup-runner/test_runner.py:generic-api-key:1878
