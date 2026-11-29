@@ -48,13 +48,18 @@ type summary struct {
 	Release    string            `json:"release"`
 	// UnlockedSurvivorsAck records the pinned unlocked-mode acknowledgement the
 	// plan was taken under, empty when the plan required a bucket lock.
-	UnlockedSurvivorsAck string                      `json:"unlocked_survivors_ack,omitempty"`
-	Listed               tally                       `json:"listed"`
-	Delete               tally                       `json:"delete"`
-	Protected            tally                       `json:"protected"`
-	ByClass              map[class]*tally            `json:"by_class"`
-	ByReason             map[class]map[string]*tally `json:"by_class_reason"`
-	ManifestSHA256       string                      `json:"manifest_sha256"`
+	UnlockedSurvivorsAck string `json:"unlocked_survivors_ack,omitempty"`
+	// NASSurvivorBasis records --nas-survivor-basis the plan was taken under:
+	// empty under the --nas-max-age freshness rule, "inventory" under the
+	// owner's name-and-size proof. A delete under another basis is a different
+	// proof of the same manifest and must not reuse it.
+	NASSurvivorBasis string                      `json:"nas_survivor_basis,omitempty"`
+	Listed           tally                       `json:"listed"`
+	Delete           tally                       `json:"delete"`
+	Protected        tally                       `json:"protected"`
+	ByClass          map[class]*tally            `json:"by_class"`
+	ByReason         map[class]map[string]*tally `json:"by_class_reason"`
+	ManifestSHA256   string                      `json:"manifest_sha256"`
 }
 
 func runPlan(args []string) error {
@@ -88,6 +93,9 @@ func runPlan(args []string) error {
 		// none) is a different proof and must not reuse this manifest.
 		sum.UnlockedSurvivorsAck = files.unlockedAck
 	}
+	// The NAS survivor basis is pinned the same way: the freshness rule and the
+	// inventory proof are two different proofs of one manifest.
+	sum.NASSurvivorBasis = r.NASBasis
 	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
 	}
@@ -113,14 +121,16 @@ func runPlan(args []string) error {
 		if c.deletes() {
 			// A delete class alone is not enough: the keep-list admission must
 			// also hold, or the key is protected and never enters the manifest.
-			if pc, held := adm.admit(o, c); held {
+			if pc, held := adm.admit(r, o, c); held {
 				c, reason = pc, admissionReason[pc]
 			} else {
 				sha, _ = adm.candidateSHA(o)
 				// An old-generation retirement carries no survivor row at all:
 				// the object is retired, not duplicated, so there is no copy to
 				// name here or to HEAD before the wire.
-				if !adm.retireWithoutSurvivor(o.Key, c) {
+				if adm.retireWithoutSurvivor(o.Key, c) {
+					survivor = nil
+				} else if _, ok := adm.survivors[o.Key]; ok {
 					s := adm.survivors[o.Key].Survivor
 					survivor = &s
 				}

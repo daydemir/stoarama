@@ -30,8 +30,8 @@ type keepObject struct {
 const unlockedSurvivorsAck = "k-deleter-primary-guard-no-bucket-lock-20261129"
 
 // K sources an unlocked R2 survivor may come from. Each names a copy the keep
-// list already holds as a protected primary — the served generation, a
-// rollback, or a stitched cover the KE roster holds — so the K deleter's own
+// list already holds as a protected primary - the served generation, a
+// rollback, or a stitched cover the KE roster holds - so the K deleter's own
 // rule is the guard when the bucket lock is absent. Every other source
 // (ke-sole-copy among them) is a copy with no such guarantee and is never
 // admitted unlocked.
@@ -219,6 +219,15 @@ type admission struct {
 	// old-generation value: an old-generation release is then a retirement, so
 	// the key needs no survivor row.
 	retire bool
+	// nasBasis is --nas-survivor-basis: "" under the freshness rule and
+	// basisInventory under the owner's name-and-size proof. Under it a NAS
+	// survivor is admitted on its inventory row, and nasMutations is the pinned
+	// list of every NAS mutation instant by relative path.
+	nasBasis         string
+	nasMutations     map[string][]time.Time
+	nasMutationCount int
+	completeDays     map[streamDay]bool
+	completeDayCount int
 	// files is the run's own configured inputs and want their digests as
 	// loaded, so a batch boundary can re-hash every one of them and refuse on
 	// any difference from the reviewed plan.
@@ -257,9 +266,9 @@ func (f ruleFiles) keepSourcesList() []string {
 // recheckInputs re-hashes every pinned input file from disk as it is now and
 // refuses when any digest is no longer the one the reviewed plan pinned. This is
 // a deliberate second read: a batch boundary must see each file's current bytes,
-// not the run's snapshot. Every admission and rule input is covered — all --keep
+// not the run's snapshot. Every admission and rule input is covered - all --keep
 // files, --keep-previous, survivors, candidate receipts, nas-keep20, best14 pins
-// and the Keep Everything roster/protect/identity rule files — so a file that
+// and the Keep Everything roster/protect/identity rule files - so a file that
 // grew K or moved a roster row between batches stops the next DeleteObjects.
 func (a *admission) recheckInputs() error {
 	now, err := a.files.digestsWith(fileSHA256)
@@ -330,8 +339,8 @@ func unlockedSourceOK(k keepObject) bool {
 }
 
 // survivorFrozen reports whether this run may rest on an R2 survivor copy: it
-// sits under a pinned indefinite bucket-lock prefix, or — only with the exact
-// unlocked acknowledgement — K holds it from a source that names a protected
+// sits under a pinned indefinite bucket-lock prefix, or - only with the exact
+// unlocked acknowledgement - K holds it from a source that names a protected
 // primary. Everything else is not frozen while the run writes.
 func (a *admission) survivorFrozen(key string) bool {
 	if a.survivorLocked(key) {
@@ -357,6 +366,13 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err != nil {
 		return nil, err
 	}
+	basis, err := f.nasBasis()
+	if err != nil {
+		return nil, err
+	}
+	if basis == basisInventory && (f.nasMutations == "" || f.best14CompleteDays == "") {
+		return nil, errors.New("--nas-mutations and --best14-complete-days are required with --nas-survivor-basis inventory")
+	}
 	if f.lockReadback == "" {
 		// Without the acknowledgement a lock is mandatory: nothing else freezes
 		// an R2 survivor, so a run that cannot name one deletes nothing.
@@ -371,7 +387,7 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	}
 	a := &admission{keep: map[string]keepObject{}, survivors: map[string]survivorRow{},
 		receipts: map[string]candidateReceipt{}, nas: map[string]nasReceipt{},
-		allowed: f.allowedPrefixes, loadedAt: clock().UTC(), files: f, unlocked: unlocked}
+		allowed: f.allowedPrefixes, loadedAt: clock().UTC(), files: f, unlocked: unlocked, nasBasis: basis}
 	if f.lockReadback != "" {
 		lockSrc, err := in.file(f.lockReadback)
 		if err != nil {
@@ -407,6 +423,18 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	}
 	if err := a.loadNAS(in, f.nasKeep20); err != nil {
 		return nil, err
+	}
+	// The inventory basis adds two pinned inputs the freshness rule never reads:
+	// every NAS mutation instant for connection 13 and the complete best-14
+	// stream-days. Both are loaded once here and re-hashed with every other
+	// input at each batch boundary.
+	if a.nasBasis == basisInventory {
+		if err := a.loadNASMutations(in, f.nasMutations); err != nil {
+			return nil, err
+		}
+		if err := a.loadCompleteDays(in, f.best14CompleteDays); err != nil {
+			return nil, err
+		}
 	}
 	// The old-generation basis is loaded before the roster: a release row is
 	// judged against it, so admission must see the same parsed set.
@@ -514,7 +542,7 @@ func (a *admission) loadOldGeneration(in *inputSet, f ruleFiles) error {
 
 // loadKeepPrevious enforces that K only grows: every key the previous run kept
 // must still be kept here with identical bytes, and a previous list with no rows
-// is refused — an absence of history is not evidence that nothing was kept. The
+// is refused - an absence of history is not evidence that nothing was kept. The
 // file may be a copy of this run's own K on a first run.
 func (a *admission) loadKeepPrevious(in *inputSet, path string) error {
 	src, err := in.file(path)
@@ -599,7 +627,9 @@ func (a *admission) loadSurvivors(in *inputSet, path string) error {
 
 // loadReceipts reads the independent candidate readbacks. A key may appear
 // twice only with identical values; any disagreement refuses the run, because a
-// candidate with two stories has no verified bytes.
+// candidate with two stories has no verified bytes. Under the inventory basis a
+// receipt's SHA-256 is optional: that proof is the path and size, and a receipt
+// only has to describe the same object the listing names.
 func (a *admission) loadReceipts(in *inputSet, path string) error {
 	src, err := in.file(path)
 	if err != nil {
@@ -613,7 +643,10 @@ func (a *admission) loadReceipts(in *inputSet, path string) error {
 		if row.Key == "" || row.Size <= 0 || row.ETag == "" {
 			return fmt.Errorf("bad candidate receipt for %q", row.Key)
 		}
-		if !isSHA256(row.SHA256) {
+		if row.SHA256 != "" && !isSHA256(row.SHA256) {
+			return fmt.Errorf("candidate receipt %q: sha256 %q is not 64 hex characters", row.Key, row.SHA256)
+		}
+		if row.SHA256 == "" && a.nasBasis != basisInventory {
 			return fmt.Errorf("candidate receipt %q: sha256 %q is not 64 hex characters", row.Key, row.SHA256)
 		}
 		if row.Source != "catalog" && row.Source != "full_body" {
@@ -632,35 +665,49 @@ func (a *admission) loadReceipts(in *inputSet, path string) error {
 
 // loadNAS reads the readback receipts. An empty file is how a run says no
 // candidate is held on NAS. A readback claiming a future instant is refused
-// here: an unverifiable age cannot be within any age bound.
+// here: an unverifiable age cannot be within any age bound. Under the inventory
+// basis the row's SHA-256 is not required: the owner's proof is the exact path
+// and size alone.
 func (a *admission) loadNAS(in *inputSet, path string) error {
 	src, err := in.file(path)
 	if err != nil {
 		return err
 	}
 	limit := a.loadedAt.Add(futureReceiptSlack)
+	return parseNASReceipts(src, a.nas, limit, a.nasBasis != basisInventory)
+}
+
+// parseNASReceipts reads --nas-keep20 rows into out: relative_path, size,
+// SHA-256, verified_at. A row must name a path with a positive size and a
+// sampled instant no later than limit; two rows for one path may differ in
+// nothing. requireSHA is off under the inventory basis, whose proof is the path
+// and size.
+func parseNASReceipts(src sourceFile, out map[string]nasReceipt, limit time.Time, requireSHA bool) error {
 	return src.eachLine(func(line string) error {
 		var row nasReceipt
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return err
 		}
-		if row.RelativePath == "" || !isSHA256(row.SHA256) || row.Size <= 0 {
+		if row.RelativePath == "" || row.Size <= 0 {
+			return fmt.Errorf("bad nas-keep20 row for %q", row.RelativePath)
+		}
+		if requireSHA && !isSHA256(row.SHA256) {
 			return fmt.Errorf("bad nas-keep20 row for %q", row.RelativePath)
 		}
 		at, err := time.Parse(time.RFC3339, row.VerifiedAt)
 		if err != nil {
 			return fmt.Errorf("nas-keep20 %s: verified_at: %w", row.RelativePath, err)
 		}
-		if at.After(limit) {
+		if !limit.IsZero() && at.After(limit) {
 			return fmt.Errorf("nas-keep20 %s: verified_at %s is in the future", row.RelativePath, row.VerifiedAt)
 		}
-		if prior, ok := a.nas[row.RelativePath]; ok {
+		if prior, ok := out[row.RelativePath]; ok {
 			if prior != row {
 				return fmt.Errorf("nas-keep20 %q appears twice with different receipts", row.RelativePath)
 			}
 			return nil
 		}
-		a.nas[row.RelativePath] = row
+		out[row.RelativePath] = row
 		return nil
 	})
 }
@@ -679,14 +726,20 @@ var admissionReason = map[class]string{
 	protectCoverUnbound:        "cover_unbound",
 	protectOutsidePrefix:       "outside_allowed_prefix",
 	protectSurvivorUnlocked:    "survivor_unlocked",
+	protectNASOutsideWindow:    "nas_survivor_outside_window",
+	protectSurvivorMutated:     "survivor_mutated_at_or_after_verify",
+	protectBest14DayIncomplete: "best14_day_incomplete",
+	protectBest14CoverUnserved: "best14_cover_not_a_served_keep_row",
 }
 
 // admit reports the protect class that keeps a delete-class row out of the
 // manifest, or ok false when its proof holds. c is the class the rules decided:
 // only an old-generation retirement row may hold with no survivor at all. The
 // candidate SHA-256 is the receipt's, never the manifest's and never the
-// survivors file's. Any row these proofs do not cover is kept, never deleted.
-func (a *admission) admit(o object, c class) (class, bool) {
+// survivors file's. Under --nas-survivor-basis inventory a NAS survivor is
+// admitted on its inventory row instead, and needs no candidate SHA-256. Any
+// row these proofs do not cover is kept, never deleted.
+func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 	if a.refused(o.Key) {
 		// The live delivery roster protects by key alone: most of its rows have
 		// no SHA-256 and could never be a K row, so proof of bytes is not what
@@ -713,8 +766,28 @@ func (a *admission) admit(o object, c class) (class, bool) {
 		}
 		return "", false
 	}
+	if a.nasBasis == basisInventory && c == deleteBest14RawStitched {
+		// A best-14 raw leaves R2 because a served stitched output already holds
+		// its bytes. Under this mode that claim is gated on the owner's two
+		// facts whatever holds the survivor: the stream-day is complete in the
+		// live ledger, and a covering output is a served keep-list row. Its HEAD
+		// is proved again at the batch boundary.
+		if c, held := a.best14Gate(r, o, r.Best14Coverage[o.Key]); held {
+			return c, true
+		}
+	}
 	row, ok := a.survivors[o.Key]
-	if !ok || !isSHA256(row.SHA256) {
+	if !ok {
+		return protectNoSurvivor, true
+	}
+	if a.nasBasis == basisInventory && row.Survivor.Store == "nas" {
+		// The owner's name-and-size proof: no checksum is compared, so the
+		// receipt and survivor SHA-256 gate below does not apply. Every other
+		// condition - the row's mapping to the path, the size, the window and
+		// the best-14 gates - is the whole proof.
+		return a.admitNASInventory(r, o, row)
+	}
+	if !isSHA256(row.SHA256) {
 		return protectNoSurvivor, true
 	}
 	receipt, ok := a.receipts[o.Key]
@@ -738,8 +811,8 @@ func (a *admission) admit(o object, c class) (class, bool) {
 		case s.Key == o.Key, !kept, k.SHA256 != s.SHA256, k.Size != s.Size, k.ETag == "":
 			return protectSurvivorUnprotected, true
 		// An R2 survivor must also be frozen while this run writes: under a
-		// bucket-locked prefix, or — only with the exact unlocked
-		// acknowledgement — a K member from a source that names a protected
+		// bucket-locked prefix, or - only with the exact unlocked
+		// acknowledgement - a K member from a source that names a protected
 		// primary. A kept key with neither guarantee can be rewritten or
 		// deleted by another writer, so it is not the copy this proof needs.
 		case !a.survivorFrozen(s.Key):
@@ -762,7 +835,7 @@ func (a *admission) admit(o object, c class) (class, bool) {
 		// MD5 ETag on both sides proves that: the digest is the content's, so
 		// equal values mean equal bytes. A multipart ETag digests the part
 		// layout, and any non-MD5 value digests nothing, so neither may stand
-		// in for the comparison — the key stays.
+		// in for the comparison - the key stays.
 		if s.Store == "r2" && !a.keep[s.Key].singlePartETagEquals(o.ETag) {
 			return protectSurvivorMismatch, true
 		}
@@ -778,7 +851,20 @@ func (a *admission) admit(o object, c class) (class, bool) {
 
 // candidateSHA is the SHA-256 the survivor proof was made against: the
 // independent receipt's, which is the only definition of the candidate's bytes.
+// Under the inventory basis a NAS survivor needs no checksum at all, so the
+// empty string is that proof's own answer and a receipt, when one exists, must
+// still describe the very object the listing names.
 func (a *admission) candidateSHA(o object) (string, bool) {
+	if a.nasBasis == basisInventory {
+		if row, ok := a.survivors[o.Key]; ok && row.Survivor.Store == "nas" {
+			if receipt, ok := a.receipts[o.Key]; ok {
+				if receipt.Size != o.Size || receipt.ETag != o.ETag || receipt.Key != o.Key {
+					return "", false
+				}
+			}
+			return "", true
+		}
+	}
 	r, ok := a.receipts[o.Key]
 	if !ok || !isSHA256(r.SHA256) || r.Size != o.Size || r.ETag != o.ETag || r.Key != o.Key {
 		return "", false
@@ -788,8 +874,13 @@ func (a *admission) candidateSHA(o object) (string, bool) {
 
 // checkNASFresh refuses the whole run when any NAS survivor a manifest row
 // names was verified longer than maxAge before at. A readback the manifest
-// needs must be live now, not one carried over from plan time.
+// needs must be live now, not one carried over from plan time. Under the
+// inventory basis there is no age bound: the pinned mutation list replaces it,
+// so this check becomes the boundary's mutation re-check instead.
 func (a *admission) checkNASFresh(manifest sourceFile, at time.Time, maxAge time.Duration) error {
+	if a.nasBasis == basisInventory {
+		return a.checkNASMutations(manifest)
+	}
 	checked := map[string]bool{}
 	return manifest.eachLine(func(line string) error {
 		var row manifestRow
@@ -832,4 +923,65 @@ func (a *admission) checkNASAge(path string, at time.Time, maxAge time.Duration)
 		return fmt.Errorf("nas-keep20 %s was verified at %s, older than %s before the batch", path, n.VerifiedAt, maxAge)
 	}
 	return nil
+}
+
+// checkNASPathMutation proves one NAS survivor path at a batch's wire call under
+// the inventory basis: its readback row must still exist at the size the proof
+// named, and no recorded mutation of the path may be as new as that readback.
+func (a *admission) checkNASPathMutation(path string, size int64) error {
+	n, ok := a.nas[path]
+	if !ok {
+		return fmt.Errorf("nas-keep20 has no row for %s", path)
+	}
+	if n.Size != size {
+		return fmt.Errorf("nas-keep20 %s lists %d bytes, the survivor %d", path, n.Size, size)
+	}
+	verified, err := time.Parse(time.RFC3339, n.VerifiedAt)
+	if err != nil {
+		return fmt.Errorf("nas-keep20 %s: verified_at: %w", path, err)
+	}
+	if nasMutatedAtOrAfter(a.nasMutations, path, verified) {
+		return fmt.Errorf("nas-keep20 %s was mutated at or after its %s readback", path, n.VerifiedAt)
+	}
+	return nil
+}
+
+// checkNASMutations is the inventory basis's batch-boundary NAS proof, in
+// place of the age bound: every NAS survivor a manifest row names must still
+// have its mapping row at the listed size, and no recorded mutation of its path
+// may be as new as that row's verified_at.
+func (a *admission) checkNASMutations(manifest sourceFile) error {
+	checked := map[string]bool{}
+	return manifest.eachLine(func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Survivor == nil || row.Survivor.Store != "nas" {
+			return nil
+		}
+		path := row.Survivor.RelativePath
+		if path == "" {
+			path = row.Survivor.Key
+		}
+		if path == "" || checked[path] {
+			return nil
+		}
+		checked[path] = true
+		n, ok := a.nas[path]
+		if !ok {
+			return fmt.Errorf("nas-keep20 has no row for %s: the manifest's survivor is unproven", path)
+		}
+		verified, err := time.Parse(time.RFC3339, n.VerifiedAt)
+		if err != nil {
+			return fmt.Errorf("nas-keep20 %s: verified_at: %w", path, err)
+		}
+		if nasMutatedAtOrAfter(a.nasMutations, path, verified) {
+			return fmt.Errorf("nas-keep20 %s was mutated at or after its %s readback", path, n.VerifiedAt)
+		}
+		if n.Size != row.Survivor.Size {
+			return fmt.Errorf("nas-keep20 %s lists %d bytes, the survivor %d", path, n.Size, row.Survivor.Size)
+		}
+		return nil
+	})
 }

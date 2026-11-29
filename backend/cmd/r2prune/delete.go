@@ -230,6 +230,11 @@ func runDelete(ctx context.Context, args []string) error {
 		return err
 	}
 	run.NASMaxAge = nasMaxAge.String()
+	if adm.nasBasis == basisInventory {
+		// The age bound is not this mode's proof: the pinned mutation list
+		// replaces it, and the header records that no age rule applied.
+		run.NASMaxAge = ""
+	}
 	return deleteManifest(ctx, st, r, adm, run, manifestFile, *ledger, *limit)
 }
 
@@ -299,9 +304,18 @@ type runHeader struct {
 	// RetireWithoutSurvivor records the pinned acknowledgement that let an
 	// old-generation release delete with no survivor row, empty when none did.
 	RetireWithoutSurvivor string `json:"retire_without_survivor,omitempty"`
-	NASMaxAge             string `json:"nas_max_age"`
-	Limit                 int    `json:"limit"`
-	StartedAt             string `json:"started_at"`
+	// NASSurvivorBasis records --nas-survivor-basis when the run used the
+	// inventory proof, empty under the freshness rule. NASMutationsSHA256 and
+	// NASMutations pin the operator's mutation export, and CompleteDaysSHA256 and
+	// CompleteDays the complete best-14 stream-days the run gated on.
+	NASSurvivorBasis   string `json:"nas_survivor_basis,omitempty"`
+	NASMutationsSHA256 string `json:"nas_mutations_sha256,omitempty"`
+	NASMutations       int    `json:"nas_mutations"`
+	CompleteDaysSHA256 string `json:"best14_complete_days_sha256,omitempty"`
+	CompleteDays       int    `json:"best14_complete_days"`
+	NASMaxAge          string `json:"nas_max_age"`
+	Limit              int    `json:"limit"`
+	StartedAt          string `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -331,6 +345,12 @@ func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expecte
 		return run, fmt.Errorf("--unlocked-survivors-ack %q is not the plan's %q", files.unlockedAck, sum.UnlockedSurvivorsAck)
 	}
 	run.UnlockedSurvivorsAck = sum.UnlockedSurvivorsAck
+	// The NAS survivor basis is a proof, not a setting: a delete under another
+	// basis (or none) rests on different evidence than the reviewed plan.
+	if files.nasSurvivorBasis != sum.NASSurvivorBasis {
+		return run, fmt.Errorf("--nas-survivor-basis %q is not the plan's %q", files.nasSurvivorBasis, sum.NASSurvivorBasis)
+	}
+	run.NASSurvivorBasis = sum.NASSurvivorBasis
 	run.SummarySHA256 = sumSrc.sha
 	if run.SummarySHA256 != expectedSummary {
 		return run, fmt.Errorf("summary SHA-256 %s is not the reviewed %s", run.SummarySHA256, expectedSummary)
@@ -396,6 +416,13 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 	run.CurrentGenerations = adm.currentGenerations
 	if adm.retire {
 		run.RetireWithoutSurvivor = oldGenerationBasis
+	}
+	run.NASSurvivorBasis = adm.nasBasis
+	if adm.nasBasis == basisInventory {
+		run.NASMutationsSHA256 = run.Inputs["nas_mutations"]
+		run.NASMutations = adm.nasMutationCount
+		run.CompleteDaysSHA256 = run.Inputs["best14_complete_days"]
+		run.CompleteDays = adm.completeDayCount
 	}
 	// The header is on disk before any HEAD or DeleteObjects: a crash must
 	// leave the run's own pins behind it.
@@ -469,7 +496,7 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 		// proof against the files as they are now. This runs before the row's
 		// own digest is compared so a key the keep list holds reports that,
 		// not a receipt it never needed.
-		if c, held := adm.admit(planned, row.Class); held {
+		if c, held := adm.admit(r, planned, row.Class); held {
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected, Detail: string(c) + ":" + admissionReason[c]}})
 		}
 		sha, ok := adm.candidateSHA(planned)
@@ -536,6 +563,10 @@ var errInputsChanged = errors.New("a pinned input changed since the reviewed pla
 // a batch's wire call.
 var errReceiptAged = errors.New("a NAS survivor receipt aged out before this batch: no further batch is sent")
 
+// errReceiptMutated is the abort for a NAS path mutated at or after its readback
+// between plan and a batch's wire call, under the inventory basis.
+var errReceiptMutated = errors.New("a NAS survivor path was mutated at or after its readback before this batch: no further batch is sent")
+
 // deleteBatchOnce is the only place this program mutates the bucket, so it
 // proves the whole batch itself and trusts no caller: every row must still be
 // admissible (keep list, receipts, survivor proof), every survivor and every
@@ -580,7 +611,7 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		if class, reason := r.decide(o); !class.deletes() || class != row.Class {
 			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_rules_"+string(class)+":"+reason+":"+row.Key, record)
 		}
-		if c, held := adm.admit(o, row.Class); held {
+		if c, held := adm.admit(r, o, row.Class); held {
 			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_"+string(c), record)
 		}
 		if sha, ok := adm.candidateSHA(o); !ok || sha != row.SHA256 {
@@ -635,8 +666,8 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		}
 		proven[row.Survivor.Key] = true
 		// An R2 survivor must be frozen while this batch writes: under a prefix
-		// an indefinite, enabled rule of the pinned lock read-back names, or —
-		// only with the exact unlocked acknowledgement — a K member from a
+		// an indefinite, enabled rule of the pinned lock read-back names, or -
+		// only with the exact unlocked acknowledgement - a K member from a
 		// source that names a protected primary. A kept copy with neither
 		// guarantee can be rewritten or deleted mid-batch, so the batch never
 		// goes out.
@@ -683,13 +714,22 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 		}
 	}
+	// (c2) A best-14 candidate rests on a covering output the live generation
+	// serves. Under the inventory basis that cover is HEADed here too: it must
+	// still be the K row's exact bytes, or the raw's bytes are not proven to be
+	// in any served output and the batch never goes out.
+	if err := checkBest14Covers(ctx, st, r, adm, rows); err != nil {
+		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+	}
 	// (d) A sibling file may have changed while these HEADs ran: re-hash every
 	// pinned input again, so no DeleteObjects rests on a proof made against
 	// bytes that moved during the HEADs.
 	if err := adm.recheckInputs(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
 	}
-	// (e) A NAS receipt that was live at run start may have aged out.
+	// (e) A NAS receipt that was live at run start may have aged out, or - under
+	// the inventory basis - a mutation may have landed since the batch proved the
+	// path. Both refuse the batch before the wire.
 	for _, row := range rows {
 		if row.Survivor == nil || row.Survivor.Store != "nas" {
 			continue
@@ -697,6 +737,12 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		path := row.Survivor.RelativePath
 		if path == "" {
 			path = row.Survivor.Key
+		}
+		if adm.nasBasis == basisInventory {
+			if err := adm.checkNASPathMutation(path, row.Survivor.Size); err != nil {
+				return abortBatch(rows, outcomeSkippedSurvivor, errReceiptMutated.Error()+": "+err.Error(), record)
+			}
+			continue
 		}
 		if err := adm.checkNASAge(path, clock().UTC(), adm.maxAge); err != nil {
 			return abortBatch(rows, outcomeSkippedSurvivor, errReceiptAged.Error()+": "+err.Error(), record)
@@ -731,6 +777,35 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		result = append(result, ledgerRow{Key: k, Size: size, Outcome: outcomeFailed, Detail: "absent from DeleteObjects response"})
 	}
 	return record(result)
+}
+
+// checkBest14Covers proves a best-14 candidate's covering output before the
+// wire. It runs only under --nas-survivor-basis inventory: the raw leaves R2
+// because a served stitched output already holds its bytes, so that output must
+// HEAD back as the exact K row - size and ETag equal - in addition to the NAS
+// survivor's own checks. Every candidate with a coverage row is checked whether
+// or not its own survivor is on the NAS. Any failure aborts the batch.
+func checkBest14Covers(ctx context.Context, st objectStore, r *rules, adm *admission, rows []manifestRow) error {
+	if r.NASBasis != basisInventory {
+		return nil
+	}
+	proven := map[string]bool{}
+	for _, row := range rows {
+		covers := adm.best14ServedCovers(object{Key: row.Key, Size: row.Size}, r.Best14Coverage[row.Key])
+		if len(covers) == 0 {
+			continue
+		}
+		for _, k := range covers {
+			if proven[k.Key] {
+				continue
+			}
+			proven[k.Key] = true
+			if err := headProves(ctx, st, k.Key, k.Size, trimETag(k.ETag)); err != nil {
+				return fmt.Errorf("best14_cover_unproven:%s:%w", row.Key, err)
+			}
+		}
+	}
+	return nil
 }
 
 // headProves requires one HEAD to answer with exactly the pinned size and

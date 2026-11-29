@@ -50,6 +50,15 @@ const (
 	protectCoverUnbound        class = "protect_cover_unbound"
 	protectOutsidePrefix       class = "protect_outside_allowed_prefix"
 	protectSurvivorUnlocked    class = "protect_survivor_unlocked"
+	// The inventory-basis classes: a NAS survivor is admitted on its
+	// name-and-size inventory row only inside the keep-20 window, only when no
+	// mutation of its path is as new as the readback, and a best-14 candidate
+	// only whose stream-day is complete and whose covering output is a served K
+	// row.
+	protectNASOutsideWindow    class = "protect_nas_survivor_outside_window"
+	protectSurvivorMutated     class = "protect_survivor_mutated_at_or_after_verify"
+	protectBest14DayIncomplete class = "protect_best14_day_incomplete"
+	protectBest14CoverUnserved class = "protect_best14_cover_not_a_served_keep_row"
 )
 
 func (c class) deletes() bool {
@@ -146,6 +155,17 @@ type rules struct {
 	Best14Coverage map[string][]coverageRow
 	OutputKeys     map[string]bool
 	Outputs        map[string]int64
+	// NASBasis is --nas-survivor-basis: "" under the freshness rule, and
+	// basisInventory under the owner's name-and-size proof. NASInventory holds
+	// the --nas-keep20 rows by relative path and NASByKey by the managed R2 key
+	// that path maps to; NASMutations holds every pinned NAS mutation instant by
+	// relative path; RosterReleased is the pinned roster release list. All four
+	// are loaded only under basisInventory.
+	NASBasis       string
+	NASInventory   map[string]nasReceipt
+	NASByKey       map[string]nasReceipt
+	NASMutations   map[string][]time.Time
+	RosterReleased map[string]bool
 	// Fresh is delete's listing taken right before the run, keyed like the
 	// plan snapshot: a key whose size, ETag or mtime moved is skipped.
 	Fresh map[string]object
@@ -193,6 +213,18 @@ type ruleFiles struct {
 	// retireWithoutSurvivor is --retire-without-survivor; only "old-generation"
 	// is accepted, and it lets an old-generation release carry no survivor.
 	retireWithoutSurvivor string
+	// nasSurvivorBasis is --nas-survivor-basis: only "inventory" is accepted, and
+	// it replaces the --nas-max-age freshness rule with the pinned
+	// --nas-mutations list and the --best14-complete-days gate.
+	nasSurvivorBasis string
+	// nasMutations is --nas-mutations: the operator's export of every NAS
+	// delete, replace or quarantine receipt or permit for connection 13, as
+	// relative_path, at (RFC3339). Required under the inventory basis.
+	nasMutations string
+	// best14CompleteDays is --best14-complete-days: stream_id, local_date
+	// (YYYY-MM-DD) rows the live ledger says are complete. Required under the
+	// inventory basis.
+	best14CompleteDays string
 }
 
 // oldGenerationBasis is the one value --retire-without-survivor accepts: the
@@ -394,6 +426,9 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	})
 	fs.StringVar(&f.currentGenerations, "current-generations", "", "the live and rollback GSS generation ids, comma-separated, exactly two; required with --old-generation-keys and refused in any old-generation row")
 	fs.StringVar(&f.retireWithoutSurvivor, "retire-without-survivor", "", "only \""+oldGenerationBasis+"\": let an old-generation release delete a roster key that has no survivor row, because the object is retired rather than duplicated")
+	fs.StringVar(&f.nasSurvivorBasis, "nas-survivor-basis", "", "only \""+basisInventory+"\": accept a NAS inventory row's exact relative path and size as the NAS survivor evidence, replacing --nas-max-age with the pinned --nas-mutations list")
+	fs.StringVar(&f.nasMutations, "nas-mutations", "", "TSV relative_path,at (RFC3339) of every NAS delete, replace or quarantine receipt or permit for connection 13; required with --nas-survivor-basis inventory")
+	fs.StringVar(&f.best14CompleteDays, "best14-complete-days", "", "TSV stream_id,local_date (YYYY-MM-DD) the live ledger says are complete; required with --nas-survivor-basis inventory")
 	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
 		if v == "" {
 			return errors.New("empty --allowed-prefix")
@@ -438,7 +473,8 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
 		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
 		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
-		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious}
+		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious,
+		"nas_mutations": f.nasMutations, "best14_complete_days": f.best14CompleteDays}
 	for name, p := range files {
 		if p == "" {
 			continue
@@ -513,6 +549,12 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 	}
 	if f.retireWithoutSurvivor != "" {
 		out["retire_without_survivor"] = digestOf([]string{f.retireWithoutSurvivor})
+	}
+	// The NAS survivor basis is pinned like the acknowledgement: a plan taken
+	// under the freshness rule and one taken under the inventory basis are two
+	// different proofs of the same manifest.
+	if f.nasSurvivorBasis != "" {
+		out["nas_survivor_basis"] = digestOf([]string{f.nasSurvivorBasis})
 	}
 	return out, nil
 }
@@ -604,6 +646,23 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 	}
 	if len(r.Windows) == 0 || len(r.KE) == 0 || len(r.Identities) == 0 {
 		return nil, errors.New("rules are empty: windows, keep-everything streams and identities are all required")
+	}
+	// The NAS survivor basis decides how a window key's NAS copy is judged, so
+	// it is loaded with the rules: every later decision sees the same parsed
+	// rows, and a plan and its delete never judge from different proofs.
+	if r.NASBasis, err = f.nasBasis(); err != nil {
+		return nil, err
+	}
+	if r.NASBasis == basisInventory {
+		// The inventory proof is name and size; the SHA evidence path is a
+		// different proof of the same window, so carrying both would leave the
+		// run resting on whichever branch decided first.
+		if f.nasEvidence != "" {
+			return nil, errors.New("--nas-survivor-basis inventory and --nas-evidence are two different window proofs; carry one")
+		}
+		if err := r.loadNASInventory(in, f); err != nil {
+			return nil, err
+		}
 	}
 	// The old-generation retirement basis changes what a roster-only hold means,
 	// so it is loaded here too: r.Retired is nil unless the acknowledgement is
@@ -1026,8 +1085,12 @@ func (r *rules) decide(o object) (class, string) {
 	// that one: Keep Everything, the 20-day window, the stitch closure, the
 	// served generation list and a recent write still protect it.
 	rosterOnly := r.retiredRosterHold(o.Key)
+	// The third release basis: a key whose only rule hold is the roster page_link
+	// and that the pinned release list releases on the inventory basis. Only that
+	// one hold lifts; every other protection below still applies.
+	rosterReleased := r.inventoryRosterRelease(o, ids)
 	if k, ok := r.Keys[o.Key]; ok && k.Class == protectLiveSite {
-		if c, reason, held := r.keyProtection(o, ids); held && !rosterOnly {
+		if c, reason, held := r.keyProtection(o, ids); held && !rosterOnly && !rosterReleased {
 			return c, reason
 		}
 	}
@@ -1083,6 +1146,11 @@ func (r *rules) decide(o object) (class, string) {
 	if inWindow && r.Evidence != nil {
 		return r.decideWindowOnEvidence(o, ids[0].Kind, allOnNAS)
 	}
+	if inWindow && r.NASBasis == basisInventory {
+		if c, reason, ok := r.decideWindowOnInventory(o, ids[0].Kind, ids); ok {
+			return c, reason
+		}
+	}
 	if inWindow && allOnNAS {
 		return protectWindowOnNAS, string(ids[0].Kind)
 	}
@@ -1097,6 +1165,9 @@ func (r *rules) decide(o object) (class, string) {
 	}
 	if o.MTime >= r.RecentFrom {
 		return protectRecentWrite, string(ids[0].Kind)
+	}
+	if rosterReleased {
+		return deleteWindowOnNAS, keep20RosterReleasedReason + topPrefix(o.Key)
 	}
 	if rosterOnly {
 		return deleteOldGenerationOnly, "retired_old_generation:" + topPrefix(o.Key)
