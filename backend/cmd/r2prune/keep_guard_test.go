@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -29,11 +30,16 @@ func newTwoBatchFixture(t *testing.T) *twoBatchFixture {
 	for _, k := range keys {
 		a.addIdentities(t, collatedIdentity(k))
 	}
+	// A "same" survivor proves equal bytes only through a single-part MD5 ETag
+	// on both the candidate and the copy, so the fixture plans them with one.
+	for _, k := range keys {
+		a.etags[k] = md5ETagA
+	}
 	rows := []any{keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"}}
 	var srows []any
 	listing := map[string]int64{a.ke: 106}
 	for i, k := range keys {
-		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "e", Source: "served"})
+		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: md5ETagA, Source: "served"})
 		srows = append(srows, survivorRow{Key: k, SHA256: shaOf(k),
 			Survivor: survivorRef{Store: "r2", Key: copies[i], Size: 100, SHA256: shaOf(k), Kind: "same"}})
 		listing[k], listing[copies[i]] = 100, 100
@@ -54,8 +60,8 @@ func newTwoBatchFixture(t *testing.T) *twoBatchFixture {
 // store is a fake holding both candidates and both survivors.
 func (f *twoBatchFixture) store() *fakeStore {
 	return newFakeStore("stoarama", map[string]fakeObject{
-		f.keys[0]: {100, "e"}, f.keys[1]: {100, "e"},
-		f.copies[0]: {100, "e"}, f.copies[1]: {100, "e"},
+		f.keys[0]: {100, md5ETagA}, f.keys[1]: {100, md5ETagA},
+		f.copies[0]: {100, md5ETagA}, f.copies[1]: {100, md5ETagA},
 		f.ke: {106, keETag}})
 }
 
@@ -459,70 +465,305 @@ func writeJSONLFile(t *testing.T, name string, rows ...any) string {
 	return path
 }
 
-// TestSameSurvivorETagCrossCheck makes a single-part "same" survivor prove it
-// holds the candidate's exact bytes by sharing the candidate's ETag, and proves
-// a multipart ETag falls back to the independent receipt alone.
-func TestSameSurvivorETagCrossCheck(t *testing.T) {
-	// Single-part: the candidate's listing ETag and the survivor's differ, so
-	// the copy that admission named cannot be the candidate's bytes.
-	t.Run("single-part mismatch stops the batch", func(t *testing.T) {
+// boundaryBatch builds one manifest row that admission fully proves, plus the
+// loaded rules and admission, so a test can hand a valid batch to
+// deleteBatchOnce and mutate exactly one input to see it refused.
+func boundaryBatch(t *testing.T, a *admissionFixture) (*fakeStore, *rules, *admission, []manifestRow) {
+	t.Helper()
+	adm, err := loadAdmission(newInputSet(), a.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := object{Key: a.cand, Size: 100, ETag: "e", MTime: w0}
+	r.Fresh = map[string]object{a.cand: o}
+	row := manifestRow{Key: a.cand, Size: 100, ETag: "e", MTime: w0, Class: deleteRawOutsideWindow,
+		Reason: "outside_20d_window", SHA256: shaOf(a.cand),
+		Survivor: &survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}}
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		a.cand: {100, "e"}, a.cover: {400, coverETag}, a.ke: {106, keETag}})
+	return fake, r, adm, []manifestRow{row}
+}
+
+// TestDeleteRefusesMultipartSameSurvivor proves the plan refusal and the delete
+// refusal for a multipart or non-MD5 "same" survivor both hold when the
+// manifest was re-pinned: admission refuses it at plan, and a manifest that
+// still carries the row is skipped-protected before any wire call.
+func TestDeleteRefusesMultipartSameSurvivor(t *testing.T) {
+	for name, tc := range map[string]struct {
+		etag string
+		want class
+	}{
+		"multipart": {"d41d8cd9c0f1b6a831c399e269772661-4", protectSurvivorMismatch},
+		"non-md5":   {"not-a-digest", protectSurvivorMismatch},
+		// An empty K ETag is refused one step earlier: the R2 survivor row
+		// itself is unprotected without a digest to HEAD against.
+		"empty": {"", protectSurvivorUnprotected},
+	} {
+		t.Run(name, func(t *testing.T) {
+			etag := tc.etag
+			a := newAdmissionFixture(t)
+			cand := "joined/nightly-collation-v2/objects/old.mp4"
+			same := "joined/recovery/objects/same-copy.mp4"
+			a.addIdentities(t, collatedIdentity(cand))
+			a.etags[cand] = md5ETagA
+			a.setKeep(t,
+				keepObject{Key: same, Size: 100, SHA256: shaOf(cand), ETag: etag, Source: "served"},
+				keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
+			a.addReceipts(t, cand)
+			writeJSONL(t, a.files.survivors, survivorRow{Key: cand, SHA256: shaOf(cand),
+				Survivor: survivorRef{Store: "r2", Key: same, Size: 100, SHA256: shaOf(cand), Kind: "same"}})
+			fresh, summary, manifest, sum := a.plan(t, map[string]int64{cand: 100, same: 100, a.ke: 106})
+			if sum.ByClass[tc.want] == nil || sum.Delete.Objects != 0 {
+				t.Fatalf("plan must protect %s as %s: %+v %+v", name, tc.want, sum.Delete, sum.ByClass)
+			}
+			// Even a hand-built manifest row (as a re-pinned plan could carry)
+			// must not reach the wire: admission holds it, and the boundary
+			// re-runs admission itself.
+			adm, err := loadAdmission(newInputSet(), a.files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := a.files.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := object{Key: cand, Size: 100, ETag: md5ETagA, MTime: w0}
+			r.Fresh = map[string]object{cand: o}
+			row := manifestRow{Key: cand, Size: 100, ETag: md5ETagA, MTime: w0, Class: deleteCollatedOutsideWindow,
+				SHA256:   shaOf(cand),
+				Survivor: &survivorRef{Store: "r2", Key: same, Size: 100, SHA256: shaOf(cand), Kind: "same"}}
+			fake := newFakeStore("stoarama", map[string]fakeObject{
+				cand: {100, md5ETagA}, same: {100, etag}, a.ke: {106, keETag}})
+			var recorded []ledgerRow
+			err = deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
+				func(rows []ledgerRow) error { recorded = append(recorded, rows...); return nil })
+			if err == nil || fake.deleteCount() != 0 || !fake.keeps(cand) {
+				t.Fatalf("a %s same survivor must abort the batch (err=%v deletes=%d)", name, err, fake.deleteCount())
+			}
+			if len(recorded) != 1 || recorded[0].Outcome != outcomeSkippedSurvivor ||
+				!strings.Contains(recorded[0].Detail, "readmit_"+string(tc.want)) {
+				t.Fatalf("want a readmit %s row, got %+v", tc.want, recorded)
+			}
+			// A normal run over the plan refuses the key before the wire too.
+			runFake := newFakeStore("stoarama", map[string]fakeObject{
+				cand: {100, md5ETagA}, same: {100, etag}, a.ke: {106, keETag}})
+			ledger, err := a.deleteAgainst(t, runFake, fresh, summary, manifest)
+			if err != nil {
+				t.Fatalf("a plan-protected row must skip, not abort: %v", err)
+			}
+			if runFake.deleteCount() != 0 || !runFake.keeps(cand) {
+				t.Fatalf("a plan-protected row sent %d DeleteObjects", runFake.deleteCount())
+			}
+			if _, rows := ledgerRows(t, ledger); len(rows) != 0 {
+				t.Fatalf("the plan wrote no row for this key, so delete must batch none: %+v", rows)
+			}
+		})
+	}
+}
+
+// TestDeleteBatchOnceRechecksBucketAndFreshIdentity calls the mutation boundary
+// directly with a valid batch and mutates one thing at a time: the store's
+// bucket, the fresh listing's presence, and each of its size, ETag and mtime.
+// Each must abort with nothing sent.
+func TestDeleteBatchOnceRechecksBucketAndFreshIdentity(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(*fakeStore, *rules)
+		detail string
+	}{
+		"another bucket": {
+			mutate: func(f *fakeStore, _ *rules) { f.bucket = "not-stoarama" },
+			detail: "bucket_mismatch",
+		},
+		"absent from fresh listing": {
+			mutate: func(_ *fakeStore, r *rules) { delete(r.Fresh, "managed/acct-47/a_folder/old.mp4") },
+			detail: "absent_from_fresh_listing",
+		},
+		"fresh size differs": {
+			mutate: func(_ *fakeStore, r *rules) {
+				r.Fresh["managed/acct-47/a_folder/old.mp4"] = object{Key: "managed/acct-47/a_folder/old.mp4", Size: 99, ETag: "e", MTime: w0}
+			},
+			detail: "fresh_identity",
+		},
+		"fresh etag differs": {
+			mutate: func(_ *fakeStore, r *rules) {
+				r.Fresh["managed/acct-47/a_folder/old.mp4"] = object{Key: "managed/acct-47/a_folder/old.mp4", Size: 100, ETag: "rewritten", MTime: w0}
+			},
+			detail: "fresh_identity",
+		},
+		"fresh mtime differs": {
+			mutate: func(_ *fakeStore, r *rules) {
+				r.Fresh["managed/acct-47/a_folder/old.mp4"] = object{Key: "managed/acct-47/a_folder/old.mp4", Size: 100, ETag: "e", MTime: w0 + 1}
+			},
+			detail: "fresh_identity",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := newAdmissionFixture(t)
+			fake, r, adm, rows := boundaryBatch(t, a)
+			tc.mutate(fake, r)
+			var recorded []ledgerRow
+			err := deleteBatchOnce(context.Background(), fake, r, adm, rows,
+				func(rs []ledgerRow) error { recorded = append(recorded, rs...); return nil })
+			if err == nil || !strings.Contains(err.Error(), tc.detail) {
+				t.Fatalf("want a %s refusal, got %v", tc.detail, err)
+			}
+			if fake.deleteCount() != 0 || !fake.keeps(a.cand) {
+				t.Fatalf("the boundary sent %d DeleteObjects", fake.deleteCount())
+			}
+			if len(recorded) != 1 || recorded[0].Outcome != outcomeSkippedSurvivor {
+				t.Fatalf("want one skipped_survivor row, got %+v", recorded)
+			}
+		})
+	}
+	// The unmutated batch is the control: it is admitted and sent.
+	t.Run("control sends one batch", func(t *testing.T) {
 		a := newAdmissionFixture(t)
-		cand := "joined/nightly-collation-v2/objects/old.mp4"
-		same := "joined/recovery/objects/same-copy.mp4"
-		a.addIdentities(t, collatedIdentity(cand))
-		a.setKeep(t,
-			keepObject{Key: same, Size: 100, SHA256: shaOf(cand), ETag: "survivor-etag", Source: "served"},
-			keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
-		a.addReceipts(t, cand)
-		writeJSONL(t, a.files.survivors, survivorRow{Key: cand, SHA256: shaOf(cand),
-			Survivor: survivorRef{Store: "r2", Key: same, Size: 100, SHA256: shaOf(cand), Kind: "same"}})
-		fresh, summary, manifest, sum := a.plan(t, map[string]int64{cand: 100, same: 100, a.ke: 106})
-		if sum.Delete.Objects != 1 {
-			t.Fatalf("want the candidate admitted on its receipt, got %+v", sum.Delete)
+		fake, r, adm, rows := boundaryBatch(t, a)
+		var recorded []ledgerRow
+		if err := deleteBatchOnce(context.Background(), fake, r, adm, rows,
+			func(rs []ledgerRow) error { recorded = append(recorded, rs...); return nil }); err != nil {
+			t.Fatalf("a valid batch must be sent: %v", err)
 		}
-		fake := newFakeStore("stoarama", map[string]fakeObject{
-			same: {100, "survivor-etag"}, cand: {100, "e"}, a.ke: {106, keETag}})
-		ledger, err := a.deleteAgainst(t, fake, fresh, summary, manifest)
-		if err == nil {
-			t.Fatal("a same survivor that is not the candidate's bytes must stop the batch")
-		}
-		if fake.deleteCount() != 0 || !fake.keeps(cand) {
-			t.Fatalf("the cross-check sent %d DeleteObjects", fake.deleteCount())
-		}
-		_, rows := ledgerRows(t, ledger)
-		if len(rows) != 1 || rows[0].Outcome != outcomeSkippedSurvivor ||
-			!strings.Contains(rows[0].Detail, "same_survivor_etag") {
-			t.Fatalf("want skipped_survivor with same_survivor_etag, got %+v", rows)
+		if fake.deleteCount() != 1 || len(recorded) != 1 || recorded[0].Outcome != outcomeDeleted {
+			t.Fatalf("want one deleted row, got %d deletes %+v", fake.deleteCount(), recorded)
 		}
 	})
-	// Single-part agreement deletes, and so does a multipart pair whose
-	// receipts agree: the multipart ETag is a part digest, not the content's.
-	t.Run("multipart rests on the receipt", func(t *testing.T) {
+}
+
+// TestEmptyKeepPreviousRefuses refuses an empty previous keep list: a first run
+// passes its current, non-empty K as the previous one, and an empty file is not
+// evidence that nothing was ever kept.
+func TestEmptyKeepPreviousRefuses(t *testing.T) {
+	a := newAdmissionFixture(t)
+	a.files.keepPrevious = writeFile(t, t.TempDir(), "keep-previous.jsonl", "")
+	if _, err := loadAdmission(newInputSet(), a.files); err == nil || !strings.Contains(err.Error(), "keep-previous is empty") {
+		t.Fatalf("an empty --keep-previous must refuse, got %v", err)
+	}
+	// The same run with the current K as its previous list loads.
+	a.files.keepPrevious = a.files.keep[0]
+	if _, err := loadAdmission(newInputSet(), a.files); err != nil {
+		t.Fatalf("a first run passing its own K must load: %v", err)
+	}
+}
+
+// TestListPinsAreUnambiguous proves the value pins hash a list, not a newline
+// join: a value containing a newline can never collide with two values, and
+// different splits of the same characters hash differently.
+func TestListPinsAreUnambiguous(t *testing.T) {
+	if digestOf([]string{"a\nb"}) == digestOf([]string{"a", "b"}) {
+		t.Fatal("a newline inside one value must not hash like two values")
+	}
+	if digestOf([]string{"ab"}) == digestOf([]string{"a", "b"}) {
+		t.Fatal("two values must not hash like their concatenation")
+	}
+	if digestOf([]string{"a", "b"}) != digestOf([]string{"a", "b"}) {
+		t.Fatal("the same list must hash the same")
+	}
+	if digestOf([]string{"a", "b"}) == digestOf([]string{"b", "a"}) {
+		t.Fatal("list order is meaning and must change the pin")
+	}
+}
+
+// TestSameSurvivorETagCrossCheck requires a "same" survivor to prove it holds
+// the candidate's exact bytes through a single-part MD5 ETag shared by the
+// candidate and the survivor. Anything else - a different single-part value, a
+// multipart ETag, or a non-MD5 token - refuses the key at plan and aborts the
+// batch at delete, never falling back to the independent receipt alone.
+func TestSameSurvivorETagCrossCheck(t *testing.T) {
+	// Each case plans one candidate held by one R2 "same" copy in K, then runs
+	// the delete against a fake holding exactly those objects.
+	cases := map[string]struct {
+		candidate, survivor string
+		wantDeletes         int
+	}{
+		"single-part mismatch refuses":  {md5ETagA, md5ETagB, 0},
+		"multipart refuses":             {md5ETagA, "d41d8cd9c0f1b6a831c399e269772661-4", 0},
+		"non-md5 token refuses":         {"e", "e", 0},
+		"empty survivor etag refuses":   {md5ETagA, "", 0},
+		"single-part agreement deletes": {md5ETagA, md5ETagA, 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := newAdmissionFixture(t)
+			cand := "joined/nightly-collation-v2/objects/old.mp4"
+			same := "joined/recovery/objects/same-copy.mp4"
+			a.addIdentities(t, collatedIdentity(cand))
+			a.etags[cand] = tc.candidate
+			a.setKeep(t,
+				keepObject{Key: same, Size: 100, SHA256: shaOf(cand), ETag: tc.survivor, Source: "served"},
+				keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
+			a.addReceipts(t, cand)
+			writeJSONL(t, a.files.survivors, survivorRow{Key: cand, SHA256: shaOf(cand),
+				Survivor: survivorRef{Store: "r2", Key: same, Size: 100, SHA256: shaOf(cand), Kind: "same"}})
+			fresh, summary, manifest, sum := a.plan(t, map[string]int64{cand: 100, same: 100, a.ke: 106})
+			fake := newFakeStore("stoarama", map[string]fakeObject{
+				same: {100, tc.survivor}, cand: {100, tc.candidate}, a.ke: {106, keETag}})
+			ledger, err := a.deleteAgainst(t, fake, fresh, summary, manifest)
+			if tc.wantDeletes == 0 {
+				if sum.Delete.Objects != 0 {
+					t.Fatalf("plan must refuse this survivor, got %+v", sum.Delete)
+				}
+				if fake.deleteCount() != 0 || !fake.keeps(cand) {
+					t.Fatalf("delete must send nothing (err=%v deletes=%d)", err, fake.deleteCount())
+				}
+				if ledger != "" {
+					if _, rows := ledgerRows(t, ledger); len(rows) != 0 {
+						t.Fatalf("a refused key must not be batched, got %+v", rows)
+					}
+				}
+				return
+			}
+			if sum.Delete.Objects != 1 {
+				t.Fatalf("want the candidate admitted on its matching ETag, got %+v", sum.Delete)
+			}
+			if err != nil {
+				t.Fatalf("a matching single-part pair must delete: %v", err)
+			}
+			if fake.deleteCount() != 1 || !fake.keeps(same, a.ke) {
+				t.Fatalf("want one batch keeping the survivor, deletes=%d", fake.deleteCount())
+			}
+		})
+	}
+	// A single-part mismatch that the reviewed manifest can only express by
+	// re-pinning is still caught at the mutation boundary: the survivor HEADs
+	// back with a different ETag than the K row, so the batch never goes out.
+	t.Run("survivor rewritten after admission stops the batch", func(t *testing.T) {
 		a := newAdmissionFixture(t)
 		cand := "joined/nightly-collation-v2/objects/old.mp4"
 		same := "joined/recovery/objects/same-copy.mp4"
 		a.addIdentities(t, collatedIdentity(cand))
+		a.etags[cand] = md5ETagA
 		a.setKeep(t,
-			keepObject{Key: same, Size: 100, SHA256: shaOf(cand), ETag: "d41d8cd9-4", Source: "served"},
+			keepObject{Key: same, Size: 100, SHA256: shaOf(cand), ETag: md5ETagA, Source: "served"},
 			keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
 		a.addReceipts(t, cand)
 		writeJSONL(t, a.files.survivors, survivorRow{Key: cand, SHA256: shaOf(cand),
 			Survivor: survivorRef{Store: "r2", Key: same, Size: 100, SHA256: shaOf(cand), Kind: "same"}})
 		fresh, summary, manifest, _ := a.plan(t, map[string]int64{cand: 100, same: 100, a.ke: 106})
 		fake := newFakeStore("stoarama", map[string]fakeObject{
-			same: {100, "d41d8cd9-4"}, cand: {100, "e"}, a.ke: {106, keETag}})
-		if _, err := a.deleteAgainst(t, fake, fresh, summary, manifest); err != nil {
-			t.Fatalf("a multipart pair must delete on its receipt: %v", err)
+			same: {100, md5ETagB}, cand: {100, md5ETagA}, a.ke: {106, keETag}})
+		ledger, err := a.deleteAgainst(t, fake, fresh, summary, manifest)
+		if err == nil || fake.deleteCount() != 0 || !fake.keeps(cand) {
+			t.Fatalf("a rewritten survivor must stop the batch (err=%v deletes=%d)", err, fake.deleteCount())
 		}
-		if fake.deleteCount() != 1 || !fake.keeps(same, a.ke) {
-			t.Fatalf("want one batch keeping the survivor, deletes=%d", fake.deleteCount())
+		_, rows := ledgerRows(t, ledger)
+		if len(rows) != 1 || rows[0].Outcome != outcomeSkippedSurvivor ||
+			!strings.Contains(rows[0].Detail, "head_etag") {
+			t.Fatalf("want skipped_survivor with head_etag, got %+v", rows)
 		}
 	})
 }
 
 // TestCandidateReceiptDisagreeingWithSurvivorDoesNotDelete is the worst case at
 // the mutation boundary: a fully receipted candidate whose receipt bytes are not
-// the bytes its survivor claims must never be deleted.
+// the bytes its survivor claims must never be deleted. The batch is built by
+// hand and handed to deleteBatchOnce, so the boundary's own checks are what is
+// under test.
 func TestCandidateReceiptDisagreeingWithSurvivorDoesNotDelete(t *testing.T) {
 	a := newAdmissionFixture(t)
 	// Every candidate is receipted, but this receipt says the candidate's bytes
@@ -537,12 +778,33 @@ func TestCandidateReceiptDisagreeingWithSurvivorDoesNotDelete(t *testing.T) {
 	if sum.Delete.Objects != 0 {
 		t.Fatalf("a disagreement must not delete: %+v", sum.Delete)
 	}
-	// Directly at the mutation boundary too: a batch built from that manifest
-	// row must send nothing.
+	// Directly at the mutation boundary: a batch built from that manifest row
+	// must send nothing.
+	adm, err := loadAdmission(newInputSet(), a.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Fresh = map[string]object{a.cand: {Key: a.cand, Size: 100, ETag: "e", MTime: w0}}
+	row := manifestRow{Key: a.cand, Size: 100, ETag: "e", MTime: w0, Class: deleteRawOutsideWindow,
+		SHA256:   shaOf("not the survivor"),
+		Survivor: &survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}}
 	fake := newFakeStore("stoarama", map[string]fakeObject{
 		a.cand: {100, "e"}, a.cover: {400, coverETag}, a.ke: {106, keETag}})
+	var recorded []ledgerRow
+	err = deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
+		func(rows []ledgerRow) error { recorded = append(recorded, rows...); return nil })
+	if err == nil {
+		t.Fatal("the boundary must refuse a receipt that disagrees with the survivor")
+	}
 	if fake.deleteCount() != 0 {
 		t.Fatalf("nothing may be sent, got %d", fake.deleteCount())
+	}
+	if len(recorded) != 1 || recorded[0].Key != a.cand || recorded[0].Outcome != outcomeSkippedSurvivor {
+		t.Fatalf("want one skipped_survivor row, got %+v", recorded)
 	}
 }
 
@@ -612,5 +874,56 @@ func TestRedirectOnHeadFails(t *testing.T) {
 	}
 	if _, _, err := st.DeleteObjects(context.Background(), []string{"joined/recovery/objects/cover.mp4"}); err == nil || !strings.Contains(err.Error(), "redirect") {
 		t.Fatalf("a 3xx on DeleteObjects must be a redirect failure, got %v", err)
+	}
+}
+
+// TestHeadRequiresExact200 proves only HTTP 200 proves an object: a 2xx that is
+// not 200 (206 here) fails, with the status named, rather than being read as a
+// proven object from whatever headers came with it.
+func TestHeadRequiresExact200(t *testing.T) {
+	for name, status := range map[string]int{"206 partial": http.StatusPartialContent, "204 no content": http.StatusNoContent} {
+		t.Run(name, func(t *testing.T) {
+			var headCalls, deleteCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ETag", `"e"`)
+				w.Header().Set("Content-Length", "100")
+				switch {
+				case r.Method == http.MethodHead:
+					headCalls.Add(1)
+					w.Header().Set("Content-Length", "100")
+					w.WriteHeader(status)
+				case r.Method == http.MethodPost:
+					deleteCalls.Add(1)
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(status)
+					w.Write([]byte(`<?xml version="1.0"?><DeleteResult></DeleteResult>`))
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer srv.Close()
+			t.Setenv("R2_ENDPOINT", srv.URL)
+			t.Setenv("R2_ACCESS_KEY_ID", "k")
+			t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+			t.Setenv("R2_BUCKET", "stoarama")
+			st, err := storeFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = st.HeadObject(context.Background(), "joined/recovery/objects/cover.mp4")
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprint(status)) {
+				t.Fatalf("HEAD %d must fail naming the status, got %v", status, err)
+			}
+			if headCalls.Load() != 1 {
+				t.Fatalf("want one HEAD attempt, got %d", headCalls.Load())
+			}
+			if _, _, err := st.DeleteObjects(context.Background(), []string{"joined/recovery/objects/cover.mp4"}); err == nil ||
+				!strings.Contains(err.Error(), fmt.Sprint(status)) {
+				t.Fatalf("DeleteObjects %d must fail naming the status, got %v", status, err)
+			}
+			if deleteCalls.Load() != 1 {
+				t.Fatalf("want one DeleteObjects attempt, got %d", deleteCalls.Load())
+			}
+		})
 	}
 }

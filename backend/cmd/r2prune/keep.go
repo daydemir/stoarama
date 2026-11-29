@@ -82,6 +82,30 @@ func multipartETag(etag string) bool {
 	return true
 }
 
+// singlePartMD5 reports whether an ETag is a single-part object's content
+// digest: exactly 32 hex characters and no "-N" multipart suffix. Only that
+// value is a digest of the bytes; a multipart ETag digests the part layout, and
+// anything else (an opaque token, an empty string) digests nothing this run can
+// compare, so neither can prove two objects hold the same bytes.
+func singlePartMD5(etag string) bool {
+	etag = trimETag(etag)
+	if len(etag) != 32 || multipartETag(etag) {
+		return false
+	}
+	_, err := hex.DecodeString(etag)
+	return err == nil
+}
+
+// singlePartETagEquals reports whether this keep row's ETag and the given
+// candidate ETag are both a single-part MD5 and the same value. Only that
+// equality proves the two objects hold the same bytes.
+func (k keepObject) singlePartETagEquals(candidate string) bool {
+	if !singlePartMD5(candidate) || !singlePartMD5(k.ETag) {
+		return false
+	}
+	return trimETag(k.ETag) == trimETag(candidate)
+}
+
 // survivorRef is the one copy of a candidate's bytes an admission proof names:
 // an R2 keep-list key, or a NAS path with a readback receipt.
 type survivorRef struct {
@@ -274,14 +298,16 @@ func (a *admission) loadKeep(src sourceFile) error {
 }
 
 // loadKeepPrevious enforces that K only grows: every key the previous run kept
-// must still be kept here with identical bytes. The file may be a copy of this
-// run's own K on a first run.
+// must still be kept here with identical bytes, and a previous list with no rows
+// is refused — an absence of history is not evidence that nothing was kept. The
+// file may be a copy of this run's own K on a first run.
 func (a *admission) loadKeepPrevious(in *inputSet, path string) error {
 	src, err := in.file(path)
 	if err != nil {
 		return err
 	}
-	return src.eachLine(func(line string) error {
+	rows := 0
+	if err := src.eachLine(func(line string) error {
 		var row keepObject
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return err
@@ -289,6 +315,7 @@ func (a *admission) loadKeepPrevious(in *inputSet, path string) error {
 		if row.Key == "" {
 			return errors.New("empty keep-previous key")
 		}
+		rows++
 		now, ok := a.keep[row.Key]
 		if !ok {
 			return fmt.Errorf("keep-previous key %q is missing from --keep: the keep list may only grow", row.Key)
@@ -297,7 +324,13 @@ func (a *admission) loadKeepPrevious(in *inputSet, path string) error {
 			return fmt.Errorf("keep-previous key %q changed bytes or etag in --keep", row.Key)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if rows == 0 {
+		return errors.New("--keep-previous is empty: a first run passes its current keep list as the previous one")
+	}
+	return nil
 }
 
 // loadKeepSources refuses unless every requested source names at least one K
@@ -478,6 +511,14 @@ func (a *admission) admit(o object) (class, bool) {
 	switch s.Kind {
 	case "same":
 		if s.SHA256 != sha || s.Size != o.Size {
+			return protectSurvivorMismatch, true
+		}
+		// An R2 "same" survivor claims the very same bytes. Only a single-part
+		// MD5 ETag on both sides proves that: the digest is the content's, so
+		// equal values mean equal bytes. A multipart ETag digests the part
+		// layout, and any non-MD5 value digests nothing, so neither may stand
+		// in for the comparison — the key stays.
+		if s.Store == "r2" && !a.keep[s.Key].singlePartETagEquals(o.ETag) {
 			return protectSurvivorMismatch, true
 		}
 	case "cover":

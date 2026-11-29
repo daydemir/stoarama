@@ -117,12 +117,28 @@ type admissionFixture struct {
 	cover string // its R2 keep-list survivor
 	ke    string // a Keep Everything key that must never be admitted
 	sizes map[string]int64
+	// etags overrides the listing ETag a key is planned with (default "e").
+	// A "same" R2 survivor needs a single-part MD5 on both sides.
+	etags map[string]string
 }
 
 const (
 	coverETag = "cover-etag"
 	keETag    = "ke-etag"
+
+	// Single-part MD5 ETags for R2 "same" survivor fixtures: md5("a") and
+	// md5("b"). Only a 32-hex value proves two objects hold the same bytes.
+	md5ETagA = "0cc175b9c0f1b6a831c399e269772661"
+	md5ETagB = "92eb5ffee6ae2fec3ad71c777531578f"
 )
+
+// etagOf is the listing ETag a key is planned with.
+func (a *admissionFixture) etagOf(key string) string {
+	if e, ok := a.etags[key]; ok {
+		return e
+	}
+	return "e"
+}
 
 func newAdmissionFixture(t *testing.T) *admissionFixture {
 	t.Helper()
@@ -153,7 +169,7 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 			`{"key":%q,"size":106,"etag":%q,"sha256":%q,"source":"catalog"}`+"\n",
 		cand, shaOf(cand), ke, keETag, shaOf(ke)))
 	fixture := &admissionFixture{
-		sizes: sizes, cand: cand, cover: cover, ke: ke,
+		sizes: sizes, cand: cand, cover: cover, ke: ke, etags: map[string]string{},
 		files: ruleFiles{
 			candidateReceipts: receipts,
 			keepSources:       "ke-cover,ke-serve",
@@ -201,8 +217,8 @@ func (a *admissionFixture) keepSourcesOf(t *testing.T, rows ...any) {
 	a.files.keepSources = strings.Join(sortedKeys(seen), ",")
 }
 
-// addReceipts appends independent candidate receipts at the listing's etag "e"
-// for keys whose bytes the fixture does not receipt yet.
+// addReceipts appends independent candidate receipts at the listing ETag for
+// keys whose bytes the fixture does not receipt yet.
 func (a *admissionFixture) addReceipts(t *testing.T, keys ...string) {
 	t.Helper()
 	f, err := os.OpenFile(a.files.candidateReceipts, os.O_APPEND|os.O_WRONLY, 0)
@@ -212,7 +228,7 @@ func (a *admissionFixture) addReceipts(t *testing.T, keys ...string) {
 	defer f.Close()
 	enc := json.NewEncoder(f)
 	for _, k := range keys {
-		if err := enc.Encode(candidateReceipt{Key: k, Size: 100, ETag: "e", SHA256: shaOf(k), Source: "full_body"}); err != nil {
+		if err := enc.Encode(candidateReceipt{Key: k, Size: 100, ETag: a.etagOf(k), SHA256: shaOf(k), Source: "full_body"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -252,7 +268,7 @@ func (a *admissionFixture) plan(t *testing.T, listing map[string]int64) (fresh, 
 	dir := t.TempDir()
 	rows := &strings.Builder{}
 	for k, v := range listing {
-		fmt.Fprintf(rows, "%s\t%d\te\t%d\n", k, v, w0)
+		fmt.Fprintf(rows, "%s\t%d\t%s\t%d\n", k, v, a.etagOf(k), w0)
 	}
 	fresh = writeFile(t, dir, "snapshot.tsv", rows.String())
 	out := filepath.Join(dir, "plan")
@@ -353,8 +369,11 @@ func TestDeleteHappyPathR2Survivors(t *testing.T) {
 	candA := "joined/nightly-collation-v2/objects/old.mp4"
 	same := "joined/recovery/objects/same-copy.mp4"
 	a.addIdentities(t, collatedIdentity(candA))
+	// A "same" survivor proves equal bytes only through a single-part MD5 ETag
+	// shared with the candidate.
+	a.etags[candA] = md5ETagA
 	a.setKeep(t,
-		keepObject{Key: same, Size: 100, SHA256: shaOf(candA), ETag: "e", Source: "served"},
+		keepObject{Key: same, Size: 100, SHA256: shaOf(candA), ETag: md5ETagA, Source: "served"},
 		keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
 			Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
 		keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
@@ -407,7 +426,7 @@ func TestDeleteHappyPathR2Survivors(t *testing.T) {
 	})
 
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		same: {100, "e"}, a.cover: {400, coverETag}, candA: {100, "e"}, a.cand: {100, "e"}, a.ke: {106, keETag},
+		same: {100, md5ETagA}, a.cover: {400, coverETag}, candA: {100, md5ETagA}, a.cand: {100, "e"}, a.ke: {106, keETag},
 	})
 	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest)
 	if err != nil {
@@ -597,12 +616,13 @@ func TestPinsChangeBetweenBatchesStopsTheRun(t *testing.T) {
 	copies := []string{"joined/recovery/objects/one-copy.mp4", "joined/recovery/objects/two-copy.mp4"}
 	for _, k := range keys {
 		a.addIdentities(t, collatedIdentity(k))
+		a.etags[k] = md5ETagA
 	}
 	rows := []any{keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"}}
 	var srows []any
 	listing := map[string]int64{a.ke: 106}
 	for i, k := range keys {
-		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "e", Source: "served"})
+		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: md5ETagA, Source: "served"})
 		srows = append(srows, survivorRow{Key: k, SHA256: shaOf(k),
 			Survivor: survivorRef{Store: "r2", Key: copies[i], Size: 100, SHA256: shaOf(k), Kind: "same"}})
 		listing[k], listing[copies[i]] = 100, 100
@@ -620,7 +640,7 @@ func TestPinsChangeBetweenBatchesStopsTheRun(t *testing.T) {
 	t.Cleanup(func() { deleteBatchSize = prev })
 
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "e"}, copies[1]: {100, "e"},
+		keys[0]: {100, md5ETagA}, keys[1]: {100, md5ETagA}, copies[0]: {100, md5ETagA}, copies[1]: {100, md5ETagA},
 		a.ke: {106, keETag}})
 	pins := a.files.best14Pins
 	fake.beforeDelete = func() {
@@ -721,12 +741,13 @@ func TestDeleteRefusesManifestSurvivorThatDiffersFromProof(t *testing.T) {
 	copies := []string{"joined/recovery/objects/one-copy.mp4", "joined/recovery/objects/two-copy.mp4"}
 	for _, k := range keys {
 		a.addIdentities(t, collatedIdentity(k))
+		a.etags[k] = md5ETagA
 	}
 	rows := []any{keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"}}
 	var srows []any
 	listing := map[string]int64{a.ke: 106}
 	for i, k := range keys {
-		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "e", Source: "served"})
+		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: md5ETagA, Source: "served"})
 		srows = append(srows, survivorRow{Key: k, SHA256: shaOf(k),
 			Survivor: survivorRef{Store: "r2", Key: copies[i], Size: 100, SHA256: shaOf(k), Kind: "same"}})
 		listing[k], listing[copies[i]] = 100, 100
@@ -762,7 +783,7 @@ func TestDeleteRefusesManifestSurvivorThatDiffersFromProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := newFakeStore("stoarama", map[string]fakeObject{
-		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "e"}, copies[1]: {100, "e"},
+		keys[0]: {100, md5ETagA}, keys[1]: {100, md5ETagA}, copies[0]: {100, md5ETagA}, copies[1]: {100, md5ETagA},
 		a.ke: {106, keETag}})
 	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest)
 	if err != nil {

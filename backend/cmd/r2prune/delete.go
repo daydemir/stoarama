@@ -7,13 +7,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // deleteBatchSize is S3/R2's DeleteObjects limit. It is a variable only so
@@ -74,6 +78,14 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 	if err != nil {
 		return nil, nil, err
 	}
+	// A 200 is the only answer that means the batch may have happened. Anything
+	// else is reported as a failure for every key, never read from an empty body.
+	if status, statusErr := rawStatus(out.ResultMetadata); statusErr != nil || status != http.StatusOK {
+		if statusErr != nil {
+			return nil, nil, fmt.Errorf("DeleteObjects: %w", statusErr)
+		}
+		return nil, nil, fmt.Errorf("DeleteObjects: HTTP %d, want exactly %d", status, http.StatusOK)
+	}
 	deleted := make([]string, 0, len(out.Deleted))
 	for _, d := range out.Deleted {
 		deleted = append(deleted, aws.ToString(d.Key))
@@ -85,8 +97,9 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 	return deleted, failed, nil
 }
 
-// HeadObject reads an object's current size and ETag. Any non-200, transport
-// error or ambiguous answer is an error: an unproven object is a failure.
+// HeadObject reads an object's current size and ETag. Only exactly HTTP 200
+// proves anything: any other status, transport error or ambiguous answer is an
+// error, so a 206 or a redirect can never stand in for a proven object.
 func (s store) HeadObject(ctx context.Context, key string) (int64, string, error) {
 	out, err := s.s3.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}, func(o *s3.Options) {
 		o.Retryer = noRetry()
@@ -94,10 +107,28 @@ func (s store) HeadObject(ctx context.Context, key string) (int64, string, error
 	if err != nil {
 		return 0, "", err
 	}
+	status, err := rawStatus(out.ResultMetadata)
+	if err != nil {
+		return 0, "", fmt.Errorf("head %q: %w", key, err)
+	}
+	if status != http.StatusOK {
+		return 0, "", fmt.Errorf("head %q: HTTP %d, want exactly %d", key, status, http.StatusOK)
+	}
 	if out.ContentLength == nil {
 		return 0, "", fmt.Errorf("head %q: no content length", key)
 	}
 	return *out.ContentLength, trimETag(aws.ToString(out.ETag)), nil
+}
+
+// rawStatus reads the HTTP status the wire actually answered with, from the raw
+// response the SDK records as result metadata. A result without one is not a
+// success: this program only acts on a response it can see.
+func rawStatus(md middleware.Metadata) (int, error) {
+	raw, ok := awsmiddleware.GetRawResponse(md).(*smithyhttp.Response)
+	if !ok || raw == nil || raw.Response == nil {
+		return 0, errors.New("no raw HTTP response recorded")
+	}
+	return raw.StatusCode, nil
 }
 
 func trimETag(s string) string {
@@ -449,6 +480,11 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	if err := ctx.Err(); err != nil {
 		return abortBatch(rows, outcomeSkippedSurvivor, "run_aborted:"+err.Error(), record)
 	}
+	// The store must be the protect file's bucket: a batch is only ever proven
+	// against the bucket the reviewed rules describe.
+	if st.Bucket() != r.Bucket {
+		return abortBatch(rows, outcomeSkippedSurvivor, "bucket_mismatch:"+st.Bucket(), record)
+	}
 	// The only mutation boundary re-runs full admission for every row. A row
 	// with no survivor proof, a K key, or a candidate whose receipt is missing
 	// or mismatched never reaches a batch, whoever the caller was.
@@ -472,6 +508,18 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		if proof, ok := adm.survivors[row.Key]; !ok || *row.Survivor != proof.Survivor {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_differs_from_proof:"+row.Key, record)
 		}
+		// The row must still be exactly what the fresh listing holds. A key the
+		// listing no longer carries, or carries at another size, ETag or mtime,
+		// cannot be the object the manifest named, so the batch never goes out
+		// and no ETag comparison is skipped for lack of a fresh entry.
+		fresh, ok := r.Fresh[row.Key]
+		if !ok {
+			return abortBatch(rows, outcomeSkippedSurvivor, "absent_from_fresh_listing:"+row.Key, record)
+		}
+		if fresh != o {
+			return abortBatch(rows, outcomeSkippedSurvivor,
+				fmt.Sprintf("fresh_identity_size=%d_etag=%s_mtime=%d:%s", fresh.Size, fresh.ETag, fresh.MTime, row.Key), record)
+		}
 	}
 	// (a) The opaque pins file must not have moved since the plan.
 	if err := adm.checkPins(); err != nil {
@@ -480,7 +528,8 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	// (b) Every distinct R2 survivor must HEAD back exactly as kept.
 	proven := map[string]bool{}
 	// headETag records what each survivor actually is now, for the same-bytes
-	// cross-check below.
+	// cross-check below: headProves already required this HEAD's ETag to equal
+	// the K row's, so the K ETag is the HEAD's ETag.
 	headETag := map[string]string{}
 	for _, row := range rows {
 		if row.Survivor.Store != "r2" || proven[row.Survivor.Key] {
@@ -496,22 +545,27 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		}
 		headETag[row.Survivor.Key] = trimETag(k.ETag)
 	}
-	// A "same" survivor claims the very same bytes. For a single-part object
-	// the ETag is the content digest, so the candidate's fresh listing must
-	// carry it too. A multipart ETag ("-N") is a part digest, not the content's,
-	// so there the admission rests on the independent receipt's SHA-256 alone.
+	// A "same" survivor claims the very same bytes. The only value that proves
+	// that is a single-part MD5 ETag, which is the content's digest, present on
+	// both the candidate (as planned and as the manifest records it) and the
+	// survivor's K row and HEAD. A multipart ETag digests the part layout and
+	// any other value digests nothing, so neither may stand in: such a row
+	// aborts the batch instead of resting on the receipt alone.
 	for _, row := range rows {
 		if row.Survivor.Store != "r2" || row.Survivor.Kind != "same" {
 			continue
 		}
 		etag := headETag[row.Survivor.Key]
-		fresh, ok := r.Fresh[row.Key]
-		if etag == "" || fresh.ETag == "" || !ok || multipartETag(etag) || multipartETag(fresh.ETag) {
-			continue
-		}
-		if fresh.ETag != etag {
+		candidate := trimETag(row.ETag)
+		switch {
+		case etag == "" || candidate == "":
+			return abortBatch(rows, outcomeSkippedSurvivor, "same_survivor_etag_missing:"+row.Key, record)
+		case !singlePartMD5(etag) || !singlePartMD5(candidate):
 			return abortBatch(rows, outcomeSkippedSurvivor,
-				fmt.Sprintf("same_survivor_etag_%s_want_%s:%s", etag, fresh.ETag, row.Key), record)
+				fmt.Sprintf("same_survivor_etag_not_single_part_md5_%s_%s:%s", etag, candidate, row.Key), record)
+		case candidate != etag:
+			return abortBatch(rows, outcomeSkippedSurvivor,
+				fmt.Sprintf("same_survivor_etag_%s_want_%s:%s", etag, candidate, row.Key), record)
 		}
 	}
 	// (c) Every candidate must still be exactly the object the manifest names.

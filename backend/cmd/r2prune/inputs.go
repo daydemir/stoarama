@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -115,8 +116,16 @@ func eachLineData(path string, data []byte, fn func(string) error) error {
 }
 
 // digestOf pins an in-memory list of strings (the allowed prefixes, the
-// required keep sources) with the same weight as a file digest.
-func digestOf(lines []string) string {
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return hex.EncodeToString(sum[:])
+// required keep sources) with the same weight as a file digest. Each value is
+// length-prefixed before hashing: a newline join would make ["a\nb"] and
+// ["a","b"] the same pin, and two different lists must never share one.
+func digestOf(values []string) string {
+	h := sha256.New()
+	var n [8]byte
+	for _, v := range values {
+		binary.BigEndian.PutUint64(n[:], uint64(len(v)))
+		h.Write(n[:])
+		h.Write([]byte(v))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

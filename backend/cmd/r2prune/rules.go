@@ -224,12 +224,14 @@ func (f ruleFiles) digests(in *inputSet) (map[string]string, error) {
 		out[fmt.Sprintf("keep_%d", i+1)] = sum
 	}
 	// The allowed prefixes and required keep sources are values on the command
-	// line, pinned so a rerun cannot widen either without a fresh review.
+	// line, pinned so a rerun cannot widen either without a fresh review. They
+	// are pinned as the parsed list the loader itself validates and the ledger
+	// header records, never a raw string.
 	if len(f.allowedPrefixes) > 0 {
 		out["allowed_prefixes"] = digestOf(f.allowedPrefixes)
 	}
-	if f.keepSources != "" {
-		out["keep_sources"] = digestOf(strings.Split(f.keepSources, ","))
+	if len(f.keepSourcesList()) > 0 {
+		out["keep_sources"] = digestOf(f.keepSourcesList())
 	}
 	return out, nil
 }
