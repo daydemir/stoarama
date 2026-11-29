@@ -440,6 +440,34 @@ func TestLineageEveryOtherHoldStillProtects(t *testing.T) {
 			t.Fatalf("a stitch-closure key must stay, got %s %+v", got, sum.Delete)
 		}
 	})
+	t.Run("in-window output closure row", func(t *testing.T) {
+		// The closure names this output only because its inputs are in the
+		// window: the lineage proof is exactly that those inputs are on the NAS.
+		f := newLineageFixture(t, func(f *lineageFixture) {
+			addRow(t, f.files.closure, "output_window_input\t"+lineageOut)
+		})
+		all, _, sum := lineagePlanAll(t, f, lineageBench())
+		if got := all[lineageOut]; got != deleteWindow20dLineageOnNAS || sum.Delete.Objects != 1 {
+			t.Fatalf("an output_window_input row alone must not hold a proven lineage output, got %s %+v", got, sum.Delete)
+		}
+		// Without --lineage the same row still holds it like any other window key.
+		g := newLineageFixture(t, func(f *lineageFixture) {
+			addRow(t, f.files.closure, "output_window_input\t"+lineageOut)
+			f.files.lineage = ""
+		})
+		all, _, sum = lineagePlanAll(t, g, lineageBench())
+		if all[lineageOut].deletes() || sum.Delete.Objects != 0 {
+			t.Fatalf("without the lineage proof the output stays, got %s %+v", all[lineageOut], sum.Delete)
+		}
+	})
+	t.Run("unknown closure kind refuses", func(t *testing.T) {
+		f := newLineageFixture(t, func(f *lineageFixture) {
+			addRow(t, f.files.closure, "some_new_kind\t"+lineageOut)
+		})
+		if _, err := f.files.load(); err == nil || !strings.Contains(err.Error(), "unknown closure row kind") {
+			t.Fatalf("an unknown closure kind must refuse, got %v", err)
+		}
+	})
 	t.Run("unreleased controller prefix", func(t *testing.T) {
 		f := newLineageFixture(t, func(f *lineageFixture) {
 			addRow(t, f.files.controller,
