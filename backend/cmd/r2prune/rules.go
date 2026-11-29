@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,6 +22,10 @@ const (
 	deleteWindowOnNAS           class = "delete_window_20d_on_nas"
 	deleteDuplicateOfPageLink   class = "delete_duplicate_of_page_link"
 	deleteBest14RawStitched     class = "delete_best14_raw_stitched"
+	// deleteOldGenerationOnly names a key the window rules already delete and
+	// that only the live delivery roster still held: with the old-generation
+	// retirement acknowledgement it leaves R2 with no copy behind it.
+	deleteOldGenerationOnly class = "delete_old_generation_only"
 
 	protectKeepEverything class = "protect_keep_everything"
 	protectLiveSite       class = "protect_live_site"
@@ -49,7 +54,8 @@ const (
 
 func (c class) deletes() bool {
 	switch c {
-	case deleteRawOutsideWindow, deleteCollatedOutsideWindow, deleteWindowOnNAS, deleteDuplicateOfPageLink, deleteBest14RawStitched:
+	case deleteRawOutsideWindow, deleteCollatedOutsideWindow, deleteWindowOnNAS, deleteDuplicateOfPageLink,
+		deleteBest14RawStitched, deleteOldGenerationOnly:
 		return true
 	}
 	return false
@@ -130,6 +136,10 @@ type rules struct {
 	RecentFrom int64 // objects modified at or after this instant are protected
 	Released   map[string]bool
 	Evidence   map[string]evidence // nil unless nas_keep_20 is released
+	// Retired is --old-generation-keys keyed by R2 key with its listed size,
+	// populated only under --retire-without-survivor old-generation. A key here
+	// whose only hold is its page_link row is retired, not protected for it.
+	Retired map[string]int64
 	// Best14Coverage is the owner's --best14-coverage rows per raw key, and
 	// OutputKeys every stitched output those rows name. Outputs records their
 	// sizes in the listing being decided: the plan snapshot, or delete's fresh listing.
@@ -173,6 +183,147 @@ type ruleFiles struct {
 	// unlockedAck is --unlocked-survivors-ack: the pinned acknowledgement that
 	// the K deleter, not a bucket lock, is this run's primary guard.
 	unlockedAck string
+	// oldGenerationKeys are the pinned JSONL lists of keys only older GSS
+	// generations reference: {key,size,generation}. A row here is the second,
+	// alternative basis on which a roster key may be released.
+	oldGenerationKeys []string
+	// currentGenerations is --current-generations: exactly the live and rollback
+	// generation ids. No old-generation row may name one of them.
+	currentGenerations string
+	// retireWithoutSurvivor is --retire-without-survivor; only "old-generation"
+	// is accepted, and it lets an old-generation release carry no survivor.
+	retireWithoutSurvivor string
+}
+
+// oldGenerationBasis is the one value --retire-without-survivor accepts: the
+// objects are retired, not duplicated, so no survivor row exists for them.
+const oldGenerationBasis = "old-generation"
+
+// oldGenerationRow is one --old-generation-keys row: a key an older GSS
+// generation still references, the size it was listed at, and that generation's
+// 32-hex id.
+type oldGenerationRow struct {
+	Key        string `json:"key"`
+	Size       int64  `json:"size"`
+	Generation string `json:"generation"`
+}
+
+// isGenerationID reports whether s is a 32-character hexadecimal generation id.
+func isGenerationID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// retireOldGeneration reports whether the run carries the exact
+// --retire-without-survivor old-generation acknowledgement, and refuses any
+// other non-empty value.
+func (f ruleFiles) retireOldGeneration() (bool, error) {
+	if f.retireWithoutSurvivor == "" {
+		return false, nil
+	}
+	if f.retireWithoutSurvivor != oldGenerationBasis {
+		return false, fmt.Errorf("--retire-without-survivor %q is not %q", f.retireWithoutSurvivor, oldGenerationBasis)
+	}
+	return true, nil
+}
+
+// currentGenerationList parses --current-generations: exactly the two ids the
+// live and rollback generations carry, or nothing when the flag is absent.
+func (f ruleFiles) currentGenerationList() ([]string, error) {
+	if strings.TrimSpace(f.currentGenerations) == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, g := range strings.Split(f.currentGenerations, ",") {
+		g = strings.TrimSpace(g)
+		if !isGenerationID(g) {
+			return nil, fmt.Errorf("--current-generations %q is not a 32-hex generation id", g)
+		}
+		out = append(out, g)
+	}
+	if len(out) != 2 {
+		return nil, fmt.Errorf("--current-generations names %d generations, want exactly 2 (live,rollback)", len(out))
+	}
+	return out, nil
+}
+
+// oldGenerationInputs validates the old-generation release inputs as a set:
+// the key lists, the exactly-two current generations, and the retire flag's
+// dependency on both. It returns whether the retire acknowledgement is carried.
+func (f ruleFiles) oldGenerationInputs() (bool, error) {
+	retire, err := f.retireOldGeneration()
+	if err != nil {
+		return false, err
+	}
+	gens, err := f.currentGenerationList()
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case len(f.oldGenerationKeys) > 0 && len(gens) == 0:
+		return false, errors.New("--current-generations is required with --old-generation-keys: name the live and rollback generation ids")
+	case len(f.oldGenerationKeys) == 0 && len(gens) > 0:
+		return false, errors.New("--current-generations is given with no --old-generation-keys")
+	case retire && len(f.oldGenerationKeys) == 0:
+		return false, errors.New("--retire-without-survivor requires --old-generation-keys and --current-generations")
+	}
+	return retire, nil
+}
+
+// loadOldGenerations parses every --old-generation-keys list from bytes in has
+// already read once. Each row must name a key, a positive size and a 32-hex
+// generation id, and a key may appear twice only at the same size. check, when
+// given, judges each row (admission uses it to refuse a current generation).
+func (f ruleFiles) loadOldGenerations(in *inputSet, check func(oldGenerationRow) error) (map[string]int64, int, error) {
+	out, rows := map[string]int64{}, 0
+	for _, path := range f.oldGenerationKeys {
+		src, err := in.file(path)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := src.eachLine(func(line string) error {
+			var row oldGenerationRow
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				return err
+			}
+			if row.Key == "" {
+				return errors.New("empty old-generation key")
+			}
+			if row.Size <= 0 {
+				return fmt.Errorf("old-generation key %q: non-positive size %d", row.Key, row.Size)
+			}
+			if !isGenerationID(row.Generation) {
+				return fmt.Errorf("old-generation key %q: generation %q is not 32 hex characters", row.Key, row.Generation)
+			}
+			if check != nil {
+				if err := check(row); err != nil {
+					return err
+				}
+			}
+			if prior, ok := out[row.Key]; ok && prior != row.Size {
+				return fmt.Errorf("old-generation key %q is listed at two sizes, %d and %d", row.Key, prior, row.Size)
+			}
+			out[row.Key] = row.Size
+			rows++
+			return nil
+		}); err != nil {
+			return nil, 0, err
+		}
+	}
+	return out, rows, nil
+}
+
+// oldGenerationPins renders the parsed old-generation set as length-free values
+// that digestOf pins unambiguously: each key with the one size it is listed at.
+func oldGenerationPins(set map[string]int64) []string {
+	out := make([]string, 0, len(set))
+	for _, key := range sortedKeysOfInt64(set) {
+		out = append(out, fmt.Sprintf("%s=%d", key, set[key]))
+	}
+	return out
 }
 
 // unlockedSurvivors reports whether the run carries the exact acknowledgement
@@ -232,6 +383,15 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.lockReadback, "lock-readback", "", "JSON body of Cloudflare's GET bucket lock response, taken right before the run; only enabled rules with an Indefinite condition and a non-empty prefix admit an R2 survivor, and lock rules must not be modified during the run")
 	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
 	fs.StringVar(&f.unlockedAck, "unlocked-survivors-ack", "", "only valid while every other R2 delete path is held and no GSS release, K write or lock change happens during the run; the only accepted value is "+unlockedSurvivorsAck+", which admits an unlocked survivor only for a K member whose source is served, rollback or ke-cover")
+	fs.Func("old-generation-keys", "JSONL of keys only older GSS generations reference (repeatable): {key,size,generation}; requires --current-generations, and is the second basis on which a roster key may be released", func(v string) error {
+		if v == "" {
+			return errors.New("empty --old-generation-keys")
+		}
+		f.oldGenerationKeys = append(f.oldGenerationKeys, v)
+		return nil
+	})
+	fs.StringVar(&f.currentGenerations, "current-generations", "", "the live and rollback GSS generation ids, comma-separated, exactly two; required with --old-generation-keys and refused in any old-generation row")
+	fs.StringVar(&f.retireWithoutSurvivor, "retire-without-survivor", "", "only \""+oldGenerationBasis+"\": let an old-generation release delete a roster key that has no survivor row, because the object is retired rather than duplicated")
 	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
 		if v == "" {
 			return errors.New("empty --allowed-prefix")
@@ -242,6 +402,16 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 }
 
 func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// sortedKeysOfInt64 returns a map's keys in a stable order.
+func sortedKeysOfInt64(m map[string]int64) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -303,6 +473,15 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		}
 		out[fmt.Sprintf("refuse_release_%d", i+1)] = sum
 	}
+	// The old-generation release lists are pinned like the roster itself: the
+	// keys that may leave on that basis are exactly the ones the plan named.
+	for i, p := range f.oldGenerationKeys {
+		sum, err := hash(p)
+		if err != nil {
+			return nil, err
+		}
+		out[fmt.Sprintf("old_generation_%d", i+1)] = sum
+	}
 	// The allowed prefixes and required keep sources are values on the command
 	// line, pinned so a rerun cannot widen either without a fresh review. They
 	// are pinned as the parsed list the loader itself validates and the ledger
@@ -321,6 +500,17 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 	}
 	if len(f.keepSourcesList()) > 0 {
 		out["keep_sources"] = digestOf(f.keepSourcesList())
+	}
+	// The current generation ids are a value on the command line and are pinned
+	// as the parsed list, so a run cannot quietly widen which generations count
+	// as live or rollback. The retire acknowledgement is pinned the same way.
+	if gens, err := f.currentGenerationList(); err != nil {
+		return nil, err
+	} else if len(gens) > 0 {
+		out["current_generations"] = digestOf(gens)
+	}
+	if f.retireWithoutSurvivor != "" {
+		out["retire_without_survivor"] = digestOf([]string{f.retireWithoutSurvivor})
 	}
 	return out, nil
 }
@@ -412,6 +602,33 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 	}
 	if len(r.Windows) == 0 || len(r.KE) == 0 || len(r.Identities) == 0 {
 		return nil, errors.New("rules are empty: windows, keep-everything streams and identities are all required")
+	}
+	// The old-generation retirement basis changes what a roster-only hold means,
+	// so it is loaded here too: r.Retired is nil unless the acknowledgement is
+	// carried, and every later decision sees the same parsed set.
+	retire, err := f.oldGenerationInputs()
+	if err != nil {
+		return nil, err
+	}
+	if retire {
+		gens, err := f.currentGenerationList()
+		if err != nil {
+			return nil, err
+		}
+		current := map[string]bool{}
+		for _, g := range gens {
+			current[g] = true
+		}
+		set, _, err := f.loadOldGenerations(in, func(row oldGenerationRow) error {
+			if current[row.Generation] {
+				return fmt.Errorf("old-generation key %q names generation %s, which is live or rollback", row.Key, row.Generation)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		r.Retired = set
 	}
 	return r, nil
 }
@@ -801,8 +1018,14 @@ func (r *rules) decide(o object) (class, string) {
 		}
 	}
 	ids := r.Identities[o.Key]
+	// A db page_link row restates the live delivery roster: the same page links,
+	// recorded in the DB. Under the old-generation retirement acknowledgement a
+	// key the pinned old-generation list names loses that one hold, and only
+	// that one: Keep Everything, the 20-day window, the stitch closure, the
+	// served generation list and a recent write still protect it.
+	rosterOnly := r.retiredRosterHold(o.Key)
 	if k, ok := r.Keys[o.Key]; ok && k.Class == protectLiveSite {
-		if c, reason, held := r.keyProtection(o, ids); held {
+		if c, reason, held := r.keyProtection(o, ids); held && !rosterOnly {
 			return c, reason
 		}
 	}
@@ -825,6 +1048,8 @@ func (r *rules) decide(o object) (class, string) {
 				return protectUnclassified, "duplicate_identity_mismatch"
 			}
 		}
+		// A duplicate of a live page key is never the old-generation case: the
+		// live page still links those bytes under its own key.
 		if k, ok := r.Keys[o.Key]; ok {
 			return k.Class, k.Reason
 		}
@@ -865,16 +1090,33 @@ func (r *rules) decide(o object) (class, string) {
 	if r.Closure[o.Key] {
 		return protectStitchClosure, string(ids[0].Kind)
 	}
-	if c, reason, held := r.keyProtection(o, ids); held {
+	if c, reason, held := r.keyProtection(o, ids); held && !rosterOnly {
 		return c, reason
 	}
 	if o.MTime >= r.RecentFrom {
 		return protectRecentWrite, string(ids[0].Kind)
 	}
+	if rosterOnly {
+		return deleteOldGenerationOnly, "retired_old_generation:" + topPrefix(o.Key)
+	}
 	if ids[0].Kind == kindRaw {
 		return deleteRawOutsideWindow, "outside_20d_window:" + topPrefix(o.Key)
 	}
 	return deleteCollatedOutsideWindow, "outside_20d_window:" + topPrefix(o.Key)
+}
+
+// retiredRosterHold reports whether key is the old-generation case: the run
+// carries the retire acknowledgement, the pinned old-generation list names the
+// key, and a page_link row is what would otherwise hold it.
+func (r *rules) retiredRosterHold(key string) bool {
+	if r.Retired == nil {
+		return false
+	}
+	if _, ok := r.Retired[key]; !ok {
+		return false
+	}
+	k, ok := r.Keys[key]
+	return ok && k.Reason == "db:page_link"
 }
 
 // decideWindowOnEvidence judges a 20-day key once the controller's window

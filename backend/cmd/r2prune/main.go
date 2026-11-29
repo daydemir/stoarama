@@ -41,7 +41,19 @@
 // K binds it to a served cover (a `served` row's covers entry matching the
 // candidate receipt's key, size and SHA-256) and holds no K row of its own, so
 // no generation registry contains it. Any other release key refuses the whole
-// run, and the same two conditions are re-proved before every batch.
+// run, and the same conditions are re-proved before every batch.
+//
+// --old-generation-keys is the second, alternative release basis, for objects
+// only older GSS generations reference. It is a repeatable JSONL of
+// {key,size,generation} rows, and --current-generations must name exactly two
+// live/rollback generation ids that no row may carry. A released key then also
+// qualifies when the pinned list names it at exactly its candidate receipt size,
+// with no served cover behind it. The object is retired rather than duplicated,
+// so --retire-without-survivor old-generation lets such a key delete with no
+// survivor row at all; it still needs its independent receipt, and every other
+// rule (Keep Everything, the 20-day windows, the closure, the allowed prefixes
+// and the refuse set) still protects it. Without that acknowledgement nothing
+// changes: a roster key still needs the served-cover basis and a survivor.
 //
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.

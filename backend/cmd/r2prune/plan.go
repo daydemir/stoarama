@@ -113,12 +113,17 @@ func runPlan(args []string) error {
 		if c.deletes() {
 			// A delete class alone is not enough: the keep-list admission must
 			// also hold, or the key is protected and never enters the manifest.
-			if pc, held := adm.admit(o); held {
+			if pc, held := adm.admit(o, c); held {
 				c, reason = pc, admissionReason[pc]
 			} else {
 				sha, _ = adm.candidateSHA(o)
-				s := adm.survivors[o.Key].Survivor
-				survivor = &s
+				// An old-generation retirement carries no survivor row at all:
+				// the object is retired, not duplicated, so there is no copy to
+				// name here or to HEAD before the wire.
+				if !adm.retireWithoutSurvivor(o.Key, c) {
+					s := adm.survivors[o.Key].Survivor
+					survivor = &s
+				}
 			}
 		}
 		sum.Listed.add(o.Size)

@@ -206,6 +206,19 @@ type admission struct {
 	release       map[string]bool
 	releaseDigest string
 	releaseCount  int
+	// oldGen is every --old-generation-keys row keyed by R2 key with the size it
+	// was listed at: the second, alternative basis on which a released roster
+	// key may leave. oldGenDigest and oldGenCount record the set, for the ledger.
+	oldGen       map[string]int64
+	oldGenDigest string
+	oldGenCount  int
+	// currentGenerations are the live and rollback generation ids; no
+	// old-generation row may name one. They are pinned in the summary.
+	currentGenerations []string
+	// retire is set only by the exact --retire-without-survivor
+	// old-generation value: an old-generation release is then a retirement, so
+	// the key needs no survivor row.
+	retire bool
 	// files is the run's own configured inputs and want their digests as
 	// loaded, so a batch boundary can re-hash every one of them and refuse on
 	// any difference from the reviewed plan.
@@ -395,6 +408,11 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err := a.loadNAS(in, f.nasKeep20); err != nil {
 		return nil, err
 	}
+	// The old-generation basis is loaded before the roster: a release row is
+	// judged against it, so admission must see the same parsed set.
+	if err := a.loadOldGeneration(in, f); err != nil {
+		return nil, err
+	}
 	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious, f.refuseRelease); err != nil {
 		return nil, err
 	}
@@ -452,6 +470,46 @@ func (a *admission) loadKeep(src sourceFile) error {
 		a.keep[row.Key] = row
 		return nil
 	})
+}
+
+// loadOldGeneration loads the optional old-generation release basis: the pinned
+// JSONL rows of keys only older GSS generations reference, the exactly-two
+// current generation ids, and the retire acknowledgement. It refuses a row that
+// names a live or rollback generation. Absent inputs leave the basis unused.
+func (a *admission) loadOldGeneration(in *inputSet, f ruleFiles) error {
+	retire, err := f.oldGenerationInputs()
+	if err != nil {
+		return err
+	}
+	a.retire = retire
+	a.oldGen = map[string]int64{}
+	if len(f.oldGenerationKeys) == 0 {
+		return nil
+	}
+	gens, err := f.currentGenerationList()
+	if err != nil {
+		return err
+	}
+	a.currentGenerations = gens
+	current := map[string]bool{}
+	for _, g := range gens {
+		current[g] = true
+	}
+	set, rows, err := f.loadOldGenerations(in, func(row oldGenerationRow) error {
+		if current[row.Generation] {
+			return fmt.Errorf("old-generation key %q names generation %s, which is live or rollback", row.Key, row.Generation)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return errors.New("--old-generation-keys names no keys: an empty list releases nothing and refuses the run")
+	}
+	a.oldGen = set
+	a.oldGenCount, a.oldGenDigest = len(set), digestOf(oldGenerationPins(set))
+	return nil
 }
 
 // loadKeepPrevious enforces that K only grows: every key the previous run kept
@@ -624,10 +682,11 @@ var admissionReason = map[class]string{
 }
 
 // admit reports the protect class that keeps a delete-class row out of the
-// manifest, or ok false when its survivor proof holds. The candidate SHA-256 is
-// the receipt's, never the manifest's and never the survivors file's. Any row
-// these proofs do not cover is kept, never deleted.
-func (a *admission) admit(o object) (class, bool) {
+// manifest, or ok false when its proof holds. c is the class the rules decided:
+// only an old-generation retirement row may hold with no survivor at all. The
+// candidate SHA-256 is the receipt's, never the manifest's and never the
+// survivors file's. Any row these proofs do not cover is kept, never deleted.
+func (a *admission) admit(o object, c class) (class, bool) {
 	if a.refused(o.Key) {
 		// The live delivery roster protects by key alone: most of its rows have
 		// no SHA-256 and could never be a K row, so proof of bytes is not what
@@ -639,6 +698,20 @@ func (a *admission) admit(o object) (class, bool) {
 	}
 	if !a.allowedKey(o.Key) {
 		return protectOutsidePrefix, true
+	}
+	if a.retireWithoutSurvivor(o.Key, c) {
+		// The object is retired, not duplicated, so it carries no survivor row.
+		// The independent receipt still has to describe the very object the
+		// listing names, and the pinned old-generation row has to list it at
+		// exactly that size: that is the whole proof this basis rests on.
+		receipt, ok := a.receipts[o.Key]
+		if !ok || !isSHA256(receipt.SHA256) || receipt.Size != o.Size || receipt.ETag != o.ETag || receipt.Key != o.Key {
+			return protectCandidateUnverified, true
+		}
+		if a.oldGen[o.Key] != o.Size {
+			return protectCandidateUnverified, true
+		}
+		return "", false
 	}
 	row, ok := a.survivors[o.Key]
 	if !ok || !isSHA256(row.SHA256) {
