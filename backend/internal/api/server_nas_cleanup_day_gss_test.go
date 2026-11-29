@@ -347,11 +347,13 @@ func TestNASCleanupDayGSSLegacyLoadDerivesItsRollback(t *testing.T) {
 func TestNASCleanupDayGSSHeldWhileThePinMoved(t *testing.T) {
 	pool, exec, bucket, store := dayGSSReady(t, "gss_pin_moved")
 	ctx := context.Background()
-	live, older := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	live, rollback, older := strings.Repeat("a", 32), strings.Repeat("c", 32), strings.Repeat("b", 32)
 	olderOut := dayGSSOutput{generation: older, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("e", 64) + "/manifest", body: []byte{7, 7}}
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
-	dayGSSSeed(t, exec, live, "", map[string][]int64{older: {1}, live: {2}}, map[string][]dayGSSOutput{older: {olderOut}})
+	// The index names live, its recorded rollback and one older generation, so
+	// the older one is neither (0282).
+	dayGSSSeed(t, exec, live, rollback, map[string][]int64{older: {1}, live: {2}}, map[string][]dayGSSOutput{older: {olderOut}})
 	// Clause 1 is not held while the pin is the load's live generation.
 	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
 		t.Fatalf("an older-generation source is held while the pin holds: %v %v", held, err)
@@ -410,6 +412,190 @@ func dayGSSIndexOnly(exec func(string, ...any), gens []string) string {
 	digest := cleanupSHA([]byte(strings.Join(gens, ",")))
 	dayGSSIndex(exec, digest, gens, 1)
 	return digest
+}
+
+// dayGSSProduction records the shape production left after #697: one index
+// naming the live and rollback generations, and completed loads that all served
+// the same live generation, so each load records rollback_generation ” and no
+// distinct previous live exists to derive one from. The pin serves the live
+// generation. The rollback is named only by the load's own index.
+func dayGSSProduction(t *testing.T, exec func(string, ...any), live, rollback string) string {
+	t.Helper()
+	gens := []string{live, rollback}
+	digest := dayGSSIndexOnly(exec, gens)
+	dayGSSLoad(exec, digest, gens, 1, live)
+	dayGSSLoad(exec, digest, gens, 1, live)
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	return digest
+}
+
+// TestNASCleanupDayGSSProvenOlderGenerationOnlyIsReleased: production finding
+// (#697, load id 2): 2,000 NAS-present clips of stream 17314 sat in 0261 holds,
+// none of them attributed to a generation, because they source only older
+// generations. Once one completed load proves its index is exactly the live and
+// rollback generations and the pin still serves its live generation, such a
+// clip is provably not a live or rollback source, so the GSS rule releases it -
+// and every other refusal still refuses it.
+func TestNASCleanupDayGSSProvenOlderGenerationOnlyIsReleased(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_oldgen_release")
+	ctx := context.Background()
+	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	dayGSSProduction(t, exec, live, rollback)
+	// The production shape: no recorded rollback and no distinct previous live.
+	if derived := dayGSSCurrentRollback(t, pool); derived != "" {
+		t.Fatalf("production load derived rollback %q, want none", derived)
+	}
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a provably older-generation-only 0261 hold is held: %v %v", held, err)
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(1)`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("the GSS rule answered %d rows, want none: %v", rows, err)
+	}
+	var gssHeld bool
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false)`).Scan(&gssHeld); err != nil || gssHeld {
+		t.Fatalf("the conservative SQL predicate still holds the clip: %v %v", gssHeld, err)
+	}
+	// Every other refusal still refuses the very same clip: a delivery source
+	// hold, and keep-20 and Best-14 days are refused before any GSS proof. The
+	// Keep Everything predicate is untouched by this migration.
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
+	var baseHeld bool
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held_base(1,false)`).Scan(&baseHeld); err != nil || !baseHeld {
+		t.Fatalf("a delivery source hold no longer refuses the clip: %v %v", baseHeld, err)
+	}
+	// A Keep Everything unit takes the KE predicate alone, which this migration
+	// never touches: the GSS release cannot reach a KE decision.
+	var keHeld, keOnly bool
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,true), nas_cleanup_day_ke_clip_held(1)`).Scan(&keHeld, &keOnly); err != nil || keHeld != keOnly {
+		t.Fatalf("the Keep Everything predicate now consults the GSS rule: %v %v %v", keHeld, keOnly, err)
+	}
+	for _, day := range []string{"2026-09-20", "2026-09-25"} {
+		if _, _, _, err := cleanupDayStatic(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)),
+			LocalDate: day, StreamID: 3, Files: 1, Bytes: 1}); err == nil {
+			t.Errorf("day %s inside the pinned windows qualified", day)
+		}
+	}
+}
+
+// TestNASCleanupDayGSSProvenHoldStaysWhileThePinMoved: the release above is
+// proof of the roster the load imported, not of what the public delivery serves
+// now. A pin that moved no longer proves the unattributed hold older, so it
+// stays held, exactly as before 0282.
+func TestNASCleanupDayGSSProvenHoldStaysWhileThePinMoved(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_oldgen_pin")
+	ctx := context.Background()
+	live, rollback, other := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	dayGSSProduction(t, exec, live, rollback)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a proven older-generation-only hold is held: %v %v", held, err)
+	}
+	for _, moved := range []string{rollback, other} {
+		exec(`UPDATE gss_public_generation_pin SET generation=$1`, moved)
+		if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+			t.Fatalf("a pin moved to %s released the hold: %v %v", moved, held, err)
+		}
+		var generation string
+		var known bool
+		if err := pool.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+			t.Fatal(err)
+		}
+		if generation != "" || known {
+			t.Fatalf("a moved pin answered %q known=%v, want the unattributed row", generation, known)
+		}
+	}
+	// No pin row at all fails closed the same way.
+	exec(`DELETE FROM gss_public_generation_pin`)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("an absent pin released the hold: %v %v", held, err)
+	}
+}
+
+// TestNASCleanupDayGSSProvenHoldStaysWithoutACompletedLoad: no completed load
+// proves any roster, so an unattributed 0261 hold stays held.
+func TestNASCleanupDayGSSProvenHoldStaysWithoutACompletedLoad(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_oldgen_noload")
+	ctx := context.Background()
+	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	// The index exists but the import never completed.
+	dayGSSIndexOnly(exec, []string{live, rollback})
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("an unattributed hold without a completed load was released: %v %v", held, err)
+	}
+	var generation string
+	var known bool
+	if err := pool.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+		t.Fatal(err)
+	}
+	if generation != "" || known {
+		t.Fatalf("no completed load answered %q known=%v, want the unattributed row", generation, known)
+	}
+}
+
+// TestNASCleanupDayGSSIndexRollbackSourceIsHeld: when the load records no
+// rollback and no distinct previous live exists, the index's other generation
+// is the rollback ("Live + 1 rollback"), so its source stays held until its
+// output is proven present in R2 - and is released once it is.
+func TestNASCleanupDayGSSIndexRollbackSourceIsHeld(t *testing.T) {
+	pool, exec, bucket, store := dayGSSReady(t, "gss_index_rollback")
+	ctx := context.Background()
+	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	rb := dayGSSOutput{generation: rollback, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("d", 64) + "/manifest", body: []byte{2, 4}}
+	dayGSSProduction(t, exec, live, rollback)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	// The rollback is named only by the load's index: this is the finding.
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1)`, rollback)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1) ON CONFLICT DO NOTHING`)
+	exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,1,$3,$4)`, rb.generation, rb.key, rb.size(), rb.etag())
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("an unverified index-rollback source was released: %v %v", held, err)
+	}
+	var generation string
+	var known bool
+	if err := pool.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+		t.Fatal(err)
+	}
+	if generation != rollback || !known {
+		t.Fatalf("index-rollback source answered %q known=%v, want %q attributed", generation, known, rollback)
+	}
+	// A verified HEAD of that output releases it.
+	bucket.put(rb.key, rb.body)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a present index-rollback output did not release the clip: %v %v", held, err)
+	}
+}
+
+// TestNASCleanupDayGSSLivesourceWith404IsHeld: a live source whose output is not
+// on R2 stays held whatever the index proves.
+func TestNASCleanupDayGSSLivesourceWith404IsHeld(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_live_404")
+	ctx := context.Background()
+	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	out := dayGSSOutput{generation: live, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("e", 64) + "/manifest", body: []byte{5}}
+	dayGSSProduction(t, exec, live, rollback)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1)`, live)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1) ON CONFLICT DO NOTHING`)
+	exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,1,$3,$4)`, out.generation, out.key, out.size(), out.etag())
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{Phase: "permit"}); err != nil || len(held) != 1 {
+		t.Fatalf("a live source with a 404 output was released: %v %v", held, err)
+	}
+	var verdict string
+	if err := pool.QueryRow(ctx, `SELECT verdict FROM nas_cleanup_day_gss_receipts WHERE clip_id=1 ORDER BY id DESC LIMIT 1`).Scan(&verdict); err != nil {
+		t.Fatal(err)
+	}
+	if verdict != cleanupDayGSSMissing {
+		t.Fatalf("404 verdict: %q", verdict)
+	}
 }
 
 // dayGSSCurrentRollback reads the rollback generation the load in force derives.
