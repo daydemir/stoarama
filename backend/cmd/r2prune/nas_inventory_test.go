@@ -1147,3 +1147,240 @@ func TestInventoryOwnRowBoundaryRefusesR2Survivor(t *testing.T) {
 		t.Fatal("the batch boundary must refuse an in-window row with no own NAS inventory row")
 	}
 }
+
+// TestInventoryLocalDaysEveryDayTouched proves a clip spanning three local days
+// names the middle one too, and that the best-14 gate refuses it when that
+// middle day is the one the ledger does not call complete: naming only the two
+// days the clip's ends fall on would leave the gap unjudged.
+func TestInventoryLocalDaysEveryDayTouched(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Seoul")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 9, 5, 22, 0, 0, 0, loc)
+	end := start.Add(48 * time.Hour)
+	want := []string{"2026-09-05", "2026-09-06", "2026-09-07"}
+	got := localDays(start.Unix(), end.Unix(), loc)
+	if len(got) != len(want) {
+		t.Fatalf("a clip spanning three local days must name every one, got %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("day %d: got %v, want %v", i, got, want)
+		}
+	}
+	// The same span judged in UTC names three days too, but different ones: the
+	// judgement is the stream's zone, not UTC.
+	if utc := localDays(start.Unix(), end.Unix(), time.UTC); len(utc) != 3 {
+		t.Fatalf("the UTC span of a 48h clip is three days, got %v", utc)
+	}
+
+	// A Seoul stream whose clip touches three local days: the ledger calls only
+	// the first and last complete, so the gate must refuse it on the middle day.
+	f := newInventoryFixture(t, func(f *inventoryFixture) {})
+	dir := t.TempDir()
+	key := "managed/acct-47/a_folder/spanner.mp4"
+	ws := time.Date(2026, 9, 5, 0, 0, 0, 0, loc).AddDate(0, 0, -keep20LeadDays)
+	we := ws.AddDate(0, 0, 20)
+	controller := strings.Join([]string{
+		`{"type":"meta","bucket":"stoarama","unmapped":"protect","keep_everything_stream_ids":[20]}`,
+		`{"type":"stream_window","stream_id":10,"timezone":"Asia/Seoul","start_utc":"` + ws.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + we.UTC().Format(time.RFC3339) + `"}`,
+		`{"type":"stream_window","stream_id":20,"timezone":"UTC","start_utc":"` + ws.UTC().Format(time.RFC3339) + `","end_utc_exclusive":"` + we.UTC().Format(time.RFC3339) + `"}`,
+	}, "\n") + "\n"
+	f.files.controller = writeFile(t, dir, "controller.jsonl", controller)
+	f.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", key, start.Unix(), end.Unix()))
+	verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	appendNAS(t, f.files.nasKeep20, nasReceipt{RelativePath: nasPath(key), Size: 100, VerifiedAt: verified})
+	appendSurvivor(t, f.files.survivors, survivorRow{Key: key,
+		Survivor: survivorRef{Store: "nas", RelativePath: nasPath(key), Size: 100, Kind: "same"}})
+	appendReceipt(t, f.files.candidateReceipts, candidateReceipt{Key: key, Size: 100, ETag: "e", Source: "catalog"})
+	f.files.best14Coverage = writeFile(t, dir, "coverage.tsv", fmt.Sprintf("%s\t100\t%s\t500\n", key, inventCover))
+	// The ends are complete; the day the clip runs through is not.
+	f.files.best14CompleteDays = writeFile(t, dir, "days.tsv", "10\t2026-09-05\n10\t2026-09-07\n")
+	f.setKeep(t,
+		keepObject{Key: inventCover, Size: 500, SHA256: shaOf(inventCover), ETag: "cover-etag", Source: "served"},
+		keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := adm.best14DayFailure(r, r.Identities[key])
+	if failure == nil || failure.class != protectBest14DayIncomplete || !strings.Contains(failure.detail, "2026-09-06") {
+		t.Fatalf("the clip's middle local day must fail the gate, got %+v", failure)
+	}
+	// And the batch boundary refuses the candidate for it.
+	r.Outputs = map[string]int64{inventCover: 500}
+	if c, held := adm.admit(r, object{Key: key, Size: 100, ETag: "e", MTime: w0}, deleteBest14RawStitched); !held {
+		t.Fatalf("an incomplete middle day must hold the candidate, got %s", c)
+	}
+}
+
+// TestInventoryDerivedIdentityNeverDeletesGateless proves a key carrying a
+// derived identity is judged by the inventory gates wherever its inferred
+// interval falls: a direct row puts it outside the keep-20 window, the derived
+// row puts it inside a best-14 window, and neither an R2 survivor nor a served
+// cover admits it - the rules carry no complete-days ledger to prove that
+// inferred day, so the key is protected as protect_inventory_derived_identity.
+func TestInventoryDerivedIdentityNeverDeletesGateless(t *testing.T) {
+	const derivedKey = "managed/acct-47/a_folder/derived.mp4"
+	out := w0 - 30*day
+	f := newInventoryFixture(t, nil)
+	dir := t.TempDir()
+	// The direct catalog row is a month outside the window; only the derived row
+	// places the key in the best-14 window of its stream.
+	f.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", derivedKey, out, out+60))
+	f.files.derived = writeFile(t, dir, "derived.tsv",
+		fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", derivedKey, w0+4*day, w0+4*day+60))
+	f.probe = derivedKey
+	verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	appendNAS(t, f.files.nasKeep20, nasReceipt{RelativePath: nasPath(derivedKey), Size: 100, VerifiedAt: verified})
+	appendSurvivor(t, f.files.survivors, survivorRow{Key: derivedKey, Survivor: survivorRef{
+		Store: "r2", Key: inventCover, Size: 500, Kind: "cover"}})
+	appendReceipt(t, f.files.candidateReceipts, candidateReceipt{Key: derivedKey, Size: 100, ETag: "e", Source: "catalog"})
+	f.files.best14Coverage = writeFile(t, dir, "coverage.tsv",
+		fmt.Sprintf("%s\t100\t%s\t500\n", derivedKey, inventCover))
+	f.files.best14CompleteDays = writeFile(t, dir, "days.tsv", "10\t2026-09-05\n")
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+	f.setKeep(t, keepObject{Key: inventCover, Size: 500, SHA256: shaOf(inventCover), ETag: "cover-etag", Source: "served"},
+		keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The direct rows alone say outside the keep-20 window, so the rules alone
+	// would call this an ordinary outside-window delete.
+	if r.inKeep20Window(r.Identities[derivedKey]) {
+		t.Fatal("the direct row is outside every window in this fixture")
+	}
+	if c, _, held := r.inventoryWindowGate(object{Key: derivedKey, Size: 100, MTime: w0}, r.Identities[derivedKey]); !held || c != protectInventoryDerivedIdentity {
+		t.Fatalf("a derived best-14 key must be held by the gate, got %s %v", c, held)
+	}
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither the R2 cover survivor nor its keep row admits it.
+	if c, held := adm.admit(r, object{Key: derivedKey, Size: 100, ETag: "e", MTime: w0}, deleteRawOutsideWindow); !held || c != protectInventoryDerivedIdentity {
+		t.Fatalf("an R2 survivor must not admit a derived key, got %s %v", c, held)
+	}
+
+	listing := inventoryBench()
+	listing[derivedKey] = 100
+	got, reason, _, all := inventoryPlanAll(t, f, listing)
+	if got != protectInventoryDerivedIdentity || all[derivedKey].deletes() {
+		t.Fatalf("a derived best-14 key must be protected, got %s (%s)", got, reason)
+	}
+	fresh, summaryPath, manifest, _ := f.planWith(t, listing)
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		inventInWindow: {100, "e"}, inventOutWindow: {200, "e"}, derivedKey: {100, "e"},
+		f.ke: {106, keETag}, inventCover: {500, "cover-etag"}})
+	if _, err := f.deleteAgainst(t, fake, fresh, summaryPath, manifest); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if !fake.keeps(derivedKey) {
+		t.Fatal("a derived identity must stay in R2")
+	}
+}
+
+// TestInventoryDerivedIdentityPassesWithOwnRow proves the gate does not hold a
+// derived key that passes it: outside every best-14 window, with its own exact
+// NAS inventory row at the listed size and no later mutation, every identity
+// passes, so the key deletes exactly as a catalogued one does.
+func TestInventoryDerivedIdentityPassesWithOwnRow(t *testing.T) {
+	const derivedKey = "managed/acct-47/a_folder/derived-ok.mp4"
+	f := newInventoryFixture(t, nil)
+	dir := t.TempDir()
+	out := w0 - 30*day
+	f.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", derivedKey, out, out+60))
+	// Inside the keep-20 window but in its first three days, before best-14.
+	f.files.derived = writeFile(t, dir, "derived.tsv",
+		fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1", derivedKey, w0+day, w0+day+60))
+	f.probe = derivedKey
+	verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	appendNAS(t, f.files.nasKeep20, nasReceipt{RelativePath: nasPath(derivedKey), Size: 100, VerifiedAt: verified})
+	appendSurvivor(t, f.files.survivors, survivorRow{Key: derivedKey, Survivor: survivorRef{
+		Store: "nas", RelativePath: nasPath(derivedKey), Size: 100, Kind: "same"}})
+	appendReceipt(t, f.files.candidateReceipts, candidateReceipt{Key: derivedKey, Size: 100, ETag: "e", Source: "catalog"})
+	f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+	f.files.refusePrevious = f.files.refuseKeys[0]
+	f.setKeep(t, keepObject{Key: f.ke, Size: 106, SHA256: shaOf(f.ke), ETag: keETag, Source: "ke-serve"})
+
+	r, err := f.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, held := r.inventoryWindowGate(object{Key: derivedKey, Size: 100, MTime: w0}, r.Identities[derivedKey]); held {
+		t.Fatal("every identity passes: own row exact, no identity in a best-14 window")
+	}
+	adm, err := loadAdmission(newInputSet(), f.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, held := adm.admit(r, object{Key: derivedKey, Size: 100, ETag: "e", MTime: w0}, deleteWindowOnNAS); held {
+		t.Fatalf("a passing derived key must admit, got %s", c)
+	}
+	if err := checkInventoryOwnRows(r, adm, []manifestRow{{Key: derivedKey, Size: 100, ETag: "e",
+		MTime: w0, Class: deleteWindowOnNAS}}); err != nil {
+		t.Fatalf("the batch boundary must pass a derived key that passes the gates: %v", err)
+	}
+}
+
+// TestInventoryCoveredBest14NeedsEvidenceFirst proves a covered best-14 raw does
+// not leave R2 before the own-NAS-row and staleness facts are proved: a covering
+// output, a served keep row and complete days are not enough when the candidate
+// has no own inventory row, or when its R2 object changed after that row's
+// readback, or when a mutation of its own path is as new as the readback.
+func TestInventoryCoveredBest14NeedsEvidenceFirst(t *testing.T) {
+	for name, mutate := range map[string]func(t *testing.T, f *inventoryFixture){
+		"no own row": func(t *testing.T, f *inventoryFixture) {
+			writeJSONL(t, f.files.nasKeep20,
+				nasReceipt{RelativePath: nasPath(inventInWindow), Size: 100, VerifiedAt: time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)})
+		},
+		"r2 object changed after verify": func(t *testing.T, f *inventoryFixture) {
+			// The row was read a day before the listing's own mtime, so the
+			// object R2 holds is not the bytes that readback saw.
+			writeJSONL(t, f.files.nasKeep20,
+				nasReceipt{RelativePath: nasPath(inventInWindow), Size: 100, VerifiedAt: time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Format(time.RFC3339)},
+				nasReceipt{RelativePath: nasPath(inventBest14), Size: 100, VerifiedAt: time.Unix(w0-day, 0).UTC().Format(time.RFC3339)})
+		},
+		"mutation at the verify": func(t *testing.T, f *inventoryFixture) {
+			verified := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+			writeJSONL(t, f.files.nasKeep20,
+				nasReceipt{RelativePath: nasPath(inventInWindow), Size: 100, VerifiedAt: verified.Format(time.RFC3339)},
+				nasReceipt{RelativePath: nasPath(inventBest14), Size: 100, VerifiedAt: verified.Format(time.RFC3339)})
+			f.files.nasMutations = writeFile(t, t.TempDir(), "nas-mutations.tsv",
+				nasPath(inventBest14)+"\t"+verified.Format(time.RFC3339)+"\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := best14InventoryFixture(t)
+			dir := t.TempDir()
+			mutate(t, f)
+			f.files.refuseKeys = []string{writeRefuse(t, dir, "refuse.tsv", f.ke)}
+			f.files.refusePrevious = f.files.refuseKeys[0]
+			got, reason, _, all := inventoryPlanAll(t, f, inventoryBench())
+			if got.deletes() || all[inventBest14].deletes() {
+				t.Fatalf("a covered best-14 raw must not delete before its evidence, got %s (%s)", got, reason)
+			}
+			fresh, summaryPath, manifest, _ := f.planWith(t, inventoryBench())
+			fake := newFakeStore("stoarama", map[string]fakeObject{
+				inventInWindow: {100, "e"}, inventBest14: {100, "e"}, inventOutWindow: {200, "e"},
+				f.ke: {106, keETag}, inventCover: {500, "cover-etag"}})
+			if _, err := f.deleteAgainst(t, fake, fresh, summaryPath, manifest); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if !fake.keeps(inventBest14) {
+				t.Fatal("a covered best-14 raw without its own evidence must stay in R2")
+			}
+		})
+	}
+}

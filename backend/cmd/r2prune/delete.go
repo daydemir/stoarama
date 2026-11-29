@@ -805,9 +805,15 @@ func checkBest14Covers(ctx context.Context, st objectStore, r *rules, adm *admis
 		covers := adm.best14ServedCovers(o, r.Best14Coverage[row.Key])
 		// Any candidate the rules call covered rests on that cover, and any
 		// candidate inside its best-14 window needs one whether or not the
-		// rules named the covered class.
+		// rules named the covered class. A derived identity is asked the wider
+		// question, exactly as admission asked it.
 		if len(covers) == 0 {
-			if row.Class == deleteBest14RawStitched || r.inBest14Window(r.Identities[row.Key]) {
+			ids := r.Identities[row.Key]
+			inWindow := r.inBest14Window(ids)
+			if derivedOnly(ids) {
+				inWindow = r.inBest14WindowAll(ids)
+			}
+			if row.Class == deleteBest14RawStitched || inWindow {
 				return fmt.Errorf("best14_cover_unproven:%s:no served K cover", row.Key)
 			}
 			continue
@@ -826,21 +832,39 @@ func checkBest14Covers(ctx context.Context, st objectStore, r *rules, adm *admis
 }
 
 // checkInventoryOwnRows re-proves the candidate's own NAS inventory row for
-// every in-window row of a batch. The survivor row names a copy of the bytes;
-// the keep-20 proof is the mapping from the candidate's own key to its own NAS
-// path, which no cover can stand in for. A candidate whose row is absent, at
-// another size, or mutated at or after its readback aborts the batch.
+// every row of a batch whose delete classes rest on the inventory gates: every
+// key a direct identity puts inside its keep-20 window, and every key carrying a
+// derived identity wherever its inferred interval falls. The survivor row names
+// a copy of the bytes; the keep-20 proof is the mapping from the candidate's own
+// key to its own NAS path, which no cover can stand in for. A candidate whose
+// row is absent, at another size, read before the R2 object's last change, or
+// mutated at or after its readback aborts the batch. A derived row is also
+// re-judged by the best-14 gate here, so the boundary passes nothing admission
+// would have held.
 func checkInventoryOwnRows(r *rules, adm *admission, rows []manifestRow) error {
 	if r.NASBasis != basisInventory {
 		return nil
 	}
 	for _, row := range rows {
-		o := object{Key: row.Key, Size: row.Size}
-		if !r.inKeep20Window(r.Identities[row.Key]) {
+		o := object{Key: row.Key, Size: row.Size, MTime: row.MTime}
+		ids := r.Identities[row.Key]
+		if !r.inventoryWindowCandidate(ids) {
 			continue
 		}
+		derived := derivedOnly(ids)
 		if c, held := adm.admitOwnNASRow(o); held {
+			// A derived identity reports the one derived class, so the boundary
+			// never passes an inferred row off as a catalogued one.
+			if derived {
+				c = protectInventoryDerivedIdentity
+			}
 			return fmt.Errorf("nas_own_row_unproven:%s:%s:%s", string(c), admissionReason[c], row.Key)
+		}
+		// A key carrying a derived identity may only go when its best-14 gate
+		// passes over every identity, exactly as admission judged it.
+		if derived && adm.best14GateFor(r, o) != nil {
+			return fmt.Errorf("nas_own_row_unproven:%s:%s:%s", string(protectInventoryDerivedIdentity),
+				admissionReason[protectInventoryDerivedIdentity], row.Key)
 		}
 	}
 	return nil

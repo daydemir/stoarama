@@ -261,9 +261,13 @@ func collatedIdentity(key string) string {
 
 // ruleFlags are the plan and delete rule flags, including every admission file.
 func (a *admissionFixture) ruleFlags() []string {
-	return append([]string{"--identities", a.files.identities, "--db-protect", a.files.dbProtect,
+	out := []string{"--identities", a.files.identities, "--db-protect", a.files.dbProtect,
 		"--closure", a.files.closure, "--controller-protect", a.files.controller, "--picks", a.files.picks,
-		"--recent-from", a.files.recentFrom}, admissionArgs(a.files)...)
+		"--recent-from", a.files.recentFrom}
+	if a.files.derived != "" {
+		out = append(out, "--derived-identities", a.files.derived)
+	}
+	return append(out, admissionArgs(a.files)...)
 }
 
 // plan writes a reviewed plan over the given listing and returns its fresh

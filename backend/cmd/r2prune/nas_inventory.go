@@ -277,12 +277,65 @@ func (r *rules) nasInventoryStale(o object) (class, string, bool) {
 
 // inKeep20Window reports whether a key's decide path takes the in-window branch:
 // some direct catalog identity overlaps its stream's keep-20 window. A raw
-// outside its window may not rest on a NAS inventory row.
+// outside its window may not rest on a NAS inventory row. A key carrying a
+// derived identity is asked the wider question instead (inventoryWindowCandidate
+// below): an inferred interval may name a window no direct row names.
 func (r *rules) inKeep20Window(ids []identity) bool {
 	if len(ids) == 0 || derivedOnly(ids) {
 		return false
 	}
 	return r.overlapsWindow(ids)
+}
+
+// inventoryWindowGate is the keep-20 proof every delete class rests on under the
+// inventory basis, and decide runs it before it reports any delete class for a
+// candidate it covers - a covered best-14 raw included, because a coverage row
+// names a copy of the bytes, not a licence to skip that proof. The candidate's
+// own --nas-keep20 row must map its key at the listed size, its readback may not
+// be earlier than the R2 object's last change, and no recorded mutation of its
+// path may be as new as that readback.
+//
+// A key carrying ANY derived identity is judged by this gate wherever its
+// inferred interval falls, not only where a direct row puts it inside a keep-20
+// window: the interval a derived row names is inferred, so it can place a key
+// inside a window no direct row names. Such a key passes only when every one of
+// its identities passes, and the rules - which carry no complete-days ledger -
+// cannot show the best-14 facts an inferred in-window interval would need, so it
+// is protected. Every refusal reports the one derived class, so a derived key is
+// never mistaken for an ordinary window key whose own row was merely absent.
+func (r *rules) inventoryWindowGate(o object, ids []identity) (class, string, bool) {
+	if r.NASBasis != basisInventory || !r.inventoryWindowCandidate(ids) {
+		return "", "", false
+	}
+	derived := derivedOnly(ids)
+	if _, ok := r.NASByKey[o.Key]; !ok {
+		if derived {
+			return protectInventoryDerivedIdentity, "derived_identity_without_own_nas_row", true
+		}
+		return protectNASOwnRowMissing, "nas_own_inventory_row_missing", true
+	}
+	if c, reason, stale := r.nasInventoryStale(o); stale {
+		if derived {
+			return protectInventoryDerivedIdentity, "derived_identity_" + reason, true
+		}
+		return c, reason, true
+	}
+	if derived && r.inBest14WindowAll(ids) {
+		// The best-14 gate needs the ledger's complete local days, which the
+		// rules do not carry: an inferred in-window interval is protected here
+		// rather than deleted on a claim this run cannot prove.
+		return protectInventoryDerivedIdentity, "derived_identity_in_best14_window", true
+	}
+	return "", "", false
+}
+
+// inventoryWindowCandidate reports whether a key's delete classes rest on the
+// inventory basis's keep-20 proof: any key with a derived identity, wherever its
+// inferred interval falls, and any key a direct identity puts inside its
+// stream's keep-20 window. A raw outside every window on direct rows alone is an
+// ordinary outside-window delete that needs no NAS evidence.
+func (r *rules) inventoryWindowCandidate(ids []identity) bool {
+	return len(ids) > 0 && (derivedOnly(ids) || r.inKeep20Window(ids))
 }
 
 // loadNASMutations loads the admission's own view of the pinned mutation list.
@@ -345,8 +398,10 @@ func (a *admission) admitNASInventory(r *rules, o object, row survivorRow) (clas
 		return protectSurvivorMutated, true
 	}
 	// A NAS inventory row is a keep-20 proof: the NAS lane never deletes those
-	// paths, so the copy is there for the window and not for a key outside it.
-	if !r.inKeep20Window(r.Identities[o.Key]) {
+	// paths, so the copy is there for the window and not for a key outside it. A
+	// key carrying a derived identity is judged by the wider question, exactly
+	// as the rules did, because its inferred interval is what names its window.
+	if !r.inventoryWindowCandidate(r.Identities[o.Key]) {
 		return protectNASOutsideWindow, true
 	}
 	// A candidate receipt, when the run carries one, still has to describe the
@@ -360,21 +415,35 @@ func (a *admission) admitNASInventory(r *rules, o object, row survivorRow) (clas
 	return "", false
 }
 
-// inventoryGates applies the inventory basis's two per-candidate proofs to any
-// in-window key, whatever survivor its row names: the candidate's own NAS
-// inventory row (the owner's keep-20-on-NAS rule) and, when the candidate is
-// inside its stream's best-14 window, the two best-14 facts. It is a no-op for a
-// key the pinned policy does not put inside its keep-20 window; such a key is an
-// ordinary outside-window delete that no NAS evidence is needed for.
+// inventoryGates applies the inventory basis's per-candidate proofs to any key
+// whose delete classes rest on them, whatever survivor its row names: the
+// candidate's own NAS inventory row (the owner's keep-20-on-NAS rule) and, when
+// the candidate is inside its stream's best-14 window, the two best-14 facts. It
+// is a no-op for a key the pinned policy does not put inside its keep-20 window;
+// such a key is an ordinary outside-window delete that no NAS evidence is needed
+// for.
+//
+// A key carrying any derived identity is judged here wherever its inferred
+// interval falls, because that inference can name a window no direct row names.
+// It passes only when it passes both gates; otherwise it is reported as
+// protect_inventory_derived_identity rather than as the finer refusal, so an
+// inferred identity is never mistaken for a catalogued one.
 func (a *admission) inventoryGates(r *rules, o object) (class, bool) {
 	ids := r.Identities[o.Key]
-	if !r.inKeep20Window(ids) {
+	derived := derivedOnly(ids)
+	if !derived && !r.inKeep20Window(ids) {
 		return "", false
 	}
 	if c, held := a.admitOwnNASRow(o); held {
+		if derived {
+			return protectInventoryDerivedIdentity, true
+		}
 		return c, true
 	}
 	if f := a.best14GateFor(r, o); f != nil {
+		if derived {
+			return protectInventoryDerivedIdentity, true
+		}
 		return f.class, true
 	}
 	return "", false
@@ -382,8 +451,9 @@ func (a *admission) inventoryGates(r *rules, o object) (class, bool) {
 
 // admitOwnNASRow proves the candidate's own NAS inventory row: the row mapping
 // exactly this key (managed/acct-47/<relative_path>) at exactly its listed size,
-// unrestated by any mutation at or after that row's readback. It is the keep-20
-// evidence the owner approved, and an R2 survivor is never a substitute for it.
+// read back no earlier than the R2 object's own last change and unrestated by
+// any mutation at or after that readback. It is the keep-20 evidence the owner
+// approved, and an R2 survivor is never a substitute for it.
 func (a *admission) admitOwnNASRow(o object) (class, bool) {
 	if !strings.HasPrefix(o.Key, managedNASPrefix) {
 		return protectNASOwnRowMissing, true
@@ -403,6 +473,11 @@ func (a *admission) admitOwnNASRow(o object) (class, bool) {
 	if err != nil {
 		return protectSurvivorUnverified, true
 	}
+	if verified.Unix() < o.MTime {
+		// The R2 object changed after the readback that names it: the row
+		// describes bytes the listing no longer carries.
+		return protectWindowStale, true
+	}
 	if nasMutatedAtOrAfter(a.nasMutations, path, verified) {
 		return protectSurvivorMutated, true
 	}
@@ -421,9 +496,17 @@ type gateFailure struct {
 // conditions name must hold, or the candidate is protected. A candidate outside
 // its stream's window needs neither, because the best-14 claim is not what holds
 // it. It returns nil when the gate does not apply or both facts hold.
+//
+// A key carrying a derived identity is judged over EVERY identity, derived rows
+// included: an inferred interval may name a best-14 window no direct row names,
+// so the narrower question would pass a key the wider one holds.
 func (a *admission) best14GateFor(r *rules, o object) *gateFailure {
 	ids := r.Identities[o.Key]
-	if !r.inBest14Window(ids) {
+	inWindow := r.inBest14Window(ids)
+	if derivedOnly(ids) {
+		inWindow = r.inBest14WindowAll(ids)
+	}
+	if !inWindow {
 		return nil
 	}
 	if f := a.best14DayFailure(r, ids); f != nil {
@@ -482,12 +565,25 @@ func localDay(unix int64, loc *time.Location) string {
 	return time.Unix(unix, 0).In(loc).Format("2006-01-02")
 }
 
-// localDays names each local day a clip's span touches. A clip ending exactly at
-// local midnight holds no bytes on the next day, so it names one day only.
+// localDays names EVERY local day a clip's span touches, in order, not only the
+// two the span's ends fall on: a clip running three local days holds bytes on
+// the middle one too, and the complete-days gate must judge it as well. A clip
+// ending exactly at local midnight holds no bytes on the next day, so it names
+// no day it does not touch.
 func localDays(start, end int64, loc *time.Location) []string {
-	out := []string{localDay(start, loc)}
-	if last := localDay(end-1, loc); last != out[0] {
-		out = append(out, last)
+	last := end - 1
+	if last < start {
+		last = start
 	}
-	return out
+	var out []string
+	for at := time.Unix(start, 0).In(loc); ; {
+		out = append(out, at.Format("2006-01-02"))
+		// The next local midnight, advanced in the stream's own zone so a span
+		// crossing a DST change still names the calendar days it really touches.
+		next := time.Date(at.Year(), at.Month(), at.Day()+1, 0, 0, 0, 0, loc)
+		if next.Unix() > last || next.Unix() <= at.Unix() {
+			return out
+		}
+		at = next
+	}
 }

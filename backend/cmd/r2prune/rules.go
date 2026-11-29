@@ -60,6 +60,12 @@ const (
 	protectNASOwnRowMissing    class = "protect_nas_own_inventory_row_missing"
 	protectBest14DayIncomplete class = "protect_best14_day_incomplete"
 	protectBest14CoverUnserved class = "protect_best14_cover_not_a_served_keep_row"
+	// protectInventoryDerivedIdentity holds a key carrying a derived identity
+	// that does not pass the inventory basis's own-NAS-row and best-14 gates. A
+	// derived interval is inferred, not a catalog row, so it can place a key
+	// inside a window its direct rows never name: nothing may delete that key on
+	// an R2 or NAS survivor without the same gates a direct identity passes.
+	protectInventoryDerivedIdentity class = "protect_inventory_derived_identity"
 )
 
 func (c class) deletes() bool {
@@ -169,6 +175,14 @@ func (r *rules) inBest14Window(ids []identity) bool {
 	if len(ids) == 0 || derivedOnly(ids) {
 		return false
 	}
+	return r.inBest14WindowAll(ids)
+}
+
+// inBest14WindowAll is inBest14Window over every identity, derived ones
+// included. A derived interval is inferred rather than a catalog row, so it may
+// not lift a hold; but on the inventory basis it may not hide a best-14 claim
+// either, so the admission gates ask this wider question.
+func (r *rules) inBest14WindowAll(ids []identity) bool {
 	for _, id := range ids {
 		if id.Start <= 0 || id.End <= id.Start {
 			continue
@@ -1168,8 +1182,23 @@ func (r *rules) keepEverything(key string, ids []identity) string {
 }
 
 // decide classifies one listed object. The order fixes the reported reason;
-// any protection wins over deletion.
+// any protection wins over deletion. Under the inventory basis every delete
+// class is re-proved by inventoryWindowGate first, whichever branch below named
+// it, so no class - the covered best-14 one included - can leave R2 without the
+// keep-20 facts that proof rests on.
 func (r *rules) decide(o object) (class, string) {
+	c, reason := r.decideClass(o)
+	if c.deletes() {
+		if gc, greason, held := r.inventoryWindowGate(o, r.Identities[o.Key]); held {
+			return gc, greason
+		}
+	}
+	return c, reason
+}
+
+// decideClass is decide's classification, without the inventory basis's final
+// delete gate.
+func (r *rules) decideClass(o object) (class, string) {
 	for _, p := range r.Prefixes {
 		if strings.HasPrefix(o.Key, p.Prefix) {
 			return p.Class, p.Reason
@@ -1197,7 +1226,10 @@ func (r *rules) decide(o object) (class, string) {
 	}
 	// A non-KE best-14 raw whose bytes serve on the public GSS page inside a
 	// stitched output goes from R2 even inside its 20-day window; the window
-	// keeps the NAS copy, not the R2 one. Every key protection still wins.
+	// keeps the NAS copy, not the R2 one. Every key protection still wins, and
+	// decide's inventory gate re-proves the keep-20 facts for this class too: a
+	// coverage row names a copy of the bytes, not a licence to skip the own-row
+	// and staleness facts every other window delete rests on.
 	if out, ok := r.coveredDelete(o, ids, r.Best14Coverage[o.Key]); ok && r.mapped(ids) {
 		return deleteBest14RawStitched, "covered_by:" + topPrefix(out)
 	}
