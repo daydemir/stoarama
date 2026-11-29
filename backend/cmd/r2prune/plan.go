@@ -73,6 +73,9 @@ func runPlan(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := adm.locked.checkBucket(r.Bucket, ""); err != nil {
+		return err
+	}
 	if err := os.Mkdir(*out, 0o700); err != nil {
 		return err
 	}

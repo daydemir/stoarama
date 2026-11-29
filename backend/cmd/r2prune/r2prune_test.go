@@ -127,17 +127,34 @@ func admissionFiles(t *testing.T, dir string, objects map[string]int64) (keep []
 // admissionArgs renders the admission flags for a plan or delete call.
 func admissionArgs(f ruleFiles) []string {
 	out := []string{"--survivors", f.survivors, "--nas-keep20", f.nasKeep20, "--best14-pins", f.best14Pins,
-		"--candidate-receipts", f.candidateReceipts, "--keep-previous", f.keepPrevious, "--keep-sources", f.keepSources}
+		"--candidate-receipts", f.candidateReceipts, "--keep-previous", f.keepPrevious, "--keep-sources", f.keepSources,
+		"--lock-readback", f.lockReadback, "--lock-bucket", f.lockBucket}
 	for _, x := range f.allowedPrefixes {
 		out = append(out, "--allowed-prefix", x)
-	}
-	for _, x := range f.survivorLockedPrefixes {
-		out = append(out, "--survivor-locked-prefix", x)
 	}
 	for _, k := range f.keep {
 		out = append(out, "--keep", k)
 	}
 	return out
+}
+
+// writeLock writes a bucket-lock read-back in Cloudflare's GET lock shape: one
+// indefinite, enabled rule per prefix.
+func writeLock(t *testing.T, dir, name string, prefixes ...string) string {
+	t.Helper()
+	rules := make([]lockRule, 0, len(prefixes))
+	for i, p := range prefixes {
+		rules = append(rules, lockRule{ID: fmt.Sprintf("rule-%d", i+1), Enabled: true, Prefix: p,
+			Condition: lockCondition{Type: "Indefinite"}})
+	}
+	body, err := json.Marshal(map[string]any{
+		"result":  map[string]any{"rules": rules},
+		"success": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFile(t, dir, name, string(body)+"\n")
 }
 
 func fixture(t *testing.T) (ruleFiles, map[string]int64) {
@@ -214,7 +231,8 @@ func fixtureWithAdmission(t *testing.T) (ruleFiles, map[string]int64) {
 	// exactly what it keeps now, must cover the one source it uses, and may
 	// only rest on survivors under a bucket-locked prefix.
 	files.allowedPrefixes = []string{"managed/", "joined/"}
-	files.survivorLockedPrefixes = []string{"managed/", "joined/"}
+	files.lockReadback = writeLock(t, dir, "lock.json", "managed/", "joined/")
+	files.lockBucket = "stoarama"
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
 	return files, objects
@@ -444,7 +462,8 @@ func keFixture(t *testing.T) (ruleFiles, *strings.Builder) {
 	})
 	files.candidateReceipts = filepath.Join(adir, "candidate-receipts.jsonl")
 	files.allowedPrefixes = []string{"managed/", "joined/"}
-	files.survivorLockedPrefixes = []string{"managed/", "joined/"}
+	files.lockReadback = writeLock(t, adir, "lock.json", "managed/", "joined/")
+	files.lockBucket = "stoarama"
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
 	return files, extra
@@ -742,7 +761,8 @@ func best14Fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, adir, out)
 	files.candidateReceipts = filepath.Join(adir, "candidate-receipts.jsonl")
 	files.allowedPrefixes = []string{"managed/", "joined/"}
-	files.survivorLockedPrefixes = []string{"managed/", "joined/"}
+	files.lockReadback = writeLock(t, adir, "lock.json", "managed/", "joined/")
+	files.lockBucket = "stoarama"
 	files.keepPrevious = files.keep[0]
 	files.keepSources = "served"
 	return files, out

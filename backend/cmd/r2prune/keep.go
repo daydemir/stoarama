@@ -165,7 +165,7 @@ type admission struct {
 	receipts  map[string]candidateReceipt
 	nas       map[string]nasReceipt
 	allowed   []string
-	locked    []string
+	locked    lockedPrefixes
 	sources   []string
 	maxAge    time.Duration // --nas-max-age, re-checked before every batch
 	pins      string        // SHA-256 of the pins file as planned
@@ -256,11 +256,11 @@ func (a *admission) allowedKey(key string) bool {
 }
 
 // survivorLocked reports whether an R2 survivor key sits under one of the
-// prefixes the operator read back from a live R2 bucket lock. A survivor under
-// any other prefix can be deleted or rewritten under this run's feet, so it is
-// not a proven copy.
+// prefixes an indefinite, enabled rule of the pinned bucket-lock read-back
+// names. A survivor under any other prefix can be deleted or rewritten under
+// this run's feet, so it is not a proven copy.
 func (a *admission) survivorLocked(key string) bool {
-	for _, p := range a.locked {
+	for _, p := range a.locked.prefixes {
 		if strings.HasPrefix(key, p) {
 			return true
 		}
@@ -274,13 +274,19 @@ func (a *admission) survivorLocked(key string) bool {
 func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if len(f.keep) == 0 || f.survivors == "" || f.nasKeep20 == "" || f.best14Pins == "" ||
 		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 ||
-		len(f.survivorLockedPrefixes) == 0 {
-		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous, --allowed-prefix and --survivor-locked-prefix are required")
+		f.lockReadback == "" || f.lockBucket == "" {
+		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous, --allowed-prefix, --lock-readback and --lock-bucket are required")
 	}
 	a := &admission{keep: map[string]keepObject{}, survivors: map[string]survivorRow{},
 		receipts: map[string]candidateReceipt{}, nas: map[string]nasReceipt{},
-		allowed: f.allowedPrefixes, locked: f.survivorLockedPrefixes,
-		loadedAt: clock().UTC(), files: f}
+		allowed: f.allowedPrefixes, loadedAt: clock().UTC(), files: f}
+	lockSrc, err := in.file(f.lockReadback)
+	if err != nil {
+		return nil, err
+	}
+	if a.locked, err = loadLock(lockSrc, f.lockBucket); err != nil {
+		return nil, err
+	}
 	for _, path := range f.keep {
 		src, err := in.file(path)
 		if err != nil {
@@ -308,7 +314,6 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err := a.loadNAS(in, f.nasKeep20); err != nil {
 		return nil, err
 	}
-	var err error
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
 		return nil, err
 	}

@@ -152,10 +152,10 @@ type ruleFiles struct {
 	// allowedPrefixes are the only key prefixes this run may delete under. They
 	// are values, not a file, and are pinned into the summary like one.
 	allowedPrefixes []string
-	// survivorLockedPrefixes are the only key prefixes an R2 survivor may sit
-	// under: each must be a prefix under a live R2 bucket lock, read back from
-	// the lock itself. Also a value, pinned like one.
-	survivorLockedPrefixes []string
+	// lockReadback is the pinned JSON body of Cloudflare's GET bucket lock
+	// response; the only source of the prefixes an R2 survivor may sit under.
+	// lockBucket is the bucket that read-back was taken from, a pinned value.
+	lockReadback, lockBucket string
 }
 
 func (f *ruleFiles) register(fs *flag.FlagSet) {
@@ -183,18 +183,13 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.candidateReceipts, "candidate-receipts", "", "independent candidate receipts JSONL: {key,size,etag,sha256,source}; the only source of a candidate's SHA-256")
 	fs.StringVar(&f.keepPrevious, "keep-previous", "", "the previous run's keep list; every key in it must still be in --keep with identical bytes")
 	fs.StringVar(&f.keepSources, "keep-sources", "", "comma-separated sources --keep must each cover at least once, e.g. served,rollback,ke-cover")
+	fs.StringVar(&f.lockReadback, "lock-readback", "", "JSON body of Cloudflare's GET bucket lock response, taken right before the run; only enabled rules with an Indefinite condition and a non-empty prefix admit an R2 survivor, and lock rules must not be modified during the run")
+	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
 	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
 		if v == "" {
 			return errors.New("empty --allowed-prefix")
 		}
 		f.allowedPrefixes = append(f.allowedPrefixes, v)
-		return nil
-	})
-	fs.Func("survivor-locked-prefix", "key prefix under a live R2 bucket lock (repeatable, at least one required); an R2 survivor must start with one", func(v string) error {
-		if v == "" {
-			return errors.New("empty --survivor-locked-prefix")
-		}
-		f.survivorLockedPrefixes = append(f.survivorLockedPrefixes, v)
 		return nil
 	})
 }
@@ -224,7 +219,7 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
 		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
 		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
-		"keep_previous": f.keepPrevious}
+		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback}
 	for name, p := range files {
 		if p == "" {
 			continue
@@ -249,8 +244,8 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 	if len(f.allowedPrefixes) > 0 {
 		out["allowed_prefixes"] = digestOf(f.allowedPrefixes)
 	}
-	if len(f.survivorLockedPrefixes) > 0 {
-		out["survivor_locked_prefixes"] = digestOf(f.survivorLockedPrefixes)
+	if f.lockBucket != "" {
+		out["lock_bucket"] = digestOf([]string{f.lockBucket})
 	}
 	if len(f.keepSourcesList()) > 0 {
 		out["keep_sources"] = digestOf(f.keepSourcesList())

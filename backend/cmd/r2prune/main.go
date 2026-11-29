@@ -7,7 +7,7 @@
 //	               --controller-protect J --picks K --keep F --survivors V \
 //	               --nas-keep20 N --best14-pins B --candidate-receipts R \
 //	               --keep-previous P --keep-sources L --allowed-prefix X \
-//	               --survivor-locked-prefix Z --out DIR
+//	               --lock-readback Z --lock-bucket B --out DIR
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
 //
@@ -16,8 +16,10 @@
 // protect-for-nas-20day.jsonl, the owner's r2-picks.json, the positive keep
 // list, one survivor proof per candidate key, one independent receipt per
 // candidate, the previous run's keep list and the prefixes this run may delete
-// under. Every R2 survivor must sit under a --survivor-locked-prefix read back
-// from a live R2 bucket lock; a survivor anywhere else is never trusted.
+// under. Every R2 survivor must sit under a prefix of an enabled, indefinite
+// rule in the pinned --lock-readback taken right before the run from
+// --lock-bucket; a survivor anywhere else is never trusted, and lock rules must
+// not be modified while the run is in flight.
 //
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.

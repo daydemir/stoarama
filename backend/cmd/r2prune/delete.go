@@ -205,6 +205,11 @@ func runDelete(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// The read-back must describe the same bucket every other input names: a
+	// lock list from another bucket says nothing about this one's survivors.
+	if err := adm.locked.checkBucket(r.Bucket, st.Bucket()); err != nil {
+		return err
+	}
 	fresh, err := in.file(*freshPath)
 	if err != nil {
 		return err
@@ -268,13 +273,14 @@ type runHeader struct {
 	FreshListingSHA256 string   `json:"fresh_listing_sha256"`
 	PinsSHA256         string   `json:"best14_pins_sha256"`
 	AllowedPrefixes    []string `json:"allowed_prefixes"`
-	// SurvivorLockedPrefixes are the bucket-locked prefixes every R2 survivor
-	// must sit under, as the operator read them back from the lock.
-	SurvivorLockedPrefixes []string `json:"survivor_locked_prefixes"`
-	KeepSources            []string `json:"keep_sources"`
-	NASMaxAge              string   `json:"nas_max_age"`
-	Limit                  int      `json:"limit"`
-	StartedAt              string   `json:"started_at"`
+	// LockReadbackSHA256 pins the bucket-lock read-back every R2 survivor's
+	// prefix must still come from, and LockBucket the bucket it was taken from.
+	LockReadbackSHA256 string   `json:"lock_readback_sha256"`
+	LockBucket         string   `json:"lock_bucket"`
+	KeepSources        []string `json:"keep_sources"`
+	NASMaxAge          string   `json:"nas_max_age"`
+	Limit              int      `json:"limit"`
+	StartedAt          string   `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -283,7 +289,7 @@ type runHeader struct {
 // were read, never from a second read of the same path.
 func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expectedSummary string, files ruleFiles) (runHeader, error) {
 	run := runHeader{Type: "run", AllowedPrefixes: files.allowedPrefixes,
-		SurvivorLockedPrefixes: files.survivorLockedPrefixes}
+		LockBucket: files.lockBucket}
 	if files.keepSources != "" {
 		run.KeepSources = files.keepSourcesList()
 	}
@@ -331,6 +337,7 @@ func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expecte
 		}
 	}
 	run.PinsSHA256 = run.Inputs["best14_pins"]
+	run.LockReadbackSHA256 = run.Inputs["lock_readback"]
 	run.RecentFrom, run.Release = sum.RecentFrom, sum.Release
 	return run, nil
 }
@@ -500,6 +507,10 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	if st.Bucket() != r.Bucket {
 		return abortBatch(rows, outcomeSkippedSurvivor, "bucket_mismatch:"+st.Bucket(), record)
 	}
+	// The lock read-back must be the store's bucket too, whoever the caller was.
+	if err := adm.locked.checkBucket(r.Bucket, st.Bucket()); err != nil {
+		return abortBatch(rows, outcomeSkippedSurvivor, "lock_bucket_mismatch:"+err.Error(), record)
+	}
 	// The only mutation boundary re-runs full admission for every row. A row
 	// with no survivor proof, a K key, or a candidate whose receipt is missing
 	// or mismatched never reaches a batch, whoever the caller was.
@@ -554,8 +565,12 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			continue
 		}
 		proven[row.Survivor.Key] = true
-		// An R2 survivor must sit under a prefix read back from a live bucket
-		// lock; a kept copy anywhere else is not frozen while this batch runs.
+		// An R2 survivor must sit under a prefix an indefinite, enabled rule of
+		// the pinned lock read-back names; a kept copy anywhere else is not
+		// frozen while this batch runs.
+		if len(adm.locked.prefixes) == 0 {
+			return abortBatch(rows, outcomeSkippedSurvivor, "lock_readback_has_no_indefinite_prefix:"+row.Survivor.Key, record)
+		}
 		if !adm.survivorLocked(row.Survivor.Key) {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_unlocked:"+row.Survivor.Key, record)
 		}

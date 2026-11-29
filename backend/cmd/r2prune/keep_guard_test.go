@@ -357,6 +357,12 @@ func TestInputChangeBetweenBatchesStopsBatchTwo(t *testing.T) {
 		"survivor proof changes": func(t *testing.T, f *twoBatchFixture) {
 			writeJSONL(t, f.files.survivors)
 		},
+		"lock read-back changes": func(t *testing.T, f *twoBatchFixture) {
+			// A read-back re-taken mid-run (or a lock rule edited) must never
+			// stand in for the one the batch's survivors were proven against.
+			writeLock(t, filepath.Dir(f.files.lockReadback), filepath.Base(f.files.lockReadback),
+				"joined/recovery/", "joined/staging/")
+		},
 		"fresh listing changes": func(t *testing.T, f *twoBatchFixture) {
 			// A listing re-taken mid-run must never stand in for the one the
 			// batch's identities were checked against.
@@ -426,38 +432,220 @@ func (f *twoBatchFixture) appendKeep(t *testing.T, path string, rows ...any) {
 	}
 }
 
-// TestSurvivorLockedPrefixIsRequiredAndPinned refuses a run with no locked
-// prefix and refuses a delete whose locked set is not the plan's, before any
-// wire call: widening the lock set is a new proof, not a rerun.
-func TestSurvivorLockedPrefixIsRequiredAndPinned(t *testing.T) {
+// TestLockReadbackIsRequiredAndPinned refuses a run with no lock read-back and
+// refuses a delete whose read-back is not the plan's, before any wire call:
+// widening the lock set is a new proof, not a rerun.
+func TestLockReadbackIsRequiredAndPinned(t *testing.T) {
 	a := newAdmissionFixture(t)
 	fresh, summary, manifest, _ := a.plan(t, map[string]int64{a.cand: 100, a.cover: 400, a.ke: 106})
-	// Required: a run with no locked prefix never loads.
-	held := a.files.survivorLockedPrefixes
-	a.files.survivorLockedPrefixes = nil
+	// Required: a run with no read-back never loads.
+	heldPath, heldBucket := a.files.lockReadback, a.files.lockBucket
+	a.files.lockReadback, a.files.lockBucket = "", ""
 	if _, err := loadAdmission(newInputSet(), a.files); err == nil ||
-		!strings.Contains(err.Error(), "--survivor-locked-prefix") {
-		t.Fatalf("a run with no locked survivor prefix must refuse, got %v", err)
+		!strings.Contains(err.Error(), "--lock-readback") {
+		t.Fatalf("a run with no lock read-back must refuse, got %v", err)
 	}
-	a.files.survivorLockedPrefixes = held
-	// Pinned: a delete that widens the set no longer matches the reviewed plan.
+	a.files.lockReadback, a.files.lockBucket = heldPath, heldBucket
+	// A read-back naming no bucket also refuses.
+	a.files.lockBucket = ""
+	if _, err := loadAdmission(newInputSet(), a.files); err == nil ||
+		!strings.Contains(err.Error(), "--lock-bucket") {
+		t.Fatalf("a run with no --lock-bucket must refuse, got %v", err)
+	}
+	a.files.lockBucket = heldBucket
+	// Pinned: a delete whose read-back moved no longer matches the plan.
 	fake := newFakeStore("stoarama", map[string]fakeObject{a.cover: {400, coverETag}, a.cand: {100, "e"}, a.ke: {106, keETag}})
-	if _, err := a.deleteAgainst(t, fake, fresh, summary, manifest, "--survivor-locked-prefix", "joined/staging/"); err == nil {
-		t.Fatal("a changed --survivor-locked-prefix must refuse the run")
+	widened := writeLock(t, t.TempDir(), "lock.json", "joined/recovery/", "joined/staging/")
+	if _, err := a.deleteAgainst(t, fake, fresh, summary, manifest, "--lock-readback", widened); err == nil {
+		t.Fatal("a changed --lock-readback must refuse the run")
 	}
 	if fake.deleteCount() != 0 || len(fake.heads) != 0 {
-		t.Fatalf("a changed lock set sent %d deletes and %d HEADs", fake.deleteCount(), len(fake.heads))
+		t.Fatalf("a changed lock read-back sent %d deletes and %d HEADs", fake.deleteCount(), len(fake.heads))
 	}
 }
 
-// TestSurvivorMustSitUnderBucketLock keeps an R2 survivor outside every
-// --survivor-locked-prefix: it is refused at plan and again at the batch
+// TestLockReadbackAdmitsOnlyIndefiniteEnabledRules derives the locked prefixes
+// from the read-back alone: only an enabled rule with an Indefinite condition
+// and a non-empty prefix freezes a survivor. Age or Date conditions, disabled
+// rules and an empty prefix each contribute nothing, so the cover survivor sits
+// outside every derived prefix and the candidate is kept.
+func TestLockReadbackAdmitsOnlyIndefiniteEnabledRules(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rule  lockRule
+		admit bool
+	}{
+		"indefinite enabled admits": {lockRule{Enabled: true, Prefix: "joined/recovery/", Condition: lockCondition{"Indefinite"}}, true},
+		"age condition refuses":     {lockRule{Enabled: true, Prefix: "joined/recovery/", Condition: lockCondition{"Age"}}, false},
+		"date condition refuses":    {lockRule{Enabled: true, Prefix: "joined/recovery/", Condition: lockCondition{"Date"}}, false},
+		"disabled refuses":          {lockRule{Enabled: false, Prefix: "joined/recovery/", Condition: lockCondition{"Indefinite"}}, false},
+		"empty prefix refuses":      {lockRule{Enabled: true, Prefix: "", Condition: lockCondition{"Indefinite"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAdmissionFixture(t)
+			body, err := json.Marshal(map[string]any{
+				"result":  map[string]any{"rules": []lockRule{tc.rule}},
+				"success": true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.files.lockReadback = writeFile(t, t.TempDir(), "lock.json", string(body)+"\n")
+			got, reason, sum := planOne(t, a, 100)
+			if tc.admit {
+				if got == protectSurvivorUnlocked {
+					t.Fatalf("an indefinite enabled rule must admit, got %s (%s)", got, reason)
+				}
+				if sum.Delete.Objects != 1 {
+					t.Fatalf("want the candidate admitted, got %+v (%+v)", sum.Delete, sum.ByClass)
+				}
+				return
+			}
+			if got != protectSurvivorUnlocked || reason != "survivor_unlocked" {
+				t.Fatalf("got %s (%s), want survivor_unlocked", got, reason)
+			}
+			if sum.Delete.Objects != 0 || sum.ByClass[protectSurvivorUnlocked] == nil {
+				t.Fatalf("a rule that names no indefinite prefix must protect: %+v %+v", sum.Delete, sum.ByClass)
+			}
+		})
+	}
+}
+
+// TestLockReadbackBareRulesShape accepts the {"rules":[...]} body Cloudflare's
+// dashboard export uses, so a re-saved read-back is not silently empty.
+func TestLockReadbackBareRulesShape(t *testing.T) {
+	a := newAdmissionFixture(t)
+	body, err := json.Marshal(map[string]any{"rules": []lockRule{
+		{Enabled: true, Prefix: "joined/recovery/", Condition: lockCondition{"Indefinite"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.files.lockReadback = writeFile(t, t.TempDir(), "lock.json", string(body)+"\n")
+	if _, _, sum := planOne(t, a, 100); sum.Delete.Objects != 1 {
+		t.Fatalf("the bare rules shape must admit: %+v (%+v)", sum.Delete, sum.ByClass)
+	}
+}
+
+// TestLockReadbackSuccessFalseRefuses refuses a body the service itself calls
+// unsuccessful, at plan and before any wire call in delete.
+func TestLockReadbackSuccessFalseRefuses(t *testing.T) {
+	a := newAdmissionFixture(t)
+	body, err := json.Marshal(map[string]any{
+		"result": map[string]any{"rules": []lockRule{
+			{Enabled: true, Prefix: "joined/recovery/", Condition: lockCondition{"Indefinite"}}}},
+		"success": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.files.lockReadback = writeFile(t, t.TempDir(), "lock.json", string(body)+"\n")
+	if _, err := loadAdmission(newInputSet(), a.files); err == nil || !strings.Contains(err.Error(), "success:false") {
+		t.Fatalf("success:false must refuse the run, got %v", err)
+	}
+	dir := t.TempDir()
+	fresh := writeFile(t, dir, "snapshot.tsv", a.cand+"\t100\te\t"+fmt.Sprint(w0)+"\n")
+	args := append([]string{"--snapshot", fresh, "--out", filepath.Join(dir, "plan")}, a.ruleFlags()...)
+	if err := runPlan(args); err == nil {
+		t.Fatal("plan must refuse a success:false read-back")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "plan")); !os.IsNotExist(err) {
+		t.Fatalf("a refused plan wrote an output directory: %v", err)
+	}
+}
+
+// TestLockReadbackWrongBucketRefuses requires the read-back's bucket to equal
+// the protect file's and the store's.
+func TestLockReadbackWrongBucketRefuses(t *testing.T) {
+	a := newAdmissionFixture(t)
+	// The read-back's bucket is the --lock-bucket it was taken from; anything
+	// but the protect file's bucket is another bucket's lock list.
+	a.files.lockBucket = "other-bucket"
+	dir := t.TempDir()
+	snapshot := writeFile(t, dir, "snapshot.tsv", a.cand+"\t100\te\t"+fmt.Sprint(w0)+"\n")
+	out := filepath.Join(dir, "plan")
+	args := []string{"--snapshot", snapshot, "--out", out, "--identities", a.files.identities, "--db-protect", a.files.dbProtect,
+		"--closure", a.files.closure, "--controller-protect", a.files.controller, "--picks", a.files.picks,
+		"--recent-from", a.files.recentFrom}
+	args = append(args, admissionArgs(a.files)...)
+	if err := runPlan(args); err == nil || !strings.Contains(err.Error(), "not the protect file's bucket") {
+		t.Fatalf("plan must refuse a read-back from another bucket, got %v", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("a refused plan wrote an output directory: %v", err)
+	}
+	// Delete refuses it too, before any HEAD or DeleteObjects: a read-back for
+	// another bucket is not the one the plan pinned.
+	a.files.lockBucket = "stoarama"
+	fresh, summary, manifest, _ := a.plan(t, map[string]int64{a.cand: 100, a.cover: 400, a.ke: 106})
+	a.files.lockBucket = "other-bucket"
+	fake := newFakeStore("stoarama", map[string]fakeObject{a.cand: {100, "e"}, a.cover: {400, coverETag}})
+	if _, err := a.deleteAgainst(t, fake, fresh, summary, manifest); err == nil {
+		t.Fatal("delete must refuse a read-back from another bucket")
+	}
+	if fake.deleteCount() != 0 || len(fake.heads) != 0 {
+		t.Fatalf("a refused run sent %d deletes and %d HEADs", fake.deleteCount(), len(fake.heads))
+	}
+	// A store on another bucket than the read-back is refused at the boundary.
+	a2 := newAdmissionFixture(t)
+	fresh2, summary2, manifest2, _ := a2.plan(t, map[string]int64{a2.cand: 100, a2.cover: 400, a2.ke: 106})
+	other := newFakeStore("other-bucket", map[string]fakeObject{a2.cand: {100, "e"}, a2.cover: {400, coverETag}, a2.ke: {106, keETag}})
+	if _, err := a2.deleteAgainst(t, other, fresh2, summary2, manifest2); err == nil {
+		t.Fatal("a store on another bucket must refuse the run")
+	}
+	if other.deleteCount() != 0 {
+		t.Fatalf("a refused run sent %d deletes", other.deleteCount())
+	}
+}
+
+// TestLockReadbackWithNoIndefinitePrefixRefusesR2Survivor proves an empty lock
+// list is not a licence: with zero usable prefixes no R2 survivor is admitted
+// and the boundary aborts any hand-built one. A NAS survivor is unaffected.
+func TestLockReadbackWithNoIndefinitePrefixRefusesR2Survivor(t *testing.T) {
+	a := newAdmissionFixture(t)
+	a.files.lockReadback = writeLock(t, t.TempDir(), "lock.json")
+	got, reason, sum := planOne(t, a, 100)
+	if got != protectSurvivorUnlocked || reason != "survivor_unlocked" || sum.Delete.Objects != 0 {
+		t.Fatalf("an empty lock list must protect the R2 survivor, got %s (%s) %+v", got, reason, sum.Delete)
+	}
+	adm, err := loadAdmission(newInputSet(), a.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := object{Key: a.cand, Size: 100, ETag: "e", MTime: w0}
+	r.Fresh = map[string]object{a.cand: o}
+	proof := adm.survivors[a.cand].Survivor
+	row := manifestRow{Key: a.cand, Size: 100, ETag: "e", MTime: w0, Class: deleteRawOutsideWindow,
+		SHA256: shaOf(a.cand), Survivor: &proof}
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		a.cand: {100, "e"}, a.cover: {400, coverETag}, a.ke: {106, keETag}})
+	if err := deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
+		func(rows []ledgerRow) error { return nil }); err == nil {
+		t.Fatal("the boundary must refuse an R2 survivor with no locked prefix")
+	}
+	if fake.deleteCount() != 0 {
+		t.Fatalf("a refused batch sent %d DeleteObjects", fake.deleteCount())
+	}
+	// A NAS survivor does not depend on the lock at all.
+	writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
+		Survivor: survivorRef{Store: "nas", RelativePath: "nas/old.mp4", Size: 100, SHA256: shaOf(a.cand), Kind: "same"}})
+	writeJSONL(t, a.files.nasKeep20, map[string]any{"relative_path": "nas/old.mp4", "size": 100,
+		"sha256": shaOf(a.cand), "verified_at": time.Now().UTC().Format(time.RFC3339)})
+	if _, _, sum := planOne(t, a, 100); sum.Delete.Objects != 1 {
+		t.Fatalf("a NAS survivor must not need a lock prefix: %+v (%+v)", sum.Delete, sum.ByClass)
+	}
+}
+
+// TestSurvivorMustSitUnderBucketLock keeps an R2 survivor outside every prefix
+// the pinned lock read-back names: it is refused at plan and again at the batch
 // boundary, so the reviewed plan can never rest on a copy that is not frozen.
 func TestSurvivorMustSitUnderBucketLock(t *testing.T) {
 	for name, mutate := range map[string]func(t *testing.T, a *admissionFixture){
 		"cover survivor unlocked": func(t *testing.T, a *admissionFixture) {
 			// The default cover sits under joined/recovery/; lock only managed/.
-			a.files.survivorLockedPrefixes = []string{"managed/"}
+			a.files.lockReadback = writeLock(t, t.TempDir(), "lock.json", "managed/")
 		},
 		"survivor outside the nested lock": func(t *testing.T, a *admissionFixture) {
 			// K holds the copy, and the covers bind it — but it sits under
@@ -469,7 +657,7 @@ func TestSurvivorMustSitUnderBucketLock(t *testing.T) {
 				keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"})
 			writeJSONL(t, a.files.survivors, survivorRow{Key: a.cand, SHA256: shaOf(a.cand),
 				Survivor: survivorRef{Store: "r2", Key: other, Size: 400, SHA256: shaOf(other), Kind: "cover"}})
-			a.files.survivorLockedPrefixes = []string{"joined/recovery/"}
+			a.files.lockReadback = writeLock(t, t.TempDir(), "lock.json", "joined/recovery/")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1038,14 +1226,14 @@ func TestEmptyRunWritesTheHeader(t *testing.T) {
 	if len(header.AllowedPrefixes) != 2 || strings.Join(header.KeepSources, ",") != "ke-cover,ke-serve" {
 		t.Fatalf("the header must pin the prefixes and sources: %+v", header)
 	}
-	// The bucket-locked survivor prefixes are pinned here and in the summary's
-	// list digest, so a rerun cannot widen them unnoticed.
-	if len(header.SurvivorLockedPrefixes) != 1 || header.SurvivorLockedPrefixes[0] != "joined/recovery/" {
-		t.Fatalf("the header must pin the survivor lock prefixes: %+v", header)
+	// The bucket-lock read-back is pinned here and in the summary's file
+	// digest, so a rerun cannot widen the lock set unnoticed.
+	if header.LockReadbackSHA256 == "" || header.LockBucket != "stoarama" {
+		t.Fatalf("the header must pin the lock read-back: %+v", header)
 	}
 	if header.Inputs["allowed_prefixes"] == "" || header.Inputs["keep_sources"] == "" ||
 		header.Inputs["candidate_receipts"] == "" || header.Inputs["keep_previous"] == "" ||
-		header.Inputs["survivor_locked_prefixes"] == "" {
+		header.Inputs["lock_readback"] == "" || header.Inputs["lock_bucket"] == "" {
 		t.Fatalf("the header must pin every new input: %+v", header.Inputs)
 	}
 	if fake.deleteCount() != 0 {
