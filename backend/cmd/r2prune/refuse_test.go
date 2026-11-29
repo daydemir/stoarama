@@ -313,3 +313,12 @@ func TestRefuseRejectsKeysThatDifferFromTheObject(t *testing.T) {
 		t.Fatalf("well-formed 1- and 2-column rows must parse: %v %v", err, set)
 	}
 }
+
+func TestGenerationIDsAreLowercaseOnly(t *testing.T) {
+	if !isGenerationID("8b33b273798439d631db2d4072d471e2") {
+		t.Fatal("a lowercase 32-hex id must be accepted")
+	}
+	if isGenerationID("8B33B273798439D631DB2D4072D471E2") {
+		t.Fatal("an upper-case id must be refused so live/rollback cannot be disguised")
+	}
+}

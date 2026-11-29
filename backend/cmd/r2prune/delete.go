@@ -290,9 +290,18 @@ type runHeader struct {
 	// the exact roster keys the owner approved to leave, and how many.
 	RefuseReleaseSHA256 string `json:"refuse_release_sha256,omitempty"`
 	RefuseReleaseKeys   int    `json:"refuse_release_keys"`
-	NASMaxAge           string `json:"nas_max_age"`
-	Limit               int    `json:"limit"`
-	StartedAt           string `json:"started_at"`
+	// OldGenerationSHA256 and OldGenerationKeys pin the pinned old-generation
+	// release rows this run judged candidates against, and how many keys they
+	// held. CurrentGenerations records the live and rollback ids they excluded.
+	OldGenerationSHA256 string   `json:"old_generation_sha256,omitempty"`
+	OldGenerationKeys   int      `json:"old_generation_keys"`
+	CurrentGenerations  []string `json:"current_generations,omitempty"`
+	// RetireWithoutSurvivor records the pinned acknowledgement that let an
+	// old-generation release delete with no survivor row, empty when none did.
+	RetireWithoutSurvivor string `json:"retire_without_survivor,omitempty"`
+	NASMaxAge             string `json:"nas_max_age"`
+	Limit                 int    `json:"limit"`
+	StartedAt             string `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -383,6 +392,11 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 	run.PinsSHA256 = adm.pins
 	run.RefuseSHA256, run.RefuseKeys = adm.refuseDigest, adm.refuseCount
 	run.RefuseReleaseSHA256, run.RefuseReleaseKeys = adm.releaseDigest, adm.releaseCount
+	run.OldGenerationSHA256, run.OldGenerationKeys = adm.oldGenDigest, adm.oldGenCount
+	run.CurrentGenerations = adm.currentGenerations
+	if adm.retire {
+		run.RetireWithoutSurvivor = oldGenerationBasis
+	}
 	// The header is on disk before any HEAD or DeleteObjects: a crash must
 	// leave the run's own pins behind it.
 	if err := enc.Encode(run); err != nil {
@@ -455,7 +469,7 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 		// proof against the files as they are now. This runs before the row's
 		// own digest is compared so a key the keep list holds reports that,
 		// not a receipt it never needed.
-		if c, held := adm.admit(planned); held {
+		if c, held := adm.admit(planned, row.Class); held {
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected, Detail: string(c) + ":" + admissionReason[c]}})
 		}
 		sha, ok := adm.candidateSHA(planned)
@@ -465,6 +479,19 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 			// and its bytes are unproven, so the key stays.
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
 				Detail: string(protectCandidateUnverified) + ":" + admissionReason[protectCandidateUnverified]}})
+		}
+		if adm.retireWithoutSurvivor(row.Key, row.Class) {
+			// The retirement row names no survivor by design, and its basis is
+			// re-proved above; a row that carried one anyway is not this plan.
+			if row.Survivor != nil {
+				return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
+					Detail: string(protectSurvivorUnknown) + ":retirement_row_carries_a_survivor"}})
+			}
+			batch = append(batch, row)
+			if len(batch) >= deleteBatchSize {
+				return flush()
+			}
+			return nil
 		}
 		// The batch HEAD proves the manifest's survivor; admission proves the
 		// survivors file's. They must be the same copy or the key stays.
@@ -539,7 +566,12 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	// or mismatched never reaches a batch, whoever the caller was.
 	for _, row := range rows {
 		if row.Survivor == nil {
-			return abortBatch(rows, outcomeSkippedSurvivor, "no_survivor_proof:"+row.Key, record)
+			// Only the old-generation retirement class may carry no survivor,
+			// and even then its own basis (receipt bytes plus the pinned
+			// old-generation row) is re-proved below.
+			if row.Class != deleteOldGenerationOnly {
+				return abortBatch(rows, outcomeSkippedSurvivor, "no_survivor_proof:"+row.Key, record)
+			}
 		}
 		o := object{Key: row.Key, Size: row.Size, ETag: row.ETag, MTime: row.MTime}
 		// The rules themselves are re-decided too: the Keep Everything roster
@@ -548,13 +580,19 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		if class, reason := r.decide(o); !class.deletes() || class != row.Class {
 			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_rules_"+string(class)+":"+reason+":"+row.Key, record)
 		}
-		if c, held := adm.admit(o); held {
+		if c, held := adm.admit(o, row.Class); held {
 			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_"+string(c), record)
 		}
 		if sha, ok := adm.candidateSHA(o); !ok || sha != row.SHA256 {
 			return abortBatch(rows, outcomeSkippedSurvivor, "candidate_unverified:"+row.Key, record)
 		}
-		if proof, ok := adm.survivors[row.Key]; !ok || *row.Survivor != proof.Survivor {
+		if adm.retireWithoutSurvivor(row.Key, row.Class) {
+			// A retirement has no copy to compare or HEAD, and a row that names
+			// one anyway is not this plan's row.
+			if row.Survivor != nil {
+				return abortBatch(rows, outcomeSkippedSurvivor, "retirement_row_carries_a_survivor:"+row.Key, record)
+			}
+		} else if proof, ok := adm.survivors[row.Key]; !ok || *row.Survivor != proof.Survivor {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_differs_from_proof:"+row.Key, record)
 		}
 		// The row must still be exactly what the fresh listing holds. A key the
@@ -592,7 +630,7 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	// the K row's, so the K ETag is the HEAD's ETag.
 	headETag := map[string]string{}
 	for _, row := range rows {
-		if row.Survivor.Store != "r2" || proven[row.Survivor.Key] {
+		if row.Survivor == nil || row.Survivor.Store != "r2" || proven[row.Survivor.Key] {
 			continue
 		}
 		proven[row.Survivor.Key] = true
@@ -621,7 +659,7 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	// any other value digests nothing, so neither may stand in: such a row
 	// aborts the batch instead of resting on the receipt alone.
 	for _, row := range rows {
-		if row.Survivor.Store != "r2" || row.Survivor.Kind != "same" {
+		if row.Survivor == nil || row.Survivor.Store != "r2" || row.Survivor.Kind != "same" {
 			continue
 		}
 		etag := headETag[row.Survivor.Key]
@@ -653,7 +691,7 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	}
 	// (e) A NAS receipt that was live at run start may have aged out.
 	for _, row := range rows {
-		if row.Survivor.Store != "nas" {
+		if row.Survivor == nil || row.Survivor.Store != "nas" {
 			continue
 		}
 		path := row.Survivor.RelativePath

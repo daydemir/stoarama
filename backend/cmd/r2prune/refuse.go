@@ -142,24 +142,52 @@ func parseRelease(src sourceFile, set map[string]bool) (int, error) {
 }
 
 // checkRelease refuses the whole run for a release key that does not satisfy
-// both release conditions: K holds at least one `served` row whose cover binding
-// matches the candidate receipt's bytes, and K holds no row for the key itself
-// (so no generation registry can contain it). It runs at load time and again at
-// every batch boundary.
+// either release basis. The served-cover basis holds when K holds at least one
+// `served` row whose cover binding matches the candidate receipt's bytes. The
+// old-generation basis holds when --old-generation-keys names the key at
+// exactly its candidate listing size. Both require that K holds no row for the
+// key itself (so no generation registry can contain it). It runs at load time
+// and again at every batch boundary.
 func (a *admission) checkRelease(key string) error {
 	if _, ok := a.keep[key]; ok {
 		return fmt.Errorf("refuse-release key %q is a keep-list row: a generation registry may contain it, so it stays refused", key)
 	}
 	receipt, ok := a.receipts[key]
 	if !ok {
-		return fmt.Errorf("refuse-release key %q has no candidate receipt: no served cover can be bound to it", key)
+		return fmt.Errorf("refuse-release key %q has no candidate receipt: no served cover can be bound to it, and no listing size can be compared", key)
 	}
 	for _, k := range a.keep {
 		if k.Source == keepSourceServed && k.covers(key, receipt.Size, receipt.SHA256) {
 			return nil
 		}
 	}
-	return fmt.Errorf("refuse-release key %q is bound to no served cover: no served keep-list row covers its receipt bytes", key)
+	// The old-generation basis is alternate, not additional: the object must be
+	// named by the pinned list at exactly the bytes the receipt read.
+	if size, ok := a.oldGen[key]; ok {
+		if size == receipt.Size {
+			return nil
+		}
+		return fmt.Errorf("refuse-release key %q is listed in --old-generation-keys at %d bytes, not the candidate's %d", key, size, receipt.Size)
+	}
+	return fmt.Errorf("refuse-release key %q is bound to no served cover and named by no --old-generation-keys row", key)
+}
+
+// retireWithoutSurvivor reports whether this key may leave with no survivor row
+// at all: only under the exact retire acknowledgement, only for a key the
+// pinned release list named and the pinned old-generation list holds, never for
+// a K row, and only for a row the rules put in a delete class.
+func (a *admission) retireWithoutSurvivor(key string, c class) bool {
+	if !a.retire || !c.deletes() {
+		return false
+	}
+	if !a.release[key] {
+		return false
+	}
+	if _, ok := a.keep[key]; ok {
+		return false
+	}
+	_, ok := a.oldGen[key]
+	return ok
 }
 
 // refused reports whether a key is on the refuse roster. Only a candidate is

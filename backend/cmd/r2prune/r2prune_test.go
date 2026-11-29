@@ -145,6 +145,15 @@ func admissionArgs(f ruleFiles) []string {
 	for _, r := range f.refuseRelease {
 		out = append(out, "--refuse-release", r)
 	}
+	for _, r := range f.oldGenerationKeys {
+		out = append(out, "--old-generation-keys", r)
+	}
+	if f.currentGenerations != "" {
+		out = append(out, "--current-generations", f.currentGenerations)
+	}
+	if f.retireWithoutSurvivor != "" {
+		out = append(out, "--retire-without-survivor", f.retireWithoutSurvivor)
+	}
 	return out
 }
 
