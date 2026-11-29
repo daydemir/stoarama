@@ -52,6 +52,9 @@ func newLineageFixture(t *testing.T, mutate func(*lineageFixture)) *lineageFixtu
 	// the keep-20 window, outside the best-14 one.
 	a.addIdentities(t, fmt.Sprintf("col\t%s\t10\t%d\t%d\t900\tf\t0\ta_folder\t1", lineageOut, w0+day, w0+day+3600))
 	appendDBProtect(t, a.files.dbProtect, "page_link\t"+lineageOut)
+	// Its two inputs are direct catalog raws of the same non-KE stream.
+	a.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t40\tf\t0\ta_folder\t1", lineageSrcA, w0+day, w0+day+1800))
+	a.addIdentities(t, fmt.Sprintf("raw\t%s\t10\t%d\t%d\t60\tf\t0\ta_folder\t1", lineageSrcB, w0+day+1800, w0+day+3600))
 	f.verified = time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	writeJSONL(t, a.files.nasKeep20,
 		nasReceipt{RelativePath: nasPath(lineageSrcA), Size: 40, VerifiedAt: f.verified.Format(time.RFC3339)},
@@ -447,6 +450,46 @@ func TestLineageEveryOtherHoldStillProtects(t *testing.T) {
 			t.Fatalf("a key under an unreleased controller prefix must stay, got %s %+v", got, sum.Delete)
 		}
 	})
+	t.Run("source is not a direct catalog raw", func(t *testing.T) {
+		for name, line := range map[string]string{
+			"absent":     "",
+			"collated":   fmt.Sprintf("col\t%s\t10\t%d\t%d\t40\tf\t0\ta_folder\t1", lineageSrcA, w0+day, w0+day+1800),
+			"other size": fmt.Sprintf("raw\t%s\t10\t%d\t%d\t41\tf\t0\ta_folder\t1", lineageSrcA, w0+day, w0+day+1800),
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newLineageFixture(t, func(f *lineageFixture) {
+					f.files.identities = writeFile(t, f.dir, "ids-src.tsv", dropLines(t, f.files.identities, lineageSrcA)+line+"\n")
+				})
+				all, reasons, sum := lineagePlanAll(t, f, lineageBench())
+				if got := all[lineageOut]; got != protectLineageUnproven || reasons[lineageOut] != lineageSourceNotCatalogRaw || sum.Delete.Objects != 0 {
+					t.Fatalf("a source that is no direct catalog raw must protect, got %s %s %+v", got, reasons[lineageOut], sum.Delete)
+				}
+			})
+		}
+	})
+	t.Run("keep everything source", func(t *testing.T) {
+		// A non-KE output whose inputs include a raw of a Keep Everything stream:
+		// that raw is on the NAS at its size, so only the KE rule can keep it.
+		const keSrc = "managed/acct-47/ke_folder/src-k.mp4"
+		f := newLineageFixture(t, func(f *lineageFixture) {
+			f.addIdentities(t, fmt.Sprintf("raw\t%s\t20\t%d\t%d\t30\tf\t0\tke_folder\t1", keSrc, w0+day, w0+day+600))
+			addRow(t, f.files.nasKeep20, fmt.Sprintf(`{"relative_path":%q,"size":30,"verified_at":%q}`,
+				nasPath(keSrc), f.verified.Format(time.RFC3339)))
+			f.files.lineage = writeFile(t, f.dir, "lineage-ke.jsonl",
+				lineageJSON(lineageOut, 900, lineageSrcA, 40, lineageSrcB, 60, keSrc, 30))
+		})
+		r, err := f.files.load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, reason := r.decide(object{Key: lineageOut, Size: 900, MTime: w0}); got != protectKeepEverything || reason != lineageSourceKeepEverything {
+			t.Fatalf("a Keep Everything source keeps the stitched copy, got %s %s", got, reason)
+		}
+		all, _, sum := lineagePlanAll(t, f, lineageBench())
+		if got := all[lineageOut]; got != protectKeepEverything || sum.Delete.Objects != 0 {
+			t.Fatalf("a Keep Everything source keeps the stitched copy, got %s %+v", got, sum.Delete)
+		}
+	})
 	t.Run("raw kind", func(t *testing.T) {
 		f := newLineageFixture(t, func(f *lineageFixture) {
 			f.files.identities = writeFile(t, f.dir, "ids.tsv",
@@ -469,7 +512,9 @@ func TestLineageBest14GateStillApplies(t *testing.T) {
 		f.files.identities = writeFile(t, f.dir, "ids.tsv",
 			fmt.Sprintf("col\t%s\t10\t%d\t%d\t900\tf\t0\ta_folder\t1\n", lineageOut, w0+4*day, w0+4*day+3600)+
 				fmt.Sprintf("raw\t%s\t20\t%d\t%d\t106\tf\t0\tke_folder\t1\n", f.ke, w0-30*day, w0-30*day+60)+
-				fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1\n", f.cand, w0-30*day, w0-30*day+60))
+				fmt.Sprintf("raw\t%s\t10\t%d\t%d\t100\tf\t0\ta_folder\t1\n", f.cand, w0-30*day, w0-30*day+60)+
+				fmt.Sprintf("raw\t%s\t10\t%d\t%d\t40\tf\t0\ta_folder\t1\n", lineageSrcA, w0+4*day, w0+4*day+1800)+
+				fmt.Sprintf("raw\t%s\t10\t%d\t%d\t60\tf\t0\ta_folder\t1\n", lineageSrcB, w0+4*day+1800, w0+4*day+3600))
 	}
 	t.Run("incomplete day", func(t *testing.T) {
 		f := newLineageFixture(t, func(f *lineageFixture) {
@@ -623,4 +668,20 @@ func TestLineageSourceMovesBeforeTheWireStops(t *testing.T) {
 	if fake.deleteCount() != 0 || !fake.keeps(lineageOut) {
 		t.Fatalf("nothing may be deleted on an unproven source, got %d", fake.deleteCount())
 	}
+}
+
+// dropLines returns a file's lines without those naming key, newline-terminated.
+func dropLines(t *testing.T, path, key string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &strings.Builder{}
+	for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+		if line != "" && !strings.Contains(line, "\t"+key+"\t") {
+			out.WriteString(line + "\n")
+		}
+	}
+	return out.String()
 }

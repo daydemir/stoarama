@@ -26,6 +26,8 @@ const (
 	lineageSourceSizeDiffers     = "lineage_source_size_differs"
 	lineageSourceVerifiedInvalid = "lineage_source_verified_at_invalid"
 	lineageSourceMutated         = "lineage_source_nas_mutated"
+	lineageSourceNotCatalogRaw   = "lineage_source_not_a_direct_catalog_raw"
+	lineageSourceKeepEverything  = "lineage_source_keep_everything"
 	lineageNotOldGeneration      = "lineage_not_old_generation"
 	lineageRetireAckMissing      = "lineage_retire_acknowledgement_missing"
 	lineageOldGenerationDiffers  = "lineage_old_generation_row_differs"
@@ -190,6 +192,29 @@ func (r *rules) lineageSourcesProven(row lineageRow) (string, bool) {
 	return "", false
 }
 
+// lineageSourceIdentities proves every source of a row is what the pinned file
+// says it is: a direct catalog raw (never derived, never collated) listed at the
+// source's size, and never a Keep Everything recording. A row naming any other
+// key cannot stand for the output's inputs, and a Keep Everything source keeps
+// the stitched copy on R2 whatever stream the output names.
+func (r *rules) lineageSourceIdentities(row lineageRow) (class, string, bool) {
+	for _, src := range row.Sources {
+		ids := r.Identities[src.Key]
+		if len(ids) == 0 {
+			return protectLineageUnproven, lineageSourceNotCatalogRaw, true
+		}
+		for _, id := range ids {
+			if id.Kind != kindRaw || id.Derived || id.Size != src.Size {
+				return protectLineageUnproven, lineageSourceNotCatalogRaw, true
+			}
+		}
+		if r.keepEverything(src.Key, ids) != "" {
+			return protectKeepEverything, lineageSourceKeepEverything, true
+		}
+	}
+	return "", "", false
+}
+
 // decideWindowOnLineage decides an in-window old-generation joined output on its
 // sources' NAS rows. A key that is not this candidate returns ok false and keeps
 // the ordinary window decision. A candidate whose facts do not all hold is
@@ -202,6 +227,9 @@ func (r *rules) decideWindowOnLineage(o object, ids []identity) (class, string, 
 	}
 	if row.Size != o.Size {
 		return protectLineageUnproven, lineageSizeDiffers, true
+	}
+	if c, reason, bad := r.lineageSourceIdentities(row); bad {
+		return c, reason, true
 	}
 	if reason, bad := r.lineageSourcesProven(row); bad {
 		return protectLineageUnproven, reason, true
@@ -314,6 +342,9 @@ func (a *admission) admitLineage(r *rules, o object) (class, bool) {
 	}
 	if row.Size != o.Size {
 		return protectLineageUnproven, true
+	}
+	if c, _, bad := r.lineageSourceIdentities(row); bad {
+		return c, true
 	}
 	if _, bad := a.lineageSourcesProven(row); bad {
 		return protectLineageUnproven, true

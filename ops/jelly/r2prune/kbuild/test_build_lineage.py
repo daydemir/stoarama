@@ -30,18 +30,30 @@ class Build(unittest.TestCase):
         self.d = Path(self.tmp.name)
         self.src = self.d / 'lineage.tsv'
         self.dst = self.d / 'lineage.jsonl'
+        self.counts = self.d / 'counts.tsv'
 
-    def build(self, body):
+    def write(self, body, counts):
         self.src.write_text(body)
+        if counts is None:
+            n = {}
+            for line in body.splitlines():
+                cols = line.split('\t')
+                if len(cols) == 4:
+                    n.setdefault(cols[0], set()).add(cols[2])
+            counts = ''.join('%s\t%d\n' % (k, len(v)) for k, v in n.items())
+        self.counts.write_text(counts)
+
+    def build(self, body, counts=None):
+        self.write(body, counts)
         with redirect_stderr(io.StringIO()):
-            bl.main(['build_lineage.py', str(self.src), str(self.dst)])
+            bl.main(['build_lineage.py', str(self.src), str(self.counts), str(self.dst)])
         return [json.loads(x) for x in self.dst.read_text().splitlines()]
 
-    def refuse(self, body, want):
-        self.src.write_text(body)
+    def refuse(self, body, want, counts=None):
+        self.write(body, counts)
         err = io.StringIO()
         with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
-            bl.main(['build_lineage.py', str(self.src), str(self.dst)])
+            bl.main(['build_lineage.py', str(self.src), str(self.counts), str(self.dst)])
         code = cm.exception.code
         self.assertNotEqual(code, 0)
         message = code if isinstance(code, str) else ' '.join(str(a) for a in cm.exception.args)
@@ -88,8 +100,16 @@ class Build(unittest.TestCase):
             bl.main(['build_lineage.py'])
         self.assertIn('usage', str(cm.exception.code))
         with self.assertRaises(SystemExit) as cm:
-            bl.main(['build_lineage.py', str(self.d / 'absent.tsv'), str(self.dst)])
+            bl.main(['build_lineage.py', str(self.d / 'absent.tsv'), str(self.counts), str(self.dst)])
         self.assertIn('absent.tsv', str(cm.exception.code))
+
+
+    def test_source_count_must_equal_source_clip_ids(self):
+        body = tsv((OUT, 900, SRC_A, 40), (OUT, 900, SRC_B, 60))
+        self.refuse(body, '2 sources, source_clip_ids has 3', counts=f'{OUT}\t3\n')
+        self.refuse(body, 'no source_clip_ids count', counts='')
+        self.refuse(body, 'counted but has no source rows', counts=f'{OUT}\t2\njoined/x/objects/y.mp4\t1\n')
+        self.refuse(body, 'repeated count', counts=f'{OUT}\t2\n{OUT}\t2\n')
 
 
 if __name__ == '__main__':

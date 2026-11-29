@@ -1,8 +1,12 @@
-# /usr/bin/python3 -I ops/jelly/r2prune/kbuild/build_lineage.py TSV OUT
+# /usr/bin/python3 -I ops/jelly/r2prune/kbuild/build_lineage.py TSV COUNTS OUT
 # Offline: turns the collation lineage export into r2prune's --lineage JSONL.
 #
 # The input is TSV with one row per source raw:
 #   output_key <TAB> output_size <TAB> source_key <TAB> source_size
+# COUNTS is TSV with one row per output, exported from the same DB read:
+#   output_key <TAB> cardinality(recording_collation_outputs.source_clip_ids)
+# Every output must have exactly that many distinct sources in TSV, and every
+# COUNTS row must name an output in TSV: a dropped or extra input refuses.
 # The output is one JSON object per line, sorted by output_key:
 #   {"key": "<output key>", "size": <bytes>, "sources": [{"key": "<raw key>", "size": <bytes>}, ...]}
 #
@@ -59,6 +63,30 @@ def parse_rows(lines):
     return out, out_size
 
 
+def check_counts(lines, rows):
+    want = {}
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        cols = line.rstrip('\n').split('\t')
+        if len(cols) != 2 or not cols[0] or cols[0] != cols[0].strip():
+            fail(f'counts line {n}: want output_key<TAB>count')
+        try:
+            count = int(cols[1])
+        except ValueError:
+            fail(f'counts line {n}: count {cols[1]!r} is not an integer')
+        if count <= 0 or cols[0] in want:
+            fail(f'counts line {n}: non-positive or repeated count for {cols[0]!r}')
+        want[cols[0]] = count
+    for key in sorted(set(want) | set(rows)):
+        if key not in want:
+            fail(f'{key!r}: no source_clip_ids count')
+        if key not in rows:
+            fail(f'{key!r}: counted but has no source rows')
+        if len(rows[key]) != want[key]:
+            fail(f'{key!r}: {len(rows[key])} sources, source_clip_ids has {want[key]}')
+
+
 def render(rows, out_size):
     return ''.join(json.dumps({
         'key': key,
@@ -68,14 +96,16 @@ def render(rows, out_size):
 
 
 def main(argv):
-    if len(argv) != 3:
-        fail('usage: build_lineage.py TSV OUT')
-    src, dst = argv[1], argv[2]
+    if len(argv) != 4:
+        fail('usage: build_lineage.py TSV COUNTS OUT')
+    src, counts, dst = argv[1], argv[2], argv[3]
     try:
         with open(src) as f:
             rows, out_size = parse_rows(f)
+        with open(counts) as f:
+            check_counts(f, rows)
     except OSError as e:
-        fail(f'{src}: {e}')
+        fail(f'{e.filename}: {e}')
     body = render(rows, out_size)
     try:
         with open(dst, 'w') as f:

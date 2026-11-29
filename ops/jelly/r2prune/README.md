@@ -90,19 +90,25 @@ all of these hold:
 
 Any failing fact protects the key with its own reason (`lineage_size_differs`,
 `lineage_source_nas_row_missing`, `lineage_source_size_differs`,
-`lineage_source_nas_mutated`, `lineage_source_verified_at_invalid`) under the
-class `protect_window_20d_lineage_unproven`; nothing falls through to a delete
+`lineage_source_nas_mutated`, `lineage_source_verified_at_invalid`,
+`lineage_source_not_a_direct_catalog_raw`) under the class
+`protect_window_20d_lineage_unproven`; a source that is a Keep Everything raw
+protects the output as `protect_keep_everything` (`lineage_source_keep_everything`).
+Every source must be a direct catalog raw in `--identities` at its listed size, so
+the plan's identities must carry the source raws. Nothing falls through to a delete
 class. The file is pinned and re-hashed per batch like every other input. Keep
 Everything stitched outputs always stay. Without `--lineage` behaviour is
 unchanged.
 
 `kbuild/build_lineage.py` builds the row set from the collation lineage TSV
-(`output_key`, `output_size`, `source_key`, `source_size`; one row per source),
-refusing an output whose rows disagree on its size:
+(`output_key`, `output_size`, `source_key`, `source_size`; one row per source)
+plus a counts TSV (`output_key`, `cardinality(source_clip_ids)`) from the same DB
+read. It refuses an output whose rows disagree on its size, or whose distinct
+source count differs from `source_clip_ids`:
 
 ```sh
 /usr/bin/python3 -I ops/jelly/r2prune/kbuild/build_lineage.py \
-  lineage-sources.tsv /work/plan/lineage.jsonl
+  lineage-sources.tsv lineage-counts.tsv /work/plan/lineage.jsonl
 /usr/bin/python3 -I ops/jelly/r2prune/kbuild/test_build_lineage.py -q
 ```
 
