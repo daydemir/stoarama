@@ -275,12 +275,16 @@ type runHeader struct {
 	AllowedPrefixes    []string `json:"allowed_prefixes"`
 	// LockReadbackSHA256 pins the bucket-lock read-back every R2 survivor's
 	// prefix must still come from, and LockBucket the bucket it was taken from.
-	LockReadbackSHA256 string   `json:"lock_readback_sha256"`
-	LockBucket         string   `json:"lock_bucket"`
-	KeepSources        []string `json:"keep_sources"`
-	NASMaxAge          string   `json:"nas_max_age"`
-	Limit              int      `json:"limit"`
-	StartedAt          string   `json:"started_at"`
+	// Both are empty under UnlockedSurvivorsAck, when no read-back was given.
+	LockReadbackSHA256 string `json:"lock_readback_sha256"`
+	LockBucket         string `json:"lock_bucket"`
+	// UnlockedSurvivorsAck records the exact pinned acknowledgement this run
+	// admitted unlocked survivors under, empty when every survivor needed a lock.
+	UnlockedSurvivorsAck string   `json:"unlocked_survivors_ack,omitempty"`
+	KeepSources          []string `json:"keep_sources"`
+	NASMaxAge            string   `json:"nas_max_age"`
+	Limit                int      `json:"limit"`
+	StartedAt            string   `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -293,6 +297,11 @@ func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expecte
 	if files.keepSources != "" {
 		run.KeepSources = files.keepSourcesList()
 	}
+	// The unlocked acknowledgement is a proof, not a convenience: a value the
+	// plan did not carry (or a different one) is a run the owner never approved.
+	if _, err := files.unlockedSurvivors(); err != nil {
+		return run, err
+	}
 	sumSrc, err := in.file(summaryPath)
 	if err != nil {
 		return run, err
@@ -301,6 +310,10 @@ func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expecte
 	if err := json.Unmarshal(sumSrc.data, &sum); err != nil {
 		return run, err
 	}
+	if sum.UnlockedSurvivorsAck != files.unlockedAck {
+		return run, fmt.Errorf("--unlocked-survivors-ack %q is not the plan's %q", files.unlockedAck, sum.UnlockedSurvivorsAck)
+	}
+	run.UnlockedSurvivorsAck = sum.UnlockedSurvivorsAck
 	run.SummarySHA256 = sumSrc.sha
 	if run.SummarySHA256 != expectedSummary {
 		return run, fmt.Errorf("summary SHA-256 %s is not the reviewed %s", run.SummarySHA256, expectedSummary)
@@ -565,13 +578,13 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			continue
 		}
 		proven[row.Survivor.Key] = true
-		// An R2 survivor must sit under a prefix an indefinite, enabled rule of
-		// the pinned lock read-back names; a kept copy anywhere else is not
-		// frozen while this batch runs.
-		if len(adm.locked.prefixes) == 0 {
-			return abortBatch(rows, outcomeSkippedSurvivor, "lock_readback_has_no_indefinite_prefix:"+row.Survivor.Key, record)
-		}
-		if !adm.survivorLocked(row.Survivor.Key) {
+		// An R2 survivor must be frozen while this batch writes: under a prefix
+		// an indefinite, enabled rule of the pinned lock read-back names, or —
+		// only with the exact unlocked acknowledgement — a K member from a
+		// source that names a protected primary. A kept copy with neither
+		// guarantee can be rewritten or deleted mid-batch, so the batch never
+		// goes out.
+		if !adm.survivorFrozen(row.Survivor.Key) {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_unlocked:"+row.Survivor.Key, record)
 		}
 		k, ok := adm.keep[row.Survivor.Key]

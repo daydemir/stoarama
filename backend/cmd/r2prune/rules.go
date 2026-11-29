@@ -155,7 +155,25 @@ type ruleFiles struct {
 	// lockReadback is the pinned JSON body of Cloudflare's GET bucket lock
 	// response; the only source of the prefixes an R2 survivor may sit under.
 	// lockBucket is the bucket that read-back was taken from, a pinned value.
+	// Both may be empty only under unlockedAck.
 	lockReadback, lockBucket string
+	// unlockedAck is --unlocked-survivors-ack: the pinned acknowledgement that
+	// the K deleter, not a bucket lock, is this run's primary guard.
+	unlockedAck string
+}
+
+// unlockedSurvivors reports whether the run carries the exact acknowledgement
+// that admits an unlocked R2 survivor, and refuses any other non-empty value.
+// An acknowledgement chosen at run time would be a different proof than the
+// reviewed one, so only the constant is accepted.
+func (f ruleFiles) unlockedSurvivors() (bool, error) {
+	if f.unlockedAck == "" {
+		return false, nil
+	}
+	if f.unlockedAck != unlockedSurvivorsAck {
+		return false, fmt.Errorf("--unlocked-survivors-ack %q is not the accepted acknowledgement %q", f.unlockedAck, unlockedSurvivorsAck)
+	}
+	return true, nil
 }
 
 func (f *ruleFiles) register(fs *flag.FlagSet) {
@@ -185,6 +203,7 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.keepSources, "keep-sources", "", "comma-separated sources --keep must each cover at least once, e.g. served,rollback,ke-cover")
 	fs.StringVar(&f.lockReadback, "lock-readback", "", "JSON body of Cloudflare's GET bucket lock response, taken right before the run; only enabled rules with an Indefinite condition and a non-empty prefix admit an R2 survivor, and lock rules must not be modified during the run")
 	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
+	fs.StringVar(&f.unlockedAck, "unlocked-survivors-ack", "", "only valid while every other R2 delete path is held and no GSS release, K write or lock change happens during the run; the only accepted value is "+unlockedSurvivorsAck+", which admits an unlocked survivor only for a K member whose source is served, rollback or ke-cover")
 	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
 		if v == "" {
 			return errors.New("empty --allowed-prefix")
@@ -246,6 +265,12 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 	}
 	if f.lockBucket != "" {
 		out["lock_bucket"] = digestOf([]string{f.lockBucket})
+	}
+	// The unlocked-mode acknowledgement is pinned like a value on the command
+	// line: a plan taken without it and a delete taken with it are two different
+	// proofs, so neither may stand in for the other.
+	if f.unlockedAck != "" {
+		out["unlocked_ack"] = digestOf([]string{f.unlockedAck})
 	}
 	if len(f.keepSourcesList()) > 0 {
 		out["keep_sources"] = digestOf(f.keepSourcesList())

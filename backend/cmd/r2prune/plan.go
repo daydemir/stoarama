@@ -42,16 +42,19 @@ func (t *tally) add(size int64) {
 }
 
 type summary struct {
-	Bucket         string                      `json:"bucket"`
-	Inputs         map[string]string           `json:"inputs_sha256"`
-	RecentFrom     string                      `json:"recent_from"`
-	Release        string                      `json:"release"`
-	Listed         tally                       `json:"listed"`
-	Delete         tally                       `json:"delete"`
-	Protected      tally                       `json:"protected"`
-	ByClass        map[class]*tally            `json:"by_class"`
-	ByReason       map[class]map[string]*tally `json:"by_class_reason"`
-	ManifestSHA256 string                      `json:"manifest_sha256"`
+	Bucket     string            `json:"bucket"`
+	Inputs     map[string]string `json:"inputs_sha256"`
+	RecentFrom string            `json:"recent_from"`
+	Release    string            `json:"release"`
+	// UnlockedSurvivorsAck records the pinned unlocked-mode acknowledgement the
+	// plan was taken under, empty when the plan required a bucket lock.
+	UnlockedSurvivorsAck string                      `json:"unlocked_survivors_ack,omitempty"`
+	Listed               tally                       `json:"listed"`
+	Delete               tally                       `json:"delete"`
+	Protected            tally                       `json:"protected"`
+	ByClass              map[class]*tally            `json:"by_class"`
+	ByReason             map[class]map[string]*tally `json:"by_class_reason"`
+	ManifestSHA256       string                      `json:"manifest_sha256"`
 }
 
 func runPlan(args []string) error {
@@ -80,6 +83,11 @@ func runPlan(args []string) error {
 		return err
 	}
 	sum := summary{Bucket: r.Bucket, RecentFrom: files.recentFrom, Release: files.release, ByClass: map[class]*tally{}, ByReason: map[class]map[string]*tally{}}
+	if adm.unlocked {
+		// Pinned in the plan: a delete under a different acknowledgement (or
+		// none) is a different proof and must not reuse this manifest.
+		sum.UnlockedSurvivorsAck = files.unlockedAck
+	}
 	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
 	}

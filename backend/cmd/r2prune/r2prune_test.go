@@ -132,6 +132,9 @@ func admissionArgs(f ruleFiles) []string {
 	for _, x := range f.allowedPrefixes {
 		out = append(out, "--allowed-prefix", x)
 	}
+	if f.unlockedAck != "" {
+		out = append(out, "--unlocked-survivors-ack", f.unlockedAck)
+	}
 	for _, k := range f.keep {
 		out = append(out, "--keep", k)
 	}

@@ -22,6 +22,25 @@ type keepObject struct {
 	Covers []coverRef `json:"covers,omitempty"`
 }
 
+// unlockedSurvivorsAck is the exact value --unlocked-survivors-ack accepts: a
+// pinned acknowledgement that the K deleter is the primary guard, with no bucket
+// lock behind it. It is a constant, never a configurable string, so admitting an
+// unlocked survivor takes the operator's literal word and cannot be widened by
+// a value chosen at run time.
+const unlockedSurvivorsAck = "k-deleter-primary-guard-no-bucket-lock-20261129"
+
+// K sources an unlocked R2 survivor may come from. Each names a copy the keep
+// list already holds as a protected primary — the served generation, a
+// rollback, or a stitched cover the KE roster holds — so the K deleter's own
+// rule is the guard when the bucket lock is absent. Every other source
+// (ke-sole-copy among them) is a copy with no such guarantee and is never
+// admitted unlocked.
+const (
+	keepSourceServed   = "served"
+	keepSourceRollback = "rollback"
+	keepSourceKECover  = "ke-cover"
+)
+
 // coverRef is one original whose exact bytes a keep-list object is a verified
 // stitched cover of.
 type coverRef struct {
@@ -166,10 +185,14 @@ type admission struct {
 	nas       map[string]nasReceipt
 	allowed   []string
 	locked    lockedPrefixes
-	sources   []string
-	maxAge    time.Duration // --nas-max-age, re-checked before every batch
-	pins      string        // SHA-256 of the pins file as planned
-	loadedAt  time.Time
+	// unlocked is set only by the exact --unlocked-survivors-ack constant: the
+	// run's acknowledgement that every other R2 delete path is held and that no
+	// GSS release, K write or lock change may happen while it runs.
+	unlocked bool
+	sources  []string
+	maxAge   time.Duration // --nas-max-age, re-checked before every batch
+	pins     string        // SHA-256 of the pins file as planned
+	loadedAt time.Time
 	// files is the run's own configured inputs and want their digests as
 	// loaded, so a batch boundary can re-hash every one of them and refuse on
 	// any difference from the reviewed plan.
@@ -268,24 +291,68 @@ func (a *admission) survivorLocked(key string) bool {
 	return false
 }
 
+// unlockedSourceOK reports whether a keep-list row's source names a copy the K
+// deleter itself protects without a bucket lock: the served generation, a
+// rollback, or a stitched cover the KE roster holds. Any other source, an empty
+// one included, is refused.
+func unlockedSourceOK(k keepObject) bool {
+	switch k.Source {
+	case keepSourceServed, keepSourceRollback, keepSourceKECover:
+		return true
+	}
+	return false
+}
+
+// survivorFrozen reports whether this run may rest on an R2 survivor copy: it
+// sits under a pinned indefinite bucket-lock prefix, or — only with the exact
+// unlocked acknowledgement — K holds it from a source that names a protected
+// primary. Everything else is not frozen while the run writes.
+func (a *admission) survivorFrozen(key string) bool {
+	if a.survivorLocked(key) {
+		return true
+	}
+	if !a.unlocked {
+		return false
+	}
+	k, ok := a.keep[key]
+	return ok && unlockedSourceOK(k)
+}
+
 // loadAdmission loads and validates every admission proof from bytes already
 // read once by in. The keep list is required; an unreadable, duplicated or
 // malformed proof refuses the run rather than admitting a key.
 func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if len(f.keep) == 0 || f.survivors == "" || f.nasKeep20 == "" || f.best14Pins == "" ||
-		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 ||
-		f.lockReadback == "" || f.lockBucket == "" {
-		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous, --allowed-prefix, --lock-readback and --lock-bucket are required")
+		f.candidateReceipts == "" || f.keepPrevious == "" || len(f.allowedPrefixes) == 0 {
+		return nil, errors.New("--keep (at least one), --survivors, --nas-keep20, --best14-pins, --candidate-receipts, --keep-previous and --allowed-prefix are required")
 	}
-	a := &admission{keep: map[string]keepObject{}, survivors: map[string]survivorRow{},
-		receipts: map[string]candidateReceipt{}, nas: map[string]nasReceipt{},
-		allowed: f.allowedPrefixes, loadedAt: clock().UTC(), files: f}
-	lockSrc, err := in.file(f.lockReadback)
+	unlocked, err := f.unlockedSurvivors()
 	if err != nil {
 		return nil, err
 	}
-	if a.locked, err = loadLock(lockSrc, f.lockBucket); err != nil {
-		return nil, err
+	if f.lockReadback == "" {
+		// Without the acknowledgement a lock is mandatory: nothing else freezes
+		// an R2 survivor, so a run that cannot name one deletes nothing.
+		if !unlocked {
+			return nil, errors.New("--lock-readback is required unless --unlocked-survivors-ack names the accepted value")
+		}
+		if f.lockBucket != "" {
+			return nil, errors.New("--lock-bucket names a bucket but no --lock-readback was given")
+		}
+	} else if f.lockBucket == "" {
+		return nil, errors.New("--lock-bucket is required with --lock-readback")
+	}
+	a := &admission{keep: map[string]keepObject{}, survivors: map[string]survivorRow{},
+		receipts: map[string]candidateReceipt{}, nas: map[string]nasReceipt{},
+		allowed: f.allowedPrefixes, loadedAt: clock().UTC(), files: f, unlocked: unlocked}
+	if f.lockReadback != "" {
+		lockSrc, err := in.file(f.lockReadback)
+		if err != nil {
+			return nil, err
+		}
+		if a.locked, err = loadLock(lockSrc, f.lockBucket); err != nil {
+			return nil, err
+		}
 	}
 	for _, path := range f.keep {
 		src, err := in.file(path)
@@ -573,10 +640,12 @@ func (a *admission) admit(o object) (class, bool) {
 		switch {
 		case s.Key == o.Key, !kept, k.SHA256 != s.SHA256, k.Size != s.Size, k.ETag == "":
 			return protectSurvivorUnprotected, true
-		// An R2 survivor must also sit under a bucket-locked prefix: a kept key
-		// outside the lock can be rewritten or deleted by another writer, so it
-		// is not the frozen copy this run's proof needs.
-		case !a.survivorLocked(s.Key):
+		// An R2 survivor must also be frozen while this run writes: under a
+		// bucket-locked prefix, or — only with the exact unlocked
+		// acknowledgement — a K member from a source that names a protected
+		// primary. A kept key with neither guarantee can be rewritten or
+		// deleted by another writer, so it is not the copy this proof needs.
+		case !a.survivorFrozen(s.Key):
 			return protectSurvivorUnlocked, true
 		}
 	case "nas":

@@ -42,9 +42,15 @@ type lockReadback struct {
 type lockedPrefixes struct {
 	bucket   string
 	prefixes []string
+	// present records whether a read-back was given at all. An absent read-back
+	// names no bucket, so it proves nothing and is never a bucket mismatch.
+	present bool
 }
 
 func (l lockedPrefixes) checkBucket(protectBucket, storeBucket string) error {
+	if !l.present {
+		return nil
+	}
 	if protectBucket == "" || l.bucket != protectBucket {
 		return fmt.Errorf("--lock-bucket %q is not the protect file's bucket %q", l.bucket, protectBucket)
 	}
@@ -77,7 +83,7 @@ func loadLock(src sourceFile, bucket string) (lockedPrefixes, error) {
 		}
 		rules = body.Result.Rules
 	}
-	out := lockedPrefixes{bucket: bucket}
+	out := lockedPrefixes{bucket: bucket, present: true}
 	for _, r := range rules {
 		if !r.Enabled || r.Prefix == "" || !strings.EqualFold(strings.TrimSpace(r.Condition.Type), "Indefinite") {
 			continue

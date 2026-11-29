@@ -21,6 +21,13 @@
 // --lock-bucket; a survivor anywhere else is never trusted, and lock rules must
 // not be modified while the run is in flight.
 //
+// --unlocked-survivors-ack is the one exception, and only at its single pinned
+// value: while every other R2 delete path is held and no GSS release, K write or
+// lock change happens during the run, an R2 survivor may be admitted without a
+// bucket lock when K holds it from the served, rollback or ke-cover source and
+// every other admission proof still passes. Without the acknowledgement a lock
+// read-back stays mandatory.
+//
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.
 package main
