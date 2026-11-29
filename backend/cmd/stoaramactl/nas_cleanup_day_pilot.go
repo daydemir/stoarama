@@ -17,8 +17,9 @@ import (
 // The non-Keep-Everything day lane runs under one global pilot bound (0280): a
 // cumulative unit and byte bound the server enforces transactionally on every
 // permit, and that raises only by an explicit operator action recorded with its
-// actor and reason. The preparer's and runner's own bounds stay as a second
-// check; this row is the authority.
+// actor and reason. The preparer and runner size their day selections from this
+// row's remaining balance (its read-only endpoint), min()ed with their own
+// bounds; this row is the authority.
 
 const nasCleanupDayPilotUsage = `usage:
   stoaramactl nas-cleanup-day-pilot show [--json]

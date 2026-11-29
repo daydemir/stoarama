@@ -450,6 +450,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
                             label_prefix='kday-x', submit=True, api='https://example.invalid', r2prune=None, bucket='stoarama')
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', return_value={}), \
+             patch.object(k, 'day_pilot_balance', return_value=(5, 10e9)), \
              patch.object(k, 'day_units', return_value=(self.plan['units'], {'files': 0, 'bytes': 0})), \
              patch.object(k, 'service', side_effect=[self.err(502), detail]), \
              patch.object(k, 'query', return_value=[[11, self.plan['plan_sha256']]]), patch('builtins.print'):
@@ -458,38 +459,83 @@ class DayAdmissionReconcileTests(unittest.TestCase):
             summary = json.loads((Path(out) / 'summary.json').read_text())
         self.assertEqual([x['id'] for x in summary['receipts']], [11])
 
-    def test_the_trial_bound_is_cumulative_and_oversized_units_are_skipped(self):
-        # Eight units of 10 bytes; earlier work already claimed 2 units/25 bytes.
-        # --max-units 5 leaves 3 units, and 10e9-25 bytes leaves room for all of
-        # them; the two too large for what is left are skipped, not a stop.
-        a = SimpleNamespace(max_units=5, max_bytes=100, out=None, stream=[9], psql='psql', summary_only=True, max_plans=0,
-                            label_prefix='kday-x', submit=False, r2prune=None, bucket='stoarama')
+    def test_the_selection_is_sized_from_the_servers_pilot_balance(self):
+        # The server says 3 units / 100 bytes remain (0280); --max-units 5 is the
+        # larger ceiling, so the server balance wins for units and the flags'
+        # 100 bytes bound still caps bytes. A unit too large for what is left is
+        # skipped, not a stop.
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', summary_only=True, max_plans=0,
+                            label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % (i + 1), 'stream_id': 9, 'files': 1, 'bytes': n,
                   'names': [{'name': 'p.mp4', 'size_bytes': n}]} for i, n in enumerate((1, 90, 10, 20, 30))]
-        facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True,
-                     spent={'units': 2, 'bytes': 25})
+        facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True)
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', return_value=facts), patch('builtins.print'), \
+             patch.object(k, 'day_pilot_balance', return_value=(3, 100)), \
              patch.object(k, 'day_units', return_value=(units, {'files': 0, 'bytes': 0})):
             a.out = out
             self.assertEqual(k.day_main(a, {9: {'keep_everything': False}}), 0)
             summary = json.loads((Path(out) / 'summary.json').read_text())
-        # 25 spent + 1 + 10 + 20 = 56 <= 100; unit 90 is skipped; the 30 does not
-        # fit the three remaining units, so it is never reached.
-        self.assertEqual((summary['prior_trial_units'], summary['prior_trial_bytes']), (2, 25))
-        self.assertEqual(summary['candidate_units'], 3)
-        self.assertEqual([s['local_date'] for s in summary['skipped_oversized']], ['2026-09-02'])
-        self.assertEqual((summary['max_units'], summary['max_bytes']), (5, 100))
+        # 1 + 90 = 91 <= 100; the 10, 20 and 30 then exceed what is left and are
+        # skipped one by one, never a stop.
+        self.assertEqual((summary['pilot_remaining_units'], summary['pilot_remaining_bytes']), (3, 100))
+        self.assertEqual(summary['candidate_units'], 2)
+        self.assertEqual([s['local_date'] for s in summary['skipped_oversized']], ['2026-09-03', '2026-09-04', '2026-09-05'])
+        self.assertEqual((summary['max_units'], summary['max_bytes']), (3, 100))
+
+    def test_the_preparers_own_bound_is_an_additional_min(self):
+        # The server has plenty left; --max-units/--max-bytes stay the ceiling.
+        a = SimpleNamespace(max_units=2, max_bytes=50, out=None, stream=[9], psql='psql', summary_only=True, max_plans=0,
+                            label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
+        units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
+                 for n in range(1, 5)]
+        facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True)
+        with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
+             patch.object(k, 'day_stream_rows', return_value=facts), patch('builtins.print'), \
+             patch.object(k, 'day_pilot_balance', return_value=(9, 10**12)), \
+             patch.object(k, 'day_units', return_value=(units, {'files': 0, 'bytes': 0})):
+            a.out = out
+            self.assertEqual(k.day_main(a, {9: {'keep_everything': False}}), 0)
+            summary = json.loads((Path(out) / 'summary.json').read_text())
+        self.assertEqual(summary['candidate_units'], 2)
+        self.assertEqual((summary['max_units'], summary['max_bytes']), (2, 50))
+
+    def test_a_drained_server_balance_prepares_nothing(self):
+        # Either side of the balance at zero means the pilot is spent: the run
+        # lists what it may and admits no unit, never inventing its own numbers.
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', summary_only=True, max_plans=0,
+                            label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
+        units = [{'relative_dir': 'a/x', 'local_date': '2026-09-01', 'stream_id': 9, 'files': 1, 'bytes': 10}]
+        facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True)
+        for balance in ((0, 10**9), (5, 0)):
+            with self.subTest(balance=balance), tempfile.TemporaryDirectory() as out:
+                a.out = out
+                with patch.object(k, 'load_folders', return_value={}), \
+                     patch.object(k, 'day_stream_rows', return_value=facts), patch('builtins.print'), \
+                     patch.object(k, 'day_pilot_balance', return_value=balance), \
+                     patch.object(k, 'day_units', return_value=(units, {'files': 0, 'bytes': 0})):
+                    self.assertEqual(k.day_main(a, {9: {'keep_everything': False}}), 0)
+                    summary = json.loads((Path(out) / 'summary.json').read_text())
+                self.assertEqual((summary['candidate_units'], summary['plans']), (0, []))
+
+    def test_the_pilot_balance_endpoint_is_validated(self):
+        with patch.object(k, 'service', return_value={'remaining_units': 2, 'remaining_bytes': 700}):
+            self.assertEqual(k.day_pilot_balance('https://example.invalid'), (2, 700))
+        for body in ({'remaining_units': 2}, {'remaining_units': 'lots', 'remaining_bytes': 7}, {'remaining_units': 2, 'remaining_bytes': -1}):
+            with self.subTest(body=body), patch.object(k, 'service', return_value=body), \
+                 self.assertRaisesRegex(RuntimeError, 'day pilot balance is invalid'):
+                k.day_pilot_balance('https://example.invalid')
 
     def test_day_main_prepares_only_non_keep_everything_streams_under_the_trial_bound(self):
         a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', summary_only=True, max_plans=0,
-                            label_prefix='kday-x', submit=False, r2prune=None, bucket='stoarama')
+                            label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         policy = {5: {'keep_everything': True}, 9: {'keep_everything': False}, 6: {'keep_everything': False}}
         seen = []
         units = [{'relative_dir': 'a/x', 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
                  for n in range(1, 9)]
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', side_effect=lambda w, psql: w), patch('builtins.print'), \
+             patch.object(k, 'day_pilot_balance', return_value=(5, 10e9)), \
              patch.object(k, 'day_units', side_effect=lambda w, f, facts: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
             a.out = out
             self.assertEqual(k.day_main(a, policy), 0)

@@ -2060,7 +2060,7 @@ class FakeDayRunner(FakeRunner):
     def day_plan(self, pid): return copy.deepcopy(self.day)
     def day_catalog(self, plan): return self.day_cat
     def day_gss_loaded(self): return True
-    def day_spent(self): return {'units': 0, 'bytes': 0}
+    def day_pilot_balance(self): return (r.TRIAL_MAX_UNITS, r.TRIAL_MAX_BYTES)
     def day_pick(self): return self.day_picks.pop(0) if self.day_picks else None
     def idle(self): self.events.append('idle')
     def api(self, method, path, body=None):
@@ -2105,13 +2105,22 @@ class DayLoopTests(unittest.TestCase):
             self.assertTrue(all(args[args.index('--max-units') + 1] == str(r.TRIAL_MAX_UNITS) and
                                 args[args.index('--max-bytes') + 1] == str(r.TRIAL_MAX_BYTES) for _, args in calls))
 
-    def test_the_trial_bound_is_cumulative_and_a_finished_pilot_latches(self):
+    def test_the_trial_bound_is_the_servers_balance_minned_with_its_own(self):
         with tempfile.TemporaryDirectory() as root:
             job = FakeDayRunner(root)
-            # Two units and 300 bytes of earlier work count against 5/10 GB.
-            job.day_spent = lambda: {'units': 2, 'bytes': 300}
-            self.assertEqual(r.Runner.day_trial_bound(job), (r.TRIAL_MAX_UNITS - 2, r.TRIAL_MAX_BYTES - 300))
-            job.day_spent = lambda: {'units': r.TRIAL_MAX_UNITS, 'bytes': 300}
+            # The server's authoritative balance (0280) is the only accounting:
+            # the runner never counts claimed work itself.
+            job.day_pilot_balance = lambda: (2, 10**10 - 300)
+            self.assertEqual(r.Runner.day_trial_bound(job), (2, 10**10 - 300))
+            # The runner's own bound is an additional min(), never a raise.
+            job.day_pilot_balance = lambda: (9, 10**10)
+            self.assertEqual(r.Runner.day_trial_bound(job), (r.TRIAL_MAX_UNITS, r.TRIAL_MAX_BYTES))
+            job.status['day_trial_bound'] = {'max_units': 20, 'max_bytes': 10**11}
+            self.assertEqual(r.Runner.day_trial_bound(job), (9, 10**10))
+            job.status['day_trial_bound'] = {'max_units': 2, 'max_bytes': 10**11}
+            self.assertEqual(r.Runner.day_trial_bound(job), (2, 10**10))
+            # A balance of zero units latches the pilot's own STOP.
+            job.day_pilot_balance = lambda: (0, 10**10)
             with patch.object(job, 'publish_stop', return_value=True) as publish, patch.object(job, 'alert') as alert:
                 self.assertIsNone(r.Runner.day_trial_bound(job))
                 self.assertEqual(publish.call_args.args, (r.StopReason.PILOT_COMPLETE_AWAITING_REVIEW,))
@@ -2119,17 +2128,24 @@ class DayLoopTests(unittest.TestCase):
             self.assertTrue(job.stopping)
             self.assertEqual(job.status['phase'], 'day_complete')
             self.assertEqual((Path(root) / 'STOP').exists(), False)  # publish_stop is patched; no real latch here.
-            # An operator's explicit bound raises the ceiling, never lowers it.
             job.stopping = False
-            job.day_spent = lambda: {'units': 6, 'bytes': 300}
-            job.status['day_trial_bound'] = {'max_units': 20, 'max_bytes': 10**11}
-            self.assertEqual(r.Runner.day_trial_bound(job), (14, 10**11 - 300))
-            job.status['day_trial_bound'] = {'max_units': 1, 'max_bytes': 10**11}
-            with self.assertRaisesRegex(r.Halt, 'exceeds the pilot bound'):
+            # A malformed balance is refused, never guessed.
+            job.day_pilot_balance = lambda: r.Runner.day_pilot_balance(job)
+            job.api = lambda method, path, body=None: {'remaining_units': 'lots', 'remaining_bytes': 10**10}
+            with self.assertRaisesRegex(r.Halt, 'day pilot balance is invalid'):
                 r.Runner.day_trial_bound(job)
+            job.api = lambda method, path, body=None: {'remaining_units': 9, 'remaining_bytes': 10**10}
             job.status['day_trial_bound'] = {'max_units': 'lots', 'max_bytes': 10**11}
             with self.assertRaisesRegex(r.Halt, 'override is invalid'):
                 r.Runner.day_trial_bound(job)
+
+    def test_the_runner_reads_the_server_pilot_balance_endpoint(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = FakeDayRunner(root)
+            reads = []
+            job.api = lambda method, path, body=None: reads.append((method, path)) or {'remaining_units': 3, 'remaining_bytes': 700}
+            self.assertEqual(r.Runner.day_pilot_balance(job), (3, 700))
+            self.assertEqual(reads, [('GET', 'day-pilot')])
 
     def test_day_pick_fails_closed_without_a_gss_roster(self):
         with tempfile.TemporaryDirectory() as root:
@@ -2162,7 +2178,7 @@ class DayLoopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
             job.day_pick = lambda: r.Runner.day_pick(job)
-            job.day_spent = lambda: {'units': r.TRIAL_MAX_UNITS, 'bytes': 0}
+            job.day_pilot_balance = lambda: (0, r.TRIAL_MAX_BYTES)
             with patch.object(job, 'prepare_stream', side_effect=AssertionError('prepared')):
                 job.run_day()
             # The runner's own latch, with the distinct reason an operator clears
@@ -2173,11 +2189,13 @@ class DayLoopTests(unittest.TestCase):
             self.assertEqual(job.status['phase'], 'stopped')
             self.assertIn('pilot_complete_awaiting_review', {x.value for x in r.IDLE_STOPS})
 
-    def test_default_bounds_are_small_and_count_spent_work(self):
+    def test_day_pick_hands_the_preparer_the_operator_bound(self):
+        # The runner sizes nothing itself: it gates the lane on the server's
+        # balance and passes the operator's bound; the preparer min()s the two.
         with tempfile.TemporaryDirectory() as root:
             job = FakeDayRunner(root)
             calls = []
-            job.day_spent = lambda: {'units': 2, 'bytes': 0}
+            job.day_pilot_balance = lambda: (r.TRIAL_MAX_UNITS - 2, r.TRIAL_MAX_BYTES)
             with patch.object(job, 'prepare_stream', side_effect=lambda sid, args, exclusions: calls.append(args) or False):
                 self.assertIsNone(r.Runner.day_pick(job))
             self.assertEqual(calls[0][calls[0].index('--max-units') + 1], str(r.TRIAL_MAX_UNITS))

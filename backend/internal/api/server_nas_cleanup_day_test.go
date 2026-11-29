@@ -457,6 +457,9 @@ func TestNASCleanupDayPermitsDirectoriesAndAccountsReceipts(t *testing.T) {
 	}
 
 	units := []nasCleanupDayUnit{day12, day10}
+	// A directory-mode unit needs a fresh exact read-only stream-day inventory
+	// (0272) of its own directory-day before enable or permit.
+	daySeedInventories(t, ctx, pool, exec, day12, day10)
 	// A complete GSS roster (0261, 0280) must be loaded or the preparer and day
 	// lane fail closed; the loader is stoaramactl nas-gss-source-holds.
 	dayGSSRoster(t, exec, 1)
@@ -800,6 +803,300 @@ func dayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit) (in
 	return files, bytes, err
 }
 
+// dayInventory records one completed read-only stream-day NAS inventory (0272)
+// of the unit's directory-day, as the r2-copy-v8-inventory client reports it:
+// every media file it listed in that directory, by name and size, completed at
+// completedAt. It returns the unit id.
+func dayInventory(t *testing.T, ctx context.Context, pool *pgxpool.Pool, exec func(string, ...any), u nasCleanupDayUnit, files map[string]int64, completedAt time.Time) int64 {
+	t.Helper()
+	// The 0272 scope row is the inventory unit's precondition; it is the
+	// operator's separate approval, unrelated to what this test measures.
+	exec(`INSERT INTO nas_restore_day_scope(recording_id,local_date,reason) VALUES(30,$1::date,'fixture day inventory')
+ ON CONFLICT (recording_id,local_date) DO NOTHING`, u.LocalDate)
+	var unitID int64
+	label := cleanupSHA([]byte(u.RelativeDir))[:24]
+	exec(`DELETE FROM nas_day_inventory_files WHERE unit_id IN (SELECT id FROM nas_day_inventory_units WHERE label=$1)`, label)
+	exec(`DELETE FROM nas_day_inventory_units WHERE label=$1`, label)
+	if err := pool.QueryRow(ctx, `INSERT INTO nas_day_inventory_units(connection_id,label,recording_id,local_date)
+ VALUES(13,$2,30,$1::date) RETURNING id`, u.LocalDate, label).Scan(&unitID); err != nil {
+		t.Fatal(err)
+	}
+	for name, size := range files {
+		exec(`INSERT INTO nas_day_inventory_files(unit_id,relative_path,kind,size_bytes,mtime_ns,sha256)
+ VALUES($1,$2,'raw',$3,1,repeat('a',64))`, unitID, u.RelativeDir+"/"+name, size)
+	}
+	exec(`UPDATE nas_day_inventory_units SET state='completed',completed_at=$2 WHERE id=$1`, unitID, completedAt)
+	return unitID
+}
+
+// TestNASCleanupDayInventoryPicksTheScanThatCoveredTheDirectory: a stream may
+// have several recordings, so the same directory-day can have several inventory
+// scans; a directory-mode check reads the newest one that actually listed this
+// directory, not merely the newest of that day.
+func TestNASCleanupDayInventoryPicksTheScanThatCoveredTheDirectory(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	clip(1, "2026-09-12", "103000", 100, dayAt("2026-09-12", "103000"), dayAt("2026-09-12", "103100"))
+	unit := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12",
+		StreamID: 3, Files: 1, Bytes: 100}
+	now := time.Now()
+	dayInventory(t, ctx, pool, exec, unit, map[string]int64{dayPlazaName(dayDate("2026-09-12"), "103000"): 100}, now.Add(-2*time.Hour))
+	// A newer completed scan of the same day that listed another directory only.
+	exec(`INSERT INTO nas_restore_day_scope(recording_id,local_date,reason) VALUES(30,$1::date,'fixture') ON CONFLICT DO NOTHING`, unit.LocalDate)
+	other := dayInventory(t, ctx, pool, exec, nasCleanupDayUnit{RelativeDir: dayFixtureFolder + "-other", LocalDate: unit.LocalDate, StreamID: 3},
+		map[string]int64{"x.mp4": 7}, now.Add(-time.Minute))
+	exec(`UPDATE nas_day_inventory_units SET state='completed' WHERE id=$1`, other)
+	inv, err := cleanupDayInventory(ctx, pool, unit)
+	if err != nil || inv == nil || len(inv.Media) != 1 || inv.Media[dayPlazaName(dayDate("2026-09-12"), "103000")] != 100 {
+		t.Fatalf("inventory read: %+v %v", inv, err)
+	}
+	// Another stream's scan of the same day never covers this unit.
+	inv, err = cleanupDayInventory(ctx, pool, nasCleanupDayUnit{RelativeDir: unit.RelativeDir, LocalDate: unit.LocalDate, StreamID: 78})
+	if err != nil || inv != nil {
+		t.Fatalf("another stream's inventory covered this unit: %+v %v", inv, err)
+	}
+}
+
+// dayInventoryDrop removes a directory-day's inventory units.
+func dayInventoryDrop(exec func(string, ...any), u nasCleanupDayUnit) {
+	exec(`DELETE FROM nas_day_inventory_files WHERE unit_id IN (SELECT id FROM nas_day_inventory_units WHERE local_date=$1::date)`, u.LocalDate)
+	exec(`DELETE FROM nas_day_inventory_units WHERE local_date=$1::date`, u.LocalDate)
+}
+
+// daySeedInventories records a fresh completed stream-day inventory for every
+// directory-mode unit, from the present NAS inventory the fixture catalogued in
+// that directory-day: exactly as the read-only inventory client reports it.
+func daySeedInventories(t *testing.T, ctx context.Context, pool *pgxpool.Pool, exec func(string, ...any), units ...nasCleanupDayUnit) {
+	t.Helper()
+	for _, u := range units {
+		if cleanupDayModeOf(u) != nasCleanupDayDir {
+			continue
+		}
+		rows, err := pool.Query(ctx, `SELECT relative_path,size_bytes FROM nas_inventory_files
+ WHERE connection_id=13 AND state='present' AND left(relative_path,length($1)+1)=$1||'/'
+  AND strpos(substr(relative_path,length($1)+2),'/')=0`, u.RelativeDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]int64{}
+		for rows.Next() {
+			var p string
+			var size int64
+			if err := rows.Scan(&p, &size); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			files[p[strings.LastIndex(p, "/")+1:]] = size
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(files) == 0 {
+			t.Fatalf("no present NAS inventory in %s to seed", u.RelativeDir)
+		}
+		dayInventory(t, ctx, pool, exec, u, files, time.Now().Add(-time.Hour))
+	}
+}
+
+// A directory-mode permit covers every dated media file and sidecar of a plaza
+// day directory, so the server may enable or permit one only against a fresh
+// exact read-only stream-day inventory (0272) of that same directory-day. A
+// stale, missing or mismatched inventory refuses the unit, and a permitted DIR
+// unit's pilot charge is the inventory's bytes.
+func TestNASCleanupDayDirectoryModeNeedsFreshExactInventory(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	clip(1, "2026-09-12", "103000", 100, dayAt("2026-09-12", "103000"), dayAt("2026-09-12", "103100"))
+	clip(2, "2026-09-12", "113000", 200, dayAt("2026-09-12", "113000"), dayAt("2026-09-12", "113100"))
+	unit := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12",
+		StreamID: 3, Files: 2, Bytes: 300}
+	exact := map[string]int64{dayPlazaName(dayDate("2026-09-12"), "103000"): 100, dayPlazaName(dayDate("2026-09-12"), "113000"): 200}
+	now := time.Now()
+	// No inventory at all: the directory-day may not leave the NAS.
+	if _, _, err := dayCheck(ctx, pool, unit); err != nil {
+		t.Fatalf("catalogued NAS day: %v", err)
+	}
+	if inv, err := cleanupDayInventory(ctx, pool, unit); err != nil || inv != nil {
+		t.Fatalf("a missing inventory read as %+v (%v)", inv, err)
+	}
+	if err := cleanupDayInventoryExact(nil, nil, 2, 300, now); err == nil || !strings.Contains(err.Error(), nasCleanupDayInventoryBlock) {
+		t.Fatalf("missing inventory admitted: %v", err)
+	}
+	// A stale inventory (completed more than 24 h ago) refuses.
+	id := dayInventory(t, ctx, pool, exec, unit, exact, now.Add(-25*time.Hour))
+	inv, err := cleanupDayInventory(ctx, pool, unit)
+	if err != nil || inv == nil {
+		t.Fatalf("fresh inventory read: %+v %v", inv, err)
+	}
+	entries, err := cleanupDayCheck(ctx, pool, unit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupDayInventoryExact(inv, entries, unit.Files, unit.Bytes, now); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("stale inventory admitted: %v", err)
+	}
+	// A fresh, exactly matching inventory admits, and its bytes are the unit's.
+	exec(`UPDATE nas_day_inventory_units SET completed_at=$2 WHERE id=$1`, id, now.Add(-time.Hour))
+	if inv, err = cleanupDayInventory(ctx, pool, unit); err != nil || inv == nil {
+		t.Fatalf("refreshed inventory read: %+v %v", inv, err)
+	}
+	if err := cleanupDayInventoryExact(inv, entries, unit.Files, unit.Bytes, now); err != nil {
+		t.Fatalf("fresh exact inventory refused: %v", err)
+	}
+	// One byte or one file off is a mismatch, in either direction.
+	exec(`UPDATE nas_day_inventory_files SET size_bytes=101 WHERE unit_id=$1 AND relative_path LIKE '%103000.mp4'`, id)
+	if inv, _ = cleanupDayInventory(ctx, pool, unit); cleanupDayInventoryExact(inv, entries, unit.Files, unit.Bytes, now) == nil {
+		t.Fatal("a byte mismatch admitted the directory-day")
+	}
+	exec(`UPDATE nas_day_inventory_files SET size_bytes=100 WHERE unit_id=$1`, id)
+	exec(`DELETE FROM nas_day_inventory_files WHERE unit_id=$1 AND relative_path LIKE '%113000.mp4'`, id)
+	if inv, _ = cleanupDayInventory(ctx, pool, unit); cleanupDayInventoryExact(inv, entries, unit.Files, unit.Bytes, now) == nil {
+		t.Fatal("a missing inventoried file admitted the directory-day")
+	}
+	// An extra inventoried media the permit would not unlink refuses too: the
+	// permit's coverage must be the inventory's coverage.
+	exec(`UPDATE nas_day_inventory_units SET state='completed' WHERE id=$1`, id)
+	dayInventoryDrop(exec, unit)
+	withExtra := map[string]int64{}
+	for name, size := range exact {
+		withExtra[name] = size
+	}
+	withExtra[dayPlazaName(dayDate("2026-09-12"), "123000")] = 50
+	dayInventory(t, ctx, pool, exec, unit, withExtra, now.Add(-time.Hour))
+	if inv, _ = cleanupDayInventory(ctx, pool, unit); cleanupDayInventoryExact(inv, entries, unit.Files, unit.Bytes, now) == nil {
+		t.Fatal("an extra inventoried media admitted the directory-day")
+	}
+
+	// At enable: without a matching inventory the unit is refused, never deleted.
+	dayInventoryDrop(exec, unit)
+	dayGSSRoster(t, exec, 1)
+	sha := cleanupDayDigest([]nasCleanupDayUnit{unit})
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
+	create := map[string]any{"label": "kday-inv", "policy_sha256": cleanupPolicySHA, "plan_sha256": sha,
+		"files": 2, "bytes": 300, "units": []nasCleanupDayUnit{unit}}
+	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", create); w.Code != 200 {
+		t.Fatalf("admission: %d %s", w.Code, w.Body)
+	}
+	var planID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM nas_cleanup_day_plans WHERE label='kday-inv'`).Scan(&planID); err != nil {
+		t.Fatal(err)
+	}
+	enable := func() *httptest.ResponseRecorder {
+		return dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(planID), map[string]any{"plan_sha256": sha,
+			"mode": "enabled", "reason": "fixture", "approval_hours": 1})
+	}
+	// Admission is a dry run; enable re-checks and refuses a unit with no fresh
+	// exact inventory, so nothing is ever armed to delete an uninventoried day.
+	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), "no pending unit still qualifies") {
+		t.Fatalf("enable without an inventory: %d %s", w.Code, w.Body)
+	}
+	// A refused enable commits nothing, so the plan and its units are unchanged.
+	var mode string
+	if err := pool.QueryRow(ctx, `SELECT mode FROM nas_cleanup_day_plans WHERE id=$1`, planID).Scan(&mode); err != nil || mode != "dry_run" {
+		t.Fatalf("a refused enable changed the plan mode to %q (%v)", mode, err)
+	}
+	// A stale inventory refuses at enable too.
+	dayInventoryDrop(exec, unit)
+	dayInventory(t, ctx, pool, exec, unit, exact, now.Add(-25*time.Hour))
+	if w := enable(); w.Code != 409 {
+		t.Fatalf("enable with a stale inventory: %d %s", w.Code, w.Body)
+	}
+	exec(`UPDATE nas_cleanup_day_units SET state='pending',refusal='' WHERE plan_id=$1`, planID)
+	// A count/byte mismatch refuses at enable.
+	dayInventoryDrop(exec, unit)
+	dayInventory(t, ctx, pool, exec, unit, map[string]int64{dayPlazaName(dayDate("2026-09-12"), "103000"): 100}, now.Add(-time.Hour))
+	if w := enable(); w.Code != 409 {
+		t.Fatalf("enable with a mismatched inventory: %d %s", w.Code, w.Body)
+	}
+	exec(`UPDATE nas_cleanup_day_units SET state='pending',refusal='' WHERE plan_id=$1`, planID)
+	// A fresh exact inventory enables the plan.
+	dayInventoryDrop(exec, unit)
+	dayInventory(t, ctx, pool, exec, unit, exact, now.Add(-time.Hour))
+	if w := enable(); w.Code != 200 {
+		t.Fatalf("enable with a fresh exact inventory: %d %s", w.Code, w.Body)
+	}
+
+	// At permit: an already-enabled plan's unit is still refused when the
+	// inventory has gone stale, is missing, or does not match. A unit that is
+	// refused is terminal, so each case gets its own directory-day and plan.
+	days := []string{"2026-09-12", "2026-09-13", "2026-09-14", "2026-10-10"}
+	for i, day := range days[1:] {
+		at := dayAt(day, "103000")
+		clip(int64(10+i), day, "103000", 300, at, at.Add(time.Minute))
+	}
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasDayInventoryClientVersion)
+	permit := func() (int, *nasCleanupDayPermit, string) {
+		t.Helper()
+		w := cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasDayInventoryClientVersion}, "fixture-boot "+nasDayInventoryClientVersion)
+		var out struct {
+			Unit *nasCleanupDayPermit `json:"unit"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out.Unit, w.Body.String()
+	}
+	// dayPlan inserts one already-enabled plan for a directory-day directly, so
+	// each permit case is measured alone; enable itself is covered above.
+	dayPlan := func(label, day string) int64 {
+		t.Helper()
+		// One plan at a time: an earlier case's enabled plan is paused first.
+		exec(`UPDATE nas_cleanup_day_plans SET mode='paused' WHERE mode='enabled'`)
+		u := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)), LocalDate: day, StreamID: 3, Files: 1, Bytes: 300}
+		var pid int64
+		if err := pool.QueryRow(ctx, `INSERT INTO nas_cleanup_day_plans(account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,mode,approval_reason,approved_until,gss_index_sha256)
+ SELECT 47,13,$1,$2,$3,1,1,300,'enabled','fixture',now()+interval '1 hour',generations_sha256 FROM nas_cleanup_gss_roster_loads ORDER BY id DESC LIMIT 1
+ RETURNING id`, label, cleanupPolicySHA, cleanupSHA([]byte(label+"\n"+u.RelativeDir))).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes) VALUES($1,1,3,$2,$3,1,300)`,
+			pid, u.RelativeDir, day)
+		return pid
+	}
+	name300 := func(day string) string { return dayPlazaName(dayDate(day), "103000") }
+	// day 2026-09-13: a stale inventory never permits.
+	dayPlan("kday-inv-stale", days[1])
+	exec(`UPDATE nas_day_inventory_units SET completed_at=now()-interval '25 hours' WHERE local_date=$1::date`, days[1])
+	if code, p, body := permit(); code != 200 || p != nil {
+		t.Fatalf("a stale inventory issued a permit: %d %+v %s", code, p, body)
+	}
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT u.state FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
+ WHERE p.label='kday-inv-stale'`).Scan(&state); err != nil || state != "refused" {
+		t.Fatalf("stale-inventory permit refusal state %q (%v)", state, err)
+	}
+	// day 2026-09-14: a missing inventory never permits.
+	dayPlan("kday-inv-missing", days[2])
+	if code, p, body := permit(); code != 200 || p != nil {
+		t.Fatalf("a missing inventory issued a permit: %d %+v %s", code, p, body)
+	}
+	// day 2026-10-10: a count/byte mismatch never permits.
+	dayPlan("kday-inv-mismatch", days[3])
+	dayInventory(t, ctx, pool, exec, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(days[3])), LocalDate: days[3]}, map[string]int64{name300(days[3]): 301}, now.Add(-time.Hour))
+	if code, p, body := permit(); code != 200 || p != nil {
+		t.Fatalf("a byte mismatch issued a permit: %d %+v %s", code, p, body)
+	}
+	// A fresh exact inventory permits, and the pilot is charged exactly the
+	// inventory's bytes.
+	dayPlan("kday-inv-exact", days[3])
+	dayInventoryDrop(exec, unit)
+	dayInventory(t, ctx, pool, exec, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(days[3])), LocalDate: days[3]},
+		map[string]int64{name300(days[3]): 300}, now.Add(-time.Hour))
+	code, p, body := permit()
+	if code != 200 || p == nil || p.Bytes != 300 || p.Mode != nasCleanupDayDir || len(p.Entries) != 0 {
+		t.Fatalf("a fresh exact inventory permit: %d %+v %s", code, p, body)
+	}
+	var spentUnits, spentBytes int64
+	if err := pool.QueryRow(ctx, `SELECT spent_units,spent_bytes FROM nas_cleanup_day_pilot_bounds WHERE singleton`).Scan(&spentUnits, &spentBytes); err != nil {
+		t.Fatal(err)
+	}
+	if spentUnits != 1 || spentBytes != 300 {
+		t.Fatalf("pilot charge for a DIR unit: %d units, %d bytes", spentUnits, spentBytes)
+	}
+	if err := pool.QueryRow(ctx, `SELECT bytes FROM nas_cleanup_day_pilot_charges WHERE unit_id=$1`, p.UnitID).Scan(&spentBytes); err != nil || spentBytes != 300 {
+		t.Fatalf("charged bytes %d (%v), want the inventory's 300", spentBytes, err)
+	}
+}
+
 // Historical day permit layouts remain recognizable for verification and
 // receipt reconciliation; neither layout receives new authority.
 func TestNASCleanupDayPermitModes(t *testing.T) {
@@ -831,6 +1128,8 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 		{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-10-10")), LocalDate: "2026-10-10", StreamID: 3, Files: 1, Bytes: 500},
 	}
 	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}}
+	// The plaza day is directory mode: it needs a fresh exact inventory.
+	daySeedInventories(t, ctx, pool, exec, units[1])
 	dayGSSRoster(t, exec, 1)
 	sha := cleanupDayDigest(units)
 	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-modes", "policy_sha256": cleanupPolicySHA,
@@ -1141,6 +1440,7 @@ func TestNASCleanupDayRefusesBeyondAdmittedBytes(t *testing.T) {
 		{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12", StreamID: 3, Files: 2, Bytes: 300},
 		{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-10-10")), LocalDate: "2026-10-10", StreamID: 3, Files: 1, Bytes: 500},
 	}
+	daySeedInventories(t, ctx, pool, exec, units...)
 	dayGSSRoster(t, exec, 1)
 	sha := cleanupDayDigest(units)
 	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
@@ -1211,6 +1511,7 @@ func TestNASCleanupDayPilotBudget(t *testing.T) {
 	for _, day := range days {
 		units = append(units, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)), LocalDate: day, StreamID: 3, Files: 1, Bytes: 100})
 	}
+	daySeedInventories(t, ctx, pool, exec, units...)
 	dayGSSRoster(t, exec, 1)
 	sha := cleanupDayDigest(units)
 	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
@@ -1234,6 +1535,30 @@ func TestNASCleanupDayPilotBudget(t *testing.T) {
 	readBound()
 	if b.Units != 5 || b.Bytes != 10000000000 || b.SpentUnits != 0 || b.SpentBytes != 0 {
 		t.Fatalf("default bound: %+v", b)
+	}
+	// The read-only balance the runner and the preparer size their selections
+	// from is this same row, reported by the plan status and by its own endpoint.
+	balance := func() (int64, int64) {
+		t.Helper()
+		var units, bytes int64
+		w := dayCall(s.handleServiceNASCleanupDayPilot, "", nil)
+		var body struct {
+			RemainingUnits int64 `json:"remaining_units"`
+			RemainingBytes int64 `json:"remaining_bytes"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("pilot balance: %d %s", w.Code, w.Body)
+		}
+		units, bytes = body.RemainingUnits, body.RemainingBytes
+		sw := dayCall(s.handleServiceNASCleanupDayStatus, fmt.Sprint(planID), nil)
+		var raw map[string]any
+		if sw.Code != 200 || json.Unmarshal(sw.Body.Bytes(), &raw) != nil {
+			t.Fatalf("plan status: %d %s", sw.Code, sw.Body)
+		}
+		return units + int64(raw["pilot_remaining_units"].(float64)), bytes + int64(raw["pilot_remaining_bytes"].(float64))
+	}
+	if u, by := balance(); u != 10 || by != 2*10000000000 {
+		t.Fatalf("initial balance (endpoint + status): %d units, %d bytes", u, by)
 	}
 	// A plan whose admitted bytes exceed the whole bound refuses enable: it
 	// could not pay for even its first unit.
@@ -1352,6 +1677,7 @@ func TestNASCleanupDayFlagGatesOnlyNonKeepEverything(t *testing.T) {
 	units := []nasCleanupDayUnit{{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12",
 		StreamID: 3, Files: 1, Bytes: 100}}
 	sha := cleanupDayDigest(units)
+	daySeedInventories(t, ctx, pool, exec, units...)
 	// Per-file master ON, day lane OFF, complete GSS roster: enable refuses.
 	dayGSSRoster(t, exec, 1)
 	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true}}
@@ -1436,6 +1762,7 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 	units := []nasCleanupDayUnit{{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12",
 		StreamID: 3, Files: 1, Bytes: 100}}
 	sha := cleanupDayDigest(units)
+	daySeedInventories(t, ctx, pool, exec, units...)
 	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
 	// Without a completion record, admission itself is refused.
 	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-gss", "policy_sha256": cleanupPolicySHA,

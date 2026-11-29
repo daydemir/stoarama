@@ -1760,12 +1760,13 @@ class Runner:
 
     def day_pick(self):
         # The day lane is non-Keep-Everything only; a complete GSS roster is
-        # required, and the pilot's bounds are cumulative across runs.
+        # required, and the pilot's remaining balance comes from the server.
         require(self.day_gss_loaded(), 'a complete GSS roster is not loaded')
         if self.day_trial_bound() is None:
             return None
-        # The preparer applies the same cumulative bound itself, so it gets the
-        # operator's bound, not the leftover: one owner of the arithmetic.
+        # The preparer sizes its own selection from the same authoritative
+        # balance (and min()s it with its own bound), so the runner hands it the
+        # operator's bound as a separate ceiling, never its own arithmetic.
         units, max_bytes = self.trial_bound_override()
         for sid in sorted(set(self.windows) - self.keep_everything):
             if self.stopped():
@@ -1774,8 +1775,6 @@ class Runner:
                 continue
             prefix = 'kday-' + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
-            # The preparer subtracts the same claimed work, so it receives the
-            # operator's bound; the runner's check above only stops the lane.
             if not self.prepare_stream(sid, ['--day-plans', '--max-plans', '1', '--max-units', str(units),
                                              '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
@@ -1787,12 +1786,18 @@ class Runner:
                 return receipts[0]['id']
         return None
 
-    def day_spent(self):
-        """Cumulative day work already claimed by any live or deleted day plan: units and bytes."""
-        return self.query("""SELECT json_build_object('units',count(*),'bytes',coalesce(sum(u.bytes),0))
-          FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
-          WHERE p.account_id=47 AND p.connection_id=13 AND u.state IN ('pending','permitted','deleted')""",
-                          'day trial spent query')
+    def day_pilot_balance(self):
+        """The server's authoritative 0280 pilot balance: units and bytes left.
+
+        The day plan status carries it too, but a pick runs before any plan
+        exists, so the small read-only endpoint is the one source both the runner
+        and the preparer size their selections from."""
+        body = self.api('GET', 'day-pilot')
+        left_units = body.get('remaining_units') if isinstance(body, dict) else None
+        left_bytes = body.get('remaining_bytes') if isinstance(body, dict) else None
+        require(type(left_units) is int and type(left_bytes) is int and left_units >= 0 and left_bytes >= 0,
+                'day pilot balance is invalid')
+        return left_units, left_bytes
 
     def trial_bound_override(self):
         """The operator's explicit day bound, or the small defaults. An override may
@@ -1806,16 +1811,15 @@ class Runner:
         return units, max_bytes
 
     def day_trial_bound(self):
-        """(units left, bytes left) under the cumulative pilot bounds, or None when
-        the pilot is complete. Spent units and bytes count against the operator's
-        bound (or the small defaults); a completed pilot latches its own STOP so
-        nothing more is prepared until an operator sets a new bound."""
-        spent = self.day_spent() or {}
-        used_units, used_bytes = int(spent.get('units') or 0), int(spent.get('bytes') or 0)
+        """(units left, bytes left) remaining under the server's authoritative pilot
+        balance (0280), min()ed with this runner's own bound. The runner never
+        counts work itself: the server charges a unit at its first permit whether
+        that unit was claimed, resumed, retired or expired. A completed pilot
+        latches its own STOP so nothing more is prepared until an operator raises
+        the bound."""
         units, max_bytes = self.trial_bound_override()
-        require(used_units <= units and used_bytes <= max_bytes,
-                'day work exceeds the pilot bound; owner review required')
-        left_units, left_bytes = units - used_units, max_bytes - used_bytes
+        left_units, left_bytes = self.day_pilot_balance()
+        left_units, left_bytes = min(left_units, units), min(left_bytes, max_bytes)
         if left_units == 0 or left_bytes == 0:
             self.pilot_complete()
             return None

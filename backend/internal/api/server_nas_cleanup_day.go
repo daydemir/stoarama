@@ -34,8 +34,12 @@ import (
 // the KE lane and are refused here. Keep20, Best-14, boundary days,
 // folder/stream checks, incident, delivery and GSS holds are enforced, the
 // plan's admitted bytes bound its whole deletion, and the global pilot bound
-// (0280) is charged on every first permit. Nothing deletes while the 0276
-// database interlock refuses authority.
+// (0280) is charged on every first permit. A directory-mode permit covers every
+// dated media file and sidecar in a plaza day directory, so it may only cover a
+// directory-day whose exact media set a fresh read-only stream-day NAS inventory
+// (0272) recorded: same names and sizes, completed within the last 24 hours. Its
+// bytes are that inventory's bytes. Nothing deletes while the 0276 database
+// interlock refuses authority.
 
 //go:embed nas_cleanup_folder_streams.json
 var cleanupFolderStreamsJSON []byte
@@ -59,6 +63,13 @@ const (
 	nasCleanupDayNamesOnlyBlock = "day cleanup unit names differ from its permit mode"
 	nasCleanupDayBudgetBlock    = "day cleanup plan's admitted bytes are exhausted"
 	nasCleanupDayPilotBlock     = "day cleanup pilot bound is exhausted"
+	// nasCleanupDayInventoryBlock: a directory-mode permit deletes every dated
+	// media file and sidecar in the plaza day directory, so it needs a fresh,
+	// exact read-only inventory of that same directory-day (0272).
+	nasCleanupDayInventoryBlock = "day cleanup directory-mode unit needs a fresh exact NAS day inventory"
+	// nasCleanupDayInventoryMaxAge is how old a completed stream-day inventory
+	// may be when a directory-mode unit is enabled or permitted.
+	nasCleanupDayInventoryMaxAge = 24 * time.Hour
 	// cleanupDayPermitMargin mirrors the NAS client's CLEANUP_DAY_PERMIT_MARGIN_SEC:
 	// a permit is outstanding until its expiry plus this margin.
 	cleanupDayPermitMargin = 30 * time.Second
@@ -443,6 +454,125 @@ func cleanupDayMedia(entries []nasCleanupDayEntry) (files, bytes int64) {
 	return files, bytes
 }
 
+// nasCleanupDayInventoryMedia is the freshest completed read-only stream-day NAS
+// inventory of one directory-day: its media files by name and size, and when
+// that scan completed.
+type nasCleanupDayInventoryMedia struct {
+	CompletedAt time.Time
+	Media       map[string]int64
+}
+
+// cleanupDayInventory reads the read-only stream-day inventory (0272) of this
+// directory-day for the unit's stream, from
+// nas_day_inventory_units/nas_day_inventory_files. The scan is the client's own
+// listing of the raw day directories, so it names every media file that is
+// physically there, catalogued or not. The newest completed scan that covered
+// this directory wins; a day with no such scan falls back to its newest one, so
+// an empty inventory is refused as a mismatch rather than as missing. Nothing is
+// returned only when the day was never inventoried.
+func cleanupDayInventory(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit) (*nasCleanupDayInventoryMedia, error) {
+	var unitID int64
+	var completed time.Time
+	err := q.QueryRow(ctx, `SELECT ub.id,ub.completed_at FROM nas_day_inventory_units ub
+ WHERE ub.connection_id=13 AND ub.state='completed' AND ub.completed_at IS NOT NULL AND ub.local_date=$1::date
+  AND EXISTS(SELECT 1 FROM recordings r WHERE r.id=ub.recording_id AND r.stream_id=$2)
+ ORDER BY EXISTS(SELECT 1 FROM nas_day_inventory_files f WHERE f.unit_id=ub.id AND f.kind='raw'
+   AND left(f.relative_path,length($3)+1)=$3||'/') DESC, ub.completed_at DESC, ub.id DESC
+ LIMIT 1`, u.LocalDate, u.StreamID, u.RelativeDir).Scan(&unitID, &completed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.Query(ctx, `SELECT f.relative_path,f.size_bytes FROM nas_day_inventory_files f
+ WHERE f.unit_id=$1 AND f.kind='raw' AND left(f.relative_path,length($2)+1)=$2||'/'
+  AND strpos(substr(f.relative_path,length($2)+2),'/')=0`, unitID, u.RelativeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	media := map[string]int64{}
+	for rows.Next() {
+		var p string
+		var size int64
+		if err := rows.Scan(&p, &size); err != nil {
+			return nil, err
+		}
+		media[path.Base(p)] = size
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &nasCleanupDayInventoryMedia{CompletedAt: completed, Media: media}, nil
+}
+
+// cleanupDayInventoryExact requires a completed stream-day inventory of this
+// directory-day, observed within nasCleanupDayInventoryMaxAge, whose media files
+// are exactly the media a directory-mode permit would unlink: same names, same
+// sizes, same totals. Each sidecar is its media's own `<media>.stoarama.json`, so
+// an inventory of the media is an inventory of the day's sidecars too; it never
+// widens or narrows what the permit covers. The unit's declared totals must be
+// those of the inventory, so the pilot is charged the bytes the scan observed.
+func cleanupDayInventoryExact(inv *nasCleanupDayInventoryMedia, entries []nasCleanupDayEntry, declaredFiles, declaredBytes int64, now time.Time) error {
+	if inv == nil {
+		return fmt.Errorf("%s: no completed inventory of the directory-day", nasCleanupDayInventoryBlock)
+	}
+	if age := now.Sub(inv.CompletedAt); age < -cleanupDayPermitMargin || age > nasCleanupDayInventoryMaxAge {
+		return fmt.Errorf("%s: the inventory completed at %s, more than %s ago", nasCleanupDayInventoryBlock,
+			inv.CompletedAt.UTC().Format(time.RFC3339), nasCleanupDayInventoryMaxAge)
+	}
+	media := map[string]int64{}
+	var files, bytes int64
+	for _, e := range entries {
+		if e.Sidecar {
+			continue
+		}
+		if _, dup := media[e.Name]; dup {
+			return fmt.Errorf("%s: the unit names %s twice", nasCleanupDayInventoryBlock, e.Name)
+		}
+		media[e.Name] = e.SizeBytes
+		files++
+		bytes += e.SizeBytes
+	}
+	if files != declaredFiles || bytes != declaredBytes {
+		return fmt.Errorf("%s: the unit covers %d media, %d bytes but declares %d, %d", nasCleanupDayInventoryBlock,
+			files, bytes, declaredFiles, declaredBytes)
+	}
+	var invFiles, invBytes int64
+	for _, size := range inv.Media {
+		invFiles++
+		invBytes += size
+	}
+	if invFiles != files || invBytes != bytes {
+		return fmt.Errorf("%s: the inventory has %d media, %d bytes; the unit covers %d, %d", nasCleanupDayInventoryBlock,
+			invFiles, invBytes, files, bytes)
+	}
+	for name, size := range inv.Media {
+		if got, ok := media[name]; !ok || got != size {
+			return fmt.Errorf("%s: the inventory holds %s at %d bytes; the unit covers it as %d", nasCleanupDayInventoryBlock,
+				name, size, got)
+		}
+	}
+	return nil
+}
+
+// cleanupDayInventoryCheck is the directory-mode gate: a directory-mode permit
+// covers every dated media file of a plaza day directory, so a fresh exact
+// read-only stream-day inventory (0272) of that same directory-day must exist
+// and hold exactly the media the unit declares. A names-mode unit deletes only
+// the files it names, so it needs no inventory.
+func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, entries []nasCleanupDayEntry) error {
+	if cleanupDayModeOf(u) != nasCleanupDayDir {
+		return nil
+	}
+	inv, err := cleanupDayInventory(ctx, q, u)
+	if err != nil {
+		return err
+	}
+	return cleanupDayInventoryExact(inv, entries, u.Files, u.Bytes, time.Now())
+}
+
 // cleanupDayCheck returns the unit's inventoried NAS media and sidecars, or
 // why the whole directory-day must stay. A names-mode unit (a flat directory,
 // or a Keep Everything unit) returns only the named media whose NAS size is the
@@ -736,7 +866,27 @@ func (s *Server) handleServiceNASCleanupDayStatus(w http.ResponseWriter, r *http
 	// non-KE day lane flag; the runner gates its day execution on that field.
 	out["master_deletion_enabled"] = s.cfg.NASCleanupDeletionEnabled
 	out["day_deletion_enabled"] = s.cfg.NASCleanupDayNonKEEnabled
+	// The server's authoritative pilot balance (0280), so the runner and the
+	// preparer size their selections from it instead of their own counts.
+	units, bytes, err := cleanupDayPilotBalance(r.Context(), s.pool)
+	if err != nil {
+		util.WriteError(w, 500, "day cleanup pilot bound unavailable")
+		return
+	}
+	out["pilot_remaining_units"], out["pilot_remaining_bytes"] = units, bytes
 	util.WriteJSON(w, 200, out)
+}
+
+// handleServiceNASCleanupDayPilot is the read-only pilot balance the runner and
+// the preparer size their day selections from: the server's authoritative
+// remaining units and bytes (0280). It never locks or changes the bound.
+func (s *Server) handleServiceNASCleanupDayPilot(w http.ResponseWriter, r *http.Request) {
+	units, bytes, err := cleanupDayPilotBalance(r.Context(), s.pool)
+	if err != nil {
+		util.WriteError(w, 500, "day cleanup pilot bound unavailable")
+		return
+	}
+	util.WriteJSON(w, 200, map[string]any{"remaining_units": units, "remaining_bytes": bytes})
 }
 
 func (s *Server) handleServiceNASCleanupDayControl(w http.ResponseWriter, r *http.Request) {
@@ -843,7 +993,27 @@ func cleanupDayPilotRemaining(ctx context.Context, tx pgx.Tx) (units, bytes int6
  WHERE singleton FOR UPDATE`).Scan(&maxUnits, &maxBytes, &spentUnits, &spentBytes); err != nil {
 		return 0, 0, errors.New("day cleanup pilot bound unavailable")
 	}
-	return maxUnits - spentUnits, maxBytes - spentBytes, nil
+	return clampPilotLeft(maxUnits - spentUnits), clampPilotLeft(maxBytes - spentBytes), nil
+}
+
+// cleanupDayPilotBalance reads the same global pilot bound without locking it:
+// the read-only balance the preparer and runner size their selections from.
+func cleanupDayPilotBalance(ctx context.Context, q cleanupDayQuerier) (units, bytes int64, err error) {
+	var maxUnits, maxBytes, spentUnits, spentBytes int64
+	if err = q.QueryRow(ctx, `SELECT max_units,max_bytes,spent_units,spent_bytes FROM nas_cleanup_day_pilot_bounds
+ WHERE singleton`).Scan(&maxUnits, &maxBytes, &spentUnits, &spentBytes); err != nil {
+		return 0, 0, errors.New("day cleanup pilot bound unavailable")
+	}
+	return clampPilotLeft(maxUnits - spentUnits), clampPilotLeft(maxBytes - spentBytes), nil
+}
+
+// clampPilotLeft never reports a negative balance: spent totals may exceed a
+// bound an operator lowered no further than it already stood.
+func clampPilotLeft(left int64) int64 {
+	if left < 0 {
+		return 0
+	}
+	return left
 }
 
 // cleanupDaySpendPilot charges one unit at its full bytes the first time it is
@@ -956,7 +1126,13 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 		if !s.cfg.NASCleanupDayNonKEEnabled {
 			return errors.New(nasCleanupDayNonKEBlock)
 		}
-		if _, err := cleanupDayCheck(ctx, tx, p.unit, s.r2); err != nil {
+		// A directory-mode permit covers the whole directory-day, so the fresh
+		// exact stream-day inventory of that day must be what the permit covers.
+		entries, err := cleanupDayCheck(ctx, tx, p.unit, s.r2)
+		if err == nil {
+			err = cleanupDayInventoryCheck(ctx, tx, p.unit, entries)
+		}
+		if err != nil {
 			if _, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, p.id, err.Error()); err != nil {
 				return err
 			}
@@ -1157,6 +1333,17 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		if committed+unit.Bytes > admitted {
 			util.WriteError(w, 409, nasCleanupDayBudgetBlock)
 			return
+		}
+		// A directory-mode permit covers the whole directory-day: only a fresh,
+		// exact stream-day inventory of that day may authorize it. The exact check
+		// proves the unit's bytes are the inventory's, so the pilot charge below
+		// is the inventory's bytes.
+		if err = cleanupDayInventoryCheck(ctx, tx, unit, entries); err != nil {
+			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
+				util.WriteError(w, 500, "day cleanup refusal failed")
+				return
+			}
+			continue
 		}
 		// The global pilot budget: a unit counts at its full bytes from its first
 		// permit on, so a resume adds nothing and nothing is ever refunded.

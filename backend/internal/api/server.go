@@ -710,6 +710,7 @@ func (s *Server) router() http.Handler {
 			service.Post("/service/nas-cleanup/batches/{id}/control", s.handleAdminNASCleanupBatchControl)
 			service.Post("/service/nas-cleanup/day-plans", s.handleServiceNASCleanupDayCreate)
 			service.Get("/service/nas-cleanup/day-plans/{id}", s.handleServiceNASCleanupDayStatus)
+			service.Get("/service/nas-cleanup/day-pilot", s.handleServiceNASCleanupDayPilot)
 			service.Post("/service/nas-cleanup/day-plans/{id}/control", s.handleServiceNASCleanupDayControl)
 			service.Post("/service/nas-cleanup/day-plans/{id}/close", s.handleServiceNASCleanupDayClose)
 			service.Get("/service/nas-connections/{id}/client-logs", s.handleAdminNASClientLogs)

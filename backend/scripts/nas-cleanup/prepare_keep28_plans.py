@@ -63,9 +63,10 @@ exactly the mode the NAS client's cleanup_day_refusal requires. Each
 plan carries those totals and the day digest, which the server recomputes
 before admitting it (dry run only). Labels: <prefix>-s<stream>-day-<n>.
 --max-units (default 5) and --max-bytes (default 10e9) bound the trial
-cumulatively: units already claimed by live or deleted day plans count against
-the same bound, and a unit too large for what is left is skipped and listed in
-the summary rather than ending the run.
+cumulatively, and the server's authoritative 0280 pilot balance (the remaining
+units/bytes the runner reads from GET day-pilot) is min()ed with them: the
+preparer never counts claimed work itself, and a unit too large for what is left
+is skipped and listed in the summary rather than ending the run.
 
 No survivor proof is needed for this class (non-Keep-Everything days). Keep
 Everything day units are never prepared: they stay on the NAS, whole in R2.
@@ -398,7 +399,8 @@ def day_digest(units):
 def day_stream_rows(w, psql):
     """Every catalogued clip of one non-Keep-Everything stream: path, bounds, held flag, present NAS size
     (-1 if absent), id, and when the NAS last reported it; the units a live or deleted day plan already
-    claimed (for the cumulative trial bound); and whether a complete GSS roster (0280) is loaded."""
+    claimed; and whether a complete GSS roster (0280) is loaded. The pilot's balance is the server's
+    (day_pilot_balance), not a per-stream count here."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   nas_cleanup_day_clip_held(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
@@ -407,8 +409,6 @@ def day_stream_rows(w, psql):
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
  'claimed',(SELECT coalesce(json_agg(json_build_array(u.relative_dir,u.local_date::text,u.state,u.names,u.updated_at)),'[]') FROM nas_cleanup_day_units u
-  WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
- 'spent',(SELECT json_build_object('units',count(*),'bytes',coalesce(sum(u.bytes),0)) FROM nas_cleanup_day_units u
   WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
   FROM delivery_keep_holds h WHERE h.relative_path<>''),
@@ -552,6 +552,20 @@ def validate_day_admission(plan, result, detail):
         raise RuntimeError('admitted day plan contract differs; reconcile its label before retrying')
 
 
+def day_pilot_balance(api):
+    """The server's authoritative 0280 pilot balance: (remaining units, remaining
+    bytes). The preparer sizes its day selection from it, min()ed with its own
+    --max-units/--max-bytes; it never counts claimed work itself."""
+    body = service(api, 'GET', 'day-pilot')
+    try:
+        units, byte_count = body['remaining_units'], body['remaining_bytes']
+    except (KeyError, TypeError, AttributeError):
+        raise RuntimeError('day pilot balance is invalid') from None
+    if type(units) is not int or type(byte_count) is not int or units < 0 or byte_count < 0:
+        raise RuntimeError('day pilot balance is invalid')
+    return units, byte_count
+
+
 def day_admitted(plan, psql):
     """Read-only: the id of the day plan holding this proposal's label, or None."""
     rows = query("SELECT coalesce(json_agg(json_build_array(id,plan_sha256)),'[]') FROM nas_cleanup_day_plans "
@@ -601,28 +615,27 @@ def day_main(a, policy):
     if any(policy[sid]['keep_everything'] for sid in a.stream):
         raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
     streams = sorted(a.stream or (sid for sid in policy if not policy[sid]['keep_everything']))
-    # The trial bound is cumulative: work already claimed by live or deleted day
-    # plans counts against it, so the pilot cannot grow past --max-units/--max-bytes
-    # by repeating small runs.
-    spent_units, spent_bytes = 0, 0
+    # The pilot's bound is the server's authoritative balance (0280): the
+    # remaining units and bytes after every first permit, whatever the plan's
+    # state. The preparer never counts claimed work itself; --max-units and
+    # --max-bytes stay an additional ceiling, applied as a min() below.
+    balance_units, balance_bytes = day_pilot_balance(a.api)
     for sid in streams:
         facts = day_stream_rows(policy[sid], a.psql)
         part, missing = day_units(policy[sid], folders, facts)
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
-        spent = facts.get('spent') or {}
-        spent_units += int(spent.get('units') or 0)
-        spent_bytes += int(spent.get('bytes') or 0)
         print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': False, 'units': len(part),
                           'files': sum(u['files'] for u in part), 'bytes': sum(u['bytes'] for u in part),
                           **redundancy_counts(missing)}), file=sys.stderr, flush=True)
+    max_units, max_bytes = min(a.max_units, balance_units), min(a.max_bytes, balance_bytes)
     # A unit too large for what is left is skipped, not a reason to stop; every
     # skipped unit is reported so the operator can re-bound deliberately.
-    bounded, total, skipped = [], spent_bytes, []
+    bounded, total, skipped = [], 0, []
     for u in units:
-        if len(bounded) >= a.max_units - spent_units:
+        if len(bounded) >= max_units:
             break
-        if total + u['bytes'] > a.max_bytes:
+        if total + u['bytes'] > max_bytes:
             skipped.append({'relative_dir': u['relative_dir'], 'local_date': u['local_date'],
                             'stream_id': u['stream_id'], 'bytes': u['bytes']})
             continue
@@ -631,15 +644,16 @@ def day_main(a, policy):
     units = bounded
     plans = []
     for sid in streams:
-        plans += day_plans([u for u in units if u['stream_id'] == sid], a.label_prefix, a.max_units)
+        plans += day_plans([u for u in units if u['stream_id'] == sid], a.label_prefix, max_units)
     plans = [] if a.summary_only else plans[:a.max_plans or None]
     for plan in plans:
         (out / (plan['label'] + '.json')).write_text(json.dumps(plan))
     summary = {'policy_sha256': POLICY_SHA, 'mode': 'day_plans', 'streams': streams, 'observed_at_epoch': time.time(),
                'candidate_units': len(units), 'candidate_files': sum(u['files'] for u in units),
                'candidate_bytes': sum(u['bytes'] for u in units),
-               'prior_trial_units': spent_units, 'prior_trial_bytes': spent_bytes,
-               'max_units': a.max_units, 'max_bytes': a.max_bytes,
+               'pilot_remaining_units': balance_units, 'pilot_remaining_bytes': balance_bytes,
+               'max_units': max_units, 'max_bytes': max_bytes,
+               'bound_units': a.max_units, 'bound_bytes': a.max_bytes,
                'skipped_oversized': skipped,
                **redundancy_counts(excluded),
                'plans': [{k: p[k] for k in ('label', 'plan_sha256', 'files', 'bytes')} | {'units': len(p['units']), 'stream_id': p['units'][0]['stream_id']}
@@ -665,7 +679,7 @@ def day_main(a, policy):
     temp.replace(out / 'summary.json')
     print(json.dumps({'phase': 'DAY_PLANS_SUBMITTED' if a.submit else 'DAY_PLANS_PREVIEW', 'candidate_units': summary['candidate_units'],
                       'candidate_files': summary['candidate_files'], 'candidate_bytes': summary['candidate_bytes'],
-                      'prior_trial_units': summary['prior_trial_units'], 'prior_trial_bytes': summary['prior_trial_bytes'],
+                      'pilot_remaining_units': summary['pilot_remaining_units'], 'pilot_remaining_bytes': summary['pilot_remaining_bytes'],
                       'skipped_oversized': len(skipped),
                       **redundancy_counts(excluded), 'plans': len(plans), 'admitted': len(summary['receipts']), 'out': str(out), 'deletion_enabled': False}), flush=True)
     return 0
