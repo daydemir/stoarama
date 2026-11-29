@@ -54,9 +54,12 @@ Keep Everything stays. A unit is one stream-day of raw NAS footage in one
 directory: the reviewed folder map names the stream, the path names the local
 day, the whole day lies outside the pinned 20-day window with a one-day guard
 band AND outside the stream's pinned Best-14 window, and no catalogued clip of
-it is held. Its files and bytes are the present NAS inventory of that day, and
-its `names` are those exact inventoried media names and sizes: the server
-issues day permits in names mode only, so nothing unnamed ever leaves. Each
+it is held. Its files and bytes are the present NAS inventory of that day. A
+non-Keep-Everything plaza day directory gets a directory-mode permit, which
+covers that date in the directory; a flat recordings/<id> directory, which
+holds every day of its recording, gets a names-mode permit whose `names` are
+the exact inventoried media names and sizes of that day. The server issues
+exactly the mode the NAS client's cleanup_day_refusal requires. Each
 plan carries those totals and the day digest, which the server recomputes
 before admitting it (dry run only). Labels: <prefix>-s<stream>-day-<n>.
 --max-units (default 5) and --max-bytes (default 10e9) bound the trial
@@ -67,7 +70,9 @@ the summary rather than ending the run.
 No survivor proof is needed for this class (non-Keep-Everything days). Keep
 Everything day units are never prepared: they stay on the NAS, whole in R2.
 Every GSS delivery generation's source objects stay on the NAS too: the
-complete GSS roster (0261, completion records in 0280) must be loaded
+complete GSS roster (0261, completion records in 0280) must be loaded against
+the authoritative generations index -- per generation its registry object, size,
+SHA-256 and expected distinct clips --
 (`stoaramactl nas-gss-source-holds load --roster FILE --generations FILE`) or
 the preparer refuses (fail closed).
 
@@ -411,6 +416,47 @@ def day_stream_rows(w, psql):
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
 
 
+def r2_live_raw(clip, bucket):
+    """A raw object has neither retired nor pending retirement identity."""
+    bucket_sql = "'" + bucket.replace("'", "''") + "'"
+    same_key = f'x.bucket={clip}.bucket AND x.object_key={clip}.object_key'
+    raw_id = f"x.kind='raw' AND x.source_id={clip}.id"
+    clauses = [f'{clip}.bucket={bucket_sql}', f'{clip}.purged_at IS NULL',
+               f"{clip}.object_key<>''", f"{clip}.etag<>''"]
+    for table in ('r2_object_retirements', 'r2_retirement_reservations'):
+        clauses.append(f'NOT EXISTS(SELECT 1 FROM {table} x WHERE ({same_key}) OR ({raw_id}))')
+    for table in ('r2_inverse_intents', 'r2_keep28_intents'):
+        clauses.append(f'NOT EXISTS(SELECT 1 FROM {table} x WHERE ({same_key}) OR x.source_id={clip}.id)')
+    return '(' + ' AND '.join(clauses) + ')'
+
+
+def list_roots(keys):
+    """The r2prune lane's listing roots: each key's folder three levels deep; nested roots collapse to the outer."""
+    roots = []
+    for d in sorted({'/'.join(k.split('/')[:3]) + '/' if k.count('/') >= 3 else k.rsplit('/', 1)[0] + '/' for k in keys}):
+        if not roots or not d.startswith(roots[-1]):
+            roots.append(d)
+    return roots
+
+
+def r2_listing(r2prune, out):
+    """A read-only R2 lister: {key: size} for the wanted keys, from `r2prune list` (lane TSV:
+    key, size, etag, mtime) over their roots, kept at `out`. R2 credentials come from the environment."""
+    def listed(keys):
+        if not keys:
+            return {}
+        args = [a for r in list_roots(keys) for a in ('--prefix', r)]
+        subprocess.run([r2prune, 'list', '--workers', '8', '--out', str(out)] + args, check=True, timeout=3600)
+        sizes = {}
+        with open(out) as f:
+            for line in f:
+                key, size, _etag, _mtime = line.rstrip('\n').split('\t')
+                if key in keys:
+                    sizes[key] = int(size)
+        return sizes
+    return listed
+
+
 def day_outside_best14(w, date):
     """The whole local day lies outside the stream's pinned Best-14 window (best_start, +14 local days)."""
     if not w.get('best_start'):
@@ -424,8 +470,10 @@ def day_outside_best14(w, date):
 def day_units(w, folders, facts):
     """Admissible units of one non-Keep-Everything stream, the server's rule applied to the same catalogue:
     directory-days outside keep 20 (with the guard band) and outside the stream's pinned Best-14 window, with
-    no held clip. Keep Everything is refused; the day lane never touches it. Every unit names its exact
-    inventoried media (name, size), so the permit is an exact-name list. (units, excluded)."""
+    no held clip. Keep Everything is refused; the day lane never touches it. A plaza day directory is a
+    directory-mode unit (the permit covers the day); a flat recordings/<id> directory is a names-mode unit
+    naming its exact inventoried media (name, size), because the same directory holds every day of its
+    recording. This mirrors the NAS client's cleanup_day_refusal. (units, excluded)."""
     sid, ke = w['stream_id'], w['keep_everything']
     excluded = {'files': 0, 'bytes': 0}
     if ke:
@@ -458,9 +506,11 @@ def day_units(w, folders, facts):
         present = sorted((c for c in clips if c[3] >= 0), key=lambda c: c[5])
         if not present:
             continue
-        units.append({'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
-                      'files': len(present), 'bytes': sum(c[3] for c in present),
-                      'names': [{'name': c[5], 'size_bytes': c[3]} for c in present]})
+        unit = {'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
+                'files': len(present), 'bytes': sum(c[3] for c in present)}
+        if DAY_FLAT_DIR.fullmatch(directory):
+            unit['names'] = [{'name': c[5], 'size_bytes': c[3]} for c in present]
+        units.append(unit)
     return units, excluded
 
 

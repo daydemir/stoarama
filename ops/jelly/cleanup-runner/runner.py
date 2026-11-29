@@ -66,6 +66,10 @@ R2PRUNE = Path.home() / 'stoarama-r2prune-lane' / 'r2prune'
 # First plans are small trials; the server re-checks every unit regardless.
 TRIAL_MAX_UNITS = 5
 TRIAL_MAX_BYTES = 10 * 10**9
+AWS = Path.home() / 'aws-cli' / 'aws'
+RESTORE_SAMPLE = 20
+# Bound the entire sample, not just reads which produce output.
+RESTORE_TIMEOUT_SEC = 900
 FOLDERS = 'backend/internal/api/nas_cleanup_folder_streams.json'
 FOLDERS_SHA = '94efc6fe9f0b83db55be31d4c2fad7f47cff781fd01d88bc33c4c90cae0e7ab8'
 DAY_MAX_UNITS = 1000
@@ -74,11 +78,23 @@ DAY_MAX_UNITS = 1000
 FILE_EXCLUSIONS, DAY_EXCLUSIONS = 'excluded_streams', 'day_excluded_streams'
 EXCLUSIONS = (FILE_EXCLUSIONS, DAY_EXCLUSIONS)
 DAY_TERMINAL = {'deleted', 'refused', 'client_refused', 'retired'}
+# SQL CTEs over u (dir, d, sid, names): n, one row per Keep Everything name; k, each name's catalogued clips of
+# that path and size, whether the clip's own raw R2 object is live (the preparer's r2_live_raw on alias rc), and
+# the catalogued and present NAS inventory sha256 (null when unrecorded).
+KE_NAME_COPIES = """n AS (SELECT u.dir,u.d,u.sid,x->>'name' name,(x->>'size_bytes')::bigint size
+            FROM u CROSS JOIN jsonb_array_elements(u.names) x),
+          k AS (SELECT n.dir,n.d,n.name,rc.object_key,rc.size_bytes,trim(both '"' from rc.etag) etag,
+              (__RAW_LIVE__ AND f.size_bytes=n.size AND rc.etag<>'') live,
+              lower(nullif(rc.sha256,'')) cat_sha,lower(nullif(f.sha256,'')) nas_sha
+            FROM n JOIN recordings r ON r.account_id=47 AND r.stream_id=n.sid
+            JOIN recording_clips rc ON rc.recording_id=r.id AND rc.display_path=n.dir||'/'||n.name AND rc.size_bytes=n.size
+            LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=rc.id AND f.state='present'
+              AND f.relative_path=rc.display_path)"""
 _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
            'August', 'September', 'October', 'November', 'December')
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
 DAY_PLAZA_DIR = re.compile(r'(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
-DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(?:continuous|[1-9][0-9]*)')
+DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)')
 DAY_PLAZA_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_SECONDS = re.compile(r'([1-9][0-9]{9})\.mp4')
 DAY_MILLIS = re.compile(r'([1-9][0-9]{12})\.mp4')
@@ -338,7 +354,7 @@ def day_file_date(directory, name, zone):
 
 
 def day_names_ok(directory, day, tz, names, files, size):
-    """Every unit names its exact media: ascending, distinct, of the day, summing to the totals."""
+    """A names-mode unit names its exact media: ascending, distinct, of the day, summing to the totals."""
     zone = ZoneInfo(tz)
     total = 0
     for n, entry in enumerate(names):
@@ -351,6 +367,12 @@ def day_names_ok(directory, day, tz, names, files, size):
             return False
         total += size_bytes
     return len(names) == files and total == size
+
+
+def day_mode(directory, keep_everything):
+    """The permit mode the NAS client requires (cleanup_day_refusal): a non-Keep-Everything plaza
+    day directory is directory mode; every other layout is an exact-names list."""
+    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) else 'names'
 
 
 def day_verify(plan, windows, timezones, keep_everything, best14, folders, catalog):
@@ -371,7 +393,6 @@ def day_verify(plan, windows, timezones, keep_everything, best14, folders, catal
         require(sid in windows, 'day unit stream is unpinned')
         require(sid not in keep_everything, 'a Keep Everything day unit stays on the NAS')
         names = u.get('names') or []
-        require(names, 'every day unit names its exact media')
         require(folders.get(day_folder_key(directory)) == sid, 'reviewed folder map does not assign the directory')
         day = date.fromisoformat(u['local_date'])
         plaza = DAY_PLAZA_DIR.fullmatch(directory)
@@ -381,8 +402,14 @@ def day_verify(plan, windows, timezones, keep_everything, best14, folders, catal
         require(day_outside(windows[sid], timezones[sid], day), 'directory-day is inside or adjacent to the pinned keep window')
         require(day_outside_best14(best14.get(sid), timezones[sid], day),
                 'directory-day is inside the pinned Best-14 window')
-        require(day_names_ok(directory, day, timezones[sid], names, u['files'], u['bytes']),
-                'day unit names differ from its exact media')
+        # A unit's names follow the permit mode the NAS client requires: a
+        # non-Keep-Everything plaza day is directory mode and names none; every
+        # other layout names its exact inventoried media.
+        require((day_mode(directory, sid in keep_everything) == 'names') == bool(names),
+                'a names-mode unit names its exact media; a directory-mode unit names none')
+        if names:
+            require(day_names_ok(directory, day, timezones[sid], names, u['files'], u['bytes']),
+                    'day unit names differ from its exact media')
         row = rows.get((directory, u['local_date']))
         require(row is not None and row['held'] == 0 and row['overlap'] == 0 and row['dir_held'] is False,
                 'directory-day has a held or in-window catalogued clip')
@@ -1596,25 +1623,122 @@ class Runner:
         return p
 
     def day_catalog(self, plan):
-        """Read-only per directory-day: held and in-window catalogued clips, delivery path holds, and
-        whether any catalogued clip in the directory-day is a source of a GSS delivery generation."""
+        """Read-only per directory-day: held and in-window catalogued clips, delivery path holds, the Keep
+        Everything name copies (kept intact for the later KE change, unused here), and whether any catalogued
+        clip of the day is a source of a GSS delivery generation."""
         rows = [{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'], 'tz': self.timezones[u['stream_id']],
                  'ws': self.windows[u['stream_id']][0].isoformat(), 'we': self.windows[u['stream_id']][1].isoformat(),
-                 'ke': u['stream_id'] in self.keep_everything} for u in plan['units']]
+                 'names': u.get('names') or [], 'ke': u['stream_id'] in self.keep_everything} for u in plan['units']]
         encoded = base64.b64encode(json.dumps(rows).encode()).decode()
+        # Per Keep Everything name, against the stream's catalogued clips of that path and size (the preparer's
+        # rule): unlive, none whose own raw R2 object is live (a stitched output is not the same content);
+        # mismatch, one whose catalogued and present NAS inventory sha256 differ; hashless, none with both.
         return self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
-            (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,(x->>'ke')::boolean ke
+            (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
           c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside FROM u
             JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
             WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
-              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0)
+              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
+          """ + self.ke_name_copies() + """,
+          s AS (SELECT n.dir,n.d,n.name,(count(k.object_key)=1 AND coalesce(bool_and(k.live),false)) live,
+              coalesce(bool_or(k.cat_sha<>k.nas_sha),false) mismatch,
+              (count(k.object_key)=1 AND coalesce(bool_and(k.cat_sha ~ '^[0-9a-f]{64}$' AND k.nas_sha ~ '^[0-9a-f]{64}$'),false)) hashed
+            FROM n LEFT JOIN k ON k.dir=n.dir AND k.d=n.d AND k.name=n.name GROUP BY n.dir,n.d,n.name)
           SELECT coalesce(json_agg(json_build_object('relative_dir',u.dir,'local_date',u.d::text,
             'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held(c.id,u.ke)),
             'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
+            'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
+            'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
+            'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed),
             'gss',(SELECT count(*) FROM c JOIN nas_cleanup_gss_source_holds h ON h.clip_id=c.id
               WHERE c.dir=u.dir AND c.d=u.d))),'[]') FROM u""", 'day catalog query')
+
+    def ke_name_copies(self):
+        prepare = self.preparer()
+        return KE_NAME_COPIES.replace('__RAW_LIVE__', prepare.r2_live_raw('rc', prepare.R2_BUCKET))
+
+    def day_sample(self, p):
+        """Random, full readback of >=20 distinct raw survivors (all if fewer).
+
+        Keep the evidence bound to the immutable plan and one monotonic deadline.
+        This is a readback, not authority to execute: the persistent cross-lane
+        reservation is a separate prerequisite.
+        """
+        require(p['mode'] == 'dry_run' and day_digest(p['units']) == p['plan_sha256'], 'restore sample plan differs')
+        names = sum(len(u.get('names') or ()) for u in p['units'])
+        require(names > 0, 'restore sample has no names')
+        deadline = time.monotonic() + RESTORE_TIMEOUT_SEC
+        verified_until = utcnow() + timedelta(seconds=RESTORE_TIMEOUT_SEC)
+        rows = [{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'], 'names': u.get('names') or []}
+                for u in p['units']]
+        encoded = base64.b64encode(json.dumps(rows).encode()).decode()
+        sample = self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->'names' names
+          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
+          """ + self.ke_name_copies() + """
+          SELECT coalesce(json_agg(json_build_array(object_key,size_bytes,cat_sha,nas_sha,etag)),'[]')
+          FROM (SELECT * FROM (SELECT DISTINCT ON (object_key) * FROM k WHERE live AND cat_sha=nas_sha
+            AND cat_sha ~ '^[0-9a-f]{64}$') h ORDER BY random() LIMIT """ + str(RESTORE_SAMPLE) + ') s', 'restore sample query')
+        require(len(sample) == min(RESTORE_SAMPLE, names) and len({row[0] for row in sample}) == len(sample),
+                'too few distinct hashed names for the R2 restore sample')
+        evidence = []
+        for key, size, cat_sha, nas_sha, etag in sample:
+            require(cat_sha == nas_sha and re.fullmatch('[0-9a-f]{64}', cat_sha or '') and size > 0 and etag,
+                    'R2 restore sample lacks exact identity')
+            got = self.r2_sha256(key, etag, size, deadline)
+            require(got[:2] == (size, cat_sha), 'R2 restore sample differs from the catalogue or the NAS inventory')
+            evidence.append(dict(key=key, etag=etag, version_id=got[2], size_bytes=size, sha256=cat_sha))
+        require(time.monotonic() < deadline, 'R2 restore sample deadline exceeded')
+        # Re-read the plan after I/O, not before it, so a stale sample cannot be
+        # attached to another plan or a started/changed one.
+        require(self.day_plan(p['id']) == p, 'day plan changed during restore sample')
+        require(time.monotonic() < deadline, 'R2 restore sample deadline exceeded')
+        with (self.root / 'runner.jsonl').open('a') as output:
+            output.write(json.dumps(dict(at=utcnow().isoformat(), phase='day_restore_sample', day_plan=p['id'],
+                                         plan_sha256=p['plan_sha256'], names=names, sampled=len(sample),
+                                         minimum_met=len(sample) >= RESTORE_SAMPLE, verification_only=True,
+                                         verify_until=verified_until.isoformat(), survivors=evidence)) + '\n')
+            output.flush(); os.fsync(output.fileno())
+
+    def r2_sha256(self, key, etag, expected_size, deadline):
+        """Read the exact current survivor generation using a conditional GET.
+
+        R2 may not expose a VersionId; the ETag is still mandatory. Never accept
+        a replacement, short body, error, or a read that runs past the deadline.
+        """
+        env = dict(os.environ, AWS_ACCESS_KEY_ID=os.environ['R2_ACCESS_KEY_ID'],
+                   AWS_SECRET_ACCESS_KEY=os.environ['R2_SECRET_ACCESS_KEY'], AWS_DEFAULT_REGION='auto')
+        endpoint = 'https://%s.r2.cloudflarestorage.com' % os.environ['R2_ACCOUNT_ID']
+        base = [str(AWS), 's3api']
+        args = ['--bucket', os.environ.get('R2_BUCKET', 'stoarama'), '--key', key, '--if-match', '"' + etag + '"',
+                '--endpoint-url', endpoint, '--output', 'json', '--no-cli-pager']
+        def request(operation, extra=()):
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, 'R2 restore sample deadline exceeded')
+            try:
+                result = subprocess.run(base + [operation] + args + list(extra), env=env,
+                                        capture_output=True, timeout=remaining, check=True)
+                metadata = json.loads(result.stdout)
+            except (subprocess.SubprocessError, ValueError, OSError):
+                raise Halt('R2 restore sample fetch failed or timed out') from None
+            require(metadata.get('ETag') == '"' + etag + '"' and metadata.get('ContentLength') == expected_size,
+                    'R2 restore sample version or size differs')
+            return metadata.get('VersionId') or ''
+        version = request('head-object')
+        with tempfile.TemporaryDirectory() as scratch:
+            body = Path(scratch) / 'object'
+            require(request('get-object', (['--version-id', version] if version else []) + [str(body)]) == version,
+                    'R2 restore sample version differs')
+            digest, size = hashlib.sha256(), 0
+            with body.open('rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    require(time.monotonic() < deadline, 'R2 restore sample deadline exceeded')
+                    digest.update(block)
+                    size += len(block)
+                    require(size <= expected_size, 'R2 restore sample size differs')
+            require(size == expected_size and request('head-object') == version, 'R2 restore sample version or size differs')
+        return size, digest.hexdigest(), version
 
     def day_gss_loaded(self):
         """Fail closed: without a completed GSS roster import (0280) no unit may be planned or permitted.

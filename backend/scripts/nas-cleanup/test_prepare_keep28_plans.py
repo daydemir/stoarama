@@ -317,16 +317,33 @@ class DayPlanTests(unittest.TestCase):
         units = self.units(self.policy[3], facts)
         self.assertEqual([(u['local_date'], u['files'], u['bytes']) for u in units], [('2026-09-12', 2, 30), ('2026-10-08', 1, 5)])
         self.assertEqual(units[0]['relative_dir'], '99991_asia_japan_tokyo_shinjuku9/September/12-Saturday')
-        # Every unit names its exact inventoried media, so the permit is an
-        # exact-name list and nothing unnamed leaves the directory-day.
-        self.assertEqual([n['name'].rsplit('hour_', 1)[1] for n in units[0]['names']], ['103000.mp4', '113000.mp4'])
-        self.assertEqual([n['size_bytes'] for n in units[0]['names']], [10, 20])
-        self.assertEqual([(n['name'].rsplit('hour_', 1)[1], n['size_bytes']) for n in units[1]['names']],
-                         [('103000.mp4', 5)])
+        # A non-Keep-Everything plaza day is a directory-mode unit: the permit
+        # covers the day, so the unit names none. Its files and bytes are the
+        # present NAS inventory of that day.
+        self.assertNotIn('names', units[0])
+        self.assertNotIn('names', units[1])
         for state in ('pending', 'permitted', 'deleted'):
             self.assertEqual(self.units(self.policy[3], self.facts(clip(out), claimed=[(units[0]['relative_dir'], '2026-09-12', state, None, '2026-11-02T00:00:00Z')])), [])
         self.assertEqual(self.units(self.policy[3], self.facts(clip(out), held_dirs=[units[0]['relative_dir']])), [])
         self.assertEqual(self.units(self.policy[3], dict(self.facts(clip(out)), keep20_active=False)), [])
+
+    def test_a_flat_directory_names_its_exact_media(self):
+        # A flat recordings/<id> directory holds every day of its recording, so the
+        # unit is names mode and lists exactly the inventoried media of its day.
+        flat = 'recordings/898/continuous'
+        start = k.datetime.datetime(2026, 9, 12, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
+        flat_clip = lambda stamp, size: [flat + '/%d.mp4' % int(stamp.timestamp()), stamp.isoformat(),
+                                         (stamp + k.datetime.timedelta(minutes=1)).isoformat(), False, size, 0,
+                                         '2026-11-01T00:00:00+00:00']
+        a = start + k.datetime.timedelta(hours=1)
+        b = k.datetime.datetime(2026, 9, 11, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
+        facts = self.facts(flat_clip(start, 10), flat_clip(a, 20), flat_clip(b, 5))
+        w = dict(self.policy[3], stream_id=898)
+        units = k.day_units(w, dict(self.folders, **{'recordings/898': 898}), facts)[0]
+        self.assertEqual([(u['local_date'], u['files'], u['bytes']) for u in units], [('2026-09-11', 1, 5), ('2026-09-12', 2, 30)])
+        self.assertEqual([n['size_bytes'] for n in units[0]['names']], [5])
+        self.assertEqual([n['size_bytes'] for n in units[1]['names']], [10, 20])
+        self.assertTrue(all(n['name'].endswith('.mp4') for n in units[1]['names']))
 
     def test_best14_days_are_never_planned(self):
         # Stream 3's Best-14 window is the 14 local days [2026-09-19, 2026-10-02]; keep 20 covers [2026-09-16, 2026-10-06).
@@ -484,6 +501,18 @@ class DayAdmissionReconcileTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'Keep Everything day units are never prepared'):
                 k.day_main(a, policy)
 
+
+
+    def test_r2_listing_lists_only_the_wanted_roots(self):
+        with tempfile.TemporaryDirectory() as out:
+            path = Path(out) / 'listing.tsv'
+            def run(argv, **kw):
+                self.assertEqual(argv[argv.index('--out') + 1], str(path))
+                self.assertEqual([argv[i + 1] for i, x in enumerate(argv) if x == '--prefix'], ['joined/g/objects/', 'managed/a/b/'])
+                path.write_text('managed/a/b/c/1.mp4\t10\t"e"\t1\nmanaged/a/b/c/2.mp4\t5\t"e"\t1\njoined/g/objects/x.mp4\t9\t"e"\t1\n')
+            with patch.object(k.subprocess, 'run', side_effect=run):
+                sizes = k.r2_listing('r2prune', path)({'managed/a/b/c/1.mp4', 'joined/g/objects/x.mp4'})
+        self.assertEqual(sizes, {'managed/a/b/c/1.mp4': 10, 'joined/g/objects/x.mp4': 9})
 
 
 if __name__ == '__main__':

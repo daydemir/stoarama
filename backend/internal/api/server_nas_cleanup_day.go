@@ -27,12 +27,15 @@ import (
 // Day-directory NAS cleanup. Owner decision (Deniz, Nov 29, verbatim: "Yes,
 // restart it"): non-Keep-Everything days outside keep 20 and Best-14 restart,
 // behind their own flag (NAS_CLEANUP_DAY_NONKE_ENABLED). The per-file cleanup
-// master stays hard-off (#682). Every permit is an exact-name list of the
-// inventoried media, so nothing unnamed leaves a directory-day. Keep Everything
-// day units stay for the KE lane and are refused here. Keep20, Best-14,
-// boundary days, folder/stream checks, incident, delivery and GSS holds are
-// enforced, and the plan's admitted bytes bound its whole deletion. Nothing
-// deletes while the 0276 database interlock refuses authority.
+// master stays hard-off (#682). A permit's mode is the one the NAS client's
+// cleanup_day_refusal requires: a non-Keep-Everything plaza day directory is a
+// directory-mode permit covering that date in it, every other layout is an
+// exact-name list of the inventoried media. Keep Everything day units stay for
+// the KE lane and are refused here. Keep20, Best-14, boundary days,
+// folder/stream checks, incident, delivery and GSS holds are enforced, the
+// plan's admitted bytes bound its whole deletion, and the global pilot bound
+// (0280) is charged on every first permit. Nothing deletes while the 0276
+// database interlock refuses authority.
 
 //go:embed nas_cleanup_folder_streams.json
 var cleanupFolderStreamsJSON []byte
@@ -53,9 +56,13 @@ const (
 	nasCleanupDayBest14Block    = "day is inside or adjacent to the pinned Best-14 window"
 	nasCleanupDayGSSHoldsBlock  = "GSS delivery source roster is not completely loaded"
 	nasCleanupDayGSSIndexBlock  = "GSS delivery source roster does not cover the plan's generations index"
-	nasCleanupDayNamesOnlyBlock = "day cleanup permits are issued in names mode only"
+	nasCleanupDayNamesOnlyBlock = "day cleanup unit names differ from its permit mode"
 	nasCleanupDayBudgetBlock    = "day cleanup plan's admitted bytes are exhausted"
-	cleanupBest14Days           = 14
+	nasCleanupDayPilotBlock     = "day cleanup pilot bound is exhausted"
+	// cleanupDayPermitMargin mirrors the NAS client's CLEANUP_DAY_PERMIT_MARGIN_SEC:
+	// a permit is outstanding until its expiry plus this margin.
+	cleanupDayPermitMargin = 30 * time.Second
+	cleanupBest14Days      = 14
 )
 
 type nasCleanupDayOutcome string
@@ -267,9 +274,10 @@ func cleanupDayNamesValid(u nasCleanupDayUnit, day time.Time, loc *time.Location
 	return nil
 }
 
-// cleanupDayStatic checks everything a unit's own identity decides. Every unit
-// names its exact media: the permit is an exact-name list, never a directory
-// mode, so unnamed files of the directory-day always stay.
+// cleanupDayStatic checks everything a unit's own identity decides. A unit's
+// names follow its permit mode: a directory-mode plaza unit names none (the
+// permit covers that date in the directory), a names-mode unit lists its exact
+// media.
 func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.Location, error) {
 	policy, err := cleanupEmbeddedPolicy()
 	if err != nil {
@@ -289,8 +297,8 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 	if !ok {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("stream has no pinned window")
 	}
-	if len(u.Names) == 0 {
-		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("every day unit names its exact media")
+	if dir := cleanupDayModeOf(u) == nasCleanupDayDir; dir == (len(u.Names) > 0) {
+		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("a directory-mode unit names none; a names-mode unit names its exact media")
 	}
 	day, err := time.Parse(time.DateOnly, u.LocalDate)
 	if err != nil || day.Year() < 2020 || day.Year() >= 2028 {
@@ -308,13 +316,10 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New(nasCleanupDayBest14Block)
 	}
 	loc, err := time.LoadLocation(w.Timezone)
-	if err != nil {
-		return cleanupKeepWindow{}, time.Time{}, nil, err
+	if err == nil && len(u.Names) > 0 {
+		err = cleanupDayNamesValid(u, day, loc)
 	}
-	if err = cleanupDayNamesValid(u, day, loc); err != nil {
-		return cleanupKeepWindow{}, time.Time{}, nil, err
-	}
-	return w, day, loc, nil
+	return w, day, loc, err
 }
 
 type cleanupDayQuerier interface {
@@ -343,19 +348,25 @@ var cleanupDayDirPattern = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 type nasCleanupDayMode string
 
 const (
-	// nasCleanupDayNames: the permit lists the exact inventory entries (name and
-	// size) and the client unlinks only those. Every day unit goes this way, so
-	// unnamed media of a directory-day always stays.
+	// nasCleanupDayNames: a flat recordings/<id>/{continuous,<job>} directory
+	// holds every day of its recording, so the permit lists the exact inventory
+	// entries (name and size) and the client unlinks only those.
 	nasCleanupDayNames nasCleanupDayMode = "names"
-	// nasCleanupDayDir is the historical plaza-directory layout. No permit is
-	// issued in this mode any more; it stays named so old receipts and status
-	// rows remain recognizable.
+	// nasCleanupDayDir: a plaza <folder>/<Month>/<DD-Weekday> directory holds
+	// one day of one stream, so the permit covers every media file and sidecar
+	// of that date in it, catalogued or not. The NAS client requires this mode
+	// for a non-Keep-Everything plaza day.
 	nasCleanupDayDir nasCleanupDayMode = "dir"
 )
 
-// cleanupDayModeOf: every permit is an exact-name list. Unnamed media of the
-// directory-day stay, so a plaza directory's uncatalogued files never leave.
+// cleanupDayModeOf mirrors the NAS client's cleanup_day_refusal: a
+// non-Keep-Everything plaza day directory is a directory-mode permit, every
+// other layout (flat recordings/<id> directories, and Keep Everything units) is
+// an exact-names permit. Issuing the other mode makes the client refuse.
 func cleanupDayModeOf(u nasCleanupDayUnit) nasCleanupDayMode {
+	if !cleanupEmbeddedPolicyWindow(u.StreamID).KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) {
+		return nasCleanupDayDir
+	}
 	return nasCleanupDayNames
 }
 
@@ -433,11 +444,13 @@ func cleanupDayMedia(entries []nasCleanupDayEntry) (files, bytes int64) {
 }
 
 // cleanupDayCheck returns the unit's inventoried NAS media and sidecars, or
-// why the whole directory-day must stay. Every unit names its files: the
-// returned entries are only the named media whose NAS size is the named size
-// (and, for a Keep Everything unit, whose catalogue and live R2 counterpart
-// agree); its other files stay on the NAS. A Keep Everything result then needs
-// each of those counterparts verified in R2 itself.
+// why the whole directory-day must stay. A names-mode unit (a flat directory,
+// or a Keep Everything unit) returns only the named media whose NAS size is the
+// named size (and, for Keep Everything, whose catalogue and live R2 counterpart
+// agree); its other files stay on the NAS. A directory-mode unit (non-Keep-
+// Everything plaza) returns every media and sidecar of that date in it: the
+// permit covers the directory-day. A Keep Everything result then needs each of
+// those counterparts verified in R2 itself.
 func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client) ([]nasCleanupDayEntry, error) {
 	w, day, loc, err := cleanupDayStatic(u)
 	if err != nil {
@@ -512,9 +525,13 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	for _, n := range u.Names {
 		named[n.Name] = n.SizeBytes
 	}
-	// Every unit goes in names mode: only the inventoried files it names, at
-	// the inventoried size, may leave; anything else of the directory-day stays.
+	// A directory-mode permit covers the whole directory-day; a names-mode
+	// permit covers only the inventoried files it names, at the inventoried size.
+	dirMode := cleanupDayModeOf(u) == nasCleanupDayDir
 	keep := func(f present) bool {
+		if dirMode {
+			return true
+		}
 		size, ok := named[f.media.Name]
 		return ok && size == f.media.SizeBytes
 	}
@@ -794,6 +811,67 @@ func cleanupDayGSSCovers(ctx context.Context, q cleanupDayQuerier, gssIndex stri
 	if err := q.QueryRow(ctx, `SELECT nas_cleanup_gss_index_covers($1,$2)`, gssIndex, latest).Scan(&covers); err != nil || !covers {
 		return errors.New(nasCleanupDayGSSIndexBlock)
 	}
+	// The live public generation must be in the index the load recorded, too.
+	var live string
+	if err := q.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&live); err != nil {
+		return errors.New(nasCleanupDayGSSIndexBlock)
+	}
+	if err := q.QueryRow(ctx, `SELECT nas_cleanup_gss_index_has($1,$2)`, latest, live).Scan(&covers); err != nil || !covers {
+		return errors.New(nasCleanupDayGSSIndexBlock)
+	}
+	return nil
+}
+
+// cleanupDayOutstandingPermit reports whether any day permit is still
+// outstanding: permitted, and neither receipted nor expired past its expiry
+// plus the client's margin. A roster import waits for that, because a permit
+// issued under the old roster may still unlink.
+func cleanupDayOutstandingPermit(ctx context.Context, q cleanupDayQuerier) (bool, error) {
+	var live bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_day_units
+ WHERE state='permitted' AND permit_expires_at IS NOT NULL
+  AND permit_expires_at + $1::interval > clock_timestamp())`, fmt.Sprintf("%d seconds", int(cleanupDayPermitMargin.Seconds()))).Scan(&live)
+	return live, err
+}
+
+// cleanupDayPilotRemaining locks the global pilot bound FOR UPDATE and returns
+// what is left of it. Enable never issues work the bound could not pay for; a
+// permit charges one unit at full bytes against the same row.
+func cleanupDayPilotRemaining(ctx context.Context, tx pgx.Tx) (units, bytes int64, err error) {
+	var maxUnits, maxBytes, spentUnits, spentBytes int64
+	if err = tx.QueryRow(ctx, `SELECT max_units,max_bytes,spent_units,spent_bytes FROM nas_cleanup_day_pilot_bounds
+ WHERE singleton FOR UPDATE`).Scan(&maxUnits, &maxBytes, &spentUnits, &spentBytes); err != nil {
+		return 0, 0, errors.New("day cleanup pilot bound unavailable")
+	}
+	return maxUnits - spentUnits, maxBytes - spentBytes, nil
+}
+
+// cleanupDaySpendPilot charges one unit at its full bytes the first time it is
+// ever permitted. A resumed, partial, retired or expired unit adds nothing:
+// spent totals only grow, and nothing is ever refunded.
+func cleanupDaySpendPilot(ctx context.Context, tx pgx.Tx, unitID, bytes int64) error {
+	leftUnits, leftBytes, err := cleanupDayPilotRemaining(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var charged bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_day_pilot_charges WHERE unit_id=$1)`, unitID).Scan(&charged); err != nil {
+		return errors.New("day cleanup pilot bound unavailable")
+	}
+	if charged {
+		return nil
+	}
+	if leftUnits < 1 || leftBytes < bytes {
+		return errors.New(nasCleanupDayPilotBlock)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_day_pilot_charges(unit_id,bytes) VALUES($1,$2)
+ ON CONFLICT (unit_id) DO NOTHING`, unitID, bytes); err != nil {
+		return errors.New("day cleanup pilot bound unavailable")
+	}
+	if _, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_pilot_bounds SET spent_units=spent_units+1,spent_bytes=spent_bytes+$1,
+ updated_at=clock_timestamp() WHERE singleton`, bytes); err != nil {
+		return errors.New("day cleanup pilot bound unavailable")
+	}
 	return nil
 }
 
@@ -833,6 +911,20 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 	}
 	if err = cleanupDayGSSCovers(ctx, tx, gssIndex); err != nil {
 		return err
+	}
+	// The global pilot budget is locked here and on every permit, so an enable
+	// never races a permit's charge, and it never advertises work the remaining
+	// bound could not pay for.
+	leftUnits, leftBytes, err := cleanupDayPilotRemaining(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var admitted int64
+	if err = tx.QueryRow(ctx, `SELECT coalesce(admitted_bytes,bytes) FROM nas_cleanup_day_plans WHERE id=$1`, id).Scan(&admitted); err != nil {
+		return errors.New("day cleanup plan unavailable")
+	}
+	if leftUnits < 1 || leftBytes < admitted {
+		return errors.New(nasCleanupDayPilotBlock)
 	}
 	rows, err := tx.Query(ctx, `SELECT id,stream_id,relative_dir,local_date::text,files,bytes,names FROM nas_cleanup_day_units
  WHERE plan_id=$1 AND state='pending' ORDER BY ordinal FOR UPDATE`, id)
@@ -988,8 +1080,8 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		util.WriteError(w, 409, "cleanup maintenance gate unavailable or active")
 		return
 	}
-	// Exact-name permits only: a client that cannot take a names permit never
-	// receives any day permit. Every admitted unit names its inventory files.
+	// A release that cannot take a permit mode never receives a day permit: the
+	// permit names its mode, and a directory-mode plaza day has no name list.
 	if !slices.Contains(nasCleanupDayModeVersions, req.ClientVersion) {
 		util.WriteError(w, 409, nasCleanupDayNamesOnlyBlock)
 		return
@@ -1038,9 +1130,10 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			util.WriteError(w, 409, nasCleanupDayKEBlock)
 			return
 		}
-		// A unit admitted before names mode has no exact list; it is refused, never
-		// permitted, and the loop moves on to the next unit.
-		if len(names) == 0 {
+		// A unit admitted before its permit mode existed (or one whose names do
+		// not match the mode the client requires) is refused, never permitted,
+		// and the loop moves on to the next unit.
+		if len(names) > 0 != (cleanupDayModeOf(nasCleanupDayUnit{RelativeDir: permit.RelativeDir, StreamID: permit.StreamID}) == nasCleanupDayNames) {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, nasCleanupDayNamesOnlyBlock); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")
 				return
@@ -1065,6 +1158,12 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			util.WriteError(w, 409, nasCleanupDayBudgetBlock)
 			return
 		}
+		// The global pilot budget: a unit counts at its full bytes from its first
+		// permit on, so a resume adds nothing and nothing is ever refunded.
+		if err = cleanupDaySpendPilot(ctx, tx, unitID, unit.Bytes); err != nil {
+			util.WriteError(w, 409, err.Error())
+			return
+		}
 		secret := make([]byte, 32)
 		if _, err = rand.Read(secret); err != nil {
 			util.WriteError(w, 500, "day cleanup permit unavailable")
@@ -1073,7 +1172,14 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		permit.UnitID, permit.Token = unitID, hex.EncodeToString(secret)
 		permit.Timezone = cleanupEmbeddedPolicyWindow(permit.StreamID).Timezone
 		permit.Mode = cleanupDayModeOf(unit)
-		permit.Entries = entries
+		if permit.Mode == nasCleanupDayNames {
+			permit.Entries = entries
+			// A names permit leaves a named file on the NAS only while its R2
+			// counterpart is not live (a Keep Everything unit); count those.
+			if files, _ := cleanupDayMedia(entries); files < int64(len(names)) {
+				permit.DroppedNames = int64(len(names)) - files
+			}
+		}
 		// A fresh session is required to receive the permit, but its expiry is
 		// not tied to that heartbeat: the unlink pass runs inside the permit
 		// even when the next heartbeat lands later than five minutes.

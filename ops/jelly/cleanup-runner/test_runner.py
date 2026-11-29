@@ -1,4 +1,5 @@
 import copy
+import datetime
 import hashlib
 import errno
 import io
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'finish'))
 from cli_exec_guard import install_guard, guard_test_module
@@ -1869,15 +1871,32 @@ def day_names(day, folder='f'):
             for hhmmss in ('103000', '113000')]
 
 
-def day_fixture(*days, folder='f', stream=3):
+# A flat recordings/<id>/continuous directory holds every day of its recording; its
+# media names are epoch seconds. The fixture registers recordings/898 against
+# stream 3 so the reviewer can resolve its stream.
+FLAT = 'recordings/898/continuous'
+FLAT_KEY = 'recordings/898'
+
+
+def day_flat_names(day, tz='Asia/Tokyo'):
+    """Two inventoried epoch-second names of that local day, totalling 200 bytes."""
+    start = datetime.datetime(day.year, day.month, day.day, 10, tzinfo=ZoneInfo(tz))
+    return [dict(name='%d.mp4' % int((start + datetime.timedelta(hours=h)).timestamp()), size_bytes=100) for h in (0, 1)]
+
+
+def day_fixture(*days, folder='f', stream=3, flat=False):
+    """A plan over those days. A plaza day directory is dir mode (no names); a flat
+    directory is names mode, naming its exact inventoried media of that day."""
     units = []
     for n, d in enumerate(days, 1):
-        names = day_names(d)
-        units.append(dict(ordinal=n, unit_id=100 + n, stream_id=stream, relative_dir=day_dir(folder, d), local_date=d.isoformat(),
-                          files=len(names), bytes=sum(x['size_bytes'] for x in names), names=names,
+        names = day_flat_names(d) if flat else []
+        units.append(dict(ordinal=n, unit_id=100 + n, stream_id=stream,
+                          relative_dir=FLAT if flat else day_dir(folder, d), local_date=d.isoformat(),
+                          files=max(len(names), 1), bytes=sum(x['size_bytes'] for x in names) or 100, names=names,
                           state='pending', attempt=0, permit_live=False, refusal='', receipts=[]))
     plan = dict(id=77, label='kday-s3-day-0001', policy_sha256=r.POLICY_SHA, plan_sha256=r.day_digest(units), mode='dry_run',
-                approval_reason='', approved_until=None, files=2 * len(units), bytes=200 * len(units), units=units,
+                approval_reason='', approved_until=None, files=sum(u['files'] for u in units),
+                bytes=sum(u['bytes'] for u in units), units=units,
                 deleted_media_files=0, deleted_media_bytes=0, day_deletion_enabled=True)
     catalog = [dict(relative_dir=u['relative_dir'], local_date=u['local_date'], held=0, overlap=0, dir_held=False, gss=0)
                for u in units]
@@ -1900,7 +1919,9 @@ class DayVerifyTests(unittest.TestCase):
 
     def verify(self, plan, catalog):
         j = self.job
-        return r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, j.folders, catalog)
+        # The fixture's flat directory is registered against stream 3 for review.
+        folders = dict(j.folders, **{FLAT_KEY: 3})
+        return r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, folders, catalog)
 
     def test_best14_comes_from_the_same_pinned_policy_the_keep20_window_uses(self):
         j = self.job
@@ -1914,8 +1935,16 @@ class DayVerifyTests(unittest.TestCase):
                                  (sid, best + r.timedelta(days=n)))
 
     def test_non_keep_everything_days_outside_both_windows_pass(self):
+        # A non-KE plaza day is a directory-mode unit: no names, one day per unit.
         plan, catalog = day_fixture(self.d(2026, 9, 12), self.d(2026, 10, 8), folder=TOKYO)
-        self.assertEqual(self.verify(plan, catalog), 400)
+        self.assertEqual(self.verify(plan, catalog), 200)
+        self.assertEqual(len(plan['units'][0]['names']), 0)
+        # A flat directory is names mode and lists its exact inventoried media.
+        flat, flat_catalog = day_fixture(self.d(2026, 9, 12), flat=True)
+        flat['units'][0]['files'], flat['units'][0]['bytes'] = 2, 200
+        flat['files'], flat['bytes'] = 2, 200
+        flat['plan_sha256'] = r.day_digest(flat['units'])
+        self.assertEqual(self.verify(flat, flat_catalog), 200)
         unit = dict(relative_dir='a/September/12-Saturday', local_date='2026-09-12', stream_id=3, files=2, bytes=300)
         self.assertEqual(r.day_digest([unit]), '9116c84bd7061b32fa4560b4d0eeafafb47928ed9482772d4ae6d6e2cca5feb3')
 
@@ -1932,9 +1961,9 @@ class DayVerifyTests(unittest.TestCase):
                 self.verify(plan, catalog)
 
     def test_a_unit_without_names_or_with_wrong_names_stops(self):
-        # The server issues names-mode permits only, so every unit must name its
-        # exact inventoried media: no names, another day's name, another order,
-        # wrong sizes or totals all stop the plan.
+        # A flat directory is names mode: every unit must name its exact inventoried
+        # media, so no names, another day's name, another order, wrong sizes or
+        # totals all stop the plan.
         u_day = self.d(2026, 9, 12)
         for label, change in {
             'no names': lambda u: u.update(names=[]),
@@ -1944,13 +1973,31 @@ class DayVerifyTests(unittest.TestCase):
             'totals differ': lambda u: u.update(bytes=u['bytes'] + 1),
         }.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as root:
-                plan, catalog = day_fixture(self.d(2026, 9, 12), folder=TOKYO)
+                plan, catalog = day_fixture(self.d(2026, 9, 12), flat=True)
                 change(plan['units'][0])
                 plan['files'] = sum(u['files'] for u in plan['units'])
                 plan['bytes'] = sum(u['bytes'] for u in plan['units'])
                 plan['plan_sha256'] = r.day_digest(plan['units'])
                 with self.assertRaises(r.Halt):
                     self.verify(plan, catalog)
+
+    def test_the_permit_mode_matches_the_client(self):
+        # The NAS client requires dir mode for a non-Keep-Everything plaza day and
+        # names mode otherwise, and refuses a unit whose names do not match.
+        self.assertEqual(r.day_mode(TOKYO + '/September/12-Saturday', False), 'dir')
+        self.assertEqual(r.day_mode('recordings/898/continuous', False), 'names')
+        self.assertEqual(r.day_mode(SEOUL + '/October/10-Saturday', True), 'names')
+        # A plaza unit that names files, or a flat one that names none, stops.
+        plan, catalog = day_fixture(self.d(2026, 9, 12), folder=TOKYO)
+        plan['units'][0]['names'] = day_names(self.d(2026, 9, 12))
+        plan['plan_sha256'] = r.day_digest(plan['units'])
+        with self.assertRaisesRegex(r.Halt, 'names-mode'):
+            self.verify(plan, catalog)
+        flat, flat_catalog = day_fixture(self.d(2026, 9, 12), flat=True)
+        flat['units'][0]['names'] = []
+        flat['plan_sha256'] = r.day_digest(flat['units'])
+        with self.assertRaisesRegex(r.Halt, 'names-mode'):
+            self.verify(flat, flat_catalog)
 
     def test_best14_intersecting_day_is_refused_even_where_keep20_ends(self):
         # Best-14 for stream 3 is Tokyo [2026-09-19, 2026-10-03): 2026-10-03 is
@@ -1967,9 +2014,10 @@ class DayVerifyTests(unittest.TestCase):
         # 2026-10-08 is clear of the fixture keep window (ends 2026-09-21).
         plan, catalog = day_fixture(self.d(2026, 10, 8), folder=TOKYO)
         j = self.job
-        self.assertEqual(r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, j.folders, catalog), 200)
+        folders = dict(j.folders, **{FLAT_KEY: 3})
+        self.assertEqual(r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, folders, catalog), 100)
         with self.assertRaisesRegex(r.Halt, 'Best-14'):
-            r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: '2026-10-05'}, j.folders, catalog)
+            r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: '2026-10-05'}, folders, catalog)
 
     def test_gss_source_hold_and_delivery_holds_stop(self):
         for change in ({'held': 1}, {'overlap': 1}, {'dir_held': True}, {'gss': 1}):
@@ -2044,7 +2092,7 @@ class DayLoopTests(unittest.TestCase):
     def test_a_non_keep_everything_plan_passes_without_a_survivor_sample(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
-            self.assertEqual(job.day_checked(job.day), 200)  # No survivor proof for this class.
+            self.assertEqual(job.day_checked(job.day), 100)  # No survivor proof for this class.
 
     def test_day_pick_prepares_only_non_keep_everything_streams_with_trial_bounds(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
@@ -2160,6 +2208,111 @@ class DayLoopTests(unittest.TestCase):
             job.status['current_day_plan'] = 77
             with self.assertRaisesRegex(r.Halt, 'day cleanup ownership'):
                 job.run()
+
+
+class RestoreSampleTests(unittest.TestCase):
+    """Full byte reads against a local conditional-S3 CLI fixture, never a live store."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.job = FakeDayRunner(self.root)
+        self.job.repo = Path(__file__).resolve().parents[3]
+        self.bodies = {'managed/%d' % n: b'clip %d' % n for n in range(30)}
+        self.plan_names(30)
+        self.aws = self.root / 'aws'
+        self.log = self.root / 'aws.jsonl'
+        self.aws.write_text(r"""#!/usr/bin/python3 -I
+import hashlib, json, os, pathlib, sys, time
+args = sys.argv[1:]
+operation = args[1]
+key = args[args.index('--key') + 1]
+body = bytes.fromhex(json.loads(os.environ['FIXTURE_BODIES'])[key])
+etag = hashlib.md5(body).hexdigest()
+assert args[args.index('--if-match') + 1] == '"' + etag + '"'
+assert 's3cret' not in args
+assert os.environ['AWS_SECRET_ACCESS_KEY'] == 's3cret'
+with open(os.environ['FIXTURE_LOG'], 'a') as out:
+    out.write(json.dumps([operation, key]) + '\n')
+mode = os.environ.get('FAIL', '')
+if mode == 'timeout': time.sleep(2)
+if mode == 'transport': sys.exit(1)
+version = 'fixture-version'
+if operation == 'get-object':
+    assert args[args.index('--version-id') + 1] == version
+    pathlib.Path(args[-1]).write_bytes(body[:-1] if mode == 'short' else (b'x' * len(body) if mode == 'changed' else body))
+    if mode == 'version': version = 'replacement'
+print(json.dumps({'ETag': '"' + etag + '"', 'ContentLength': len(body), 'VersionId': version}))
+""")
+        self.aws.chmod(0o755)
+        self.env = dict(R2_ACCESS_KEY_ID='id', R2_SECRET_ACCESS_KEY='s3cret', R2_ACCOUNT_ID='acct', R2_BUCKET='bucket',
+                        FIXTURE_BODIES=json.dumps({key: b.hex() for key, b in self.bodies.items()}), FIXTURE_LOG=str(self.log))
+
+    def plan_names(self, count):
+        self.job.day['units'][0]['names'] = [dict(name='%03d.mp4' % n, size_bytes=len(self.bodies['managed/%d' % n])) for n in range(count)]
+        self.job.day['plan_sha256'] = r.day_digest(self.job.day['units'])
+
+    def row(self, n):
+        body = self.bodies['managed/%d' % n]
+        sha = hashlib.sha256(body).hexdigest()
+        return ['managed/%d' % n, len(body), sha, sha, hashlib.md5(body).hexdigest()]
+
+    def sample(self, rows, **env):
+        sql = []
+        with patch.object(self.job, 'query', side_effect=lambda q, step: sql.append(q) or rows), \
+             patch.object(r, 'AWS', self.aws), patch.dict(os.environ, self.env | env), patch.object(r, 'utcnow', return_value=NOW):
+            r.Runner.day_sample(self.job, self.job.day)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [key for operation, key in calls if operation == 'get-object'], sql[0]
+
+    def test_twenty_random_hashed_names_are_actually_read(self):
+        # The migrated-schema test executes the SQL selector; this seeded
+        # fixture performs the full read and hash for a random subset.
+        rows = [self.row(n) for n in random.Random(20261127).sample(range(30), 20)]
+        fetched, sql = self.sample(rows)
+        self.assertEqual(fetched, [row[0] for row in rows])
+        self.assertIn('ORDER BY random() LIMIT 20', sql)
+        self.assertIn('WHERE live AND cat_sha=nas_sha', sql)
+        self.assertNotIn('collation_outputs', sql)
+        [line] = [json.loads(l) for l in (self.root / 'runner.jsonl').read_text().splitlines()]
+        self.assertEqual((line['phase'], line['names'], line['sampled']), ('day_restore_sample', 30, 20))
+        self.assertTrue(line['minimum_met'] and line['verification_only'])
+        self.assertEqual(line['verify_until'], (NOW + timedelta(seconds=r.RESTORE_TIMEOUT_SEC)).isoformat())
+        self.assertEqual([e['key'] for e in line['survivors']], fetched)
+        self.assertTrue(all(e['version_id'] == 'fixture-version' for e in line['survivors']))
+
+    def test_short_duplicate_hashless_or_mismatched_sample_stops(self):
+        rows = [self.row(n) for n in range(20)]
+        for bad in (rows[:-1], rows[:-1] + rows[:1]):
+            with self.assertRaisesRegex(r.Halt, 'too few distinct hashed names'):
+                self.sample(bad)
+        for change in ({2: None}, {3: 'f' * 64}, {2: 'f' * 64, 3: 'f' * 64}, {1: 999}):
+            bad = copy.deepcopy(rows)
+            bad[0] = [change.get(i, v) for i, v in enumerate(bad[0])]
+            with self.subTest(change=change), self.assertRaises(r.Halt):
+                self.sample(bad)
+
+    def test_small_plan_reads_every_name_and_fails_on_change_short_read_or_transport(self):
+        self.plan_names(2)
+        rows = [self.row(0), self.row(1)]
+        fetched, _ = self.sample(rows)
+        self.assertEqual(fetched, [row[0] for row in rows])
+        [line] = [json.loads(l) for l in (self.root / 'runner.jsonl').read_text().splitlines()]
+        self.assertFalse(line['minimum_met'])
+        self.assertTrue(line['verification_only'])
+        for failure in ('short', 'changed', 'version', 'transport'):
+            with self.subTest(failure=failure), self.assertRaises(r.Halt):
+                self.sample(rows, FAIL=failure)
+
+    def test_stalled_read_is_bounded_and_changed_plan_is_refused(self):
+        self.plan_names(1)
+        rows = [self.row(0)]
+        with patch.object(r, 'RESTORE_TIMEOUT_SEC', 0.1), self.assertRaisesRegex(r.Halt, 'timed out'):
+            self.sample(rows, FAIL='timeout')
+        changed = copy.deepcopy(self.job.day)
+        changed['mode'] = 'enabled'
+        with patch.object(self.job, 'day_plan', return_value=changed), self.assertRaisesRegex(r.Halt, 'plan changed'):
+            self.sample(rows)
 
 
 class DayReconcileTests(unittest.TestCase):

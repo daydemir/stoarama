@@ -24,25 +24,36 @@ import (
 // nas_cleanup_gss_source_holds (0261) holds the source objects of GSS delivery
 // generations. Deniz, Nov 29: protect the source objects of ALL GSS delivery
 // generations, not only the live one and its rollback. A hold row alone is not
-// proof that the roster was imported completely, so one import now needs both
-// the roster and the reviewed generations index (0280): every generation id
-// with its expected source-row count. The import runs as one transaction under
-// the roster's exclusive advisory lock, resolves every row to exactly one
-// clip, refuses any generation whose loaded count differs from its expected
-// count, and records one completion row the day lane requires before it may
-// enable a plan or issue a permit. It is additive: the completion row never
-// releases a hold, and there is no release operation here.
+// proof that the roster was imported completely, so one import needs both the
+// roster and the reviewed generations index (0280). The index is authoritative:
+// per generation it carries the registry object key under the R2 generations
+// prefix, that object's size and SHA-256, and the expected number of DISTINCT
+// source clips. The import runs as one transaction under the roster's exclusive
+// advisory lock, resolves every row to exactly one clip, refuses any generation
+// whose loaded distinct-clip count differs from its expected count, refuses an
+// index that drops a generation an earlier load recorded or changes a recorded
+// registry, requires the live gss_public_generation_pin generation, refuses
+// while a day permit is outstanding, and records one completion row the day
+// lane requires before it may enable a plan or issue a permit. It is additive:
+// the completion row never releases a hold, and there is no release operation.
 
 const nasGSSHoldsUsage = `usage:
   stoaramactl nas-gss-source-holds load --roster FILE --generations FILE
-      [--expected-roster-sha256 SHA --expected-generations-sha256 SHA --json]
+      [--live-generation ID] [--expected-roster-sha256 SHA]
+      [--expected-generations-sha256 SHA --json]
       JSONL roster; each line names one GSS delivery source object as
       {"generation":"<id>","relative_path":"<raw NAS path>"} or
       {"generation":"<id>","clip_id":N}. The generations file is a JSON list of
-      {"generation":"<id>","rows":<expected source rows>} covering every
-      generation in the roster; the import refuses unless each generation
-      loaded exactly its expected count. Additive and idempotent; it never
-      releases a hold.
+      {"generation":"<id>","rows":<expected distinct source clips>,
+       "object_key":"datasets/.../public/generations/<id>.json",
+       "size_bytes":N,"sha256":"<64 hex>"}
+      covering every generation in the roster. The import refuses unless each
+      generation loaded exactly its expected count of distinct clips, unless
+      the index still covers every generation a previous load recorded with the
+      same registry, unless it names the live public generation (read from
+      gss_public_generation_pin unless --live-generation is given), and while
+      any day permit is outstanding. Additive and idempotent; it never releases
+      a hold.
   stoaramactl nas-gss-source-holds status [--json]`
 
 type nasGSSHoldRow struct {
@@ -51,11 +62,22 @@ type nasGSSHoldRow struct {
 	ClipID       int64  `json:"clip_id"`
 }
 
-// nasGSSGenerationsEntry is one reviewed generation and its expected number of
-// source rows.
+// nasGSSGenerationsEntry is one reviewed generation: its registry object under
+// the R2 generations prefix, that object's size and SHA-256, and its expected
+// number of distinct source clips.
 type nasGSSGenerationsEntry struct {
 	Generation string `json:"generation"`
 	Rows       int64  `json:"rows"`
+	ObjectKey  string `json:"object_key"`
+	SizeBytes  int64  `json:"size_bytes"`
+	SHA256     string `json:"sha256"`
+}
+
+// nasGSSGenerationObject is one generation's recorded registry object.
+type nasGSSGenerationObject struct {
+	ObjectKey string `json:"object_key"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
 }
 
 // parseNASGSSRoster validates the roster without touching the database: every
@@ -104,8 +126,15 @@ func parseNASGSSRoster(r io.Reader) ([]nasGSSHoldRow, error) {
 	return rows, nil
 }
 
-// parseNASGSSGenerations reads the reviewed generations index: one id and its
-// expected source-row count per entry, no repeats.
+// nasGSSGenerationObjectKey is the registry object of one generation under the
+// R2 generations prefix.
+func nasGSSGenerationObjectKey(generation string) string {
+	return "datasets/global-street-scores-delivery/47/public/generations/" + generation + ".json"
+}
+
+// parseNASGSSGenerations reads the reviewed generations index: one id, its
+// registry object, that object's size and SHA-256, and its expected distinct
+// source-clip count per entry, no repeats.
 func parseNASGSSGenerations(r io.Reader) ([]nasGSSGenerationsEntry, error) {
 	var entries []nasGSSGenerationsEntry
 	decoder := json.NewDecoder(r)
@@ -127,6 +156,15 @@ func parseNASGSSGenerations(r io.Reader) ([]nasGSSGenerationsEntry, error) {
 		if entry.Rows < 1 || entry.Rows > 1<<30 {
 			return nil, fmt.Errorf("generations index entry %d has an invalid row count", i+1)
 		}
+		if entry.ObjectKey != nasGSSGenerationObjectKey(entry.Generation) {
+			return nil, fmt.Errorf("generations index entry %d names another registry object", i+1)
+		}
+		if entry.SizeBytes < 1 || entry.SizeBytes > 64<<20 {
+			return nil, fmt.Errorf("generations index entry %d has an invalid registry size", i+1)
+		}
+		if decoded, err := hex.DecodeString(entry.SHA256); err != nil || len(decoded) != 32 || entry.SHA256 != strings.ToLower(entry.SHA256) {
+			return nil, fmt.Errorf("generations index entry %d has an invalid registry sha256", i+1)
+		}
 		if seen[entry.Generation] {
 			return nil, fmt.Errorf("generations index repeats generation %s", entry.Generation)
 		}
@@ -135,16 +173,19 @@ func parseNASGSSGenerations(r io.Reader) ([]nasGSSGenerationsEntry, error) {
 	return entries, nil
 }
 
-// nasGSSExpectedRows maps each pinned generation to its expected source rows.
-func nasGSSExpectedRows(entries []nasGSSGenerationsEntry) ([]string, map[string]int64) {
+// nasGSSExpectedRows maps each pinned generation to its expected source rows,
+// and each to the registry object the index recorded.
+func nasGSSExpectedRows(entries []nasGSSGenerationsEntry) ([]string, map[string]int64, map[string]nasGSSGenerationObject) {
 	ids := make([]string, 0, len(entries))
 	expected := make(map[string]int64, len(entries))
+	objects := make(map[string]nasGSSGenerationObject, len(entries))
 	for _, entry := range entries {
 		ids = append(ids, entry.Generation)
 		expected[entry.Generation] = entry.Rows
+		objects[entry.Generation] = nasGSSGenerationObject{ObjectKey: entry.ObjectKey, SizeBytes: entry.SizeBytes, SHA256: entry.SHA256}
 	}
 	sort.Strings(ids)
-	return ids, expected
+	return ids, expected, objects
 }
 
 type nasGSSHoldQuerier interface {
@@ -154,8 +195,9 @@ type nasGSSHoldQuerier interface {
 
 // nasGSSHoldClipIDs resolves each roster row to exactly one catalogued clip id
 // and dedupes after resolution, so the same source clip may appear in several
-// generations. A path naming zero clips, or more than one, stops the import and
-// reports every clip it matched rather than guessing.
+// generations and by more than one identity (a path and its clip id) and counts
+// once. A path naming zero clips, or more than one, stops the import and reports
+// every clip it matched rather than guessing.
 func nasGSSHoldClipIDs(ctx context.Context, q nasGSSHoldQuerier, rows []nasGSSHoldRow) ([]int64, error) {
 	const byPath = `SELECT c.id FROM recording_clips c JOIN recordings r ON r.id=c.recording_id
  WHERE r.account_id=47 AND c.display_path=$1 ORDER BY c.id`
@@ -211,21 +253,32 @@ func nasGSSClipIDs(ids []int64) string {
 	return strings.Join(parts, ", ")
 }
 
-// nasGSSLoadCounts counts the roster's rows per generation and refuses any
-// difference from the index, naming every generation that is missing, extra or
-// short. A refused import writes nothing.
-func nasGSSLoadCounts(rows []nasGSSHoldRow, ids []string, expected map[string]int64) (map[string]int64, error) {
-	loaded := map[string]int64{}
+// nasGSSLoadCounts counts each generation's DISTINCT source clips and refuses
+// any difference from the index, naming every generation that is missing,
+// extra or short. A generation that names the same clip twice (by path and by
+// id) counts once, so a repeated identity never satisfies an expected row.
+func nasGSSLoadCounts(rows []nasGSSHoldRow, resolved map[string][]int64, ids []string, expected map[string]int64) (map[string]int64, error) {
+	distinct := map[string]map[int64]bool{}
 	for _, row := range rows {
-		loaded[row.Generation]++
+		key := row.Generation + "\x00" + nasGSSRowIdentity(row)
+		for _, id := range resolved[key] {
+			if distinct[row.Generation] == nil {
+				distinct[row.Generation] = map[int64]bool{}
+			}
+			distinct[row.Generation][id] = true
+		}
+	}
+	counts := map[string]int64{}
+	for generation, set := range distinct {
+		counts[generation] = int64(len(set))
 	}
 	var problems []string
 	for _, id := range ids {
-		if got := loaded[id]; got != expected[id] {
-			problems = append(problems, fmt.Sprintf("%s loaded %d of %d", id, got, expected[id]))
+		if got := counts[id]; got != expected[id] {
+			problems = append(problems, fmt.Sprintf("%s loaded %d distinct clips of %d", id, got, expected[id]))
 		}
 	}
-	for generation := range loaded {
+	for generation := range counts {
 		if _, ok := expected[generation]; !ok {
 			problems = append(problems, fmt.Sprintf("%s is not in the generations index", generation))
 		}
@@ -234,7 +287,15 @@ func nasGSSLoadCounts(rows []nasGSSHoldRow, ids []string, expected map[string]in
 		sort.Strings(problems)
 		return nil, fmt.Errorf("GSS roster is incomplete: %s", strings.Join(problems, "; "))
 	}
-	return loaded, nil
+	return counts, nil
+}
+
+// nasGSSRowIdentity is the roster row's identity as the resolver keyed it.
+func nasGSSRowIdentity(row nasGSSHoldRow) string {
+	if row.ClipID > 0 {
+		return fmt.Sprintf("clip:%d", row.ClipID)
+	}
+	return row.RelativePath
 }
 
 // validNASRelativePath mirrors the reconcile-side path rules: relative,
@@ -251,35 +312,98 @@ func nasGSSRosterSHA(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// nasGSSResolveCounts resolves the roster once and counts each generation's
+// DISTINCT clips: the same clip supplied twice, by path and by id, counts once.
+func nasGSSResolveCounts(ctx context.Context, q nasGSSHoldQuerier, rows []nasGSSHoldRow) (map[string][]int64, []int64, error) {
+	perRow := make(map[string][]int64, len(rows))
+	order := make([]int64, 0, len(rows))
+	seen := map[int64]bool{}
+	for _, row := range rows {
+		ids, err := nasGSSHoldClipIDs(ctx, q, []nasGSSHoldRow{row})
+		if err != nil {
+			return nil, nil, err
+		}
+		key := row.Generation + "\x00" + nasGSSRowIdentity(row)
+		perRow[key] = ids
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				order = append(order, id)
+			}
+		}
+	}
+	return perRow, order, nil
+}
+
 // nasGSSImport is the loader's whole transaction: one generations index, the
-// resolved holds, and one completion row whose counts must match the index.
-// It returns the summary the caller reports; any error means nothing committed.
+// resolved holds, and one completion row whose counts must match the index. It
+// returns the summary the caller reports; any error means nothing committed.
 func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []string, expected map[string]int64,
-	loaded map[string]int64, rosterSHA, indexSHA string) (map[string]any, error) {
+	objects map[string]nasGSSGenerationObject, loaded map[string]int64, clipIDs []int64, live string,
+	rosterSHA, indexSHA string) (map[string]any, error) {
 	// Loader exclusive, enable and permit shared: an import never races a permit.
 	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_gss_roster_lock(true)`); err != nil {
 		return nil, errors.New("GSS roster lock unavailable")
 	}
+	var outstanding bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_day_units
+ WHERE state='permitted' AND permit_expires_at IS NOT NULL AND permit_expires_at + interval '30 seconds' > clock_timestamp())`).Scan(&outstanding); err != nil {
+		return nil, errors.New("day permit state unavailable")
+	}
+	if outstanding {
+		return nil, errors.New("a day permit is still outstanding; import after it is receipted or expired")
+	}
+	// Generations only grow, and a recorded generation's registry never changes.
+	var prevIDs []string
+	var prevObjects []byte
+	var prevFound bool
+	if err := tx.QueryRow(ctx, `SELECT i.generations,i.objects::text FROM nas_cleanup_gss_roster_loads l
+ JOIN nas_cleanup_gss_generation_indexes i ON i.generations_sha256=l.generations_sha256
+ ORDER BY l.id DESC LIMIT 1`).Scan(&prevIDs, &prevObjects); err == nil {
+		prevFound = true
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, errors.New("GSS generations index unavailable")
+	}
+	if prevFound {
+		var recorded map[string]nasGSSGenerationObject
+		if json.Unmarshal(prevObjects, &recorded) != nil {
+			return nil, errors.New("GSS generations index unavailable")
+		}
+		if len(ids) < len(prevIDs) {
+			return nil, fmt.Errorf("GSS generations index has %d generations, fewer than the previous load's %d", len(ids), len(prevIDs))
+		}
+		for _, id := range prevIDs {
+			now, ok := objects[id]
+			was, had := recorded[id]
+			if !ok || !had {
+				return nil, fmt.Errorf("GSS generations index drops generation %s a previous load recorded", id)
+			}
+			if now != was {
+				return nil, fmt.Errorf("GSS generations index changes the recorded registry of generation %s", id)
+			}
+		}
+	}
+	if _, ok := objects[live]; !ok {
+		return nil, fmt.Errorf("GSS generations index omits the live generation %s", live)
+	}
 	expectedJSON, _ := json.Marshal(expected)
-	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_generation_indexes(generations_sha256,generations,expected)
- VALUES($1,$2,$3::jsonb) ON CONFLICT (generations_sha256) DO NOTHING`, indexSHA, ids, string(expectedJSON)); err != nil {
+	objectsJSON, _ := json.Marshal(objects)
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_generation_indexes(generations_sha256,generations,objects,expected)
+ VALUES($1,$2,$3::jsonb,$4::jsonb) ON CONFLICT (generations_sha256) DO NOTHING`, indexSHA, ids, string(objectsJSON), string(expectedJSON)); err != nil {
 		return nil, errors.New("GSS generations index import failed")
 	}
 	var stored []string
-	var storedExpected []byte
-	if err := tx.QueryRow(ctx, `SELECT generations,expected::text FROM nas_cleanup_gss_generation_indexes
- WHERE generations_sha256=$1`, indexSHA).Scan(&stored, &storedExpected); err != nil {
+	var storedExpected, storedObjects []byte
+	if err := tx.QueryRow(ctx, `SELECT generations,expected::text,objects::text FROM nas_cleanup_gss_generation_indexes
+ WHERE generations_sha256=$1`, indexSHA).Scan(&stored, &storedExpected, &storedObjects); err != nil {
 		return nil, errors.New("GSS generations index import failed")
 	}
 	// jsonb may reorder object keys, so compare decoded values, not text.
-	var recorded map[string]int64
-	if json.Unmarshal(storedExpected, &recorded) != nil || fmt.Sprint(stored) != fmt.Sprint(ids) ||
-		!maps.Equal(recorded, expected) {
+	var recordedExpected map[string]int64
+	var recordedObjects map[string]nasGSSGenerationObject
+	if json.Unmarshal(storedExpected, &recordedExpected) != nil || json.Unmarshal(storedObjects, &recordedObjects) != nil ||
+		fmt.Sprint(stored) != fmt.Sprint(ids) || !maps.Equal(recordedExpected, expected) || !maps.Equal(recordedObjects, objects) {
 		return nil, errors.New("a different generations index is already recorded under this digest")
-	}
-	clipIDs, err := nasGSSHoldClipIDs(ctx, tx, rows)
-	if err != nil {
-		return nil, err
 	}
 	// Append-only: the primary key makes a repeat a no-op.
 	tag, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_holds(clip_id)
@@ -289,13 +413,36 @@ func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []st
 	}
 	added := int(tag.RowsAffected())
 	countsJSON, _ := json.Marshal(loaded)
-	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,counts,rows_expected,rows_loaded,clips,added)
- VALUES($1,$2,$3::jsonb,$4,$4,$5,$6)`, rosterSHA, indexSHA, string(countsJSON), int64(len(rows)), len(clipIDs), added); err != nil {
+	// rows_loaded is the sum of the per-generation DISTINCT clip counts, which
+	// the 0280 trigger requires to equal the index's expected total; clips is
+	// the distinct set across generations (a clip shared by two counts once).
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,counts,rows_expected,rows_loaded,clips,added)
+ SELECT $1,$2,$3,$4::jsonb,s.total,s.total,$5,$6 FROM
+  (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s`,
+		rosterSHA, indexSHA, live, string(countsJSON), len(clipIDs), added); err != nil {
 		return nil, errors.New("GSS roster completion record failed")
 	}
 	return map[string]any{"phase": "GSS_SOURCE_HOLDS_IMPORTED", "roster_sha256": rosterSHA,
-		"generations_sha256": indexSHA, "rows": len(rows), "clips": len(clipIDs),
+		"generations_sha256": indexSHA, "live_generation": live, "rows": len(rows), "clips": len(clipIDs),
 		"generations": ids, "counts": loaded, "added": added}, nil
+}
+
+// nasGSSLiveGeneration reads the live public generation pointer the server
+// serves (gss_public_generation_pin, 0268), or the operator's explicit id. An
+// explicit id must be the recorded pin: the index may not cover a generation
+// the database has not pinned.
+func nasGSSLiveGeneration(ctx context.Context, q nasGSSHoldQuerier, explicit string) (string, error) {
+	var pinned string
+	if err := q.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&pinned); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", errors.New("the live public generation pin is missing")
+		}
+		return "", errors.New("the live public generation pin is unavailable")
+	}
+	if explicit != "" && explicit != pinned {
+		return "", fmt.Errorf("--live-generation %s is not the pinned public generation %s", explicit, pinned)
+	}
+	return pinned, nil
 }
 
 func runNASGSSSourceHolds(ctx context.Context, cfg config.Config, args []string) {
@@ -306,22 +453,23 @@ func runNASGSSSourceHolds(ctx context.Context, cfg config.Config, args []string)
 	case "load":
 		fs := flag.NewFlagSet("nas-gss-source-holds load", flag.ExitOnError)
 		roster := fs.String("roster", "", "JSONL roster of GSS delivery source objects")
-		generations := fs.String("generations", "", "JSON list of every generation id and its expected row count")
+		generations := fs.String("generations", "", "JSON list of every generation id, its registry object and its expected distinct clips")
+		live := fs.String("live-generation", "", "the live public generation, which must match gss_public_generation_pin")
 		expectedRoster := fs.String("expected-roster-sha256", "", "reviewed roster digest")
 		expectedIndex := fs.String("expected-generations-sha256", "", "reviewed generations index digest")
 		asJSON := fs.Bool("json", false, "emit a JSON summary")
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *roster == "" || *generations == "" {
 			log.Fatal(nasGSSHoldsUsage)
 		}
-		summary, err := loadNASGSSRoster(ctx, cfg, *roster, *generations, *expectedRoster, *expectedIndex)
+		summary, err := loadNASGSSRoster(ctx, cfg, *roster, *generations, *live, *expectedRoster, *expectedIndex)
 		if err != nil {
 			log.Fatal(err)
 		}
 		if *asJSON {
 			_ = json.NewEncoder(os.Stdout).Encode(summary)
 		} else {
-			fmt.Printf("GSS source holds: %d rows, %d distinct clips, %d generations complete, %d added\n",
-				summary["rows"], summary["clips"], len(summary["generations"].([]string)), summary["added"])
+			fmt.Printf("GSS source holds: %d rows, %d distinct clips, %d generations complete (live %s), %d added\n",
+				summary["rows"], summary["clips"], len(summary["generations"].([]string)), summary["live_generation"], summary["added"])
 		}
 	case "status":
 		fs := flag.NewFlagSet("nas-gss-source-holds status", flag.ExitOnError)
@@ -335,15 +483,16 @@ func runNASGSSSourceHolds(ctx context.Context, cfg config.Config, args []string)
 		}
 		defer pool.Close()
 		var holds int64
-		var completed, index *string
+		var completed, index, live *string
 		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM nas_cleanup_gss_source_holds),
   (SELECT roster_sha256 FROM nas_cleanup_gss_roster_loads ORDER BY id DESC LIMIT 1),
-  (SELECT generations_sha256 FROM nas_cleanup_gss_roster_loads ORDER BY id DESC LIMIT 1)`).Scan(&holds, &completed, &index); err != nil {
+  (SELECT generations_sha256 FROM nas_cleanup_gss_roster_loads ORDER BY id DESC LIMIT 1),
+  (SELECT live_generation FROM nas_cleanup_gss_roster_loads ORDER BY id DESC LIMIT 1)`).Scan(&holds, &completed, &index, &live); err != nil {
 			log.Fatal("GSS holds unavailable")
 		}
 		if *asJSON {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"holds": holds, "loaded": completed != nil,
-				"roster_sha256": completed, "generations_sha256": index})
+				"roster_sha256": completed, "generations_sha256": index, "live_generation": live})
 		} else {
 			loaded := "never"
 			if completed != nil {
@@ -358,7 +507,7 @@ func runNASGSSSourceHolds(ctx context.Context, cfg config.Config, args []string)
 
 // loadNASGSSRoster validates both files, resolves the roster in one transaction
 // and records the completion row. A partial import never commits.
-func loadNASGSSRoster(ctx context.Context, cfg config.Config, rosterPath, generationsPath, expectedRoster, expectedIndex string) (map[string]any, error) {
+func loadNASGSSRoster(ctx context.Context, cfg config.Config, rosterPath, generationsPath, liveFlag, expectedRoster, expectedIndex string) (map[string]any, error) {
 	raw, err := os.ReadFile(rosterPath)
 	if err != nil {
 		return nil, errors.New("roster unreadable")
@@ -382,11 +531,7 @@ func loadNASGSSRoster(ctx context.Context, cfg config.Config, rosterPath, genera
 	if err != nil {
 		return nil, err
 	}
-	ids, expected := nasGSSExpectedRows(entries)
-	loaded, err := nasGSSLoadCounts(rows, ids, expected)
-	if err != nil {
-		return nil, err
-	}
+	ids, expected, objects := nasGSSExpectedRows(entries)
 	pool, err := r2RetireOpenPool(ctx, cfg, false)
 	if err != nil {
 		return nil, errors.New("database unavailable")
@@ -397,7 +542,19 @@ func loadNASGSSRoster(ctx context.Context, cfg config.Config, rosterPath, genera
 		return nil, errors.New("database unavailable")
 	}
 	defer tx.Rollback(ctx)
-	summary, err := nasGSSImport(ctx, tx, rows, ids, expected, loaded, rosterSHA, indexSHA)
+	live, err := nasGSSLiveGeneration(ctx, tx, liveFlag)
+	if err != nil {
+		return nil, err
+	}
+	resolved, clipIDs, err := nasGSSResolveCounts(ctx, tx, rows)
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := nasGSSLoadCounts(rows, resolved, ids, expected)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := nasGSSImport(ctx, tx, rows, ids, expected, objects, loaded, clipIDs, live, rosterSHA, indexSHA)
 	if err != nil {
 		return nil, err
 	}
