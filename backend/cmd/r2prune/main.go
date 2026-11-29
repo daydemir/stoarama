@@ -8,7 +8,8 @@
 //	               --nas-keep20 N --best14-pins B --candidate-receipts R \
 //	               --keep-previous P --keep-sources L --allowed-prefix X \
 //	               --refuse-keys R --refuse-previous Q \
-//	               --lock-readback Z --lock-bucket B --out DIR
+//	               --lock-readback Z --lock-bucket B --out DIR \
+//	               [--nas-survivor-basis inventory --nas-mutations U --best14-complete-days D]
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
 //
@@ -54,6 +55,31 @@
 // rule (Keep Everything, the 20-day windows, the closure, the allowed prefixes
 // and the refuse set) still protects it. Without that acknowledgement nothing
 // changes: a roster key still needs the served-cover basis and a survivor.
+//
+// --nas-survivor-basis inventory is the owner-approved NAS proof that needs no
+// checksums: a NAS inventory row holding the same relative path and the same
+// size is evidence enough. It replaces --nas-max-age with the pinned
+// --nas-mutations list (relative_path, at RFC3339 of every NAS delete, replace or
+// quarantine receipt or permit for connection 13): a NAS survivor is admitted
+// only when every mutation of its path is strictly earlier than the inventory
+// row's verified_at. --nas-keep20 rows then need no SHA-256, and only an
+// in-window key may rest on one. Every in-window candidate must have its OWN
+// inventory row - the row mapping its own key (managed/acct-47/<relative_path>)
+// at its own size, untoched at or after that readback - whatever survivor its
+// row names: an R2 survivor, a cover or a page key, is a copy of the bytes and
+// never a substitute for that row. The same proof is re-run before every batch.
+//
+// Under it the best-14 gate holds for every in-window candidate whose stream-day
+// is inside that stream's best-14 window, not only the covered class: its
+// stream-day must be complete in --best14-complete-days and a covering output
+// must be a K row with source served, and that cover is HEADed at each batch
+// boundary. All days are the stream's LOCAL days from the pinned policy's
+// timezone, never UTC. The mode is also the third roster release basis: a pinned
+// release key whose only rule hold is the page_link row, whose NAS map matches
+// its size and whose keep-20 window holds, decides delete_window_20d_on_nas
+// instead of being protected for the roster. Every other hold - Keep Everything,
+// the closure, a recent write, the served list, controller protects and stale
+// evidence - still protects it.
 //
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.

@@ -50,6 +50,22 @@ const (
 	protectCoverUnbound        class = "protect_cover_unbound"
 	protectOutsidePrefix       class = "protect_outside_allowed_prefix"
 	protectSurvivorUnlocked    class = "protect_survivor_unlocked"
+	// The inventory-basis classes: a NAS survivor is admitted on its
+	// name-and-size inventory row only inside the keep-20 window, only when no
+	// mutation of its path is as new as the readback, and a best-14 candidate
+	// only whose stream-day is complete and whose covering output is a served K
+	// row.
+	protectNASOutsideWindow    class = "protect_nas_survivor_outside_window"
+	protectSurvivorMutated     class = "protect_survivor_mutated_at_or_after_verify"
+	protectNASOwnRowMissing    class = "protect_nas_own_inventory_row_missing"
+	protectBest14DayIncomplete class = "protect_best14_day_incomplete"
+	protectBest14CoverUnserved class = "protect_best14_cover_not_a_served_keep_row"
+	// protectInventoryDerivedIdentity holds a key carrying a derived identity
+	// that does not pass the inventory basis's own-NAS-row and best-14 gates. A
+	// derived interval is inferred, not a catalog row, so it can place a key
+	// inside a window its direct rows never name: nothing may delete that key on
+	// an R2 or NAS survivor without the same gates a direct identity passes.
+	protectInventoryDerivedIdentity class = "protect_inventory_derived_identity"
 )
 
 func (c class) deletes() bool {
@@ -96,6 +112,87 @@ type identity struct {
 }
 
 type window struct{ Start, End int64 } // [Start, End) unix seconds
+
+// keep20LeadDays and keep14LenDays are the pinned policy's shape: the 20-day
+// keep window opens three local days before the best-14 winner and the winner
+// covers fourteen local days. The best-14 window is therefore the keep window's
+// fourth through seventeenth local days.
+const (
+	keep20LeadDays = 3
+	keep14LenDays  = 14
+)
+
+// best14WindowFromKeep20 derives one stream's best-14 local-day window from its
+// pinned 20-day keep window. Every bound is a local midnight in the stream's
+// zone, so the days are advanced there rather than by fixed seconds: a window
+// crossing a DST change is not a whole number of UTC days.
+func best14WindowFromKeep20(w window, loc *time.Location) window {
+	s := time.Unix(w.Start, 0).In(loc)
+	e := time.Unix(w.End, 0).In(loc)
+	best := time.Date(s.Year(), s.Month(), s.Day()+keep20LeadDays, 0, 0, 0, 0, loc)
+	last := time.Date(e.Year(), e.Month(), e.Day()-keep20LeadDays, 0, 0, 0, 0, loc)
+	if !last.After(best) {
+		last = best.AddDate(0, 0, keep14LenDays)
+	}
+	return window{best.Unix(), last.Unix()}
+}
+
+// streamLocation is the zone a stream's local days are computed in: the pinned
+// policy's, or UTC for a stream the controller policy never named.
+func (r *rules) streamLocation(stream int64) *time.Location {
+	if loc, ok := r.Locations[stream]; ok && loc != nil {
+		return loc
+	}
+	return time.UTC
+}
+
+// loadWindows resolves every pinned stream window's timezone and derives its
+// best-14 local-day window from it. It runs only under the inventory basis: the
+// complete-days file names local dates, so a stream whose zone the pinned policy
+// cannot resolve has no local day this run may judge, and the run refuses rather
+// than falling back to UTC and deciding on a day the ledger never meant.
+func (r *rules) loadWindows() error {
+	for stream, w := range r.Windows {
+		name := strings.TrimSpace(r.WindowTZ[stream])
+		if name == "" {
+			return fmt.Errorf("stream %d: the pinned policy names no timezone, so no local best-14 day can be judged", stream)
+		}
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			return fmt.Errorf("stream %d: pinned timezone %q: %w", stream, name, err)
+		}
+		r.Locations[stream] = loc
+		r.Best14[stream] = best14WindowFromKeep20(w, loc)
+	}
+	return nil
+}
+
+// inBest14Window reports whether any direct catalog identity of a key lies inside
+// its stream's best-14 window. It is the gate every in-window candidate enters,
+// whatever class the rules decided for it: a roster release, an ordinary keep-20
+// delete and a covered best-14 raw all rest on the same two facts.
+func (r *rules) inBest14Window(ids []identity) bool {
+	if len(ids) == 0 || derivedOnly(ids) {
+		return false
+	}
+	return r.inBest14WindowAll(ids)
+}
+
+// inBest14WindowAll is inBest14Window over every identity, derived ones
+// included. A derived interval is inferred rather than a catalog row, so it may
+// not lift a hold; but on the inventory basis it may not hide a best-14 claim
+// either, so the admission gates ask this wider question.
+func (r *rules) inBest14WindowAll(ids []identity) bool {
+	for _, id := range ids {
+		if id.Start <= 0 || id.End <= id.Start {
+			continue
+		}
+		if w, ok := r.Best14[id.Stream]; ok && id.Start < w.End && id.End > w.Start {
+			return true
+		}
+	}
+	return false
+}
 
 // collationManifestPrefix holds collation manifests, which this class never touches.
 const collationManifestPrefix = "joined/nightly-collation-v2/manifests"
@@ -146,6 +243,27 @@ type rules struct {
 	Best14Coverage map[string][]coverageRow
 	OutputKeys     map[string]bool
 	Outputs        map[string]int64
+	// NASBasis is --nas-survivor-basis: "" under the freshness rule, and
+	// basisInventory under the owner's name-and-size proof. NASInventory holds
+	// the --nas-keep20 rows by relative path and NASByKey by the managed R2 key
+	// that path maps to; NASMutations holds every pinned NAS mutation instant by
+	// relative path; RosterReleased is the pinned roster release list. All four
+	// are loaded only under basisInventory.
+	NASBasis       string
+	NASInventory   map[string]nasReceipt
+	NASByKey       map[string]nasReceipt
+	NASMutations   map[string][]time.Time
+	RosterReleased map[string]bool
+	// WindowTZ is each stream's IANA timezone as the pinned controller policy
+	// names it, and Locations the resolved location every local-day question is
+	// judged in (UTC when the policy names none). Best14 is each stream's
+	// best-14 local-day window, derived from that same pinned 20-day window:
+	// the policy opens a keep window three local days before the best-14 winner
+	// and runs twenty local days, so the best-14 window is its fourth through
+	// seventeenth local days. All three are filled only under basisInventory.
+	WindowTZ  map[int64]string
+	Locations map[int64]*time.Location
+	Best14    map[int64]window
 	// Fresh is delete's listing taken right before the run, keyed like the
 	// plan snapshot: a key whose size, ETag or mtime moved is skipped.
 	Fresh map[string]object
@@ -193,6 +311,18 @@ type ruleFiles struct {
 	// retireWithoutSurvivor is --retire-without-survivor; only "old-generation"
 	// is accepted, and it lets an old-generation release carry no survivor.
 	retireWithoutSurvivor string
+	// nasSurvivorBasis is --nas-survivor-basis: only "inventory" is accepted, and
+	// it replaces the --nas-max-age freshness rule with the pinned
+	// --nas-mutations list and the --best14-complete-days gate.
+	nasSurvivorBasis string
+	// nasMutations is --nas-mutations: the operator's export of every NAS
+	// delete, replace or quarantine receipt or permit for connection 13, as
+	// relative_path, at (RFC3339). Required under the inventory basis.
+	nasMutations string
+	// best14CompleteDays is --best14-complete-days: stream_id, local_date
+	// (YYYY-MM-DD) rows the live ledger says are complete. Required under the
+	// inventory basis.
+	best14CompleteDays string
 }
 
 // oldGenerationBasis is the one value --retire-without-survivor accepts: the
@@ -346,7 +476,7 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.identities, "identities", "", "catalog identities TSV (sql/identities.sql)")
 	fs.StringVar(&f.dbProtect, "db-protect", "", "DB protect sets TSV (sql/protect.sql)")
 	fs.StringVar(&f.closure, "closure", "", "20-day stitch input closure TSV (sql/closure.sql)")
-	fs.StringVar(&f.controller, "controller-protect", "", "controller protect-for-nas-20day.jsonl")
+	fs.StringVar(&f.controller, "controller-protect", "", "controller protect-for-nas-20day.jsonl; its stream_window rows carry each stream's pinned timezone, which the local best-14 days are computed in")
 	fs.StringVar(&f.picks, "picks", "", "owner r2-picks.json")
 	fs.StringVar(&f.recentFrom, "recent-from", "", "RFC3339: objects modified at or after this stay")
 	fs.StringVar(&f.derived, "derived-identities", "", "optional identities derived for keys with no catalog row")
@@ -394,6 +524,9 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	})
 	fs.StringVar(&f.currentGenerations, "current-generations", "", "the live and rollback GSS generation ids, comma-separated, exactly two; required with --old-generation-keys and refused in any old-generation row")
 	fs.StringVar(&f.retireWithoutSurvivor, "retire-without-survivor", "", "only \""+oldGenerationBasis+"\": let an old-generation release delete a roster key that has no survivor row, because the object is retired rather than duplicated")
+	fs.StringVar(&f.nasSurvivorBasis, "nas-survivor-basis", "", "only \""+basisInventory+"\": accept a NAS inventory row's exact relative path and size as the NAS survivor evidence, replacing --nas-max-age with the pinned --nas-mutations list")
+	fs.StringVar(&f.nasMutations, "nas-mutations", "", "TSV relative_path,at (RFC3339) of every NAS delete, replace or quarantine receipt or permit for connection 13; required with --nas-survivor-basis inventory")
+	fs.StringVar(&f.best14CompleteDays, "best14-complete-days", "", "TSV stream_id,local_date (YYYY-MM-DD) the live ledger says are complete; required with --nas-survivor-basis inventory")
 	fs.Func("allowed-prefix", "delete-generating key prefix (repeatable, at least one required)", func(v string) error {
 		if v == "" {
 			return errors.New("empty --allowed-prefix")
@@ -438,7 +571,8 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
 		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
 		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
-		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious}
+		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious,
+		"nas_mutations": f.nasMutations, "best14_complete_days": f.best14CompleteDays}
 	for name, p := range files {
 		if p == "" {
 			continue
@@ -514,6 +648,12 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 	if f.retireWithoutSurvivor != "" {
 		out["retire_without_survivor"] = digestOf([]string{f.retireWithoutSurvivor})
 	}
+	// The NAS survivor basis is pinned like the acknowledgement: a plan taken
+	// under the freshness rule and one taken under the inventory basis are two
+	// different proofs of the same manifest.
+	if f.nasSurvivorBasis != "" {
+		out["nas_survivor_basis"] = digestOf([]string{f.nasSurvivorBasis})
+	}
 	return out, nil
 }
 
@@ -532,7 +672,8 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 		return nil, fmt.Errorf("--recent-from: %w", err)
 	}
 	r := &rules{Windows: map[int64]window{}, KE: map[int64]bool{}, KEFolders: map[string]bool{}, Keys: map[string]keyRule{},
-		Closure: map[string]bool{}, Identities: map[string][]identity{}, RecentFrom: recent.Unix(), Released: map[string]bool{}}
+		Closure: map[string]bool{}, Identities: map[string][]identity{}, RecentFrom: recent.Unix(), Released: map[string]bool{},
+		WindowTZ: map[int64]string{}, Locations: map[int64]*time.Location{}, Best14: map[int64]window{}}
 	for _, name := range strings.Split(f.release, ",") {
 		if name == "" {
 			continue
@@ -605,6 +746,29 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 	if len(r.Windows) == 0 || len(r.KE) == 0 || len(r.Identities) == 0 {
 		return nil, errors.New("rules are empty: windows, keep-everything streams and identities are all required")
 	}
+	// The NAS survivor basis decides how a window key's NAS copy is judged, so
+	// it is loaded with the rules: every later decision sees the same parsed
+	// rows, and a plan and its delete never judge from different proofs.
+	if r.NASBasis, err = f.nasBasis(); err != nil {
+		return nil, err
+	}
+	if r.NASBasis == basisInventory {
+		// The complete-days file is in local days, so every stream the basis
+		// judges needs its pinned timezone: a local day computed in the wrong
+		// zone would admit a raw on a day the ledger never called complete.
+		if err := r.loadWindows(); err != nil {
+			return nil, err
+		}
+		// The inventory proof is name and size; the SHA evidence path is a
+		// different proof of the same window, so carrying both would leave the
+		// run resting on whichever branch decided first.
+		if f.nasEvidence != "" {
+			return nil, errors.New("--nas-survivor-basis inventory and --nas-evidence are two different window proofs; carry one")
+		}
+		if err := r.loadNASInventory(in, f); err != nil {
+			return nil, err
+		}
+	}
 	// The old-generation retirement basis changes what a roster-only hold means,
 	// so it is loaded here too: r.Retired is nil unless the acknowledgement is
 	// carried, and every later decision sees the same parsed set.
@@ -661,6 +825,7 @@ func (r *rules) loadController(src sourceFile) error {
 			StreamID int64    `json:"stream_id"`
 			Start    string   `json:"start_utc"`
 			End      string   `json:"end_utc_exclusive"`
+			Timezone string   `json:"timezone"`
 			Key      string   `json:"key"`
 			Prefix   string   `json:"prefix"`
 			Reasons  []string `json:"reasons"`
@@ -691,6 +856,11 @@ func (r *rules) loadController(src sourceFile) error {
 				return fmt.Errorf("stream %d: invalid window", row.StreamID)
 			}
 			r.Windows[row.StreamID] = window{s.Unix(), e.Unix()}
+			// A stream window's local days are what the best-14 gate and the
+			// complete-days file speak in, so the pinned policy's timezone is
+			// kept with it. It is resolved where it is used: the inventory basis
+			// refuses a stream whose zone the policy does not name.
+			r.WindowTZ[row.StreamID] = strings.TrimSpace(row.Timezone)
 		case "key", "prefix":
 			if row.Bucket != r.Bucket || !meta || len(row.Reasons) == 0 {
 				return errors.New("controller key/prefix row before meta, without reasons or for another bucket")
@@ -1012,8 +1182,23 @@ func (r *rules) keepEverything(key string, ids []identity) string {
 }
 
 // decide classifies one listed object. The order fixes the reported reason;
-// any protection wins over deletion.
+// any protection wins over deletion. Under the inventory basis every delete
+// class is re-proved by inventoryWindowGate first, whichever branch below named
+// it, so no class - the covered best-14 one included - can leave R2 without the
+// keep-20 facts that proof rests on.
 func (r *rules) decide(o object) (class, string) {
+	c, reason := r.decideClass(o)
+	if c.deletes() {
+		if gc, greason, held := r.inventoryWindowGate(o, r.Identities[o.Key]); held {
+			return gc, greason
+		}
+	}
+	return c, reason
+}
+
+// decideClass is decide's classification, without the inventory basis's final
+// delete gate.
+func (r *rules) decideClass(o object) (class, string) {
 	for _, p := range r.Prefixes {
 		if strings.HasPrefix(o.Key, p.Prefix) {
 			return p.Class, p.Reason
@@ -1026,8 +1211,12 @@ func (r *rules) decide(o object) (class, string) {
 	// that one: Keep Everything, the 20-day window, the stitch closure, the
 	// served generation list and a recent write still protect it.
 	rosterOnly := r.retiredRosterHold(o.Key)
+	// The third release basis: a key whose only rule hold is the roster page_link
+	// and that the pinned release list releases on the inventory basis. Only that
+	// one hold lifts; every other protection below still applies.
+	rosterReleased := r.inventoryRosterRelease(o, ids)
 	if k, ok := r.Keys[o.Key]; ok && k.Class == protectLiveSite {
-		if c, reason, held := r.keyProtection(o, ids); held && !rosterOnly {
+		if c, reason, held := r.keyProtection(o, ids); held && !rosterOnly && !rosterReleased {
 			return c, reason
 		}
 	}
@@ -1037,7 +1226,10 @@ func (r *rules) decide(o object) (class, string) {
 	}
 	// A non-KE best-14 raw whose bytes serve on the public GSS page inside a
 	// stitched output goes from R2 even inside its 20-day window; the window
-	// keeps the NAS copy, not the R2 one. Every key protection still wins.
+	// keeps the NAS copy, not the R2 one. Every key protection still wins, and
+	// decide's inventory gate re-proves the keep-20 facts for this class too: a
+	// coverage row names a copy of the bytes, not a licence to skip the own-row
+	// and staleness facts every other window delete rests on.
 	if out, ok := r.coveredDelete(o, ids, r.Best14Coverage[o.Key]); ok && r.mapped(ids) {
 		return deleteBest14RawStitched, "covered_by:" + topPrefix(out)
 	}
@@ -1083,6 +1275,11 @@ func (r *rules) decide(o object) (class, string) {
 	if inWindow && r.Evidence != nil {
 		return r.decideWindowOnEvidence(o, ids[0].Kind, allOnNAS)
 	}
+	if inWindow && r.NASBasis == basisInventory {
+		if c, reason, ok := r.decideWindowOnInventory(o, ids[0].Kind, ids); ok {
+			return c, reason
+		}
+	}
 	if inWindow && allOnNAS {
 		return protectWindowOnNAS, string(ids[0].Kind)
 	}
@@ -1097,6 +1294,9 @@ func (r *rules) decide(o object) (class, string) {
 	}
 	if o.MTime >= r.RecentFrom {
 		return protectRecentWrite, string(ids[0].Kind)
+	}
+	if rosterReleased {
+		return deleteWindowOnNAS, keep20RosterReleasedReason + topPrefix(o.Key)
 	}
 	if rosterOnly {
 		return deleteOldGenerationOnly, "retired_old_generation:" + topPrefix(o.Key)

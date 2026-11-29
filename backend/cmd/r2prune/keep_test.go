@@ -154,8 +154,8 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 	we := time.Unix(w0+20*day, 0).UTC().Format(time.RFC3339)
 	controller := strings.Join([]string{
 		`{"type":"meta","bucket":"stoarama","unmapped":"protect","keep_everything_stream_ids":[20]}`,
-		`{"type":"stream_window","stream_id":10,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `"}`,
-		`{"type":"stream_window","stream_id":20,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `"}`,
+		`{"type":"stream_window","stream_id":10,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `","timezone":"UTC"}`,
+		`{"type":"stream_window","stream_id":20,"start_utc":"` + ws + `","end_utc_exclusive":"` + we + `","timezone":"UTC"}`,
 	}, "\n") + "\n"
 	keep := writeFile(t, dir, "keep.jsonl", fmt.Sprintf(
 		`{"key":%q,"size":400,"sha256":%q,"etag":%q,"source":"ke-cover","covers":[{"key":%q,"size":100,"sha256":%q}]}`+"\n"+
@@ -261,9 +261,13 @@ func collatedIdentity(key string) string {
 
 // ruleFlags are the plan and delete rule flags, including every admission file.
 func (a *admissionFixture) ruleFlags() []string {
-	return append([]string{"--identities", a.files.identities, "--db-protect", a.files.dbProtect,
+	out := []string{"--identities", a.files.identities, "--db-protect", a.files.dbProtect,
 		"--closure", a.files.closure, "--controller-protect", a.files.controller, "--picks", a.files.picks,
-		"--recent-from", a.files.recentFrom}, admissionArgs(a.files)...)
+		"--recent-from", a.files.recentFrom}
+	if a.files.derived != "" {
+		out = append(out, "--derived-identities", a.files.derived)
+	}
+	return append(out, admissionArgs(a.files)...)
 }
 
 // plan writes a reviewed plan over the given listing and returns its fresh

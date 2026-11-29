@@ -4,13 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // The refuse roster is the live GSS delivery protection list: every R2 key a
 // live page links. Its rows are TSV whose last column is the key, so the
 // operator's 2-column `page_link<TAB>key` export is read as is and a plain
 // one-key-per-line list works too. A key on this list is protected by key
-// alone — most rows have no SHA-256 and so could never be a K row.
+// alone - most rows have no SHA-256 and so could never be a K row.
 
 // loadRefuse reads every --refuse-keys roster and the previous run's copy, from
 // the same bytes inputSet already holds for each path. The union is the refuse
@@ -161,6 +162,24 @@ func (a *admission) checkRelease(key string) error {
 			return nil
 		}
 	}
+	// The third basis, alternate like the old-generation one: under the
+	// inventory proof a released roster key may rest on its NAS survivor rather
+	// than a served cover. The survivor row must be a NAS copy whose relative
+	// path the key names exactly (key == "managed/acct-47/" + relative_path) at
+	// the candidate's listing size, its --nas-keep20 row must carry that same
+	// size with no mutation at or after its readback, and the rules must then
+	// re-decide the key to delete_window_20d_on_nas on that same evidence.
+	if a.nasBasis == basisInventory {
+		if row, ok := a.survivors[key]; ok && row.Survivor.Store == "nas" {
+			if err := a.checkInventoryRelease(key, row.Survivor, receipt.Size); err != nil {
+				return err
+			}
+			return nil
+		}
+		if n, ok := a.inventoryMapFor(key); ok {
+			return fmt.Errorf("refuse-release key %q maps to nas-keep20 %s at %d bytes but carries no nas survivor row", key, n.RelativePath, n.Size)
+		}
+	}
 	// The old-generation basis is alternate, not additional: the object must be
 	// named by the pinned list at exactly the bytes the receipt read.
 	if size, ok := a.oldGen[key]; ok {
@@ -169,7 +188,59 @@ func (a *admission) checkRelease(key string) error {
 		}
 		return fmt.Errorf("refuse-release key %q is listed in --old-generation-keys at %d bytes, not the candidate's %d", key, size, receipt.Size)
 	}
-	return fmt.Errorf("refuse-release key %q is bound to no served cover and named by no --old-generation-keys row", key)
+	return fmt.Errorf("refuse-release key %q is bound to no served cover, named by no --old-generation-keys row and maps to no nas-keep20 row", key)
+}
+
+// inventoryMapFor reports the --nas-keep20 row a released key maps to: the row
+// whose relative_path the key names exactly, at a readback no recorded mutation
+// of the path is as new as.
+func (a *admission) inventoryMapFor(key string) (nasReceipt, bool) {
+	if !strings.HasPrefix(key, managedNASPrefix) {
+		return nasReceipt{}, false
+	}
+	n, ok := a.nas[strings.TrimPrefix(key, managedNASPrefix)]
+	if !ok {
+		return nasReceipt{}, false
+	}
+	verified, err := time.Parse(time.RFC3339, n.VerifiedAt)
+	if err != nil {
+		return nasReceipt{}, false
+	}
+	if nasMutatedAtOrAfter(a.nasMutations, n.RelativePath, verified) {
+		return nasReceipt{}, false
+	}
+	return n, true
+}
+
+// checkInventoryRelease proves one released roster key against a NAS survivor
+// row: the row must be a same-bytes NAS copy whose relative path the key names
+// exactly, its --nas-keep20 row must list the candidate's size, and no recorded
+// mutation of the path may be as new as that readback. Anything else refuses the
+// whole run rather than releasing a key on a proof that does not hold.
+func (a *admission) checkInventoryRelease(key string, s survivorRef, size int64) error {
+	if s.Kind != "same" || s.RelativePath == "" || s.Size != size {
+		return fmt.Errorf("refuse-release key %q has no same-bytes NAS survivor at its candidate size", key)
+	}
+	if key != managedNASPrefix+s.RelativePath {
+		return fmt.Errorf("refuse-release key %q names no nas-keep20 path exactly: survivor path is %s", key, s.RelativePath)
+	}
+	n, ok := a.nas[s.RelativePath]
+	if !ok {
+		return fmt.Errorf("refuse-release key %q has no nas-keep20 row for %s", key, s.RelativePath)
+	}
+	if n.Size != size {
+		return fmt.Errorf("refuse-release key %q maps to nas-keep20 %s at %d bytes, not the candidate's %d",
+			key, n.RelativePath, n.Size, size)
+	}
+	verified, err := time.Parse(time.RFC3339, n.VerifiedAt)
+	if err != nil {
+		return fmt.Errorf("nas-keep20 %s: verified_at: %w", n.RelativePath, err)
+	}
+	if nasMutatedAtOrAfter(a.nasMutations, n.RelativePath, verified) {
+		return fmt.Errorf("refuse-release key %q rests on %s, mutated at or after its %s readback",
+			key, n.RelativePath, n.VerifiedAt)
+	}
+	return nil
 }
 
 // retireWithoutSurvivor reports whether this key may leave with no survivor row
