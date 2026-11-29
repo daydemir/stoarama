@@ -620,3 +620,76 @@ func TestNASMaxAgeBounds(t *testing.T) {
 		t.Fatalf("the 72h maximum must be accepted: %v", err)
 	}
 }
+
+// TestDeleteRefusesManifestSurvivorThatDiffersFromProof re-points one manifest
+// row's survivor at a different K copy and re-pins the manifest: the batch HEAD
+// would prove a copy admission never proved, so that key must stay.
+func TestDeleteRefusesManifestSurvivorThatDiffersFromProof(t *testing.T) {
+	a := newAdmissionFixture(t)
+	keys := []string{"joined/nightly-collation-v2/objects/one.mp4", "joined/nightly-collation-v2/objects/two.mp4"}
+	copies := []string{"joined/recovery/objects/one-copy.mp4", "joined/recovery/objects/two-copy.mp4"}
+	for _, k := range keys {
+		a.addIdentities(t, collatedIdentity(k))
+	}
+	keepPath := filepath.Join(t.TempDir(), "keep.jsonl")
+	rows := []any{keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"}}
+	var srows []any
+	listing := map[string]int64{a.ke: 106}
+	for i, k := range keys {
+		rows = append(rows, keepObject{Key: copies[i], Size: 100, SHA256: shaOf(k), ETag: "copy-etag", Source: "served"})
+		srows = append(srows, survivorRow{Key: k, SHA256: shaOf(k),
+			Survivor: survivorRef{Store: "r2", Key: copies[i], Size: 100, SHA256: shaOf(k), Kind: "same"}})
+		listing[k], listing[copies[i]] = 100, 100
+	}
+	writeJSONL(t, keepPath, rows...)
+	a.files.keep = []string{keepPath}
+	writeJSONL(t, a.files.survivors, srows...)
+	fresh, summaryPath, manifest, sum := a.plan(t, listing)
+	if sum.Delete.Objects != 2 {
+		t.Fatalf("want two admitted rows, got %+v", sum.Delete)
+	}
+	var out []any
+	if err := eachLine(manifest, func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Key == keys[0] {
+			moved := *row.Survivor
+			moved.Key = copies[1]
+			row.Survivor = &moved
+		}
+		out = append(out, row)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, manifest, out...)
+	sum.ManifestSHA256 = mustSHA(t, manifest)
+	raw, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(summaryPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		keys[0]: {100, "e"}, keys[1]: {100, "e"}, copies[0]: {100, "copy-etag"}, copies[1]: {100, "copy-etag"},
+		a.ke: {106, keETag}})
+	ledger, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest)
+	if err != nil {
+		t.Fatalf("a re-pointed survivor must be skipped, not abort: %v", err)
+	}
+	if !fake.keeps(keys[0]) {
+		t.Fatal("the key whose manifest survivor differs from its proof was deleted")
+	}
+	if fake.keeps(keys[1]) {
+		t.Fatal("the correctly proven key should have been deleted")
+	}
+	_, lrows := ledgerRows(t, ledger)
+	for _, r := range lrows {
+		if r.Key == keys[0] && (r.Outcome != outcomeSkippedProtected || !strings.Contains(r.Detail, "survivor_differs_from_proof")) {
+			t.Fatalf("want skipped_protected survivor_differs_from_proof, got %+v", r)
+		}
+	}
+}

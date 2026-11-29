@@ -316,6 +316,12 @@ func deleteManifest(ctx context.Context, st objectStore, r *rules, adm *admissio
 		if c, held := adm.admit(planned, sha); held {
 			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected, Detail: string(c) + ":" + admissionReason[c]}})
 		}
+		// The batch HEAD proves the manifest's survivor; admission proves the
+		// survivors file's. They must be the same copy or the key stays.
+		if proof, ok := adm.survivors[row.Key]; !ok || row.Survivor == nil || *row.Survivor != proof.Survivor {
+			return record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected,
+				Detail: string(protectNoSurvivor) + ":survivor_differs_from_proof"}})
+		}
 		batch = append(batch, row)
 		if len(batch) == deleteBatchSize {
 			flush()
