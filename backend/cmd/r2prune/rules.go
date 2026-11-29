@@ -208,9 +208,11 @@ type oldGenerationRow struct {
 	Generation string `json:"generation"`
 }
 
-// isGenerationID reports whether s is a 32-character hexadecimal generation id.
+// isGenerationID reports whether s is a 32-character lowercase hexadecimal
+// generation id. Lowercase only, so a live or rollback id cannot slip past an
+// exact comparison by changing case.
 func isGenerationID(s string) bool {
-	if len(s) != 32 {
+	if len(s) != 32 || strings.ToLower(s) != s {
 		return false
 	}
 	_, err := hex.DecodeString(s)
