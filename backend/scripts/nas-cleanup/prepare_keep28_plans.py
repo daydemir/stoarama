@@ -54,18 +54,22 @@ Keep Everything stays. A unit is one stream-day of raw NAS footage in one
 directory: the reviewed folder map names the stream, the path names the local
 day, the whole day lies outside the pinned 20-day window with a one-day guard
 band AND outside the stream's pinned Best-14 window, and no catalogued clip of
-it is held. Its files and bytes are the present NAS inventory of that day; each
+it is held. Its files and bytes are the present NAS inventory of that day, and
+its `names` are those exact inventoried media names and sizes: the server
+issues day permits in names mode only, so nothing unnamed ever leaves. Each
 plan carries those totals and the day digest, which the server recomputes
 before admitting it (dry run only). Labels: <prefix>-s<stream>-day-<n>.
---max-units (default 5) and --max-bytes (default 10e9) bound the trial: only
-that much work is prepared and admitted per run.
+--max-units (default 5) and --max-bytes (default 10e9) bound the trial
+cumulatively: units already claimed by live or deleted day plans count against
+the same bound, and a unit too large for what is left is skipped and listed in
+the summary rather than ending the run.
 
 No survivor proof is needed for this class (non-Keep-Everything days). Keep
 Everything day units are never prepared: they stay on the NAS, whole in R2.
 Every GSS delivery generation's source objects stay on the NAS too: the
-nas_cleanup_gss_source_holds roster (0261) must be loaded
-(`stoaramactl nas-gss-source-holds load --roster FILE`) or the preparer refuses
-(fail closed).
+complete GSS roster (0261, completion records in 0280) must be loaded
+(`stoaramactl nas-gss-source-holds load --roster FILE --generations FILE`) or
+the preparer refuses (fail closed).
 
 Environment: DATABASE_URL (read-only use) and, for --submit, SERVICE_TOKEN.
 """
@@ -388,7 +392,8 @@ def day_digest(units):
 
 def day_stream_rows(w, psql):
     """Every catalogued clip of one non-Keep-Everything stream: path, bounds, held flag, present NAS size
-    (-1 if absent), id, and when the NAS last reported it, plus whether the GSS source-hold roster is loaded."""
+    (-1 if absent), id, and when the NAS last reported it; the units a live or deleted day plan already
+    claimed (for the cumulative trial bound); and whether a complete GSS roster (0280) is loaded."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   nas_cleanup_day_clip_held(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
@@ -398,9 +403,11 @@ def day_stream_rows(w, psql):
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
  'claimed',(SELECT coalesce(json_agg(json_build_array(u.relative_dir,u.local_date::text,u.state,u.names,u.updated_at)),'[]') FROM nas_cleanup_day_units u
   WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
+ 'spent',(SELECT json_build_object('units',count(*),'bytes',coalesce(sum(u.bytes),0)) FROM nas_cleanup_day_units u
+  WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
   FROM delivery_keep_holds h WHERE h.relative_path<>''),
- 'keep_gss_loaded',EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds),
+ 'keep_gss_loaded',EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
 
 
@@ -417,13 +424,14 @@ def day_outside_best14(w, date):
 def day_units(w, folders, facts):
     """Admissible units of one non-Keep-Everything stream, the server's rule applied to the same catalogue:
     directory-days outside keep 20 (with the guard band) and outside the stream's pinned Best-14 window, with
-    no held clip. Keep Everything is refused; the day lane never touches it. (units, excluded)."""
+    no held clip. Keep Everything is refused; the day lane never touches it. Every unit names its exact
+    inventoried media (name, size), so the permit is an exact-name list. (units, excluded)."""
     sid, ke = w['stream_id'], w['keep_everything']
     excluded = {'files': 0, 'bytes': 0}
     if ke:
         raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
     if not facts['keep_gss_loaded']:
-        raise SystemExit('GSS delivery source holds are not loaded: run stoaramactl nas-gss-source-holds load')
+        raise SystemExit('a complete GSS roster is not loaded: run stoaramactl nas-gss-source-holds load --roster FILE --generations FILE')
     if not facts['keep20_active']:
         return [], excluded
     zone = zoneinfo.ZoneInfo(w['tz'])
@@ -447,11 +455,12 @@ def day_units(w, folders, facts):
                         or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in clips))]
     units = []
     for (directory, date), clips in eligible:
-        present = [c for c in clips if c[3] >= 0]
+        present = sorted((c for c in clips if c[3] >= 0), key=lambda c: c[5])
         if not present:
             continue
         units.append({'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
-                      'files': len(present), 'bytes': sum(c[3] for c in present)})
+                      'files': len(present), 'bytes': sum(c[3] for c in present),
+                      'names': [{'name': c[5], 'size_bytes': c[3]} for c in present]})
     return units, excluded
 
 
@@ -542,19 +551,31 @@ def day_main(a, policy):
     if any(policy[sid]['keep_everything'] for sid in a.stream):
         raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
     streams = sorted(a.stream or (sid for sid in policy if not policy[sid]['keep_everything']))
+    # The trial bound is cumulative: work already claimed by live or deleted day
+    # plans counts against it, so the pilot cannot grow past --max-units/--max-bytes
+    # by repeating small runs.
+    spent_units, spent_bytes = 0, 0
     for sid in streams:
-        part, missing = day_units(policy[sid], folders, day_stream_rows(policy[sid], a.psql))
+        facts = day_stream_rows(policy[sid], a.psql)
+        part, missing = day_units(policy[sid], folders, facts)
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
+        spent = facts.get('spent') or {}
+        spent_units += int(spent.get('units') or 0)
+        spent_bytes += int(spent.get('bytes') or 0)
         print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': False, 'units': len(part),
                           'files': sum(u['files'] for u in part), 'bytes': sum(u['bytes'] for u in part),
                           **redundancy_counts(missing)}), file=sys.stderr, flush=True)
-    # Trial bound: the first plans carry at most --max-units/--max-bytes of work,
-    # across streams in order, so a small pilot is possible before scaling.
-    bounded, total = [], 0
+    # A unit too large for what is left is skipped, not a reason to stop; every
+    # skipped unit is reported so the operator can re-bound deliberately.
+    bounded, total, skipped = [], spent_bytes, []
     for u in units:
-        if len(bounded) >= a.max_units or total + u['bytes'] > a.max_bytes:
+        if len(bounded) >= a.max_units - spent_units:
             break
+        if total + u['bytes'] > a.max_bytes:
+            skipped.append({'relative_dir': u['relative_dir'], 'local_date': u['local_date'],
+                            'stream_id': u['stream_id'], 'bytes': u['bytes']})
+            continue
         bounded.append(u)
         total += u['bytes']
     units = bounded
@@ -567,6 +588,9 @@ def day_main(a, policy):
     summary = {'policy_sha256': POLICY_SHA, 'mode': 'day_plans', 'streams': streams, 'observed_at_epoch': time.time(),
                'candidate_units': len(units), 'candidate_files': sum(u['files'] for u in units),
                'candidate_bytes': sum(u['bytes'] for u in units),
+               'prior_trial_units': spent_units, 'prior_trial_bytes': spent_bytes,
+               'max_units': a.max_units, 'max_bytes': a.max_bytes,
+               'skipped_oversized': skipped,
                **redundancy_counts(excluded),
                'plans': [{k: p[k] for k in ('label', 'plan_sha256', 'files', 'bytes')} | {'units': len(p['units']), 'stream_id': p['units'][0]['stream_id']}
                          for p in plans], 'receipts': [], 'deletion_enabled': False}
@@ -591,6 +615,8 @@ def day_main(a, policy):
     temp.replace(out / 'summary.json')
     print(json.dumps({'phase': 'DAY_PLANS_SUBMITTED' if a.submit else 'DAY_PLANS_PREVIEW', 'candidate_units': summary['candidate_units'],
                       'candidate_files': summary['candidate_files'], 'candidate_bytes': summary['candidate_bytes'],
+                      'prior_trial_units': summary['prior_trial_units'], 'prior_trial_bytes': summary['prior_trial_bytes'],
+                      'skipped_oversized': len(skipped),
                       **redundancy_counts(excluded), 'plans': len(plans), 'admitted': len(summary['receipts']), 'out': str(out), 'deletion_enabled': False}), flush=True)
     return 0
 
@@ -679,7 +705,7 @@ def main():
     ap.add_argument('--api', default='https://stoarama.com')
     ap.add_argument('--scope-cache', help='content-addressed cache of pinned reviewed-scope objects (re-verified on every read)')
     ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans (non-Keep-Everything only)')
-    ap.add_argument('--max-units', type=int, default=5, help='--day-plans: directory-days per plan, and the trial bound (1..1000)')
+    ap.add_argument('--max-units', type=int, default=5, help='--day-plans: cumulative trial bound; units already claimed by live or deleted day plans count too (1..1000)')
     a = ap.parse_args()
     if a.max_bytes is None:
         a.max_bytes = 10e9 if a.day_plans else MAX_PLAN_BYTES

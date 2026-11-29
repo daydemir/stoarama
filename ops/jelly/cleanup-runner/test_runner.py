@@ -1862,10 +1862,20 @@ def day_dir(folder, day):
     return '%s/%s/%02d-%s' % (folder, r._MONTHS[day.month - 1], day.day, r._WEEKDAYS[day.weekday()])
 
 
+def day_names(day, folder='f'):
+    """Two inventoried media names of that local day, ascending, totalling 200 bytes."""
+    month, weekday, week = r._MONTHS[day.month - 1], r._WEEKDAYS[day.weekday()], (day.day - 1) // 7 + 1
+    return [dict(name='p_x_%04d_%s_W%d_%s_hour_%s.mp4' % (day.year, month, week, weekday, hhmmss), size_bytes=100)
+            for hhmmss in ('103000', '113000')]
+
+
 def day_fixture(*days, folder='f', stream=3):
-    units = [dict(ordinal=n, unit_id=100 + n, stream_id=stream, relative_dir=day_dir(folder, d), local_date=d.isoformat(),
-                  files=2, bytes=200, state='pending', attempt=0, permit_live=False, refusal='', receipts=[])
-             for n, d in enumerate(days, 1)]
+    units = []
+    for n, d in enumerate(days, 1):
+        names = day_names(d)
+        units.append(dict(ordinal=n, unit_id=100 + n, stream_id=stream, relative_dir=day_dir(folder, d), local_date=d.isoformat(),
+                          files=len(names), bytes=sum(x['size_bytes'] for x in names), names=names,
+                          state='pending', attempt=0, permit_live=False, refusal='', receipts=[]))
     plan = dict(id=77, label='kday-s3-day-0001', policy_sha256=r.POLICY_SHA, plan_sha256=r.day_digest(units), mode='dry_run',
                 approval_reason='', approved_until=None, files=2 * len(units), bytes=200 * len(units), units=units,
                 deleted_media_files=0, deleted_media_bytes=0, day_deletion_enabled=True)
@@ -1916,15 +1926,31 @@ class DayVerifyTests(unittest.TestCase):
             'adjacent before': day_fixture(self.d(2026, 9, 15), folder=TOKYO),
             'inside': day_fixture(self.d(2026, 9, 20), folder=TOKYO),
             'adjacent after': day_fixture(self.d(2026, 10, 6), folder=TOKYO),
-            'names on a non-KE unit': (day_fixture(self.d(2026, 10, 10), folder=TOKYO)[0], None),
         }
-        plan, catalog = cases['names on a non-KE unit']
-        plan['units'][0]['names'] = [dict(name='a.mp4', size_bytes=200)]
-        plan['plan_sha256'] = r.day_digest(plan['units'])
-        cases['names on a non-KE unit'] = (plan, day_fixture(self.d(2026, 10, 10), folder=TOKYO)[1])
         for name, (plan, catalog) in cases.items():
             with self.subTest(name), self.assertRaises(r.Halt):
                 self.verify(plan, catalog)
+
+    def test_a_unit_without_names_or_with_wrong_names_stops(self):
+        # The server issues names-mode permits only, so every unit must name its
+        # exact inventoried media: no names, another day's name, another order,
+        # wrong sizes or totals all stop the plan.
+        u_day = self.d(2026, 9, 12)
+        for label, change in {
+            'no names': lambda u: u.update(names=[]),
+            'a name of another day': lambda u: u['names'][0].update(name=day_names(u_day - r.timedelta(days=1))[0]['name']),
+            'descending names': lambda u: u['names'].reverse(),
+            'another size': lambda u: u['names'][0].update(size_bytes=99),
+            'totals differ': lambda u: u.update(bytes=u['bytes'] + 1),
+        }.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as root:
+                plan, catalog = day_fixture(self.d(2026, 9, 12), folder=TOKYO)
+                change(plan['units'][0])
+                plan['files'] = sum(u['files'] for u in plan['units'])
+                plan['bytes'] = sum(u['bytes'] for u in plan['units'])
+                plan['plan_sha256'] = r.day_digest(plan['units'])
+                with self.assertRaises(r.Halt):
+                    self.verify(plan, catalog)
 
     def test_best14_intersecting_day_is_refused_even_where_keep20_ends(self):
         # Best-14 for stream 3 is Tokyo [2026-09-19, 2026-10-03): 2026-10-03 is
@@ -1986,6 +2012,7 @@ class FakeDayRunner(FakeRunner):
     def day_plan(self, pid): return copy.deepcopy(self.day)
     def day_catalog(self, plan): return self.day_cat
     def day_gss_loaded(self): return True
+    def day_spent(self): return {'units': 0, 'bytes': 0}
     def day_pick(self): return self.day_picks.pop(0) if self.day_picks else None
     def idle(self): self.events.append('idle')
     def api(self, method, path, body=None):
@@ -2030,12 +2057,38 @@ class DayLoopTests(unittest.TestCase):
             self.assertTrue(all(args[args.index('--max-units') + 1] == str(r.TRIAL_MAX_UNITS) and
                                 args[args.index('--max-bytes') + 1] == str(r.TRIAL_MAX_BYTES) for _, args in calls))
 
+    def test_the_trial_bound_is_cumulative_and_a_finished_pilot_latches(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = FakeDayRunner(root)
+            # Two units and 300 bytes of earlier work count against 5/10 GB.
+            job.day_spent = lambda: {'units': 2, 'bytes': 300}
+            self.assertEqual(r.Runner.day_trial_bound(job), (r.TRIAL_MAX_UNITS - 2, r.TRIAL_MAX_BYTES - 300))
+            job.day_spent = lambda: {'units': r.TRIAL_MAX_UNITS, 'bytes': 300}
+            with patch.object(job, 'publish_stop', return_value=True) as publish, patch.object(job, 'alert') as alert:
+                self.assertIsNone(r.Runner.day_trial_bound(job))
+                self.assertEqual(publish.call_args.args, (r.StopReason.PILOT_COMPLETE_AWAITING_REVIEW,))
+                self.assertEqual(alert.call_count, 1)
+            self.assertTrue(job.stopping)
+            self.assertEqual(job.status['phase'], 'day_complete')
+            self.assertEqual((Path(root) / 'STOP').exists(), False)  # publish_stop is patched; no real latch here.
+            # An operator's explicit bound raises the ceiling, never lowers it.
+            job.stopping = False
+            job.day_spent = lambda: {'units': 6, 'bytes': 300}
+            job.status['day_trial_bound'] = {'max_units': 20, 'max_bytes': 10**11}
+            self.assertEqual(r.Runner.day_trial_bound(job), (14, 10**11 - 300))
+            job.status['day_trial_bound'] = {'max_units': 1, 'max_bytes': 10**11}
+            with self.assertRaisesRegex(r.Halt, 'exceeds the pilot bound'):
+                r.Runner.day_trial_bound(job)
+            job.status['day_trial_bound'] = {'max_units': 'lots', 'max_bytes': 10**11}
+            with self.assertRaisesRegex(r.Halt, 'override is invalid'):
+                r.Runner.day_trial_bound(job)
+
     def test_day_pick_fails_closed_without_a_gss_roster(self):
         with tempfile.TemporaryDirectory() as root:
             job = FakeDayRunner(root)
             job.day_gss_loaded = lambda: False
             with patch.object(job, 'prepare_stream', side_effect=AssertionError('prepared')):
-                with self.assertRaisesRegex(r.Halt, 'GSS delivery source holds are not loaded'):
+                with self.assertRaisesRegex(r.Halt, 'complete GSS roster is not loaded'):
                     r.Runner.day_pick(job)
 
     def test_day_activation_needs_the_day_switch(self):
@@ -2056,6 +2109,31 @@ class DayLoopTests(unittest.TestCase):
             job.run_day()
             self.assertNotIn('day-plans/77/control', job.events)
             self.assertEqual(job.status['phase'], 'day_dry_run_pass')
+
+    def test_a_finished_pilot_latches_its_own_stop_and_prepares_nothing(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
+            job = FakeDayRunner(root)
+            job.day_pick = lambda: r.Runner.day_pick(job)
+            job.day_spent = lambda: {'units': r.TRIAL_MAX_UNITS, 'bytes': 0}
+            with patch.object(job, 'prepare_stream', side_effect=AssertionError('prepared')):
+                job.run_day()
+            # The runner's own latch, with the distinct reason an operator clears
+            # only by setting an explicit new bound.
+            stop = json.loads((Path(root) / 'STOP').read_bytes())
+            self.assertEqual((stop['schema'], stop['owner_id'], stop['reason']),
+                             ('stoarama.cleanup-stop.v1', job.status['owner_id'], 'pilot_complete_awaiting_review'))
+            self.assertEqual(job.status['phase'], 'stopped')
+            self.assertIn('pilot_complete_awaiting_review', {x.value for x in r.IDLE_STOPS})
+
+    def test_default_bounds_are_small_and_count_spent_work(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = FakeDayRunner(root)
+            calls = []
+            job.day_spent = lambda: {'units': 2, 'bytes': 0}
+            with patch.object(job, 'prepare_stream', side_effect=lambda sid, args, exclusions: calls.append(args) or False):
+                self.assertIsNone(r.Runner.day_pick(job))
+            self.assertEqual(calls[0][calls[0].index('--max-units') + 1], str(r.TRIAL_MAX_UNITS))
+            self.assertEqual(calls[0][calls[0].index('--max-bytes') + 1], str(r.TRIAL_MAX_BYTES))
 
     def test_failed_independent_check_never_enables(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):

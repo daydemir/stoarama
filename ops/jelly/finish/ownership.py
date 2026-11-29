@@ -25,6 +25,10 @@ class StopReason(str, Enum):
     # owned plan. It sets no runner latch; the runner releases it itself once
     # finish health is clean. D's admission latch stays the human gate.
     FINISH_ADMISSION_HOLD = 'finish_admission_hold'
+    # The day-cleanup pilot finished inside its cumulative trial bound. The
+    # runner stops itself and only an operator clears this STOP with an
+    # explicit new bound.
+    PILOT_COMPLETE_AWAITING_REVIEW = 'pilot_complete_awaiting_review'
 
 
 # The runner holds the snapshot lock only briefly. A longer wait is a wedged
@@ -32,7 +36,8 @@ class StopReason(str, Enum):
 SNAPSHOT_WAIT_SECONDS = 20
 
 # Idle, execution-free boundaries. Failure containment is never one.
-IDLE_STOPS = frozenset((StopReason.NATURAL_BOUNDARY, StopReason.FINISH_ADMISSION_HOLD))
+IDLE_STOPS = frozenset((StopReason.NATURAL_BOUNDARY, StopReason.FINISH_ADMISSION_HOLD,
+                        StopReason.PILOT_COMPLETE_AWAITING_REVIEW))
 
 
 def digest(raw):

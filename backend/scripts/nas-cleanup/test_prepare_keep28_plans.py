@@ -317,7 +317,12 @@ class DayPlanTests(unittest.TestCase):
         units = self.units(self.policy[3], facts)
         self.assertEqual([(u['local_date'], u['files'], u['bytes']) for u in units], [('2026-09-12', 2, 30), ('2026-10-08', 1, 5)])
         self.assertEqual(units[0]['relative_dir'], '99991_asia_japan_tokyo_shinjuku9/September/12-Saturday')
-        self.assertNotIn('names', units[0])
+        # Every unit names its exact inventoried media, so the permit is an
+        # exact-name list and nothing unnamed leaves the directory-day.
+        self.assertEqual([n['name'].rsplit('hour_', 1)[1] for n in units[0]['names']], ['103000.mp4', '113000.mp4'])
+        self.assertEqual([n['size_bytes'] for n in units[0]['names']], [10, 20])
+        self.assertEqual([(n['name'].rsplit('hour_', 1)[1], n['size_bytes']) for n in units[1]['names']],
+                         [('103000.mp4', 5)])
         for state in ('pending', 'permitted', 'deleted'):
             self.assertEqual(self.units(self.policy[3], self.facts(clip(out), claimed=[(units[0]['relative_dir'], '2026-09-12', state, None, '2026-11-02T00:00:00Z')])), [])
         self.assertEqual(self.units(self.policy[3], self.facts(clip(out), held_dirs=[units[0]['relative_dir']])), [])
@@ -340,7 +345,7 @@ class DayPlanTests(unittest.TestCase):
     def test_keep_everything_and_an_unloaded_gss_roster_refuse(self):
         with self.assertRaisesRegex(SystemExit, 'Keep Everything day units are never prepared'):
             self.units(self.policy[78], self.facts(clip(self.d(2026, 9, 20), folder=SEOUL)))
-        with self.assertRaisesRegex(SystemExit, 'GSS delivery source holds are not loaded'):
+        with self.assertRaisesRegex(SystemExit, 'a complete GSS roster is not loaded'):
             self.units(self.policy[3], self.facts(clip(self.d(2026, 9, 12)), gss=False))
 
     def test_foreign_folders_yield_nothing(self):
@@ -435,6 +440,29 @@ class DayAdmissionReconcileTests(unittest.TestCase):
             self.assertEqual(k.day_main(a, {293: {'keep_everything': False}}), 0)
             summary = json.loads((Path(out) / 'summary.json').read_text())
         self.assertEqual([x['id'] for x in summary['receipts']], [11])
+
+    def test_the_trial_bound_is_cumulative_and_oversized_units_are_skipped(self):
+        # Eight units of 10 bytes; earlier work already claimed 2 units/25 bytes.
+        # --max-units 5 leaves 3 units, and 10e9-25 bytes leaves room for all of
+        # them; the two too large for what is left are skipped, not a stop.
+        a = SimpleNamespace(max_units=5, max_bytes=100, out=None, stream=[9], psql='psql', summary_only=True, max_plans=0,
+                            label_prefix='kday-x', submit=False, r2prune=None, bucket='stoarama')
+        units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % (i + 1), 'stream_id': 9, 'files': 1, 'bytes': n,
+                  'names': [{'name': 'p.mp4', 'size_bytes': n}]} for i, n in enumerate((1, 90, 10, 20, 30))]
+        facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True,
+                     spent={'units': 2, 'bytes': 25})
+        with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
+             patch.object(k, 'day_stream_rows', return_value=facts), patch('builtins.print'), \
+             patch.object(k, 'day_units', return_value=(units, {'files': 0, 'bytes': 0})):
+            a.out = out
+            self.assertEqual(k.day_main(a, {9: {'keep_everything': False}}), 0)
+            summary = json.loads((Path(out) / 'summary.json').read_text())
+        # 25 spent + 1 + 10 + 20 = 56 <= 100; unit 90 is skipped; the 30 does not
+        # fit the three remaining units, so it is never reached.
+        self.assertEqual((summary['prior_trial_units'], summary['prior_trial_bytes']), (2, 25))
+        self.assertEqual(summary['candidate_units'], 3)
+        self.assertEqual([s['local_date'] for s in summary['skipped_oversized']], ['2026-09-02'])
+        self.assertEqual((summary['max_units'], summary['max_bytes']), (5, 100))
 
     def test_day_main_prepares_only_non_keep_everything_streams_under_the_trial_bound(self):
         a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', summary_only=True, max_plans=0,

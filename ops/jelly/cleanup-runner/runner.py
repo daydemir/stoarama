@@ -79,6 +79,9 @@ _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
 DAY_PLAZA_DIR = re.compile(r'(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(?:continuous|[1-9][0-9]*)')
+DAY_PLAZA_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
+DAY_SECONDS = re.compile(r'([1-9][0-9]{9})\.mp4')
+DAY_MILLIS = re.compile(r'([1-9][0-9]{12})\.mp4')
 STOP_SCHEMA = 'stoarama.cleanup-stop.v1'
 # Read-only finish recovery, kicked once per unlatched hold, never on the first hold.
 RECOVERY_LABEL = 'com.stoarama.finish-recovery'
@@ -92,9 +95,14 @@ class StopReason(str, Enum):
     # network" must "not write a failure STOP that blocks recovery; it should
     # hold with a distinct reason the collector accepts".
     FINISH_ADMISSION_HOLD = 'finish_admission_hold'
+    # The small day-cleanup pilot finished inside its cumulative trial bound. The
+    # runner stops itself here and an operator clears the STOP with an explicit,
+    # larger bound before any further day unit is prepared or admitted.
+    PILOT_COMPLETE_AWAITING_REVIEW = 'pilot_complete_awaiting_review'
 
 
-IDLE_STOPS = frozenset((StopReason.NATURAL_BOUNDARY, StopReason.FINISH_ADMISSION_HOLD))
+IDLE_STOPS = frozenset((StopReason.NATURAL_BOUNDARY, StopReason.FINISH_ADMISSION_HOLD,
+                        StopReason.PILOT_COMPLETE_AWAITING_REVIEW))
 REASON = ('Deniz standing approval (window 20): NAS files outside the pinned 20-day window only; '
           'server dry run + independent verification PASS; verified R2 copies retained; '
           'one owned plan; controller-managed global master.')
@@ -309,6 +317,42 @@ def day_outside_best14(best_start, tz, day):
     return day < first or day > last
 
 
+def day_file_date(directory, name, zone):
+    """Local date a raw media name in directory names, or None (server and client share the rule)."""
+    plaza = DAY_PLAZA_DIR.fullmatch(directory)
+    if plaza:
+        named = DAY_PLAZA_FILE.fullmatch(name)
+        if not named or named.group(2) != plaza.group(1) or named.group(4) != plaza.group(3):
+            return None
+        day = int(plaza.group(2))
+        try:
+            date_value = date(int(named.group(1)), _MONTHS.index(plaza.group(1)) + 1, day)
+        except ValueError:
+            return None
+        return date_value if _WEEKDAYS[date_value.weekday()] == plaza.group(3) and (day - 1) // 7 + 1 == int(named.group(3)) else None
+    flat = DAY_FLAT_DIR.fullmatch(directory)
+    named = flat and (DAY_SECONDS if flat.group(1) == 'continuous' else DAY_MILLIS).fullmatch(name)
+    if not named:
+        return None
+    return datetime.fromtimestamp(int(named.group(1)) / (1 if flat.group(1) == 'continuous' else 1000), zone).date()
+
+
+def day_names_ok(directory, day, tz, names, files, size):
+    """Every unit names its exact media: ascending, distinct, of the day, summing to the totals."""
+    zone = ZoneInfo(tz)
+    total = 0
+    for n, entry in enumerate(names):
+        name, size_bytes = entry.get('name'), entry.get('size_bytes')
+        if not isinstance(name, str) or type(size_bytes) is not int or size_bytes <= 0:
+            return False
+        if day_file_date(directory, name, zone) != day:
+            return False
+        if n and not name > names[n - 1]['name']:
+            return False
+        total += size_bytes
+    return len(names) == files and total == size
+
+
 def day_verify(plan, windows, timezones, keep_everything, best14, folders, catalog):
     """Independent per-directory check of an admitted, never-started day plan."""
     require(plan['mode'] == 'dry_run' and plan['policy_sha256'] == POLICY_SHA, 'day plan mode or policy differs')
@@ -327,7 +371,7 @@ def day_verify(plan, windows, timezones, keep_everything, best14, folders, catal
         require(sid in windows, 'day unit stream is unpinned')
         require(sid not in keep_everything, 'a Keep Everything day unit stays on the NAS')
         names = u.get('names') or []
-        require(not names, 'a Keep Everything unit names its media; any other unit names none')
+        require(names, 'every day unit names its exact media')
         require(folders.get(day_folder_key(directory)) == sid, 'reviewed folder map does not assign the directory')
         day = date.fromisoformat(u['local_date'])
         plaza = DAY_PLAZA_DIR.fullmatch(directory)
@@ -337,6 +381,8 @@ def day_verify(plan, windows, timezones, keep_everything, best14, folders, catal
         require(day_outside(windows[sid], timezones[sid], day), 'directory-day is inside or adjacent to the pinned keep window')
         require(day_outside_best14(best14.get(sid), timezones[sid], day),
                 'directory-day is inside the pinned Best-14 window')
+        require(day_names_ok(directory, day, timezones[sid], names, u['files'], u['bytes']),
+                'day unit names differ from its exact media')
         row = rows.get((directory, u['local_date']))
         require(row is not None and row['held'] == 0 and row['overlap'] == 0 and row['dir_held'] is False,
                 'directory-day has a held or in-window catalogued clip')
@@ -1571,8 +1617,9 @@ class Runner:
               WHERE c.dir=u.dir AND c.d=u.d))),'[]') FROM u""", 'day catalog query')
 
     def day_gss_loaded(self):
-        """Fail closed: an empty GSS source-hold roster (0261) means no unit may be planned or permitted."""
-        return self.query("SELECT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds)", 'GSS roster query') is True
+        """Fail closed: without a completed GSS roster import (0280) no unit may be planned or permitted.
+        One hold row is not a roster; only a completion record proves completeness."""
+        return self.query("SELECT EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads)", 'GSS roster query') is True
 
     def day_checked(self, p):
         """day_verify's bytes, or None after closing a never-started plan that names a Keep
@@ -1588,8 +1635,14 @@ class Runner:
         return day_verify(p, self.windows, self.timezones, self.keep_everything, self.best14, self.folders, catalog)
 
     def day_pick(self):
-        # The day lane is non-Keep-Everything only; an empty GSS roster fails closed.
-        require(self.day_gss_loaded(), 'GSS delivery source holds are not loaded')
+        # The day lane is non-Keep-Everything only; a complete GSS roster is
+        # required, and the pilot's bounds are cumulative across runs.
+        require(self.day_gss_loaded(), 'a complete GSS roster is not loaded')
+        if self.day_trial_bound() is None:
+            return None
+        # The preparer applies the same cumulative bound itself, so it gets the
+        # operator's bound, not the leftover: one owner of the arithmetic.
+        units, max_bytes = self.trial_bound_override()
         for sid in sorted(set(self.windows) - self.keep_everything):
             if self.stopped():
                 return None
@@ -1597,8 +1650,10 @@ class Runner:
                 continue
             prefix = 'kday-' + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
-            if not self.prepare_stream(sid, ['--day-plans', '--max-plans', '1', '--max-units', str(TRIAL_MAX_UNITS),
-                                             '--max-bytes', str(TRIAL_MAX_BYTES), '--label-prefix', prefix,
+            # The preparer subtracts the same claimed work, so it receives the
+            # operator's bound; the runner's check above only stops the lane.
+            if not self.prepare_stream(sid, ['--day-plans', '--max-plans', '1', '--max-units', str(units),
+                                             '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
                                      DAY_EXCLUSIONS):
                 continue
@@ -1607,6 +1662,51 @@ class Runner:
                 require(len(receipts) == 1, 'preparer admitted more than one day plan')
                 return receipts[0]['id']
         return None
+
+    def day_spent(self):
+        """Cumulative day work already claimed by any live or deleted day plan: units and bytes."""
+        return self.query("""SELECT json_build_object('units',count(*),'bytes',coalesce(sum(u.bytes),0))
+          FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
+          WHERE p.account_id=47 AND p.connection_id=13 AND u.state IN ('pending','permitted','deleted')""",
+                          'day trial spent query')
+
+    def trial_bound_override(self):
+        """The operator's explicit day bound, or the small defaults. An override may
+        only raise a bound; a lower one needs a new bound anyway, so it is refused."""
+        bound = self.status.get('day_trial_bound') or {}
+        if not bound:
+            return TRIAL_MAX_UNITS, TRIAL_MAX_BYTES
+        units, max_bytes = bound.get('max_units'), bound.get('max_bytes')
+        require(type(units) is int and type(max_bytes) is int and units >= 1 and max_bytes > 0,
+                'day trial bound override is invalid')
+        return units, max_bytes
+
+    def day_trial_bound(self):
+        """(units left, bytes left) under the cumulative pilot bounds, or None when
+        the pilot is complete. Spent units and bytes count against the operator's
+        bound (or the small defaults); a completed pilot latches its own STOP so
+        nothing more is prepared until an operator sets a new bound."""
+        spent = self.day_spent() or {}
+        used_units, used_bytes = int(spent.get('units') or 0), int(spent.get('bytes') or 0)
+        units, max_bytes = self.trial_bound_override()
+        require(used_units <= units and used_bytes <= max_bytes,
+                'day work exceeds the pilot bound; owner review required')
+        left_units, left_bytes = units - used_units, max_bytes - used_bytes
+        if left_units == 0 or left_bytes == 0:
+            self.pilot_complete()
+            return None
+        return left_units, left_bytes
+
+    def pilot_complete(self):
+        """Stop the day lane at the end of the pilot's bound with its own latch; only
+        an operator clears it, with an explicit new bound. Never rewrites a STOP."""
+        with (self.root / 'ownership.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._save('day_complete')
+            published = self.publish_stop(StopReason.PILOT_COMPLETE_AWAITING_REVIEW)
+        if published:
+            self.alert('Day cleanup pilot complete inside its trial bound; owner review and an explicit new bound required')
+        self.stopping = True
 
     def day_monitor(self, pid):
         while True:

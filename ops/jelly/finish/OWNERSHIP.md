@@ -115,7 +115,11 @@ and hashes an explicit STOP JSON, retaining the actual owner UUID and timestamp:
 ```
 
 This prevents successor enablement while healthy active execution drains; D and
-monitoring continue. The runner's own `"reason":"finish_admission_hold"` STOP (same
+monitoring continue. A third accepted idle reason is the day lane's own
+`"reason":"pilot_complete_awaiting_review"` STOP: the runner writes it when the
+non-Keep-Everything day pilot reaches its cumulative trial bound, and only an
+operator clears it with an explicit new bound. The runner's own
+`"reason":"finish_admission_hold"` STOP (same
 schema and owner) is the other idle boundary collection and plan selection accept:
 it marks a runner that refused startup finish health with no owned plan, never
 latched itself, and releases that STOP itself once health is clean. Empty STOPs, the retired initial STOP text, foreign UUIDs,
