@@ -33,6 +33,16 @@ const (
 	protectNASPipeline    class = "protect_nas_pipeline"
 	protectRecentWrite    class = "protect_recent_write"
 	protectUnclassified   class = "protect_unclassified"
+
+	// The keep-list admission classes: a delete-class row whose survivor proof
+	// does not hold is protected here and never enters the manifest.
+	protectKeepList            class = "protect_keep_list"
+	protectNoSurvivor          class = "protect_no_survivor"
+	protectSurvivorUnprotected class = "protect_survivor_unprotected"
+	protectSurvivorUnverified  class = "protect_survivor_unverified"
+	protectSurvivorMismatch    class = "protect_survivor_mismatch"
+	protectSurvivorUnknown     class = "protect_survivor_unknown"
+	protectCoverUnbound        class = "protect_cover_unbound"
 )
 
 func (c class) deletes() bool {
@@ -124,12 +134,17 @@ type rules struct {
 	Best14Coverage map[string][]coverageRow
 	OutputKeys     map[string]bool
 	Outputs        map[string]int64
+	// Fresh is delete's listing taken right before the run, keyed like the
+	// plan snapshot: a key whose size, ETag or mtime moved is skipped.
+	Fresh map[string]object
 }
 
 type ruleFiles struct {
 	identities, dbProtect, closure, controller, picks string
 	derived, nasEvidence, release, recentFrom         string
 	best14Coverage, served                            string
+	keep                                              []string
+	survivors, nasKeep20, best14Pins                  string
 }
 
 func (f *ruleFiles) register(fs *flag.FlagSet) {
@@ -144,6 +159,16 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.release, "release", "", "comma-separated controller protections to lift: "+strings.Join(sortedKeys(releasable), ","))
 	fs.StringVar(&f.served, "served", "", "optional: one key per line the live GSS generation serves; each is protect_live_site everywhere, never window-only")
 	fs.StringVar(&f.best14Coverage, "best14-coverage", "", "optional TSV: raw_key,raw_size,output_key,output_size for non-KE best-14 raw inside a served, keep-held stitched R2 output")
+	fs.Func("keep", "keep list JSONL (repeatable, at least one required): keys whose bytes must never leave R2", func(v string) error {
+		if v == "" {
+			return errors.New("empty --keep")
+		}
+		f.keep = append(f.keep, v)
+		return nil
+	})
+	fs.StringVar(&f.survivors, "survivors", "", "survivor proof JSONL: one row per candidate key")
+	fs.StringVar(&f.nasKeep20, "nas-keep20", "", "NAS SHA readback receipts JSONL (may be empty)")
+	fs.StringVar(&f.best14Pins, "best14-pins", "", "opaque best-14 pins file; only its SHA-256 is read")
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -160,7 +185,8 @@ func (f ruleFiles) digests() (map[string]string, error) {
 	out := map[string]string{}
 	for name, p := range map[string]string{"identities": f.identities, "db_protect": f.dbProtect, "closure": f.closure,
 		"controller_protect": f.controller, "picks": f.picks, "derived_identities": f.derived, "nas_evidence": f.nasEvidence,
-		"best14_coverage": f.best14Coverage, "served": f.served} {
+		"best14_coverage": f.best14Coverage, "served": f.served, "survivors": f.survivors,
+		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins} {
 		if p == "" {
 			continue
 		}
@@ -169,6 +195,13 @@ func (f ruleFiles) digests() (map[string]string, error) {
 			return nil, err
 		}
 		out[name] = sum
+	}
+	for i, p := range f.keep {
+		sum, err := fileSHA256(p)
+		if err != nil {
+			return nil, err
+		}
+		out[fmt.Sprintf("keep_%d", i+1)] = sum
 	}
 	return out, nil
 }

@@ -1,14 +1,18 @@
 // r2prune lists the R2 bucket directly, classifies every key against the
-// owner's keep rules and writes read-only plans. Deletion is disabled.
+// owner's keep rules and writes read-only plans. Deletion is admitted only
+// behind a positive keep list and a live survivor proof.
 //
 //	r2prune list   --out snapshot.tsv                      (stdout when --out is -)
 //	r2prune plan   --snapshot S --identities I --db-protect P --closure C \
-//	               --controller-protect J --picks K --out DIR
-//	r2prune delete  (disabled; always refuses)
+//	               --controller-protect J --picks K --keep F --survivors V \
+//	               --nas-keep20 N --best14-pins B --out DIR
+//	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
+//	               --keep F --survivors V --nas-keep20 N --best14-pins B ...
 //
 // The plan inputs come from the read-only queries in sql/ (identities per
 // stream, closure per 20-day window, protect sets) plus the controller's
-// protect-for-nas-20day.jsonl and the owner's r2-picks.json.
+// protect-for-nas-20day.jsonl, the owner's r2-picks.json, the positive keep
+// list and one survivor proof per candidate key.
 //
 // R2 credentials come only from the environment: R2_ACCOUNT_ID (or
 // R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.
@@ -28,7 +32,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-const usage = "usage: r2prune list|plan [flags]; delete is disabled"
+const usage = "usage: r2prune list|plan|delete [flags]"
 
 func main() {
 	if len(os.Args) < 2 {

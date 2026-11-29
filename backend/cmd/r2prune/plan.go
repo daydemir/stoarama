@@ -16,14 +16,17 @@ import (
 	"strings"
 )
 
-// manifestRow is one key to delete with the facts it was judged on.
+// manifestRow is one key to delete with the facts it was judged on, including
+// the survivor that holds its bytes and the SHA-256 those bytes were read as.
 type manifestRow struct {
-	Key    string `json:"key"`
-	Size   int64  `json:"size"`
-	ETag   string `json:"etag"`
-	MTime  int64  `json:"mtime"`
-	Class  class  `json:"class"`
-	Reason string `json:"reason"`
+	Key      string       `json:"key"`
+	Size     int64        `json:"size"`
+	ETag     string       `json:"etag"`
+	MTime    int64        `json:"mtime"`
+	Class    class        `json:"class"`
+	Reason   string       `json:"reason"`
+	SHA256   string       `json:"sha256"`
+	Survivor *survivorRef `json:"survivor"`
 }
 
 type tally struct {
@@ -65,6 +68,10 @@ func runPlan(args []string) error {
 	if err != nil {
 		return err
 	}
+	adm, err := loadAdmission(files)
+	if err != nil {
+		return err
+	}
 	if err := os.Mkdir(*out, 0o700); err != nil {
 		return err
 	}
@@ -87,6 +94,20 @@ func runPlan(args []string) error {
 	var rows []manifestRow
 	err = eachSnapshot(*snapshot, func(o object) error {
 		c, reason := r.decide(o)
+		var survivor *survivorRef
+		var sha string
+		if c.deletes() {
+			// A delete class alone is not enough: the keep-list admission must
+			// also hold, or the key is protected and never enters the manifest.
+			row := adm.survivors[o.Key]
+			sha = row.SHA256
+			if pc, held := adm.admit(o, sha); held {
+				c, reason = pc, admissionReason[pc]
+			} else {
+				s := row.Survivor
+				survivor = &s
+			}
+		}
 		sum.Listed.add(o.Size)
 		if sum.ByClass[c] == nil {
 			sum.ByClass[c], sum.ByReason[c] = &tally{}, map[string]*tally{}
@@ -98,7 +119,8 @@ func runPlan(args []string) error {
 		sum.ByReason[c][reason].add(o.Size)
 		if c.deletes() {
 			sum.Delete.add(o.Size)
-			rows = append(rows, manifestRow{o.Key, o.Size, o.ETag, o.MTime, c, reason})
+			rows = append(rows, manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
+				Class: c, Reason: reason, SHA256: sha, Survivor: survivor})
 		} else {
 			sum.Protected.add(o.Size)
 		}

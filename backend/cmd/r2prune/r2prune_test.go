@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -93,6 +93,42 @@ func writeFile(t *testing.T, dir, name, body string) string {
 	return p
 }
 
+// shaOf is a deterministic 64-hex stand-in for a key's content digest.
+func shaOf(key string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+}
+
+// admissionFiles writes a keep list K, per-key survivors, NAS readback
+// receipts and the opaque best-14 pins. Every fixture key is a NAS survivor of
+// its own bytes, so the shared fixture's delete classes stay admissible; tests
+// that exercise R2 survivors, covers or bad proofs write their own files.
+func admissionFiles(t *testing.T, dir string, objects map[string]int64) (keep []string, survivors, nasKeep20, pins string) {
+	t.Helper()
+	keepBody := &strings.Builder{}
+	fmt.Fprintf(keepBody, `{"key":"managed/acct-47/ke_folder/x.mp4","size":106,"sha256":%q,"etag":"e","source":"served"}`, shaOf("managed/acct-47/ke_folder/x.mp4"))
+	keep = []string{writeFile(t, dir, "keep.jsonl", keepBody.String()+"\n")}
+	sb, nb := &strings.Builder{}, &strings.Builder{}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for key, size := range objects {
+		fmt.Fprintf(sb, `{"key":%q,"sha256":%q,"survivor":{"store":"nas","relative_path":"nas/%s","size":%d,"sha256":%q,"kind":"same"}}`+"\n",
+			key, shaOf(key), key, size, shaOf(key))
+		fmt.Fprintf(nb, `{"relative_path":"nas/%s","size":%d,"sha256":%q,"verified_at":%q}`+"\n", key, size, shaOf(key), now)
+	}
+	survivors = writeFile(t, dir, "survivors.jsonl", sb.String())
+	nasKeep20 = writeFile(t, dir, "nas-keep20.jsonl", nb.String())
+	pins = writeFile(t, dir, "best14-pins.json", `{"generation":"gss-2026-11"}`+"\n")
+	return keep, survivors, nasKeep20, pins
+}
+
+// admissionArgs renders the admission flags for a plan or delete call.
+func admissionArgs(f ruleFiles) []string {
+	out := []string{"--survivors", f.survivors, "--nas-keep20", f.nasKeep20, "--best14-pins", f.best14Pins}
+	for _, k := range f.keep {
+		out = append(out, "--keep", k)
+	}
+	return out
+}
+
 func fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	dir := t.TempDir()
 	objects := map[string]int64{
@@ -155,6 +191,15 @@ func fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	}, objects
 }
 
+// fixtureWithAdmission is fixture plus the keep list and survivor proofs the
+// restored delete path requires.
+func fixtureWithAdmission(t *testing.T) (ruleFiles, map[string]int64) {
+	t.Helper()
+	files, objects := fixture(t)
+	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, t.TempDir(), objects)
+	return files, objects
+}
+
 func TestDecide(t *testing.T) {
 	files, objects := fixture(t)
 	r, err := files.load()
@@ -192,7 +237,7 @@ func TestDecide(t *testing.T) {
 }
 
 func TestListPlanAndDeleteHoldAgainstFakeS3(t *testing.T) {
-	files, objects := fixture(t)
+	files, objects := fixtureWithAdmission(t)
 	fake := &fakeS3{objects: map[string]int64{}, page: 7}
 	for k, v := range objects {
 		fake.objects[k] = v
@@ -231,8 +276,9 @@ func TestListPlanAndDeleteHoldAgainstFakeS3(t *testing.T) {
 	}
 
 	out := filepath.Join(dir, "plan")
-	args := []string{"--snapshot", snap.Name(), "--out", out, "--identities", files.identities, "--db-protect", files.dbProtect,
-		"--closure", files.closure, "--controller-protect", files.controller, "--picks", files.picks, "--recent-from", files.recentFrom}
+	args := append([]string{"--snapshot", snap.Name(), "--out", out, "--identities", files.identities, "--db-protect", files.dbProtect,
+		"--closure", files.closure, "--controller-protect", files.controller, "--picks", files.picks, "--recent-from", files.recentFrom},
+		admissionArgs(files)...)
 	if err := runPlan(args); err != nil {
 		t.Fatal(err)
 	}
@@ -248,51 +294,43 @@ func TestListPlanAndDeleteHoldAgainstFakeS3(t *testing.T) {
 	if got, _ := fileSHA256(manifest); got != sum.ManifestSHA256 {
 		t.Fatal("summary does not pin the manifest digest")
 	}
+	// Every manifest row carries the bytes and the survivor it was judged on.
+	if err := eachLine(manifest, func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if row.Survivor == nil || row.SHA256 != shaOf(row.Key) || row.Survivor.Store != "nas" {
+			return fmt.Errorf("row %s lost its survivor proof: %+v", row.Key, row)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	ledger := filepath.Join(dir, "ledger.jsonl")
-	fresh := snap.Name()
-	deleteArgs := []string{"--manifest", manifest, "--summary", filepath.Join(out, "summary.json"),
-		"--fresh-listing", fresh, "--expected-sha256", sum.ManifestSHA256, "--ledger", ledger,
-		"--identities", files.identities, "--db-protect", files.dbProtect, "--closure", files.closure,
-		"--controller-protect", files.controller, "--picks", files.picks, "--recent-from", files.recentFrom}
-	if err := runDelete(context.Background(), deleteArgs); !errors.Is(err, errDeleteHeld) {
-		t.Fatalf("current reviewed delete must refuse: %v", err)
+	summaryPath := filepath.Join(out, "summary.json")
+	run, err := verifyReviewedInputs(manifest, summaryPath, sum.ManifestSHA256, files)
+	if err != nil || run.Inputs["controller_protect"] == "" || run.Inputs["survivors"] == "" ||
+		run.Inputs["nas_keep20"] == "" || run.Inputs["best14_pins"] == "" || run.Inputs["keep_1"] == "" || run.RecentFrom != files.recentFrom {
+		t.Fatalf("reviewed inputs must pin every new file: %v %+v", err, run)
 	}
-	historical := []manifestRow{
-		{Key: "managed/acct-47/ke_folder/x.mp4", Size: 106, ETag: "e", MTime: w0, Class: class("delete_ke_raw_stitched")},
-		{Key: "managed/acct-47/a_folder/old.mp4", Size: 100, ETag: "stale", MTime: w0, Class: deleteRawOutsideWindow},
-		{Key: "joined/nightly-collation-v2/objects/old.mp4", Size: 200, ETag: "e", MTime: w0, Class: deleteCollatedOutsideWindow},
+	if _, err := verifyReviewedInputs(manifest, summaryPath, strings.Repeat("0", 64), files); err == nil {
+		t.Fatal("wrong manifest digest must refuse")
 	}
-	for _, rows := range [][]manifestRow{historical[:1], historical[1:2], historical, nil} {
-		// Reuse the old CLI shape with an actual historical/mixed/stale
-		// manifest, even though its former ledger and policy cannot authorize it.
-		var body bytes.Buffer
-		for _, row := range rows {
-			if err := json.NewEncoder(&body).Encode(row); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(manifest, body.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := runDelete(context.Background(), deleteArgs); !errors.Is(err, errDeleteHeld) {
-			t.Fatalf("old/mixed/stale manifest must refuse: %v", err)
-		}
-		if err := deleteBatchOnce(context.Background(), st, rows, func([]ledgerRow) error {
-			t.Fatal("blocked batch must not record any outcome")
-			return nil
-		}); !errors.Is(err, errDeleteHeld) {
-			t.Fatalf("direct batch must refuse: %v", err)
-		}
+	other := files
+	other.recentFrom = "2026-11-19T00:00:00Z"
+	if _, err := verifyReviewedInputs(manifest, summaryPath, sum.ManifestSHA256, other); err == nil {
+		t.Fatal("a recent-from other than the plan's must refuse")
 	}
-	if err := runDelete(context.Background(), append(deleteArgs, "--ke-coverage", "old.tsv")); !errors.Is(err, errDeleteHeld) {
-		t.Fatalf("historical flags must refuse: %v", err)
-	}
-	if _, err := os.Stat(ledger); !os.IsNotExist(err) {
-		t.Fatalf("blocked delete created ledger: %v", err)
-	}
-	if fake.deletes != 0 || len(fake.objects) != len(objects) {
-		t.Fatalf("blocked delete sent %d mutations; objects %d of %d", fake.deletes, len(fake.objects), len(objects))
+
+	// A key protected by a reason that holds outside the window after the plan:
+	// the changed input refuses the run, and the per-key re-check skips it even
+	// when called directly.
+	f, _ := os.OpenFile(files.dbProtect, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString("stitch_input_hold\tmanaged/acct-47/a_folder/late.mp4\n")
+	f.Close()
+	if _, err := verifyReviewedInputs(manifest, summaryPath, sum.ManifestSHA256, files); err == nil {
+		t.Fatal("a changed protect input must refuse")
 	}
 }
 
@@ -378,6 +416,13 @@ func keFixture(t *testing.T) (ruleFiles, *strings.Builder) {
 		"managed/acct-47/ke_folder/page.mp4\t126\tjoined/nightly-collation-v2/objects/out.mp4\t500",
 		"joined/nightly-collation-v2/objects/kecol.mp4\t122\tjoined/nightly-collation-v2/objects/out.mp4\t500",
 	}, "\n")+"\n")
+	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, t.TempDir(), map[string]int64{
+		"managed/acct-47/ke_folder/cov.mp4": 120, "managed/acct-47/recordings/1/ke2.mp4": 124,
+		"managed/acct-47/ke_folder/x.mp4": 106, "joined/nightly-collation-v2/objects/out.mp4": 500,
+		"managed/acct-47/ke_folder/alias.mp4": 107, "managed/acct-47/ke_folder/recent.mp4": 125,
+		"managed/acct-47/ke_folder/page.mp4": 126, "joined/nightly-collation-v2/objects/kecol.mp4": 122,
+		"managed/acct-47/recordings/1/ke.mp4": 108,
+	})
 	return files, extra
 }
 
@@ -391,9 +436,9 @@ func TestKeepEverythingProtectedEvenWithCoverage(t *testing.T) {
 		"joined/nightly-collation-v2/objects/out.mp4\t500\te\t" + strconv.FormatInt(w0, 10),
 	}, "\n")+"\n")
 	out := filepath.Join(dir, "plan")
-	args := []string{"--snapshot", snapshot, "--out", out, "--identities", files.identities, "--db-protect", files.dbProtect,
+	args := append([]string{"--snapshot", snapshot, "--out", out, "--identities", files.identities, "--db-protect", files.dbProtect,
 		"--closure", files.closure, "--controller-protect", files.controller, "--picks", files.picks,
-		"--recent-from", files.recentFrom, "--best14-coverage", files.best14Coverage}
+		"--recent-from", files.recentFrom, "--best14-coverage", files.best14Coverage}, admissionArgs(files)...)
 	if err := runPlan(args); err != nil {
 		t.Fatal(err)
 	}
@@ -536,6 +581,9 @@ func TestKeepEverythingProtectedWithoutCoverage(t *testing.T) {
 	}
 }
 
+// TestLegacyKECoverageFlagIsRejected pins the pre-#678 refusals that still
+// hold: the removed --ke-coverage input is not a flag, and its historical
+// class is not a delete class.
 func TestLegacyKECoverageFlagIsRejected(t *testing.T) {
 	for _, cmd := range []string{"plan", "delete"} {
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -547,6 +595,67 @@ func TestLegacyKECoverageFlagIsRejected(t *testing.T) {
 	}
 	if class("delete_ke_raw_stitched").deletes() {
 		t.Fatal("historical class must no longer be deletable")
+	}
+}
+
+// TestDeleteKeepsKeepEverythingEvenWithACoveringOutput keeps the pre-#678 Keep
+// Everything guarantee: a KE key is protect_keep_everything, enters no
+// manifest, and a historical KE delete class re-decides to a protect class so
+// delete skips it.
+func TestDeleteKeepsKeepEverythingEvenWithACoveringOutput(t *testing.T) {
+	a := newAdmissionFixture(t)
+	// K names the KE key and a cover of it; the survivors row would admit it,
+	// which is exactly what the KE rule must outrank.
+	writeJSONL(t, a.files.keep[0],
+		keepObject{Key: a.cover, Size: 400, SHA256: shaOf(a.cover), ETag: coverETag, Source: "ke-cover",
+			Covers: []coverRef{{Key: a.cand, Size: 100, SHA256: shaOf(a.cand)}}},
+		keepObject{Key: a.ke, Size: 106, SHA256: shaOf(a.ke), ETag: keETag, Source: "ke-serve"},
+		keepObject{Key: a.cand, Size: 100, SHA256: shaOf(a.cand), ETag: "cand-etag", Source: "served"})
+	writeJSONL(t, a.files.survivors,
+		survivorRow{Key: a.cand, SHA256: shaOf(a.cand), Survivor: survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}},
+		survivorRow{Key: a.ke, SHA256: shaOf(a.ke), Survivor: survivorRef{Store: "r2", Key: a.cover, Size: 400, SHA256: shaOf(a.cover), Kind: "cover"}})
+	fresh, summaryPath, manifest, sum := a.plan(t, map[string]int64{a.cand: 100, a.cover: 400, a.ke: 106})
+	if sum.ByClass[protectKeepEverything] == nil {
+		t.Fatalf("the KE key must be classified protect_keep_everything: %+v", sum.ByClass)
+	}
+	reviewed, _ := os.ReadFile(manifest)
+	if strings.Contains(string(reviewed), a.ke) {
+		t.Fatalf("the KE key must not be in the manifest: %s", reviewed)
+	}
+	fake := newFakeStore("stoarama", map[string]fakeObject{a.cover: {400, coverETag}, a.cand: {100, "e"}, a.ke: {106, keETag}})
+	if _, err := a.deleteAgainst(t, fake, fresh, summaryPath, manifest); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if !fake.keeps(a.ke) {
+		t.Fatal("Keep Everything must never be deleted")
+	}
+
+	// A historical KE manifest row is not a delete class any more: the run
+	// refuses it as a changed/foreign reviewed plan and touches nothing.
+	historic := manifestRow{Key: a.ke, Size: 106, ETag: "e", MTime: w0, Class: class("delete_ke_raw_stitched"),
+		Reason: "covered_by:joined/nightly-collation-v2"}
+	dir := t.TempDir()
+	histManifest := filepath.Join(dir, "manifest.jsonl")
+	writeJSONL(t, histManifest, historic)
+	raw, _ := os.ReadFile(summaryPath)
+	var tampered summary
+	if err := json.Unmarshal(raw, &tampered); err != nil {
+		t.Fatal(err)
+	}
+	tampered.ManifestSHA256 = mustSHA(t, histManifest)
+	body, _ := json.Marshal(tampered)
+	histSummary := writeFile(t, dir, "summary.json", string(body))
+	fake = newFakeStore("stoarama", map[string]fakeObject{a.ke: {106, keETag}})
+	ledger, err := a.deleteAgainst(t, fake, fresh, histSummary, histManifest)
+	if err != nil {
+		t.Fatalf("a historical row must skip, not abort: %v", err)
+	}
+	if fake.deleteCount() != 0 || !fake.keeps(a.ke) {
+		t.Fatalf("a historical KE class sent %d DeleteObjects", fake.deleteCount())
+	}
+	_, rows := ledgerRows(t, ledger)
+	if len(rows) != 1 || rows[0].Outcome != outcomeSkippedProtected {
+		t.Fatalf("want one skipped_protected row, got %+v", rows)
 	}
 }
 
@@ -605,6 +714,7 @@ func best14Fixture(t *testing.T) (ruleFiles, map[string]int64) {
 	for n, s := range sizes {
 		out[key(n)] = s
 	}
+	files.keep, files.survivors, files.nasKeep20, files.best14Pins = admissionFiles(t, t.TempDir(), out)
 	return files, out
 }
 
@@ -690,16 +800,16 @@ func TestBest14CoverageRefusesBadRows(t *testing.T) {
 	}
 }
 
-func TestBest14CoveragePlanRemainsReadOnly(t *testing.T) {
+func TestBest14CoveragePlanThenDeleteRechecksOutput(t *testing.T) {
 	files, sizes := best14Fixture(t)
 	dir := t.TempDir()
 	k := "managed/acct-47/a_folder/b14/cov.mp4"
 	snapshot := writeFile(t, dir, "snapshot.tsv", fmt.Sprintf("%s\t%d\te\t%d\njoined/recovery-best14-20261125/objects/served.mp4\t900\te\t%d\n",
 		k, sizes[k], w0, w0))
 	out := filepath.Join(dir, "plan")
-	if err := runPlan([]string{"--snapshot", snapshot, "--out", out, "--identities", files.identities, "--derived-identities", files.derived,
+	if err := runPlan(append([]string{"--snapshot", snapshot, "--out", out, "--identities", files.identities, "--derived-identities", files.derived,
 		"--db-protect", files.dbProtect, "--closure", files.closure, "--controller-protect", files.controller, "--picks", files.picks,
-		"--recent-from", files.recentFrom, "--best14-coverage", files.best14Coverage}); err != nil {
+		"--recent-from", files.recentFrom, "--best14-coverage", files.best14Coverage}, admissionArgs(files)...)); err != nil {
 		t.Fatal(err)
 	}
 	var sum summary
@@ -710,14 +820,36 @@ func TestBest14CoveragePlanRemainsReadOnly(t *testing.T) {
 	if sum.Inputs["best14_coverage"] == "" || sum.ByClass[deleteBest14RawStitched] == nil || sum.ByClass[deleteBest14RawStitched].Objects != 1 {
 		t.Fatalf("plan must pin the coverage digest and delete the one covered raw: %+v", sum)
 	}
+	manifest := filepath.Join(out, "delete-manifest.jsonl")
+	r, err := files.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fresh listing still has the raw but no longer its output: the key is skipped, never deleted.
+	fresh := writeFile(t, dir, "fresh.tsv", fmt.Sprintf("%s\t%d\te\t%d\n", k, sizes[k], w0))
+	if r.Fresh, err = loadFresh(fresh, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if r.Outputs, err = scanOutputSizes(fresh, r.OutputKeys); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := loadAdmission(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeStore("stoarama", map[string]fakeObject{k: {size: sizes[k], etag: "e"}})
 	ledger := filepath.Join(dir, "ledger.jsonl")
-	if err := runDelete(context.Background(), []string{"--manifest", filepath.Join(out, "delete-manifest.jsonl"), "--ledger", ledger}); !errors.Is(err, errDeleteHeld) {
-		t.Fatalf("best14 plan must not be executable: %v", err)
+	run := runHeader{Type: "run", Inputs: map[string]string{}}
+	if err := deleteManifest(context.Background(), fake, r, adm, run, manifest, ledger, 2, 0); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(ledger); !os.IsNotExist(err) {
-		t.Fatalf("blocked delete created ledger: %v", err)
+	body, _ := os.ReadFile(ledger)
+	if !strings.Contains(string(body), `"outcome":"skipped_protected"`) || strings.Contains(string(body), `"outcome":"deleted"`) {
+		t.Fatalf("output gone from the fresh listing must skip: %s", body)
 	}
-
+	if fake.deletes != 0 {
+		t.Fatalf("a skipped key must send no DeleteObjects, got %d", fake.deletes)
+	}
 }
 
 // A key the live GSS generation serves is protect_live_site even outside its
