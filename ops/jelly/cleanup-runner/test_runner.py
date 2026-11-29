@@ -14,6 +14,7 @@ import subprocess
 from types import SimpleNamespace
 from pathlib import Path
 import tempfile
+import types
 import threading
 import unittest
 from unittest.mock import patch
@@ -2077,6 +2078,23 @@ class FakeDayRunner(FakeRunner):
         if path.endswith('/close'):
             self.day['mode'] = 'retired'
         return {'id': 77, 'plan_sha256': self.day['plan_sha256'], 'mode': self.day['mode']}
+
+
+class GSSLoadedQueryTests(unittest.TestCase):
+    def test_the_roster_check_parses_psql_output_as_json(self):
+        # psql -XqAt prints a bare boolean as t/f, which is not JSON; only
+        # to_json(...) prints true/false. The old bare EXISTS halted every day start.
+        with tempfile.TemporaryDirectory() as root:
+            job = r.Runner(Path('.'), Path(root))
+            job.preparer = lambda: None
+            job.prepare = types.SimpleNamespace(pg_env=lambda: {}, transient_sql_failure=lambda err: None)
+
+            def psql(argv, input, **kw):
+                sql = input.decode()
+                out = b'true\n' if 'to_json(EXISTS(' in sql else b't\n'
+                return subprocess.CompletedProcess(argv, 0, out, b'')
+            with patch.object(r.subprocess, 'run', side_effect=psql):
+                self.assertIs(job.day_gss_loaded(), True)
 
 
 class DayLoopTests(unittest.TestCase):
