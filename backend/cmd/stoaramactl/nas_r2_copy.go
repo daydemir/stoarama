@@ -60,11 +60,19 @@ type nasCopySummary struct {
 
 // Input is the immutable retirement copy classification, not an executable
 // retirement plan. Both kinds are accounted for; only raw batches can queue.
-func planNASR2Copy(input, out, expected string) (nasCopySummary, error) {
+//
+// windows, when given, is the pinned 28-day selection widened by 0288's derived
+// keep-20. That is what makes the 12 streams' R2-only Best-14 days copy
+// candidates: a widened day is inside keep-20, so a classified `copy_to_nas`
+// row for it is admitted. Nil means the pinned selection only.
+func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Window) (nasCopySummary, error) {
 	sum := nasCopySummary{Streams: map[int64]map[string]nasCopyStat{}, Batches: map[string]string{}}
-	policy, _, err := api.Keep28Policy()
+	policy, pinned, err := api.Keep28Policy()
 	if err != nil {
 		return sum, err
+	}
+	if windows == nil {
+		windows = pinned
 	}
 	sum.PolicySHA256 = policy
 	f, err := os.Open(input)
@@ -128,7 +136,7 @@ func planNASR2Copy(input, out, expected string) (nasCopySummary, error) {
 		if json.Unmarshal(scanner.Bytes(), &i) != nil || json.Unmarshal(scanner.Bytes(), &reason) != nil || reason.Reason != "copy_to_nas" {
 			return sum, errors.New("invalid copy classification row")
 		}
-		if err = api.ValidateNASR2CopyItem(i); err != nil {
+		if err = api.ValidateNASR2CopyItemWithWindows(i, windows); err != nil {
 			return sum, err
 		}
 		key := fmt.Sprintf("%s/%d", i.Kind, i.SourceID)
@@ -223,7 +231,11 @@ func planNASR2Copy(input, out, expected string) (nasCopySummary, error) {
 	return sum, err
 }
 
-func readNASCopyBatch(filename, expected string) (nasCopyHeader, []api.NASR2CopyItem, error) {
+// readNASCopyBatch parses one reviewed batch manifest. windows is the selection
+// every item must lie in: nil means the pinned 28-day selection, and a caller
+// that admits 0288's widened keep-20 passes the effective windows, so a batch
+// naming a widened Best-14 day is read instead of refused as outside footage.
+func readNASCopyBatch(filename, expected string, windows map[int64]api.Keep28Window) (nasCopyHeader, []api.NASR2CopyItem, error) {
 	var h nasCopyHeader
 	f, err := os.Open(filename)
 	if err != nil {
@@ -259,7 +271,7 @@ func readNASCopyBatch(filename, expected string) (nasCopyHeader, []api.NASR2Copy
 		if json.Unmarshal(scanner.Bytes(), &i) != nil {
 			return h, nil, errors.New("invalid manifest item")
 		}
-		if err = api.ValidateNASR2CopyItem(i); err != nil {
+		if err = api.ValidateNASR2CopyItemInWindows(i, windows); err != nil {
 			return h, nil, err
 		}
 		if i.Kind != "raw" || seen[i.SourceID] || paths[i.RelativePath] || len(items) >= 5000 {
@@ -277,6 +289,48 @@ func readNASCopyBatch(filename, expected string) (nasCopyHeader, []api.NASR2Copy
 		return h, nil, errors.New("manifest SHA256 or totals differ")
 	}
 	return h, items, nil
+}
+
+// nasR2CopyPlanWindows is the window map a copy plan validates against: the
+// pinned 28-day selection, or - with --widened-keep20 - that selection widened
+// by 0288's derived keep-20. The widening is read from the database, so a plan
+// that would copy a widened Best-14 day is admitted and one that would copy
+// anything outside both windows is still refused.
+func nasR2CopyPlanWindows(ctx context.Context, cfg config.Config, widened bool) (map[int64]api.Keep28Window, error) {
+	_, windows, err := api.Keep28Policy()
+	if err != nil {
+		return nil, err
+	}
+	if !widened {
+		return windows, nil
+	}
+	pc, err := nasR2CopyPoolConfig(cfg.DatabaseURL, true)
+	if err != nil {
+		return nil, errors.New("invalid database configuration")
+	}
+	pc.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	pool, err := pgxpool.NewWithConfig(ctx, pc)
+	if err != nil {
+		return nil, errors.New("copy database unavailable")
+	}
+	defer pool.Close()
+	rows, err := pool.Query(ctx, api.Keep20WideningsSQL)
+	if err != nil {
+		return nil, errors.New("keep-20 widenings unavailable")
+	}
+	defer rows.Close()
+	var list []api.Keep20WindowWidening
+	for rows.Next() {
+		var g api.Keep20WindowWidening
+		if err := rows.Scan(&g.StreamID, &g.Timezone, &g.PinnedFrom, &g.PinnedTo, &g.From, &g.To); err != nil {
+			return nil, errors.New("keep-20 widenings unavailable")
+		}
+		list = append(list, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errors.New("keep-20 widenings unavailable")
+	}
+	return api.WidenKeep20Windows(windows, list), nil
 }
 
 func nasR2CopyPoolConfig(databaseURL string, apply bool) (*pgxpool.Config, error) {
@@ -384,12 +438,17 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	jsonOutput := fs.Bool("json", false, "machine-readable status")
 	apply := fs.Bool("apply", false, "queue validated raw work; default read-only")
 	maintenanceReason := fs.String("maintenance-reason", "", "activate-keep20 only: release the matching maintenance fence during activation")
+	widened := fs.Bool("widened-keep20", false, "plan: admit the streams' Best-14 days that 0288 widened keep-20 to contain")
 	_ = fs.Parse(args[1:])
 	if fs.NArg() != 0 {
 		log.Fatal("unexpected arguments")
 	}
 	if args[0] == "plan" {
-		sum, err := planNASR2Copy(*input, *out, *sha)
+		windows, err := nasR2CopyPlanWindows(ctx, cfg, *widened)
+		if err != nil {
+			log.Fatal(err)
+		}
+		sum, err := planNASR2Copy(*input, *out, *sha, windows)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -450,7 +509,14 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	if args[0] != "queue" {
 		log.Fatal("nas-r2-copy plan|queue|status|activate-keep20")
 	}
-	h, items, err := readNASCopyBatch(*input, *sha)
+	// A queued batch is re-validated against the effective keep-20, the same
+	// selection the planner and the finish tick use, so a widened Best-14 day
+	// queues and a day outside both windows is still refused.
+	windows, err := api.Keep20EffectiveWindows(ctx, pool)
+	if err != nil {
+		log.Fatal(err)
+	}
+	h, items, err := readNASCopyBatch(*input, *sha, windows)
 	if err != nil {
 		log.Fatal(err)
 	}

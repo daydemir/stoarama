@@ -296,6 +296,36 @@ Copy and stitch receipts retain the existing transport and evidence digests.
 Keep the historical finish tick and refresh feeders paused at this boundary.
 Queue independently pinned 20-day manifests through the existing copy command.
 
+### Widened keep-20 for the 12 ledger streams (0288)
+
+The live GSS Best-14 ledger (0287) moved 12 streams' Best-14 days outside their
+pinned keep-20 window: ten Keep Everything streams, plus non-KE 17251 and 17268,
+whose ledger days 09-25..09-30 sit before a pinned keep-20 start of 10-01.
+0288 derives an *effective* window per stream — the pinned window widened to
+contain every ledger day, never narrowed — and every admission predicate reads
+it (`nas_media_keep20_effective_windows`, the `nas_media_keep20_span` /
+`nas_media_keep20_pinned_span` / `nas_media_keep20_copy_item` /
+`nas_media_keep20_scope` functions, and `nas_delivery_work_windows`).
+
+They get their NAS copy by the existing R2→NAS copy path, not a new one:
+
+1. The finish tick's candidate selection (`finishCandidates`, tiered exact /
+   early / late) reads the effective windows inside its own read-only
+   transaction, so a raw on a widened day is eligible where the pinned-only
+   selection skipped it.
+2. `stoaramactl nas-r2-copy plan --widened-keep20` reads the same effective
+   windows, so a reviewed classification naming those raws validates;
+   `nas-r2-copy queue` re-validates against them, and every queued item's source
+   is proved by `LoadNASR2CopySource`, which validates the effective windows in
+   the copy transaction.
+3. The NAS puller copies and verifies each queued raw exactly as any other
+   keep-20 item (`nas-r2-copy status`, the `nas_r2_copy_items` states).
+
+A widening is evidence, not delete authority: it only ever adds days a lane
+keeps or copies. `nas_media_keep20_widenings` names the streams a completed
+ledger load widened, and a load that drops a stream returns it to its pinned
+window on the next read, because the widening is derived and never stored.
+
 ## Copy-v3 upgrade (controller only)
 
 The exact r2-copy-v3 label supports bulk/grouped cleanup, execution-only polling,

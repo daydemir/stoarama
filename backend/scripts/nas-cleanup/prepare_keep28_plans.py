@@ -405,11 +405,12 @@ def day_digest(units):
 
 
 def day_stream_rows(w, psql):
-    """Every catalogued clip of one non-Keep-Everything stream: path, bounds, held flag, present NAS size
-    (-1 if absent), id, when the NAS last reported it, and whether it is a source of a live or rollback GSS
-    generation (whose outputs only a live R2 HEAD can release); the units a live or deleted day plan already
-    claimed; and whether a complete GSS roster (0280) is loaded. The pilot's balance is the server's
-    (day_pilot_balance), not a per-stream count here."""
+    """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
+    when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
+    outputs only a live R2 HEAD can release); the units a live or deleted day plan already claimed; whether
+    a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's actual
+    Best-14 ledger days; and whether a completed KE survivor load (0286) exists. The pilot's balance is the
+    server's (day_pilot_balance), not a per-stream count here."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   nas_cleanup_day_clip_held_base(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
@@ -423,6 +424,10 @@ def day_stream_rows(w, psql):
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
   FROM delivery_keep_holds h WHERE h.relative_path<>''),
  'keep_gss_loaded',EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads),
+ 'ke_survivors_loaded',EXISTS(SELECT 1 FROM nas_cleanup_ke_survivor_loads),
+ 'best14_loaded',nas_cleanup_best14_loaded(""" + str(sid) + """),
+ 'best14',(SELECT coalesce(json_agg(d.local_date::text ORDER BY d.local_date),'[]') FROM nas_cleanup_best14_days d
+   WHERE d.load_id=(SELECT max(id) FROM nas_cleanup_best14_loads) AND d.stream_id=""" + str(sid) + """),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
 
 
@@ -440,6 +445,26 @@ def day_gss_held(api, clips):
         if (not isinstance(body, dict) or not isinstance(held, list)
                 or any(type(c) is not int or c not in set(clips) for c in held)):
             raise RuntimeError('day GSS pre-filter response is invalid')
+        return set(held)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError,
+            http.client.IncompleteRead, OSError, RuntimeError, KeyError, TypeError, ValueError):
+        return set(clips)
+
+
+def day_ke_held(api, clips):
+    """The clips with no live Keep Everything stitched survivor: the server's own read-only HEAD proof
+    (POST /service/nas-cleanup/day-ke-held) over the latest completed survivor load. It is not delete
+    authority. Any failure holds every clip, so a transient server or R2 error never plans a unit the server
+    would refuse."""
+    clips = sorted(set(int(c) for c in clips))
+    if not clips:
+        return set()
+    try:
+        body = service(api, 'POST', 'day-ke-held', {'clips': clips})
+        held = body['held']
+        if (not isinstance(body, dict) or not isinstance(held, list)
+                or any(type(c) is not int or c not in set(clips) for c in held)):
+            raise RuntimeError('day KE pre-filter response is invalid')
         return set(held)
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError,
             http.client.IncompleteRead, OSError, RuntimeError, KeyError, TypeError, ValueError):
@@ -487,31 +512,42 @@ def r2_listing(r2prune, out):
     return listed
 
 
-def day_outside_best14(w, date):
-    """The whole local day lies outside the stream's pinned Best-14 window (best_start, +14 local days)."""
-    if not w.get('best_start'):
-        return False
-    zone = zoneinfo.ZoneInfo(w['tz'])
-    first = datetime.date.fromisoformat(w['best_start'])
-    last = first + datetime.timedelta(days=13)
-    return date < first or date > last
+def day_outside_best14(date, best14):
+    """The day is not one of the stream's actual Best-14 ledger days (0287).
+
+    The ledger is the authority: the pinned keep-20 derivation is about three
+    weeks off the live ledger for 12 streams (17268 and 17251 have Best-14 days
+    09-25..09-30 before a keep-20 start of 10-01). An unloaded set refuses every
+    day, so an unknown Best-14 never releases one. KE and non-KE alike."""
+    return date.isoformat() not in set(best14 or ())
 
 
-def day_units(w, folders, facts, gss_held=None):
-    """Admissible units of one non-Keep-Everything stream, the server's rule applied to the same catalogue:
-    directory-days outside keep 20 (with the guard band) and outside the stream's pinned Best-14 window, with
-    no held clip. Keep Everything is refused; the day lane never touches it. A plaza day directory is a
-    directory-mode unit (the permit covers the day); a flat recordings/<id> directory is a names-mode unit
-    naming its exact inventoried media (name, size), because the same directory holds every day of its
-    recording. This mirrors the NAS client's cleanup_day_refusal. `gss_held` is the server's live R2 proof of
-    which clips a live or rollback stitched output does not cover; None (no proof taken) holds every live or
-    rollback source, and any clip it names refuses its unit. (units, excluded)."""
+def day_units(w, folders, facts, gss_held=None, ke_held=None):
+    """Admissible units of one stream, the server's rule applied to the same catalogue: directory-days
+    outside keep 20 (with the guard band) and outside the stream's actual Best-14 ledger days, with no held
+    clip. A non-Keep-Everything plaza day directory is a directory-mode unit (the permit covers the day); a
+    flat recordings/<id> directory is a names-mode unit naming its exact inventoried media (name, size),
+    because the same directory holds every day of its recording. This mirrors the NAS client's
+    cleanup_day_refusal.
+
+    A Keep Everything unit is names mode too, and its survivor is not the raw's own R2 object: the owner's
+    rule is "keep everything stitched (on r2)" and "stitched copy is enough", so every NAS-present clip of
+    the day must be covered by a stitched output of the latest completed survivor load (0286) that R2 holds
+    live. `ke_held` is the server's read-only KE proof of which clips have no live cover; None (no proof
+    taken) holds every clip, and any clip it names refuses its unit. A KE stream is only prepared when a
+    completed survivor load exists.
+
+    `gss_held` is the server's live R2 proof of which clips a live or rollback stitched output does not
+    cover; None (no proof taken) holds every live or rollback source, and any clip it names refuses its unit.
+    (units, excluded)."""
     sid, ke = w['stream_id'], w['keep_everything']
     excluded = {'files': 0, 'bytes': 0}
-    if ke:
-        raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
     if not facts['keep_gss_loaded']:
         raise SystemExit('a complete GSS roster is not loaded: run stoaramactl nas-gss-source-holds load --roster FILE --generations FILE')
+    if ke and not facts.get('ke_survivors_loaded'):
+        raise SystemExit('a complete Keep Everything survivor load is not loaded: run stoaramactl nas-ke-survivors load --survivors FILE')
+    if not facts.get('best14_loaded'):
+        raise SystemExit("the stream's Best-14 ledger days are not loaded: run stoaramactl nas-best14-days load --days FILE")
     if not facts['keep20_active']:
         return [], excluded
     zone = zoneinfo.ZoneInfo(w['tz'])
@@ -519,9 +555,12 @@ def day_units(w, folders, facts, gss_held=None):
     end = datetime.datetime.fromisoformat(w['keep_end_utc'])
     claimed = {(d, day) for d, day, _state, _, _ in facts['claimed']}
     held_dirs = set(facts['held_dirs'])
+    best14 = set(facts.get('best14') or ())
     # None means no proof was taken: every live or rollback source is held, the
-    # same conservative answer the SQL predicate gives.
+    # same conservative answer the SQL predicate gives. A KE unit's clips are
+    # held the same way against the survivor proof.
     gss_held = None if gss_held is None else set(gss_held)
+    ke_held = None if ke_held is None else set(ke_held)
     groups, refused = defaultdict(list), set()
     for path, a, b, held, size, cid, seen, gss_live in facts['clips']:
         directory, name = path.rsplit('/', 1) if '/' in path else ('', path)
@@ -536,10 +575,14 @@ def day_units(w, folders, facts, gss_held=None):
         # still names it. No proof at all holds every such source.
         if gss_live and (gss_held is None or cid in gss_held):
             held = True
+        # Only a Keep Everything unit needs a survivor: a non-KE day outside keep
+        # 20 and Best-14 leaves without one (owner, 2026-11-27).
+        if ke and size >= 0 and (ke_held is None or cid in ke_held):
+            held = True
         groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen))
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
-                        or not any(c[3] >= 0 for c in clips) or not day_outside(w, date) or not day_outside_best14(w, date)
+                        or not any(c[3] >= 0 for c in clips) or not day_outside(w, date) or not day_outside_best14(date, best14)
                         or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in clips))]
     units = []
     for (directory, date), clips in eligible:
@@ -548,7 +591,9 @@ def day_units(w, folders, facts, gss_held=None):
             continue
         unit = {'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
                 'files': len(present), 'bytes': sum(c[3] for c in present)}
-        if DAY_FLAT_DIR.fullmatch(directory):
+        # A Keep Everything unit is names mode whatever its layout, exactly as
+        # cleanupDayModeOf and the NAS client require.
+        if ke or DAY_FLAT_DIR.fullmatch(directory):
             unit['names'] = [{'name': c[5], 'size_bytes': c[3]} for c in present]
         units.append(unit)
     return units, excluded
@@ -643,7 +688,13 @@ def day_admit(api, plan, psql):
 
 
 def day_main(a, policy):
-    """Prepare (and with --submit admit) NAS-only day-directory plans for non-Keep-Everything streams."""
+    """Prepare (and with --submit admit) NAS-only day-directory plans.
+
+    A non-Keep-Everything stream is prepared under --day-plans as before. A Keep
+    Everything stream is prepared too, but only when --ke-day is given: its units
+    are names mode, and every NAS-present clip must be covered by a live stitched
+    survivor the server proves. That is the owner's rule ("keep everything
+    stitched (on r2)"; "stitched copy is enough")."""
     if a.max_units < 1 or a.max_units > MAX_DAY_UNITS:
         raise SystemExit('--max-units must be 1..%d' % MAX_DAY_UNITS)
     if a.max_bytes <= 0:
@@ -652,25 +703,35 @@ def day_main(a, policy):
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     units, excluded = [], {}
-    if any(policy[sid]['keep_everything'] for sid in a.stream):
-        raise SystemExit('Keep Everything day units are never prepared: they stay on the NAS')
-    streams = sorted(a.stream or (sid for sid in policy if not policy[sid]['keep_everything']))
+    if any(policy[sid]['keep_everything'] for sid in a.stream) and not a.ke_day:
+        raise SystemExit('Keep Everything day units need --ke-day (NAS_CLEANUP_DAY_KE_ENABLED)')
+    streams = sorted(a.stream or policy)
     # The pilot's bound is the server's authoritative balance (0280): the
     # remaining units and bytes after every first permit, whatever the plan's
     # state. The preparer never counts claimed work itself; --max-units and
     # --max-bytes stay an additional ceiling, applied as a min() below.
     balance_units, balance_bytes = day_pilot_balance(a.api)
     for sid in streams:
+        ke = bool(policy[sid]['keep_everything'])
+        if ke and not a.ke_day:
+            continue
         facts = day_stream_rows(policy[sid], a.psql)
         # A live or rollback GSS source is held by SQL; the server's own live R2 HEAD proof is the only
         # authority that releases it, so the preparer asks before it plans. A pre-filter failure holds.
         gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7]])
-        part, missing = day_units(policy[sid], folders, facts, gss_held)
+        # A Keep Everything clip's survivor is the stitched output its lineage
+        # names; the server alone proves it live, so the preparer asks read-only
+        # too. No proof at all holds every clip.
+        ke_held = set()
+        if ke:
+            ke_held = day_ke_held(a.api, [c[5] for c in facts.get('clips') or () if c[4] >= 0])
+        part, missing = day_units(policy[sid], folders, facts, gss_held, ke_held if ke else None)
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
-        print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': False, 'units': len(part),
+        print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': ke, 'units': len(part),
                           'files': sum(u['files'] for u in part), 'bytes': sum(u['bytes'] for u in part),
-                          'gss_sources_checked': len(gss_held), **redundancy_counts(missing)}), file=sys.stderr, flush=True)
+                          'gss_sources_checked': len(gss_held), 'ke_covers_checked': len(ke_held),
+                          **redundancy_counts(missing)}), file=sys.stderr, flush=True)
     max_units, max_bytes = min(a.max_units, balance_units), min(a.max_bytes, balance_bytes)
     # A unit too large for what is left is skipped, not a reason to stop; every
     # skipped unit is reported so the operator can re-bound deliberately.
@@ -811,7 +872,8 @@ def main():
     ap.add_argument('--atomic-admission', action='store_true', help='stop on admission rejection; never split one proposal into several plans')
     ap.add_argument('--api', default='https://stoarama.com')
     ap.add_argument('--scope-cache', help='content-addressed cache of pinned reviewed-scope objects (re-verified on every read)')
-    ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans (non-Keep-Everything only)')
+    ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans')
+    ap.add_argument('--ke-day', action='store_true', help="--day-plans: also prepare Keep Everything day units (NAS_CLEANUP_DAY_KE_ENABLED), each needing a live stitched survivor")
     ap.add_argument('--max-units', type=int, default=5, help='--day-plans: cumulative trial bound; units already claimed by live or deleted day plans count too (1..1000)')
     a = ap.parse_args()
     if a.max_bytes is None:
