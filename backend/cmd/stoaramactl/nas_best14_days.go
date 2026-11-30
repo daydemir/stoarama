@@ -40,12 +40,15 @@ import (
 // has no provable Best-14 set, so every one of its days stays.
 
 const nasBest14Usage = `usage:
-  stoaramactl nas-best14-days load --days TSV [--expected-sha256 SHA] [--json]
+  stoaramactl nas-best14-days load --days TSV --expected-sha256 SHA [--json]
       TSV with a header naming recording_id, stream_id and local_date (the
       GSS ledger's own best14-days.tsv: hours_08_19 and any other columns are
-      ignored). Every row must name a catalogued recording of its stream; each
-      recording must name exactly 14 consecutive days, and a stream's days must
-      come from one recording. The load is append-only and one transaction.
+      ignored). --expected-sha256 is required: the load refuses a missing or
+      malformed digest before it opens a transaction, so an unnamed ledger
+      never starts a write. Every row must name a catalogued recording of its
+      stream; each recording must name exactly 14 consecutive days, and a
+      stream's days must come from one recording. The load is append-only and
+      one transaction.
   stoaramactl nas-best14-days status [--json]`
 
 // nasBest14Day is one ledger row: the GSS recording, its stream, and the local
@@ -131,9 +134,9 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 	case "load":
 		fs := flag.NewFlagSet("nas-best14-days load", flag.ExitOnError)
 		days := fs.String("days", "", "TSV of the GSS best-14 ledger days")
-		expected := fs.String("expected-sha256", "", "reviewed ledger digest")
+		expected := fs.String("expected-sha256", "", "required reviewed ledger digest (64 lowercase hex)")
 		asJSON := fs.Bool("json", false, "emit a JSON summary")
-		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" {
+		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" || *expected == "" {
 			log.Fatal(nasBest14Usage)
 		}
 		summary, err := loadNASBest14Days(ctx, cfg, *days, *expected)
@@ -187,9 +190,11 @@ func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected st
 	if err != nil {
 		return nil, errors.New("days file unreadable")
 	}
-	digest := nasBest14SHA(raw)
-	if expected != "" && digest != strings.ToLower(expected) {
-		return nil, errors.New("days digest differs from the reviewed digest")
+	// The reviewed digest is mandatory and is checked before any database write:
+	// an unnamed or mismatched ledger never starts a load.
+	digest, err := nasRosterSHA(expected, nasBest14SHA(raw), "Best-14 ledger")
+	if err != nil {
+		return nil, err
 	}
 	days, err := parseNASBest14Days(strings.NewReader(string(raw)))
 	if err != nil {

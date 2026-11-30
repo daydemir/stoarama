@@ -252,6 +252,66 @@ func keLoaderConfig(t *testing.T, pool *pgxpool.Pool, endpoint string) config.Co
 		R2Region: "auto", R2Bucket: "bucket", R2Endpoint: endpoint}
 }
 
+// TestNASBest14DaysDigestIsMandatory: the Best-14 ledger load refuses a missing,
+// malformed or mismatched reviewed digest before it opens a transaction, and a
+// correct one loads. So an unnamed ledger never starts a write.
+func TestNASBest14DaysDigestIsMandatory(t *testing.T) {
+	ctx := context.Background()
+	pool := keLoaderFixture(t, "best14_digest")
+	cfg := keLoaderConfig(t, pool, "")
+	var header, body strings.Builder
+	header.WriteString("recording_id\tstream_id\tlocal_date\thours_08_19\n")
+	for n := 0; n < 14; n++ {
+		header.WriteString(fmt.Sprintf("31\t78\t%s\tRRRRRRRRRRRR\n", best14Date("2026-08-27", n)))
+	}
+	body.WriteString(header.String())
+	path := filepath.Join(t.TempDir(), "best14-days.tsv")
+	if err := os.WriteFile(path, []byte(body.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := nasBest14SHA(raw)
+	for name, expected := range map[string]string{
+		"absent":         "",
+		"short":          "abc",
+		"uppercase":      strings.ToUpper(digest),
+		"non-hex":        strings.Repeat("z", 64),
+		"mismatched":     strings.Repeat("0", 64),
+		"one hex short":  digest[:63],
+	} {
+		if _, err := loadNASBest14Days(ctx, cfg, path, expected); err == nil {
+			t.Errorf("%s digest was accepted", name)
+		}
+	}
+	var loads int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads`).Scan(&loads); err != nil || loads != 0 {
+		t.Fatalf("a refused digest wrote a load: %d %v", loads, err)
+	}
+	// The same file with its reviewed digest loads exactly once.
+	if _, err := loadNASBest14Days(ctx, cfg, path, digest); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads`).Scan(&loads); err != nil || loads != 1 {
+		t.Fatalf("accepted load: %d %v", loads, err)
+	}
+	var days int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_days`).Scan(&days); err != nil || days != 14 {
+		t.Fatalf("loaded days: %d %v", days, err)
+	}
+}
+
+func keFileSHA(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nasKESurvivorSHA(raw)
+}
+
 // keSurvivorsFile writes the reviewed list and returns its path.
 func keSurvivorsFile(t *testing.T, rows ...string) string {
 	t.Helper()
@@ -276,7 +336,7 @@ func TestNASKEsurvivorsLoaderAcceptsAFullCoverAndRecordsLoad(t *testing.T) {
 	defer srv.Close()
 	cfg := keLoaderConfig(t, pool, srv.URL)
 	path := keSurvivorsFile(t, keSurvivorLine(out.key(), int64(len(out.body)), out.sha(), out.etag(), out.coverRefs()...))
-	summary, err := loadNASKESurvivors(ctx, cfg, path, "")
+	summary, err := loadNASKESurvivors(ctx, cfg, path, keFileSHA(t, path))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -305,10 +365,30 @@ func TestNASKEsurvivorsLoaderAcceptsAFullCoverAndRecordsLoad(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_survivor_cover(13))`).Scan(&uncovered); err != nil || uncovered {
 		t.Fatalf("an uncovered clip has a cover: %v %v", uncovered, err)
 	}
-	// The reviewed digest is required to match when one is given.
-	if _, err := loadNASKESurvivors(ctx, cfg, path, strings.Repeat("0", 64)); err == nil ||
-		!strings.Contains(err.Error(), "differs from the reviewed digest") {
-		t.Fatalf("a wrong reviewed digest was accepted: %v", err)
+	// The reviewed digest is mandatory: absent, malformed or mismatched all
+	// refuse before any R2 or database read.
+	var before int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_ke_survivor_loads`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	for name, digest := range map[string]string{
+		"absent":       "",
+		"short":        "abc",
+		"uppercase":    strings.ToUpper(keFileSHA(t, path)),
+		"non-hex":      strings.Repeat("z", 64),
+		"mismatched":   strings.Repeat("0", 64),
+		"one hex short": keFileSHA(t, path)[:63],
+	} {
+		if _, err := loadNASKESurvivors(ctx, cfg, path, digest); err == nil {
+			t.Errorf("%s digest was accepted", name)
+		}
+	}
+	var after int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_ke_survivor_loads`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("a refused digest wrote a load: %d -> %d", before, after)
 	}
 	// A load is append-only.
 	if _, err := pool.Exec(ctx, `UPDATE nas_cleanup_ke_survivors SET size_bytes=1`); err == nil {
@@ -363,7 +443,8 @@ func TestNASKEsurvivorsLoaderRefusesEveryUnprovenRow(t *testing.T) {
 		"an R2 5xx":                          {line(out.coverRefs()...), http.StatusServiceUnavailable, "is not present in R2"},
 	} {
 		bucket.headStatus = tc.status
-		_, err := loadNASKESurvivors(ctx, cfg, keSurvivorsFile(t, tc.line), "")
+		path := keSurvivorsFile(t, tc.line)
+		_, err := loadNASKESurvivors(ctx, cfg, path, keFileSHA(t, path))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -378,7 +459,8 @@ func TestNASKEsurvivorsLoaderRefusesEveryUnprovenRow(t *testing.T) {
 	}
 	weak := `{"key":"` + out.key() + `","size":900,"sha256":"` + out.sha() +
 		`","etag":"","source":"ke-cover","source_clip_ids":[11,12,15]}`
-	if _, err := loadNASKESurvivors(ctx, cfg, keSurvivorsFile(t, weak), ""); err == nil ||
+	weakPath := keSurvivorsFile(t, weak)
+	if _, err := loadNASKESurvivors(ctx, cfg, weakPath, keFileSHA(t, weakPath)); err == nil ||
 		!strings.Contains(err.Error(), "are not catalogued raws with a sha256") {
 		t.Fatalf("a sha256-less clip id loaded: %v", err)
 	}
@@ -398,7 +480,8 @@ func TestNASKEsurvivorsLoaderRefusesEveryUnprovenRow(t *testing.T) {
 	if err = dup.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadNASKESurvivors(ctx, cfg, keSurvivorsFile(t, line(out.coverRefs()...)), ""); err == nil ||
+	dupPath := keSurvivorsFile(t, line(out.coverRefs()...))
+	if _, err := loadNASKESurvivors(ctx, cfg, dupPath, keFileSHA(t, dupPath)); err == nil ||
 		!strings.Contains(err.Error(), "conflicting lineage") {
 		t.Fatalf("a key with two catalogue rows loaded: %v", err)
 	}

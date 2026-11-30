@@ -49,21 +49,26 @@ import (
 // append-only: there is no release operation.
 
 const nasKESurvivorsUsage = `usage:
-  stoaramactl nas-ke-survivors load --survivors FILE [--expected-sha256 SHA] [--json]
+  stoaramactl nas-ke-survivors load --survivors FILE --expected-sha256 SHA [--json]
       JSONL of the keep list's (K) Keep Everything stitched-cover rows: one
       stitched output and the raw clips it is a verified cover of:
       {"key":"joined/<batch>/objects/<hex>.mp4","size":N,"sha256":"<64 hex>",
        "etag":"<32 hex, <32 hex>-N or empty>","source":"ke-cover|served|rollback",
        "covers":[{"key":"managed/...","size":N,"sha256":"<64 hex>"},...]}
       This is K's own row shape. "source_clip_ids":[<clip id>,...] is accepted
-      in place of "covers". Every cover must resolve to exactly one catalogued
-      raw clip at its listed size and sha256, and every covered clip must
-      belong to a keep-everything stream; the cover set must be exactly the
-      output's lineage manifest, and the output must be catalogued at the row's
-      size and sha256 and present in R2 at the row's size and (single-part)
-      etag. A source outside ke-cover, served and rollback is a copy with no
-      protected primary, so it is refused. Any mismatch refuses the whole load
-      and nothing commits. Additive; it never releases a hold.
+      in place of "covers". --expected-sha256 is required: the load refuses a
+      missing or malformed digest before it reads R2 or opens a transaction, so
+      an unnamed list never starts a write.
+      Every cover must resolve to exactly one catalogued raw clip at its listed
+      size and sha256, and every covered clip must belong to a keep-everything
+      stream; the cover set must be exactly the output's lineage manifest, and
+      the output must be catalogued at the row's size and sha256 and present in
+      R2 at the row's exact key and size (owner: "file name plus size exact same
+      is fine enough"). A single-part etag is compared too; a multipart or empty
+      etag is checked by key and size alone. A source outside ke-cover, served
+      and rollback is a copy with no protected primary, so it is refused. Any
+      mismatch refuses the whole load and nothing commits. Additive; it never
+      releases a hold.
   stoaramactl nas-ke-survivors status [--json]`
 
 // K sources that name a protected primary: the served generation, a rollback,
@@ -647,9 +652,9 @@ func runNASKESurvivors(ctx context.Context, cfg config.Config, args []string) {
 	case "load":
 		fs := flag.NewFlagSet("nas-ke-survivors load", flag.ExitOnError)
 		survivors := fs.String("survivors", "", "JSONL of Keep Everything stitched survivors")
-		expected := fs.String("expected-sha256", "", "reviewed survivors digest")
+		expected := fs.String("expected-sha256", "", "required reviewed survivors digest (64 lowercase hex)")
 		asJSON := fs.Bool("json", false, "emit a JSON summary")
-		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *survivors == "" {
+		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *survivors == "" || *expected == "" {
 			log.Fatal(nasKESurvivorsUsage)
 		}
 		summary, err := loadNASKESurvivors(ctx, cfg, *survivors, *expected)
@@ -696,6 +701,23 @@ func runNASKESurvivors(ctx context.Context, cfg config.Config, args []string) {
 	}
 }
 
+// nasRosterSHA validates the operator's pinned roster digest and requires it.
+// Both roster loads record evidence the server later relies on, so a load with
+// no digest - or one that is not exactly 64 lowercase hex - is refused before
+// any write: the operator must name the bytes they reviewed.
+func nasRosterSHA(expected, actual, what string) (string, error) {
+	if expected == "" {
+		return "", fmt.Errorf("--expected-sha256 is required for %s: name the reviewed digest", what)
+	}
+	if !nasKELowerHex(expected, 32) || expected != strings.ToLower(expected) {
+		return "", fmt.Errorf("--expected-sha256 for %s is not 64 lowercase hex characters", what)
+	}
+	if actual != expected {
+		return "", fmt.Errorf("%s digest differs from the reviewed digest", what)
+	}
+	return actual, nil
+}
+
 // loadNASKESurvivors validates the file, proves every row, and records the load
 // in one transaction. A partial import never commits.
 func loadNASKESurvivors(ctx context.Context, cfg config.Config, path, expected string) (map[string]any, error) {
@@ -703,9 +725,11 @@ func loadNASKESurvivors(ctx context.Context, cfg config.Config, path, expected s
 	if err != nil {
 		return nil, errors.New("survivors file unreadable")
 	}
-	digest := nasKESurvivorSHA(raw)
-	if expected != "" && digest != strings.ToLower(expected) {
-		return nil, errors.New("survivors digest differs from the reviewed digest")
+	// The reviewed digest is mandatory and is checked before any read of R2 or
+	// the database: an unnamed or mismatched list never starts a write.
+	digest, err := nasRosterSHA(expected, nasKESurvivorSHA(raw), "survivors")
+	if err != nil {
+		return nil, err
 	}
 	rows, err := parseNASKESurvivors(strings.NewReader(string(raw)))
 	if err != nil {
