@@ -348,8 +348,36 @@ generation would leave every lane with no window: `nas_delivery_work_windows`
 empties, and account collated delivery blanks. `0290` therefore installs
 `nas_keep20_publication_ready(generation)` and a `BEFORE UPDATE` guard that
 refuses any pin movement - forward or rollback - to a generation with no
-completed load. Publication loads the candidate ledger and moves the pin in one
-transaction, in that order.
+completed load.
+
+##### Initial cutover
+
+The first activation has no safe two-step order. `0288`'s effective view is a
+pinned row LEFT JOINed to the newest ledger load and only ever widens, so ANY
+completed load that is not the served generation's widens every old-to-live date
+for other sessions; and moving the pin first empties the served lane. The one
+supported path is `stoaramactl nas-best14-days cutover`:
+
+```
+stoaramactl nas-best14-days cutover   --days best14-days.tsv --expected-sha256 <reviewed digest>   --from <served generation> --to <candidate generation>
+```
+
+It records the candidate ledger and moves the pin in a single transaction. The
+load is inert until the pin serves its generation (`nas_cleanup_best14_current`
+only reads the served generation), the pin `UPDATE` is the last statement and
+`--from` is its compare-and-set, and `0290`'s guard requires the load. The commit
+publishes both at once, so no other session can observe either half. A retried
+cutover reuses a ledger already recorded for `--to`. The command prints the
+committed served load and fails if the pin and the served ledger disagree.
+Rollback is the same command in the other direction, with the parent
+generation's ledger supplied the same way.
+
+##### Refresh admission
+
+`finish`'s refresh lane reads the live authority inside the admission
+transaction that ends in the copy row's own update, not on a pooled connection
+before it: a window that moved between the read and the update could otherwise
+admit a copy the committed state refuses.
 
 #### NAS client version gate
 

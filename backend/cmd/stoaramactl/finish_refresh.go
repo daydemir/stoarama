@@ -182,18 +182,11 @@ func feedKeep28Refresh(ctx context.Context, pool *pgxpool.Pool, o finishRefreshO
 	return admitted, nil
 }
 func queueKeep28Refresh(ctx context.Context, pool *pgxpool.Pool, o finishRefreshOptions, p inverseProtection, epoch int64, i api.NASR2CopyItem, etag, policy string, status *finishStatus) (bool, error) {
-	// The refresh lane re-admits a verified copy against the live authority,
-	// read here in its own short transaction.
-	{
-		windows, err := api.Keep20AuthorityWindows(ctx, pool)
-		if err != nil {
-			return false, err
-		}
-		if api.ValidateNASR2CopyItemWithWindows(i, windows) != nil {
-			return false, nil
-		}
-	}
-	// Busy locks are awaited with the same bounds as admission itself.
+	// The refresh lane re-admits a verified copy against the live authority, and
+	// it does so INSIDE the admission transaction, not on a pooled connection
+	// before it: a window read outside the transaction could move between the
+	// read and the row update, admitting a copy the final state refuses. Busy
+	// locks are awaited with the same bounds as admission itself.
 	begin := func(ctx context.Context) (pgx.Tx, error) {
 		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
@@ -219,6 +212,17 @@ func queueKeep28RefreshOnce(ctx context.Context, begin func(context.Context) (pg
 		return false, finishDBError(finishRefreshAdmission, 0, err)
 	}
 	defer rollbackFinishCandidateTx(tx)
+	// The live keep window authority is read here, inside the admission
+	// transaction that ends in the copy row's own update. Reading it on a pooled
+	// connection before the transaction would let a moved window (a republish, or
+	// a ledger cutover) admit a source the committed state refuses.
+	windows, err := api.Keep20AuthorityWindows(ctx, tx)
+	if err != nil {
+		return false, finishDBError(finishRefreshAdmission, 0, err)
+	}
+	if api.ValidateNASR2CopyItemWithWindows(i, windows) != nil {
+		return false, nil
+	}
 	if err = inverseProtectionBarrier(ctx, tx); err != nil {
 		return false, finishDBError(finishRefreshAdmission, 0, err)
 	}
