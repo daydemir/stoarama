@@ -48,6 +48,7 @@ type Config struct {
 	NASBenchmarkEnabled              bool
 	NASCleanupDeletionEnabled        bool
 	NASCleanupDayNonKEEnabled        bool
+	NASCleanupDayKEEnabled           bool
 	NASR2CopyEnabled                 bool
 	NASR2FastCopyBatchSize           int
 	NASStitchProofTaskID             int
@@ -417,6 +418,12 @@ func Load() (Config, error) {
 	// silently choosing a deletion state. It gates only that day lane; the
 	// per-file master stays hard-off (#682).
 	if cfg.NASCleanupDayNonKEEnabled, err = strictBoolEnv("NAS_CLEANUP_DAY_NONKE_ENABLED"); err != nil {
+		return Config{}, err
+	}
+	// The Keep Everything day lane has its own strict switch, default false. A
+	// KE unit leaves the NAS only against a live stitched survivor in R2; the
+	// non-KE switch above neither enables nor disables it.
+	if cfg.NASCleanupDayKEEnabled, err = strictBoolEnv("NAS_CLEANUP_DAY_KE_ENABLED"); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil

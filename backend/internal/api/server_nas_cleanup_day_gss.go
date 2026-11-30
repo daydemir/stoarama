@@ -118,17 +118,25 @@ func cleanupDayGSSSources(ctx context.Context, q cleanupDayQuerier, clips []int6
 // multipart etag can only be checked by size. The delete-authority HEAD never
 // follows a redirect, so a 3xx is an error like any other unproven answer.
 func cleanupDayGSSVerdictOf(o cleanupDayGSSOutput, status int, size int64, etag string) string {
+	return cleanupDayVerdictOf(o.SizeBytes, o.ETag, status, size, etag)
+}
+
+// cleanupDayVerdictOf is the one comparison both day-lane proofs use: a live
+// object at the recorded size, and at the recorded etag when that etag is a
+// single-part MD5. Every other answer, and every transport failure (status 0),
+// is a refusal.
+func cleanupDayVerdictOf(wantSize int64, wantETag string, status int, size int64, etag string) string {
 	switch {
 	case status == http.StatusNotFound:
-		return cleanupDayGSSMissing
+		return cleanupDayKEMissing
 	case status != http.StatusOK:
-		return cleanupDayGSSError
-	case size != o.SizeBytes:
-		return cleanupDayGSSSize
-	case o.ETag != "" && !strings.EqualFold(strings.Trim(etag, `"`), o.ETag):
-		return cleanupDayGSSETag
+		return cleanupDayKEError
+	case size != wantSize:
+		return cleanupDayKESize
+	case wantETag != "" && !strings.EqualFold(strings.Trim(etag, `"`), wantETag):
+		return cleanupDayKEETag
 	}
-	return cleanupDayGSSPresent
+	return cleanupDayKEPresent
 }
 
 // cleanupDayHeadStatus is the HTTP status an R2 HEAD answered, or 0 when the

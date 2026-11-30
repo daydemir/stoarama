@@ -302,12 +302,18 @@ class DayPlanTests(unittest.TestCase):
         self.folders = k.load_folders()
         self.d = k.datetime.date
 
-    def facts(self, *clips, claimed=(), held_dirs=(), gss=True):
-        return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs),
-                    keep20_active=True, keep_gss_loaded=gss)
+    # The ledger days the fixture's streams carry (0287), far from the days these
+    # tests plan so the keep-20 check alone decides those.
+    BEST14 = {'best14_loaded': True, 'ke_survivors_loaded': True,
+              'best14': [k.datetime.date(2026, 7, 1) + k.datetime.timedelta(days=n) for n in range(14)]}
+    BEST14 = dict(BEST14, best14=[d.isoformat() for d in BEST14['best14']])
 
-    def units(self, w, facts, gss_held=None):
-        return k.day_units(w, self.folders, facts, gss_held)[0]
+    def facts(self, *clips, claimed=(), held_dirs=(), gss=True, **extra):
+        return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs),
+                    **{**self.BEST14, **extra}, keep20_active=True, keep_gss_loaded=gss)
+
+    def units(self, w, facts, gss_held=None, ke_held=None):
+        return k.day_units(w, self.folders, facts, gss_held, ke_held)[0]
 
     def test_units_are_outside_keep20_and_best14_and_unheld(self):
         out = self.d(2026, 9, 12)
@@ -345,25 +351,38 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual([n['size_bytes'] for n in units[1]['names']], [10, 20])
         self.assertTrue(all(n['name'].endswith('.mp4') for n in units[1]['names']))
 
-    def test_best14_days_are_never_planned(self):
-        # Stream 3's Best-14 window is the 14 local days [2026-09-19, 2026-10-02]; keep 20 covers [2026-09-16, 2026-10-06).
+    def test_best14_ledger_days_are_never_planned(self):
+        # The refusal uses the stream's actual Best-14 ledger days (0287), not the
+        # pinned keep-20 derivation: production finding Nov 29 - for 12 streams
+        # the derived set is about three weeks off, and 17251/17268 have Best-14
+        # days 09-25..09-30 before a keep-20 start of 10-01.
+        ledger = ['2026-09-25', '2026-09-26', '2026-09-27', '2026-09-28', '2026-09-29', '2026-09-30',
+                  '2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06',
+                  '2026-10-07', '2026-10-08']
+        self.assertFalse(k.day_outside_best14(self.d(2026, 10, 8), ledger))
+        self.assertTrue(k.day_outside_best14(self.d(2026, 10, 9), ledger))
+        # 2026-10-08 is outside keep 20 (ends 10-06) but in the ledger: never planned.
         w = self.policy[3]
-        self.assertEqual(w['best_start'], '2026-09-19')
-        for day, ok in {self.d(2026, 9, 18): True, self.d(2026, 9, 19): False, self.d(2026, 10, 2): False,
-                        self.d(2026, 10, 3): True, self.d(2026, 10, 8): True}.items():
-            self.assertEqual(k.day_outside_best14(w, day), ok, day)
-        # 2026-10-03 is outside Best-14 but inside keep 20, so it is still never planned.
-        facts = self.facts(*[clip(d) for d in (self.d(2026, 9, 13), self.d(2026, 9, 19), self.d(2026, 10, 2),
-                                               self.d(2026, 10, 3), self.d(2026, 10, 8))])
-        self.assertEqual(sorted(u['local_date'] for u in self.units(w, facts)), ['2026-09-13', '2026-10-08'])
-        # An unset Best-14 pin refuses every day.
-        self.assertFalse(k.day_outside_best14(dict(w, best_start=None), self.d(2026, 10, 8)))
+        facts = self.facts(*[clip(d) for d in (self.d(2026, 9, 12), self.d(2026, 10, 8), self.d(2026, 10, 9))], best14=ledger)
+        self.assertEqual(sorted(u['local_date'] for u in self.units(w, facts)), ['2026-09-12', '2026-10-09'])
+        # An unloaded set refuses every day, so an unknown Best-14 never releases one.
+        with self.assertRaisesRegex(SystemExit, 'Best-14 ledger days are not loaded'):
+            self.units(w, self.facts(clip(self.d(2026, 9, 12)), best14_loaded=False))
 
-    def test_keep_everything_and_an_unloaded_gss_roster_refuse(self):
-        with self.assertRaisesRegex(SystemExit, 'Keep Everything day units are never prepared'):
-            self.units(self.policy[78], self.facts(clip(self.d(2026, 9, 20), folder=SEOUL)))
+    def test_keep_everything_needs_a_survivor_load_and_a_live_cover(self):
+        w = self.policy[78]
+        facts = self.facts(clip(self.d(2026, 9, 20), folder=SEOUL))
+        with self.assertRaisesRegex(SystemExit, 'Keep Everything survivor load is not loaded'):
+            self.units(w, dict(facts, ke_survivors_loaded=False))
         with self.assertRaisesRegex(SystemExit, 'a complete GSS roster is not loaded'):
             self.units(self.policy[3], self.facts(clip(self.d(2026, 9, 12)), gss=False))
+        # A KE unit is names mode and names its media; a clip without a live
+        # survivor refuses the unit.
+        unit = self.units(w, facts, ke_held=set())
+        self.assertEqual([u['local_date'] for u in unit], ['2026-09-20'])
+        self.assertEqual([n['size_bytes'] for n in unit[0]['names']], [10])
+        self.assertEqual(self.units(w, facts, ke_held=None), [])
+        self.assertEqual(self.units(w, facts, ke_held={0}), [])
 
     def test_foreign_folders_yield_nothing(self):
         facts = self.facts(clip(self.d(2026, 10, 8), folder=SEOUL))
@@ -555,9 +574,10 @@ class DayAdmissionReconcileTests(unittest.TestCase):
                  self.assertRaisesRegex(RuntimeError, 'day pilot balance is invalid'):
                 k.day_pilot_balance('https://example.invalid')
 
-    def test_day_main_prepares_only_non_keep_everything_streams_under_the_trial_bound(self):
+    def test_day_main_prepares_only_requested_lanes_under_the_trial_bound(self):
         a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', summary_only=True, max_plans=0,
-                            label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
+                            label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama',
+                            ke_day=False)
         policy = {5: {'keep_everything': True}, 9: {'keep_everything': False}, 6: {'keep_everything': False}}
         seen = []
         units = [{'relative_dir': 'a/x', 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
@@ -565,16 +585,23 @@ class DayAdmissionReconcileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', side_effect=lambda w, psql: w), patch('builtins.print'), \
              patch.object(k, 'day_pilot_balance', return_value=(5, 10e9)), \
-             patch.object(k, 'day_units', side_effect=lambda w, f, facts, gss_held=None: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
+             patch.object(k, 'day_units', side_effect=lambda w, f, facts, gss_held=None, ke_held=None: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
             a.out = out
             self.assertEqual(k.day_main(a, policy), 0)
-            self.assertEqual(seen, [policy[9], policy[6]])  # Keep Everything (5) is never read.
+            # Keep Everything (5) is never read without --ke-day.
+            self.assertEqual(seen, [policy[9], policy[6]])
             summary = json.loads((Path(out) / 'summary.json').read_text())
-            self.assertEqual(summary['streams'], [6, 9])
+            self.assertEqual(summary['streams'], [5, 6, 9])
             self.assertEqual(summary['candidate_units'], 5)  # The trial bound keeps five units.
+            # A Keep Everything stream needs --ke-day explicitly.
             a.stream = [5]
-            with self.assertRaisesRegex(SystemExit, 'Keep Everything day units are never prepared'):
+            with self.assertRaisesRegex(SystemExit, 'Keep Everything day units need --ke-day'):
                 k.day_main(a, policy)
+            # With it, a KE stream is read and prepared like any other.
+            seen.clear()
+            a.ke_day, a.stream = True, [5]
+            self.assertEqual(k.day_main(a, policy), 0)
+            self.assertEqual(seen, [policy[5]])
 
 
 

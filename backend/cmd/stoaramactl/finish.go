@@ -275,11 +275,30 @@ func finishCandidateSQL(predicate string) string {
 		`) SELECT * FROM eligible c WHERE NOT nas_cleanup_file_reserved('raw',c.id) ORDER BY c.stream_id,c.id LIMIT $3`
 }
 
+// finishPolicyJSON is the pinned selection as window rows. A caller that also
+// admits 0288's widened keep-20 uses finishEffectivePolicyJSON, so the 12
+// streams' R2-only Best-14 days are candidates for their NAS copy.
 func finishPolicyJSON() ([]byte, error) {
 	_, windows, err := api.Keep28Policy()
 	if err != nil {
 		return nil, err
 	}
+	return finishWindowsJSON(windows)
+}
+
+// finishEffectivePolicyJSON is the pinned selection widened by 0288's derived
+// keep-20, read inside the candidate transaction. A stream the ledger widens
+// has its Best-14 days inside keep-20, so its raws become copy candidates; a
+// stream the ledger does not name keeps exactly its pinned window.
+func finishEffectivePolicyJSON(ctx context.Context, tx pgx.Tx) ([]byte, error) {
+	windows, err := api.Keep20EffectiveWindows(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return finishWindowsJSON(windows)
+}
+
+func finishWindowsJSON(windows map[int64]api.Keep28Window) ([]byte, error) {
 	rowsJSON := make([]map[string]any, 0, len(windows))
 	for _, w := range windows {
 		rowsJSON = append(rowsJSON, map[string]any{"stream_id": w.StreamID, "timezone": w.Timezone, "start_at": w.Start, "end_at": w.End})
@@ -309,10 +328,6 @@ func rollbackFinishCandidateTx(tx pgx.Tx) {
 }
 
 func finishCandidates(ctx context.Context, pool *pgxpool.Pool, limit int) ([]api.NASR2CopyItem, finishTier, error) {
-	data, err := finishPolicyJSON()
-	if err != nil {
-		return nil, 0, err
-	}
 	// Separate joins let PostgreSQL plan indexed exact inventory and anti-joins;
 	// sorting a CASE over every raw object made a 1.16m-row pass nearly time out.
 	for _, selection := range []struct {
@@ -326,6 +341,14 @@ func finishCandidates(ctx context.Context, pool *pgxpool.Pool, limit int) ([]api
 		tx, err := beginFinishCandidateTx(ctx, pool)
 		if err != nil {
 			return nil, 0, finishDBError(finishCandidateBegin, selection.tier, err)
+		}
+		// The effective keep-20 windows are read in the same transaction as the
+		// candidates, so a widened Best-14 day is selected and an unproven
+		// widening can never widen what a copy takes.
+		data, err := finishEffectivePolicyJSON(ctx, tx)
+		if err != nil {
+			rollbackFinishCandidateTx(tx)
+			return nil, 0, finishDBError(finishCandidateQuery, selection.tier, err)
 		}
 		rows, err := tx.Query(ctx, finishCandidateSQL(selection.predicate), data, api.NASR2CopyMaxFile, limit)
 		if err != nil {
@@ -359,7 +382,7 @@ func finishCandidates(ctx context.Context, pool *pgxpool.Pool, limit int) ([]api
 	return nil, 0, nil
 }
 
-func finishManifest(dir string, items []api.NASR2CopyItem) (nasCopyHeader, string, []api.NASR2CopyItem, error) {
+func finishManifest(dir string, items []api.NASR2CopyItem, windows map[int64]api.Keep28Window) (nasCopyHeader, string, []api.NASR2CopyItem, error) {
 	var h nasCopyHeader
 	var body bytes.Buffer
 	for _, i := range items {
@@ -403,7 +426,7 @@ func finishManifest(dir string, items []api.NASR2CopyItem) (nasCopyHeader, strin
 	if err = directory.Sync(); err != nil {
 		return h, "", nil, err
 	}
-	parsed, validated, err := readNASCopyBatch(path, digest)
+	parsed, validated, err := readNASCopyBatch(path, digest, windows)
 	return parsed, digest, validated, err
 }
 func finishDepth(ctx context.Context, pool *pgxpool.Pool, status *finishStatus) error {
@@ -588,7 +611,7 @@ func finishTickWithRefresh(ctx context.Context, pool *pgxpool.Pool, safetyPath, 
 			}
 			return status, finishImport
 		}
-		h, digest, validated, e := finishManifest(dir, items[:n])
+		h, digest, validated, e := finishManifest(dir, items[:n], nil)
 		if e != nil {
 			return status, finishImport
 		}

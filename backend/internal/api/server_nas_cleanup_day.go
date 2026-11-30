@@ -21,7 +21,6 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/util"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"golang.org/x/sync/errgroup"
 )
 
 // Day-directory NAS cleanup. Owner decision (Deniz, Nov 29, verbatim: "Yes,
@@ -55,9 +54,8 @@ const (
 	// nasCleanupDayHeads bounds the live R2 HEADs of one KE unit check.
 	nasCleanupDayHeads          = 32
 	nasCleanupDayHeadTimeout    = 2 * time.Minute
-	nasCleanupDayKEBlock        = "Keep Everything day units stay on the NAS"
 	nasCleanupDayNonKEBlock     = "non-Keep-Everything day cleanup is disabled"
-	nasCleanupDayBest14Block    = "day is inside or adjacent to the pinned Best-14 window"
+	nasCleanupDayKEDisabledBlock = "Keep Everything day cleanup is disabled"
 	nasCleanupDayGSSHoldsBlock  = "GSS delivery source roster is not completely loaded"
 	nasCleanupDayGSSIndexBlock  = "GSS delivery source roster does not cover the plan's generations index"
 	nasCleanupDayNamesOnlyBlock = "day cleanup unit names differ from its permit mode"
@@ -73,7 +71,6 @@ const (
 	// cleanupDayPermitMargin mirrors the NAS client's CLEANUP_DAY_PERMIT_MARGIN_SEC:
 	// a permit is outstanding until its expiry plus this margin.
 	cleanupDayPermitMargin = 30 * time.Second
-	cleanupBest14Days      = 14
 )
 
 type nasCleanupDayOutcome string
@@ -199,42 +196,6 @@ func cleanupDayOutside(w cleanupKeepWindow, day time.Time) bool {
 	return !day.After(first.AddDate(0, 0, -2)) || !day.Before(last.AddDate(0, 0, 2))
 }
 
-// cleanupDayBest14Window is the stream's pinned Best-14 window, derived from the
-// same pinned policy row the keep-20 window uses: the 14 local days the ranking
-// scores, [best_start, best_start+14d) in the stream's canonical timezone. The
-// keep-20 window is that period shifted by three days either way, so Best-14 is
-// always inside it; the check below is exact and still fails closed.
-func cleanupDayBest14Window(w cleanupKeepWindow) (time.Time, time.Time, bool) {
-	loc, err := time.LoadLocation(w.Timezone)
-	if err != nil || w.BestStart == "" {
-		return time.Time{}, time.Time{}, false
-	}
-	best, err := time.ParseInLocation(time.DateOnly, w.BestStart, loc)
-	if err != nil {
-		return time.Time{}, time.Time{}, false
-	}
-	return best.UTC(), best.AddDate(0, 0, cleanupBest14Days).UTC(), true
-}
-
-// cleanupDayOutsideBest14 is true only when the whole local day lies outside the
-// stream's pinned Best-14 window (14 local days from BestStart, inclusive). An
-// unavailable window refuses the unit.
-func cleanupDayOutsideBest14(w cleanupKeepWindow, day time.Time) bool {
-	start, end, ok := cleanupDayBest14Window(w)
-	if !ok {
-		return false
-	}
-	loc, err := time.LoadLocation(w.Timezone)
-	if err != nil {
-		return false
-	}
-	first := start.In(loc)
-	last := end.Add(-time.Microsecond).In(loc)
-	firstDay := time.Date(first.Year(), first.Month(), first.Day(), 0, 0, 0, 0, time.UTC)
-	lastDay := time.Date(last.Year(), last.Month(), last.Day(), 0, 0, 0, 0, time.UTC)
-	return day.Before(firstDay) || day.After(lastDay)
-}
-
 type nasCleanupDayUnit struct {
 	RelativeDir string `json:"relative_dir"`
 	LocalDate   string `json:"local_date"`
@@ -323,9 +284,6 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 	if !cleanupDayOutside(w, day) {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("day is inside or adjacent to the pinned keep window")
 	}
-	if !w.KeepEverything && !cleanupDayOutsideBest14(w, day) {
-		return cleanupKeepWindow{}, time.Time{}, nil, errors.New(nasCleanupDayBest14Block)
-	}
 	loc, err := time.LoadLocation(w.Timezone)
 	if err == nil && len(u.Names) > 0 {
 		err = cleanupDayNamesValid(u, day, loc)
@@ -380,60 +338,6 @@ func cleanupDayModeOf(u nasCleanupDayUnit) nasCleanupDayMode {
 		return nasCleanupDayDir
 	}
 	return nasCleanupDayNames
-}
-
-// Only the clip's own raw object is a survivor. A stitched output does not
-// preserve the same bytes. A pending retirement intent is already unsafe.
-const cleanupDayR2LiveSQL = `WITH c AS (SELECT id,bucket,object_key,size_bytes,etag,sha256,display_path,purged_at FROM recording_clips WHERE id=ANY($1::bigint[]) FOR SHARE)
- SELECT c.id,c.object_key,c.size_bytes,trim(both '"' from c.etag),lower(c.sha256) FROM c
- JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
- WHERE c.bucket=$2 AND c.purged_at IS NULL AND c.object_key<>'' AND c.etag<>'' AND f.size_bytes=c.size_bytes
-  AND lower(c.sha256) ~ '^[0-9a-f]{64}$' AND lower(f.sha256)=lower(c.sha256)
-  AND NOT EXISTS(SELECT 1 FROM r2_object_retirements x WHERE (x.bucket=c.bucket AND x.object_key=c.object_key) OR (x.kind='raw' AND x.source_id=c.id))
-  AND NOT EXISTS(SELECT 1 FROM r2_retirement_reservations x WHERE (x.bucket=c.bucket AND x.object_key=c.object_key) OR (x.kind='raw' AND x.source_id=c.id))
-  AND NOT EXISTS(SELECT 1 FROM r2_inverse_intents x WHERE (x.bucket=c.bucket AND x.object_key=c.object_key) OR x.source_id=c.id)
-  AND NOT EXISTS(SELECT 1 FROM r2_keep28_intents x WHERE (x.bucket=c.bucket AND x.object_key=c.object_key) OR x.source_id=c.id)`
-
-type cleanupDayCounterpart struct {
-	key, etag, sha string
-	size           int64
-}
-
-// cleanupDayR2Verify HEADs every counterpart with bounded concurrency and
-// returns why each one is not live ("" when R2 holds it at its catalogued
-// size). Any R2 error other than absence fails the whole check.
-func cleanupDayR2Verify(ctx context.Context, store *r2.Client, counterparts []cleanupDayCounterpart) (map[cleanupDayCounterpart]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, nasCleanupDayHeadTimeout)
-	defer cancel()
-	group, ctx := errgroup.WithContext(ctx)
-	group.SetLimit(nasCleanupDayHeads)
-	reasons := make([]string, len(counterparts))
-	for i, c := range counterparts {
-		group.Go(func() error {
-			head, err := store.Head(ctx, c.key)
-			switch {
-			case r2.IsNotFound(err):
-				reasons[i] = fmt.Sprintf("%s is missing", c.key)
-			case err != nil:
-				return fmt.Errorf("R2 counterpart %s unverified: %w", c.key, err)
-			case head.SizeBytes != c.size:
-				reasons[i] = fmt.Sprintf("%s is %d bytes, catalogued %d", c.key, head.SizeBytes, c.size)
-			case head.ETag != c.etag || c.etag == "":
-				reasons[i] = fmt.Sprintf("%s R2 generation differs", c.key)
-			case head.SHA256Metadata != "" && !strings.EqualFold(head.SHA256Metadata, c.sha):
-				reasons[i] = fmt.Sprintf("%s R2 sha256 metadata differs", c.key)
-			}
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
-	}
-	out := make(map[cleanupDayCounterpart]string, len(counterparts))
-	for i, c := range counterparts {
-		out[c] = reasons[i]
-	}
-	return out, nil
 }
 
 // nasCleanupDayEntry is one inventoried file of the unit: a media file or the
@@ -577,11 +481,15 @@ func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, u nasCle
 // cleanupDayCheck returns the unit's inventoried NAS media and sidecars, or
 // why the whole directory-day must stay. A names-mode unit (a flat directory,
 // or a Keep Everything unit) returns only the named media whose NAS size is the
-// named size (and, for Keep Everything, whose catalogue and live R2 counterpart
-// agree); its other files stay on the NAS. A directory-mode unit (non-Keep-
+// named size; its other files stay on the NAS. A directory-mode unit (non-Keep-
 // Everything plaza) returns every media and sidecar of that date in it: the
-// permit covers the directory-day. A Keep Everything result then needs each of
-// those counterparts verified in R2 itself.
+// permit covers the directory-day.
+//
+// A Keep Everything unit's survivor is not the raw's own R2 object: the owner's
+// rule is "keep everything stitched (on r2)" and "stitched copy is enough". The
+// server proves every NAS-present clip of the day is covered by a stitched
+// output of the latest completed survivor load (0286), and HEADs each covering
+// output live, before any KE unit is admitted, enabled or permitted.
 //
 // A non-Keep-Everything unit's GSS sources are decided by proof, never by the
 // conservative SQL predicate: a clip that sources a live or rollback stitched
@@ -591,6 +499,12 @@ func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, u nasCle
 func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client, proof cleanupDayGSSProof) ([]nasCleanupDayEntry, error) {
 	w, day, loc, err := cleanupDayStatic(u)
 	if err != nil {
+		return nil, err
+	}
+	// The Best-14 refusal uses the stream's actual ledger days (0287), for KE
+	// and non-KE units alike. A stream the latest completed load does not name
+	// has no provable set, so the unit stays.
+	if err := cleanupDayBest14(ctx, q, u.StreamID, u.LocalDate); err != nil {
 		return nil, err
 	}
 	var held bool
@@ -683,71 +597,37 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		size, ok := named[f.media.Name]
 		return ok && size == f.media.SizeBytes
 	}
-	live := map[int64][]cleanupDayCounterpart{}
+	// A Keep Everything unit's survivor is the stitched output whose lineage
+	// manifest covers the clip, verified live in R2 (0286). Every NAS-present
+	// clip of the day - named or not - needs one; an uncovered or unproven clip
+	// refuses the whole unit, because the owner's rule is "unknown = keep".
 	if w.KeepEverything {
 		if store == nil {
-			return nil, errors.New("R2 unavailable for the Keep Everything counterpart check")
+			return nil, errors.New("R2 unavailable for the Keep Everything survivor check")
 		}
-		rows, err := q.Query(ctx, cleanupDayR2LiveSQL, dated, store.Bucket())
+		present := make([]int64, 0, len(files))
+		for _, f := range files {
+			present = append(present, f.id)
+		}
+		keHeld, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID})
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var id int64
-			var c cleanupDayCounterpart
-			if err := rows.Scan(&id, &c.key, &c.size, &c.etag, &c.sha); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			live[id] = append(live[id], c)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		counterpart := keep
-		keep = func(f present) bool {
-			return counterpart(f) && f.catalogued == named[f.media.Name] && len(live[f.id]) == 1
+		if len(keHeld) > 0 {
+			return nil, fmt.Errorf("%s: clips %s", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld))
 		}
 	}
 	var entries []nasCleanupDayEntry
-	var kept []present
-	seen := map[cleanupDayCounterpart]bool{}
-	var counterparts []cleanupDayCounterpart
 	for _, f := range files {
 		if keep(f) {
-			kept = append(kept, f)
 			entries = append(entries, f.media)
 			if f.sidecar != nil {
 				entries = append(entries, *f.sidecar)
 			}
-			for _, c := range live[f.id] {
-				if !seen[c] {
-					seen[c] = true
-					counterparts = append(counterparts, c)
-				}
-			}
 		}
 	}
 	if len(entries) == 0 {
-		return nil, errors.New("no named NAS media with a live R2 counterpart in the directory-day")
-	}
-	if !w.KeepEverything {
-		return entries, nil
-	}
-	// Each permitted file needs at least one counterpart R2 holds at its size.
-	reasons, err := cleanupDayR2Verify(ctx, store, counterparts)
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range kept {
-		var why []string
-		for _, c := range live[f.id] {
-			why = append(why, reasons[c])
-		}
-		if !slices.Contains(why, "") {
-			return nil, fmt.Errorf("no R2 counterpart of %s is live: %s", f.media.Name, strings.Join(why, "; "))
-		}
+		return nil, errors.New("no named NAS media in the directory-day")
 	}
 	return entries, nil
 }
@@ -893,10 +773,11 @@ func (s *Server) handleServiceNASCleanupDayStatus(w http.ResponseWriter, r *http
 		return
 	}
 	out["deleted_media_files"], out["deleted_media_bytes"] = cleanupDayDeletedMedia(plan.Units)
-	// The per-file master stays hard-off (#682). A day plan's own switch is the
-	// non-KE day lane flag; the runner gates its day execution on that field.
+	// The per-file master stays hard-off (#682). A day plan's own switch is its
+	// unit's lane flag; the runner gates its day execution on both fields.
 	out["master_deletion_enabled"] = s.cfg.NASCleanupDeletionEnabled
 	out["day_deletion_enabled"] = s.cfg.NASCleanupDayNonKEEnabled
+	out["ke_day_deletion_enabled"] = s.cfg.NASCleanupDayKEEnabled
 	// The server's authoritative pilot balance (0280), so the runner and the
 	// preparer size their selections from it instead of their own counts.
 	units, bytes, err := cleanupDayPilotBalance(r.Context(), s.pool)
@@ -1122,11 +1003,42 @@ func cleanupDaySpendPilot(ctx context.Context, tx pgx.Tx, unitID, bytes int64) e
 	return nil
 }
 
+// nasCleanupDayKESurvivorsBlock is the refusal for a KE unit while no completed
+// survivor load exists.
+const nasCleanupDayKESurvivorsBlock = "Keep Everything stitched survivors are not loaded"
+
+// cleanupDayLaneEnabled reports the lane a unit's stream belongs to and whether
+// that lane's own strict switch is on. The Keep Everything lane ("NAS_CLEANUP_
+// DAY_KE_ENABLED") and the non-Keep-Everything lane ("NAS_CLEANUP_DAY_NONKE_
+// ENABLED") are independent: each flag gates only its own units.
+func (s *Server) cleanupDayLaneEnabled(ctx context.Context, q cleanupDayQuerier, stream int64) error {
+	if cleanupEmbeddedPolicyWindow(stream).KeepEverything {
+		if !s.cfg.NASCleanupDayKEEnabled {
+			return errors.New(nasCleanupDayKEDisabledBlock)
+		}
+		// A KE unit needs a completed survivor load: an empty table or one row
+		// is not proof that the stitched covers were imported completely.
+		var loaded bool
+		if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_survivor_loads)`).Scan(&loaded); err != nil {
+			return errors.New("Keep Everything survivor load unavailable")
+		}
+		if !loaded {
+			return errors.New(nasCleanupDayKESurvivorsBlock)
+		}
+		return nil
+	}
+	if !s.cfg.NASCleanupDayNonKEEnabled {
+		return errors.New(nasCleanupDayNonKEBlock)
+	}
+	return nil
+}
+
 // cleanupDayEnable re-checks every pending unit; units that no longer qualify
-// are refused, never deleted. Keep Everything units are refused unconditionally.
-// Non-Keep-Everything units need the day lane's own flag; the 0276 database
-// interlock still refuses authority while maintenance is active or a survivor
-// reservation exists.
+// are refused, never deleted. Each unit needs its own lane's switch: a Keep
+// Everything unit needs NAS_CLEANUP_DAY_KE_ENABLED and a completed survivor
+// load, a non-Keep-Everything unit needs NAS_CLEANUP_DAY_NONKE_ENABLED. The 0276
+// database interlock still refuses authority while maintenance is active or a
+// survivor reservation exists.
 func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode, reason string, hours int) error {
 	if mode != "dry_run" && mode != "paused" {
 		return errors.New("only a dry-run or paused day cleanup plan can enable")
@@ -1197,11 +1109,12 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 	}
 	eligible := 0
 	for _, p := range units {
-		if cleanupEmbeddedPolicyWindow(p.unit.StreamID).KeepEverything {
-			return errors.New(nasCleanupDayKEBlock)
-		}
-		if !s.cfg.NASCleanupDayNonKEEnabled {
-			return errors.New(nasCleanupDayNonKEBlock)
+		// A Keep Everything unit needs its own strict switch and a loaded
+		// survivor set; a non-Keep-Everything unit needs the non-KE switch. Each
+		// lane's flag gates only its own units, so one unit's lane being off
+		// never refuses another's.
+		if err := s.cleanupDayLaneEnabled(ctx, tx, p.unit.StreamID); err != nil {
+			return err
 		}
 		// A directory-mode permit covers the whole directory-day, so the fresh
 		// exact stream-day inventory of that day must be what the permit covers.
@@ -1313,7 +1226,9 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if !s.cfg.NASCleanupDayNonKEEnabled {
+	// Both day lanes are gated per unit below, each by its own switch. A permit
+	// request is answered here only when neither lane could issue one.
+	if !s.cfg.NASCleanupDayNonKEEnabled && !s.cfg.NASCleanupDayKEEnabled {
 		util.WriteJSON(w, 200, map[string]any{"unit": nil, "reason": "day cleanup off"})
 		return
 	}
@@ -1379,8 +1294,11 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			util.WriteError(w, 409, err.Error())
 			return
 		}
-		if cleanupEmbeddedPolicyWindow(permit.StreamID).KeepEverything {
-			util.WriteError(w, 409, nasCleanupDayKEBlock)
+		// A unit's own lane switch is checked immediately before every permit:
+		// a lane turned off after enable issues nothing more. A unit whose lane
+		// is off stays pending, so turning the lane back on resumes it.
+		if err = s.cleanupDayLaneEnabled(ctx, tx, permit.StreamID); err != nil {
+			util.WriteError(w, 409, err.Error())
 			return
 		}
 		// A unit admitted before its permit mode existed (or one whose names do

@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/db"
-	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -280,6 +278,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		t.Fatal(err)
 	}
 	exec(`SELECT activate_nas_media_keep20($1,'')`, cleanupPolicySHA)
+	dayBest14Seed(t, exec)
 	clip = func(id int64, day, hhmmss string, size int64, start, end time.Time) {
 		t.Helper()
 		d := dayDate(day)
@@ -539,9 +538,16 @@ print("\x00".join(job.queries))`, string(plan)).Output()
 		return string(raw)
 	}
 	// The KE name-copy fields (unlive, mismatch, hashless) stay in the catalog,
-	// unused by the non-Keep-Everything lane; the GSS source count follows them.
-	if got := runnerCatalog(); !strings.Contains(got, `"local_date" : "2026-09-12", "held" : 0, "overlap" : 0, "dir_held" : false, "unlive" : 0, "mismatch" : 0, "hashless" : 0, "gss" : 0`) ||
-		!strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1`) ||
+	// unused by the non-Keep-Everything lane; the GSS source count, the KE cover
+	// count and the ledger Best-14 flag follow them.
+	got := runnerCatalog()
+	for _, want := range []string{`"local_date" : "2026-09-12"`, `"local_date" : "2026-09-20"`,
+		`"local_date" : "2026-10-12"`, `"unlive" : 0`, `"ke_covered" : 0`, `"best14" : false`, `"gss" : 0`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("runner catalog lacks %s: %s", want, got)
+		}
+	}
+	if !strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1`) ||
 		!strings.Contains(got, `"local_date" : "2026-10-12", "held" : 1`) {
 		t.Fatalf("runner catalog: %s", got)
 	}
@@ -1193,210 +1199,6 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	}
 }
 
-// Keep Everything (Deniz: "nas shoul dnot have any of the keep everything
-// (except the keep 20)"): a KE unit names its media, goes only to the ke-day
-// release, always in names mode, and the server permits a named file only
-// while its R2 counterpart is live: the raw object, or a stitched output
-// listing the clip that is not retired. The preparer and runner apply the
-// same rule to this schema.
-func TestNASCleanupDayKeepEverythingNeedsALiveR2Counterpart(t *testing.T) {
-	pool, exec, insert := dayFixture(t)
-	ctx := context.Background()
-	bucket := &fakeCleanupBucket{objects: map[string][]byte{}}
-	r2srv := httptest.NewServer(bucket)
-	t.Cleanup(r2srv.Close)
-	store, err := r2.New(ctx, r2.Config{UngatedWriter: true, AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "fixture", Endpoint: r2srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	keCheck := func(u nasCleanupDayUnit) (int64, int64, error) {
-		entries, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{})
-		files, bytes := cleanupDayMedia(entries)
-		return files, bytes, err
-	}
-	exec(`INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
- VALUES(78,'test','78','ke','ke','https://storage.example.test','off','Asia/Seoul','hls','video_manifest','video_live','continuous_video',30);
-INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
- VALUES(31,47,1,'ke','https://storage.example.test','* * * * *','Asia/Seoul','paused',78,now())`)
-	seoul, _ := time.LoadLocation("Asia/Seoul")
-	// Stream 78 keeps Seoul [2026-08-24, 2026-09-13); 2026-10-10 is outside.
-	day := dayDate("2026-10-10")
-	dir := dayPlazaDir(dayFixtureKE, day)
-	name := func(hhmmss string) string { return dayPlazaName(day, hhmmss) }
-	keClip := func(id int64, hhmmss string, size, nasSize int64, purged bool) {
-		t.Helper()
-		at, _ := time.ParseInLocation("2006-01-02 150405", "2026-10-10 "+hhmmss, seoul)
-		exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,
- fire_at,clip_start_at,clip_end_at,display_path,purged_at) VALUES($1,31,1,'https://storage.example.test','fixture',$2,$3,$8,$9,$4,$4,$5,$6,
- CASE WHEN $7 THEN now() END)`, id, fmt.Sprintf("managed/ke/%d.mp4", id), size, at, at.Add(time.Minute), dir+"/"+name(hhmmss), purged, fmt.Sprintf("%x", md5.Sum(make([]byte, size))), cleanupSHA(make([]byte, size)))
-		exec(`INSERT INTO nas_inventory_files(connection_id,clip_id,recording_id,relative_path,size_bytes,sha256,state,client_updated_at)
- VALUES(13,$1,31,$2,$3,$4,'present',now())`, id, dir+"/"+name(hhmmss), nasSize, cleanupSHA(make([]byte, nasSize)))
-	}
-	keClip(11, "100000", 100, 100, false) // raw object live
-	keClip(12, "110000", 100, 100, true)  // raw purged, no stitched output
-	keClip(13, "120000", 100, 100, true)  // raw purged, covered by a live stitched output
-	keClip(14, "130000", 100, 99, false)  // raw live, but the NAS file has another size
-	keClip(15, "140000", 100, 100, true)  // raw purged, its only stitched output retired
-	exec(`UPDATE nas_inventory_files SET sidecar_relative_path=relative_path||'.stoarama.json',sidecar_size_bytes=7,sidecar_sha256=repeat('b',64),
- file_ctime_ns=1,file_inode=1,file_device=1 WHERE clip_id=11`)
-	exec(`BEGIN; SET LOCAL session_replication_role=replica;
-INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,manifest_object_key,manifest_sha256,
- manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
- VALUES(1,'goodplus-x__recording-31__date-2026-10-10__hour-10__generation-2','goodplus-x',2,31,'2026-10-10',10,'collated','m/1',repeat('a',64),'{}',2,2,0,0,0);
-INSERT INTO recording_collation_outputs(id,collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,end_at,source_clip_ids,r2_verified_at)
- VALUES(1,1,1,2,'joined/goodplus-x/objects/'||repeat('c',64)||'.mp4','x/1.mp4',900,repeat('c',64),'2026-10-10T03:00:00Z','2026-10-10T04:00:00Z',ARRAY[13],now()),
-  (2,1,2,2,'joined/goodplus-x/objects/'||repeat('d',64)||'.mp4','x/2.mp4',800,repeat('d',64),'2026-10-10T05:00:00Z','2026-10-10T06:00:00Z',ARRAY[15],now());
-INSERT INTO r2_object_retirements(kind,source_id,stream_id,bucket,object_key,size_bytes,sha256,reason,choice,manifest_sha256,policy_sha256)
- VALUES('collated',2,78,'fixture','joined/goodplus-x/objects/'||repeat('d',64)||'.mp4',800,repeat('d',64),'fixture','none',repeat('e',64),repeat('e',64));
-COMMIT`)
-	named := func(ids ...int64) []nasCleanupDayName {
-		var out []nasCleanupDayName
-		for _, id := range ids {
-			size := int64(100)
-			if id == 14 {
-				size = 99 // the NAS size; the catalogued clip is 100
-			}
-			out = append(out, nasCleanupDayName{Name: name(fmt.Sprintf("%d0000", id-1)), SizeBytes: size})
-		}
-		return out
-	}
-	unit := func(names []nasCleanupDayName) nasCleanupDayUnit {
-		u := nasCleanupDayUnit{RelativeDir: dir, LocalDate: "2026-10-10", StreamID: 78, Names: names, Files: int64(len(names))}
-		for _, n := range names {
-			u.Bytes += n.SizeBytes
-		}
-		return u
-	}
-	all := unit(named(11, 12, 13, 14, 15))
-	// Static rules: KE names its media, others never; window and guard days stay.
-	for label, u := range map[string]nasCleanupDayUnit{
-		"KE without names":  {RelativeDir: dir, LocalDate: "2026-10-10", StreamID: 78, Files: 1, Bytes: 100},
-		"KE boundary day":   {RelativeDir: dayPlazaDir(dayFixtureKE, dayDate("2026-09-13")), LocalDate: "2026-09-13", StreamID: 78, Files: 1, Bytes: 100, Names: []nasCleanupDayName{{Name: dayPlazaName(dayDate("2026-09-13"), "100000"), SizeBytes: 100}}},
-		"KE in-window day":  {RelativeDir: dayPlazaDir(dayFixtureKE, dayDate("2026-09-01")), LocalDate: "2026-09-01", StreamID: 78, Files: 1, Bytes: 100, Names: []nasCleanupDayName{{Name: dayPlazaName(dayDate("2026-09-01"), "100000"), SizeBytes: 100}}},
-		"KE totals differ":  func() nasCleanupDayUnit { u := unit(named(11, 13)); u.Bytes++; return u }(),
-		"KE names unsorted": unit([]nasCleanupDayName{named(13)[0], named(11)[0]}),
-		"KE another date":   unit([]nasCleanupDayName{{Name: dayPlazaName(dayDate("2026-10-17"), "100000"), SizeBytes: 100}}),
-	} {
-		if _, _, _, err := cleanupDayStatic(u); err == nil {
-			t.Errorf("%s qualified", label)
-		}
-	}
-	raw11, out13 := "managed/ke/11.mp4", "joined/goodplus-x/objects/"+strings.Repeat("c", 64)+".mp4"
-	bucket.put(raw11, make([]byte, 100))
-	bucket.put(out13, make([]byte, 900))
-	if files, bytes, err := keCheck(all); err != nil || files != 1 || bytes != 100 {
-		t.Fatalf("KE evidence: %d files %d bytes %v", files, bytes, err)
-	}
-	// A stitched output is not byte-for-byte redundancy. Wrong generation,
-	// wrong size, absence and transport failures must refuse the raw survivor.
-	for _, c := range []struct {
-		label string
-		body  []byte
-		fail  bool
-		want  string
-	}{
-		{"raw live", make([]byte, 100), false, ""},
-		{"raw gone, stitched output live", nil, false, "is missing"},
-		{"raw of another size", make([]byte, 99), false, "is 99 bytes, catalogued 100"},
-		{"raw of same size but another generation", bytes.Repeat([]byte{1}, 100), false, "generation differs"},
-		{"R2 error", make([]byte, 100), true, "unverified"},
-	} {
-		delete(bucket.objects, raw11)
-		if c.body != nil {
-			bucket.put(raw11, c.body)
-		}
-		bucket.headFailures = map[bool]int{true: 1}[c.fail]
-		files, _, err := keCheck(all)
-		if c.want == "" && (err != nil || files != 1) || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
-			t.Errorf("%s: %d files, %v", c.label, files, err)
-		}
-	}
-	bucket.headFailures = 0
-	bucket.put(raw11, make([]byte, 100))
-	exec(`UPDATE recording_clips SET sha256='' WHERE id=11`)
-	if _, _, err := keCheck(unit(named(11))); err == nil {
-		t.Fatal("hashless catalogue qualified")
-	}
-	exec(`UPDATE recording_clips SET sha256=$1 WHERE id=11`, cleanupSHA(make([]byte, 100)))
-	exec(`UPDATE nas_inventory_files SET sha256=repeat('f',64) WHERE clip_id=11`)
-	if _, _, err := keCheck(unit(named(11))); err == nil {
-		t.Fatal("mismatching NAS hash qualified")
-	}
-	exec(`UPDATE nas_inventory_files SET sha256=$1 WHERE clip_id=11`, cleanupSHA(make([]byte, 100)))
-	// A non-KE unit never reads R2.
-	at := dayAt("2026-10-10", "103000")
-	insert(21, "2026-10-10", "103000", 500, at, at.Add(time.Minute))
-	_, heads := bucket.counts()
-	if entries, err := cleanupDayCheck(ctx, pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, day), LocalDate: "2026-10-10",
-		StreamID: 3, Files: 1, Bytes: 500}, store, cleanupDayGSSProof{}); err != nil || len(entries) != 1 {
-		t.Fatalf("non-KE unit: %v %v", entries, err)
-	}
-	if _, after := bucket.counts(); after != heads {
-		t.Fatalf("non-KE unit with no GSS source made %d R2 HEADs", after-heads)
-	}
-	if _, _, err := keCheck(unit(named(12))); err == nil || !strings.Contains(err.Error(), "live R2 counterpart") {
-		t.Fatalf("KE file without a counterpart qualified: %v", err)
-	}
-	// A KE unit keeps every 0241 hold: a delivery source hold or a delivery path
-	// hold in the directory still keeps it.
-	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(13); COMMIT`)
-	if _, _, err := keCheck(all); err == nil || !strings.Contains(err.Error(), "held") {
-		t.Fatalf("KE delivery-held clip qualified: %v", err)
-	}
-	exec(fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_nas_source_holds;
-INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,relative_path) VALUES('fixture','delivery/ke','etag',1,'raw','%s/delivered.mp4');
-COMMIT`, dir))
-	if _, _, err := keCheck(all); err == nil || !strings.Contains(err.Error(), "delivery path hold") {
-		t.Fatalf("KE directory with a delivery path hold qualified: %v", err)
-	}
-	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_keep_holds WHERE object_key='delivery/ke'; COMMIT`)
-
-	s := &Server{pool: pool, r2: store, cfg: config.Config{NASCleanupDayNonKEEnabled: true, R2Bucket: "fixture"}}
-	dayGSSRoster(t, exec, 1)
-	want := unit(named(11))
-	admit := func(label string, u nasCleanupDayUnit) *httptest.ResponseRecorder {
-		units := []nasCleanupDayUnit{u}
-		return dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": label, "policy_sha256": cleanupPolicySHA,
-			"plan_sha256": cleanupDayDigest(units), "files": u.Files, "bytes": u.Bytes, "units": units})
-	}
-	if w := admit("kday-s78-all", all); w.Code != 409 || !strings.Contains(w.Body.String(), "1 files, 100 bytes") {
-		t.Fatalf("KE plan naming files without counterparts admitted: %d %s", w.Code, w.Body)
-	}
-	w := admit("kday-s78-day-0001", want)
-	if w.Code != 200 {
-		t.Fatalf("KE admission: %d %s", w.Code, w.Body)
-	}
-	var admitted struct {
-		ID         int64
-		PlanSHA256 string `json:"plan_sha256"`
-	}
-	json.Unmarshal(w.Body.Bytes(), &admitted)
-	var status struct {
-		Units []struct{ Names []nasCleanupDayName }
-	}
-	if json.Unmarshal(dayCall(s.handleServiceNASCleanupDayStatus, fmt.Sprint(admitted.ID), nil).Body.Bytes(), &status) != nil ||
-		len(status.Units) != 1 || fmt.Sprint(status.Units[0].Names) != fmt.Sprint(want.Names) {
-		t.Fatalf("status names: %+v", status)
-	}
-	enable := func() *httptest.ResponseRecorder {
-		return dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(admitted.ID), map[string]any{"plan_sha256": admitted.PlanSHA256,
-			"mode": "enabled", "reason": "fixture", "approval_hours": 1})
-	}
-	// A Keep Everything unit is refused at enable even with the non-KE day lane
-	// on; the day lane never touches Keep Everything.
-	if w := enable(); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayKEBlock) {
-		t.Fatalf("KE enable: %d %s", w.Code, w.Body)
-	}
-	// A KE plan enabled by an older binary is still refused a permit here.
-	exec(`UPDATE nas_cleanup_day_plans SET mode='enabled',approved_until=now()+interval '1 hour',approval_reason='fixture' WHERE id=$1`, admitted.ID)
-	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasCleanupDayKEClientVersion)
-	w = cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasCleanupDayKEClientVersion}, "fixture-boot "+nasCleanupDayKEClientVersion)
-	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayKEBlock) {
-		t.Fatalf("legacy KE permit: %d %s", w.Code, w.Body)
-	}
-
-}
-
 func TestNASCleanupDayDeletedMediaCountsEachUnitOnce(t *testing.T) {
 	receipt := func(attempt int, outcome nasCleanupDayOutcome, files, bytes int64) nasCleanupDayReceipt {
 		return nasCleanupDayReceipt{Attempt: attempt, Outcome: outcome, MediaFiles: files, MediaBytes: bytes}
@@ -1907,54 +1709,4 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 		t.Fatalf("GSS-held unit admitted: %d %s", w.Code, w.Body)
 	}
 	exec(`DELETE FROM nas_cleanup_gss_source_holds WHERE clip_id=1`)
-}
-
-// The pinned Best-14 window is derived from the same policy row as keep 20; a
-// non-Keep-Everything day that touches it is refused even when keep 20 is long
-// past. The keep-20 window is Best-14 shifted by three days either side, so
-// every such day is inside keep 20 too; this check is still explicit.
-func TestNASCleanupDayRefusesBest14Window(t *testing.T) {
-	policy, err := cleanupEmbeddedPolicy()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Stream 3 keeps Tokyo [2026-09-16, 2026-10-06) and its Best-14 winner is
-	// 2026-09-19, so its 14 Best-14 local days are [2026-09-18, 2026-10-01] in UTC.
-	w := policy.Streams[3]
-	if w.KeepEverything || w.BestStart != "2026-09-19" {
-		t.Fatalf("stream 3 pin changed: %+v", w)
-	}
-	start, end, ok := cleanupDayBest14Window(w)
-	if !ok || start.Format(time.DateOnly) != "2026-09-18" || end.Format(time.DateOnly) != "2026-10-02" {
-		t.Fatalf("Best-14 window: %v %v %v", start, end, ok)
-	}
-	// Every keep-20 window contains its Best-14 window.
-	for id, stream := range policy.Streams {
-		s, e, ok := cleanupDayBest14Window(stream)
-		if !ok || s.Before(stream.start) || e.After(stream.end) {
-			t.Fatalf("stream %d Best-14 %v..%v escapes keep-20 %v..%v", id, s, e, stream.start, stream.end)
-		}
-	}
-	// A day inside Best-14 (2026-09-25) is inside keep 20 and refused by both.
-	if cleanupDayOutsideBest14(w, dayDate("2026-09-25")) {
-		t.Fatal("Best-14 day judged outside")
-	}
-	// The first and last Best-14 local days are inside; the days just outside
-	// are refusable only by the keep check here because keep 20 is wider.
-	for day, outside := range map[string]bool{"2026-09-18": true, "2026-09-19": false, "2026-10-02": false, "2026-10-03": true} {
-		if cleanupDayOutsideBest14(w, dayDate(day)) != outside {
-			t.Errorf("%s: wrong side of Best-14", day)
-		}
-	}
-	// The Best-14 check itself refuses a day that a divergent keep window would
-	// leave open: prove its semantics on a synthetic row.
-	synthetic := w
-	synthetic.BestStart = "2026-10-20"
-	synthetic.start, synthetic.end = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
-	if !cleanupDayOutside(synthetic, dayDate("2026-10-25")) {
-		t.Fatal("synthetic keep window unexpectedly covers the day")
-	}
-	if cleanupDayOutsideBest14(synthetic, dayDate("2026-10-25")) {
-		t.Fatal("Best-14 check let a Best-14 day through")
-	}
 }
