@@ -43,6 +43,7 @@ import (
 // days stays.
 
 const nasBest14Usage = `usage:
+  stoaramactl nas-best14-days cutover --days TSV --expected-sha256 SHA --from GEN --to GEN [--json]
   stoaramactl nas-best14-days load --days TSV --expected-sha256 SHA [--generation GEN] [--json]
       TSV with a header naming recording_id, stream_id and local_date (the
       GSS ledger's own best14-days.tsv: hours_08_19 and any other columns are
@@ -56,6 +57,13 @@ const nasBest14Usage = `usage:
       (gss_public_generation_pin), so the keep window it defines follows
       publication: a ledger loaded while the pin names another generation is
       recorded as history and is never the authority.
+  cutover --days TSV --expected-sha256 SHA --from GEN --to GEN
+      The one supported initial activation: record the candidate generation's
+      ledger and move the public delivery pin to it in ONE transaction, so no
+      other session can see the ledger without the pin or the pin without the
+      ledger. --from must be the generation the pin still serves (the
+      compare-and-set), and --to the candidate the ledger describes. A ledger
+      already recorded for --to is reused, so a retried cutover is safe.
   stoaramactl nas-best14-days status [--json]`
 
 // nasBest14Day is one ledger row: the GSS recording, its stream, and the local
@@ -156,6 +164,30 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 		} else {
 			fmt.Printf("Best-14 ledger: %d days, %d streams (load %d)\n", summary["days"], summary["streams"], summary["load_id"])
 		}
+	case "cutover":
+		// The ONLY supported initial activation: the candidate generation's
+		// ledger and the public delivery pin move together, in one transaction.
+		// See cutoverNASBest14Ledger for why no other order is safe.
+		fs := flag.NewFlagSet("nas-best14-days cutover", flag.ExitOnError)
+		days := fs.String("days", "", "TSV of the candidate generation's Best-14 ledger days")
+		expected := fs.String("expected-sha256", "", "required reviewed ledger digest (64 lowercase hex)")
+		from := fs.String("from", "", "the generation the public delivery pin must still serve")
+		to := fs.String("to", "", "the candidate generation the ledger describes and the pin will serve")
+		asJSON := fs.Bool("json", false, "emit a JSON summary")
+		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" || *expected == "" || *from == "" || *to == "" {
+			log.Fatal(nasBest14Usage)
+		}
+		summary, err := cutoverNASBest14Ledger(ctx, cfg, *days, *expected, *from, *to)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if *asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(summary)
+		} else {
+			fmt.Printf("Best-14 cutover: %s -> %s, %d days, %d streams (load %d, served load %d)\n",
+				summary["from"], summary["generation"], summary["days"], summary["streams"],
+				summary["load_id"], summary["authoritative_load"])
+		}
 	case "status":
 		fs := flag.NewFlagSet("nas-best14-days status", flag.ExitOnError)
 		asJSON := fs.Bool("json", false, "emit JSON")
@@ -203,36 +235,41 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 	}
 }
 
-// loadNASBest14Days validates the ledger, proves every row resolves to a
-// catalogued recording of its stream, and records the load in one transaction.
-// A partial import never commits.
-func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected, generation string) (map[string]any, error) {
+// nasBest14Ledger is one parsed, digest-bound, catalogued ledger: everything a
+// cutover needs except the generation it is written for.
+type nasBest14Ledger struct {
+	Digest string
+	Days   []nasBest14Day
+}
+
+// readNASBest14Ledger validates a ledger file without touching the database:
+// the reviewed digest is mandatory and is checked before any write, so an
+// unnamed or mismatched ledger never starts anything.
+func readNASBest14Ledger(path, expected string) (nasBest14Ledger, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, errors.New("days file unreadable")
+		return nasBest14Ledger{}, errors.New("days file unreadable")
 	}
-	// The reviewed digest is mandatory and is checked before any database write:
-	// an unnamed or mismatched ledger never starts a load.
 	digest, err := nasRosterSHA(expected, nasBest14SHA(raw), "Best-14 ledger")
 	if err != nil {
-		return nil, err
+		return nasBest14Ledger{}, err
 	}
 	days, err := parseNASBest14Days(strings.NewReader(string(raw)))
 	if err != nil {
-		return nil, err
+		return nasBest14Ledger{}, err
 	}
-	pool, err := r2RetireOpenPool(ctx, cfg, false)
-	if err != nil {
-		return nil, errors.New("database unavailable")
-	}
-	defer pool.Close()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return nil, errors.New("database unavailable")
-	}
-	defer tx.Rollback(ctx)
+	return nasBest14Ledger{Digest: digest, Days: days}, nil
+}
+
+// recordNASBest14Ledger writes one completed load for `generation` inside the
+// caller's transaction, after proving every row names a catalogued recording of
+// its own stream. It never commits: the caller owns the transaction, so the
+// load and whatever it is bound to (a pin movement) either both exist or
+// neither does.
+func recordNASBest14Ledger(ctx context.Context, tx pgx.Tx, ledger nasBest14Ledger, generation string) (int64, error) {
+	days := ledger.Days
 	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_best14_lock(true)`); err != nil {
-		return nil, errors.New("Best-14 ledger lock unavailable")
+		return 0, errors.New("Best-14 ledger lock unavailable")
 	}
 	// Every row must name a catalogued recording of its own stream: a ledger for
 	// another account's recording, or a day of a recording that no longer
@@ -247,34 +284,21 @@ func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected, g
  SELECT count(*) FROM missing`, nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.RecordingID }),
 		nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.StreamID }),
 		nasBest14Strings(days, func(d nasBest14Day) string { return d.LocalDate })).Scan(&bad); err != nil {
-		return nil, errors.New("Best-14 ledger unavailable")
+		return 0, errors.New("Best-14 ledger unavailable")
 	}
 	if bad > 0 {
-		return nil, fmt.Errorf("Best-14 ledger names %d rows whose recording is not catalogued on that stream", bad)
+		return 0, fmt.Errorf("Best-14 ledger names %d rows whose recording is not catalogued on that stream", bad)
 	}
 	streams := map[int64]bool{}
 	for _, day := range days {
 		streams[day.StreamID] = true
 	}
-	// Stamp the load with the generation the public delivery pin serves. A
-	// missing pin refuses the load: a ledger with no served generation could
-	// only be history, and recording it as authority would move every window
-	// away from what the page actually serves. --generation restates the pin
-	// the loader already verified live; a different value refuses, so a ledger
-	// built for another generation can never be recorded as the live one.
-	var pinned string
-	if err := tx.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&pinned); err != nil {
-		return nil, errors.New("the public delivery generation pin is unavailable")
-	}
-	if generation != "" && generation != pinned {
-		return nil, fmt.Errorf("the ledger names generation %s but the public delivery pin serves %s", generation, pinned)
-	}
 	var loadID int64
 	if err := tx.QueryRow(ctx, `INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- VALUES($1,$2,$3,$4) RETURNING id`, digest, len(days), len(streams), pinned).Scan(&loadID); err != nil {
-		return nil, errors.New("Best-14 ledger completion record failed")
+ VALUES($1,$2,$3,$4) RETURNING id`, ledger.Digest, len(days), len(streams), generation).Scan(&loadID); err != nil {
+		return 0, errors.New("Best-14 ledger completion record failed")
 	}
-	// One transaction, one row per day: the same trigram-free zip the loader
+	// One statement, one row per day: the same trigram-free zip the loader
 	// proved above, written without a per-row round trip.
 	copied, err := tx.CopyFrom(ctx, pgx.Identifier{"nas_cleanup_best14_days"},
 		[]string{"load_id", "stream_id", "recording_id", "local_date"},
@@ -282,13 +306,146 @@ func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected, g
 			return []any{loadID, days[i].StreamID, days[i].RecordingID, days[i].LocalDate}, nil
 		}))
 	if err != nil || copied != int64(len(days)) {
-		return nil, errors.New("Best-14 ledger import failed")
+		return 0, errors.New("Best-14 ledger import failed")
+	}
+	return loadID, nil
+}
+
+// loadNASBest14Days records the ledger for the generation the public delivery
+// pin serves. A missing pin refuses the load: a ledger with no served
+// generation could only be history, and recording it as authority would move
+// every window away from what the page actually serves.
+func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected, generation string) (map[string]any, error) {
+	ledger, err := readNASBest14Ledger(path, expected)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := r2RetireOpenPool(ctx, cfg, false)
+	if err != nil {
+		return nil, errors.New("database unavailable")
+	}
+	defer pool.Close()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, errors.New("database unavailable")
+	}
+	defer tx.Rollback(ctx)
+	var pinned string
+	if err := tx.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&pinned); err != nil {
+		return nil, errors.New("the public delivery generation pin is unavailable")
+	}
+	if generation != "" && generation != pinned {
+		return nil, fmt.Errorf("the ledger names generation %s but the public delivery pin serves %s", generation, pinned)
+	}
+	loadID, err := recordNASBest14Ledger(ctx, tx, ledger, pinned)
+	if err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, errors.New("Best-14 ledger import failed")
 	}
-	return map[string]any{"phase": "BEST14_DAYS_LOADED", "days_sha256": digest, "load_id": loadID, "generation": pinned,
-		"days": len(days), "streams": len(streams)}, nil
+	streams := map[int64]bool{}
+	for _, day := range ledger.Days {
+		streams[day.StreamID] = true
+	}
+	return map[string]any{"phase": "BEST14_DAYS_LOADED", "days_sha256": ledger.Digest, "load_id": loadID, "generation": pinned,
+		"days": len(ledger.Days), "streams": len(streams)}, nil
+}
+
+// cutoverNASBest14Ledger is the ONE supported initial activation: it records the
+// candidate generation's ledger and moves the public delivery pin to it in a
+// single transaction, so no other session can observe either half.
+//
+// Load-then-move is not enough, and move-then-load is worse. The keep window
+// (0290) is the served generation's ledger, and 0288's effective view is a
+// pinned row LEFT JOINed to a ledger, so a partial state is a real expansion: a
+// schema whose pin still names the old generation but whose newest load names
+// the candidate would widen every old-to-live date through 0288's widen-only
+// view. Pin first in the same transaction keeps the candidate load inert -
+// nas_cleanup_best14_current() only reads the served generation - and the commit
+// publishes both at once.
+//
+// This is the only path that must move the pin and load a ledger together. The
+// ordinary load refuses a generation other than the served one, and 0290's
+// publication guard refuses a pin movement without a ledger, so neither half
+// can be done alone.
+func cutoverNASBest14Ledger(ctx context.Context, cfg config.Config, path, expected, from, to string) (map[string]any, error) {
+	if !nasGenerationID(to) || (from != "" && !nasGenerationID(from)) {
+		return nil, errors.New("cutover names an invalid generation")
+	}
+	ledger, err := readNASBest14Ledger(path, expected)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := r2RetireOpenPool(ctx, cfg, false)
+	if err != nil {
+		return nil, errors.New("database unavailable")
+	}
+	defer pool.Close()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, errors.New("database unavailable")
+	}
+	defer tx.Rollback(ctx)
+	var pinned string
+	if err := tx.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin WHERE singleton`).Scan(&pinned); err != nil {
+		return nil, errors.New("the public delivery generation pin is unavailable")
+	}
+	if pinned != from {
+		return nil, fmt.Errorf("the public delivery pin serves %s, not the reviewed parent %s", pinned, from)
+	}
+	// Reuse a ledger already recorded for this generation, so a retried cutover
+	// neither duplicates it nor skips the pin movement.
+	var loadID int64
+	err = tx.QueryRow(ctx, `SELECT id FROM nas_cleanup_best14_loads WHERE generation=$1 ORDER BY id DESC LIMIT 1`, to).Scan(&loadID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if loadID, err = recordNASBest14Ledger(ctx, tx, ledger, to); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, errors.New("Best-14 ledger unavailable")
+	}
+	// The pin moves LAST inside the transaction. 0290's guard requires `to`'s
+	// load, which is now written; the UPDATE's own predicate keeps a competing
+	// pin from being overwritten.
+	var got string
+	if err := tx.QueryRow(ctx, `UPDATE gss_public_generation_pin SET generation=$1, pinned_at=clock_timestamp()
+ WHERE singleton AND generation=$2 RETURNING generation`, to, from).Scan(&got); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errors.New("the public delivery pin moved during cutover")
+		}
+		return nil, errors.New("publication refused the cutover")
+	}
+	if got != to {
+		return nil, errors.New("pin compare-and-set failed")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, errors.New("cutover commit failed")
+	}
+	// Prove the committed state, not the intent.
+	var servedLoad int64
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&servedLoad); err != nil {
+		return nil, errors.New("the cutover left no served-generation ledger")
+	}
+	streams := map[int64]bool{}
+	for _, day := range ledger.Days {
+		streams[day.StreamID] = true
+	}
+	return map[string]any{"phase": "BEST14_CUTOVER", "from": from, "generation": to,
+		"days_sha256": ledger.Digest, "load_id": loadID, "authoritative_load": servedLoad,
+		"days": len(ledger.Days), "streams": len(streams)}, nil
+}
+
+func nasGenerationID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // nasBest14Int64s projects one int64 field of every row.

@@ -101,6 +101,12 @@ func TestCollatedDeliveryFeedDownloadAckAndPolicy(t *testing.T) {
 		  nas_storage_free_bytes BIGINT,nas_storage_reported_at TIMESTAMPTZ);
 		CREATE TABLE recordings(id BIGINT PRIMARY KEY,account_id BIGINT NOT NULL,delivery TEXT NOT NULL,stream_id BIGINT);
 		CREATE TABLE nas_media_keep20_windows(stream_id BIGINT PRIMARY KEY,timezone TEXT NOT NULL,start_at TIMESTAMPTZ NOT NULL,end_at TIMESTAMPTZ NOT NULL,keep_everything BOOLEAN NOT NULL);
+		-- The collated gate reads the live ledger authority (0290), never the pin.
+		-- This stub schema has no ledger, so the authority is modelled as the pin's
+		-- own row: the test's subject is the gate, not the window derivation.
+		CREATE VIEW nas_media_keep20_effective_windows AS
+		 SELECT stream_id,timezone,keep_everything,start_at AS start_at_effective,end_at AS end_at_effective,
+		  start_at AS pinned_start_at,end_at AS pinned_end_at FROM nas_media_keep20_windows;
 		CREATE TABLE recording_collation_hours(id BIGINT PRIMARY KEY,recording_id BIGINT NOT NULL,local_date DATE NOT NULL,delivery_hour SMALLINT NOT NULL,generation INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'collated');
 		CREATE TABLE recording_collation_outputs(id BIGINT PRIMARY KEY,collation_hour_id BIGINT NOT NULL REFERENCES recording_collation_hours(id),part INTEGER NOT NULL,
 		  object_key TEXT NOT NULL,nas_relative_path TEXT NOT NULL UNIQUE,size_bytes BIGINT NOT NULL,sha256 TEXT NOT NULL,
