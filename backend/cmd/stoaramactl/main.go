@@ -139,6 +139,8 @@ func main() {
 		runNASBest14Days(ctx, cfg, os.Args[2:])
 	case "nas-cleanup-day-pilot":
 		runNASCleanupDayPilot(ctx, cfg, os.Args[2:])
+	case "nas-day-hold-release":
+		runNASDayHoldRelease(ctx, cfg, os.Args[2:])
 	case "nas-stitch":
 		runNASStitch(ctx, cfg, os.Args[2:])
 	case "nas-cleanup":
@@ -289,6 +291,7 @@ func usage() {
 	  stoaramactl nas-day-inventory scope --days-file TSV --reason TEXT [--recording-ids 1,2 --dry-run]
 	  stoaramactl nas-day-inventory request --days-file TSV --label L [--recording-ids 1,2 --dry-run --json] | status --label L [--json] | cancel --label L
 	  stoaramactl nas-gss-source-holds load --roster FILE --generations FILE [--live-generation ID] [--expected-roster-sha256 SHA --expected-generations-sha256 SHA --json] | status [--json]
+	  stoaramactl nas-day-hold-release plan --out FILE [--json] | release --file FILE --expected-sha256 SHA --decision TEXT [--json] | status [--json]
 	  stoaramactl nas-ke-survivors load --survivors FILE --expected-sha256 SHA [--json] | status [--json]
 	  stoaramactl nas-best14-days load --days TSV --expected-sha256 SHA [--json] | status [--json]
 	  stoaramactl nas-cleanup-day-pilot show [--json] | raise --max-units N --max-bytes N --actor NAME --reason TEXT [--json]
