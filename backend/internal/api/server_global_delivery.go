@@ -693,7 +693,7 @@ func (s *Server) handleGlobalDeliveryFile(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(responseBytes, 10))
 	w.WriteHeader(status)
-	_, _ = io.CopyN(w, body, responseBytes)
+	_, _ = copyWithWriteProgress(w, body, responseBytes, streamWriteIdle)
 }
 
 func publicGlobalDeliveryAsset(name string, ids []int64) bool {
