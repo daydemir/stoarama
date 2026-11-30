@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"fmt"
+
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,21 +27,11 @@ const (
 	dayReleaseOtherDir    = "joined/recovery-best14-20261125/objects/"
 )
 
-// dayReleaseBest14 installs the authoritative ledger tables (#704, 0287) in the
-// test schema with that migration's contract, and records one completed load.
-func dayReleaseBest14Schema(exec func(string, ...any)) {
-	exec(`CREATE TABLE nas_cleanup_best14_loads(
- id bigserial PRIMARY KEY,
- days_sha256 text NOT NULL CHECK(days_sha256 ~ '^[a-f0-9]{64}$'),
- days bigint NOT NULL CHECK(days > 0),
- streams bigint NOT NULL CHECK(streams > 0),
- loaded_at timestamptz NOT NULL DEFAULT clock_timestamp())`)
-	exec(`CREATE TABLE nas_cleanup_best14_days(
- load_id bigint NOT NULL REFERENCES nas_cleanup_best14_loads(id),
- stream_id bigint NOT NULL CHECK(stream_id > 0),
- recording_id bigint NOT NULL CHECK(recording_id > 0),
- local_date date NOT NULL,
- PRIMARY KEY(load_id, stream_id, local_date))`)
+// dayReleaseBest14 records one completed authoritative Best-14 load (#704, 0287)
+// on the real ledger tables the migrated schema already has. It never creates
+// them: 0287 owns their shape, their append-only triggers and their ordering.
+func dayReleaseBest14(t *testing.T, exec func(string, ...any)) {
+	t.Helper()
 	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams) VALUES(repeat('0',64),14,1)`)
 	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,(date '2026-09-19' + n) FROM generate_series(0,13) n`)
@@ -61,7 +53,12 @@ func dayReleaseFixture(t *testing.T) *pgxpool.Pool {
 			t.Fatal(err)
 		}
 	}
-	dayReleaseBest14Schema(exec)
+	// 0289 reads #704's ledger (0287). Until that lands on main this schema has
+	// no ledger at all, and every release must refuse; the ledger-backed cases
+	// run on the stacked order once 0287 is present.
+	if !tableExists(t, pool, "nas_cleanup_best14_days") {
+		t.Skip("the authoritative Best-14 ledger (0287, #704) is not applied on this base yet")
+	}
 	exec(`INSERT INTO accounts(id,email) VALUES(47,'release@example.invalid')`)
 	exec(`INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(47,47,'fixture-key','fixture-key')`)
 	exec(`INSERT INTO connections(id,account_id,kind,api_key_id) VALUES(13,47,'nas_pull',47)`)
@@ -98,12 +95,40 @@ func dayReleaseFixture(t *testing.T) *pgxpool.Pool {
 	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES
  ($1,1),($1,2),($2,3),($1,4)`, dayReleaseOld, dayReleaseLive)
 	// The identity is final before the hold: 0189 makes a clip's object key
-	// immutable while it carries one.
-	exec(`UPDATE recording_clips SET object_key=$1||id||'.mp4' WHERE id IN (2,3,4)`, dayReleaseApprovedDir)
-	exec(`UPDATE recording_clips SET object_key=$1||id||'.mp4' WHERE id=1`, dayReleaseOtherDir)
-	exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1),(2),(3),(4)`)
+	// immutable while it carries one. Each clip keeps a real RAW key; the hold it
+	// causes is the sole approved stitched output that names it a source, and
+	// that output is a real delivery keep hold - exactly 0189's own contributors.
+	for _, clip := range []int64{1, 2, 3, 4} {
+		exec(`UPDATE recording_clips SET object_key=$1||id||'.mp4' WHERE id=$2`, "raw/stream/19/clip-", clip)
+		dir := dayReleaseApprovedDir
+		if clip == 1 {
+			dir = dayReleaseOtherDir
+		}
+		dayReleaseHeldOutput(t, exec, clip, dir)
+	}
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayReleaseLive)
+	dayReleaseBest14(t, exec)
 	return pool
+}
+
+// dayReleaseHeldOutput gives one clip exactly the hold 0189's middle contributor
+// forms: a stitched output naming it a source, whose object key is itself a
+// delivery keep hold. That output is the sole object that protects the raw clip.
+func dayReleaseHeldOutput(t *testing.T, exec func(string, ...any), clip int64, dir string) {
+	t.Helper()
+	key := dir + fmt.Sprintf("%064d", clip) + ".mp4"
+	exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,
+ manifest_object_key,manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES($1,$2,'fixture',2,30,'2026-08-26',$4,'collated',$3,repeat('a',64),'{}'::jsonb,1,1,0,0,0)`,
+		clip+1000, fmt.Sprintf("fixture__recording-30__date-2026-08-26__hour-%02d__generation-%d", clip, clip+2),
+		fmt.Sprintf("fixture/manifest-%d.json", clip), clip)
+	exec(`INSERT INTO recording_collation_outputs(id,collation_hour_id,part,parts,nas_relative_path,object_key,sha256,size_bytes,start_at,end_at,source_clip_ids,r2_verified_at)
+ VALUES($1,$2,1,1,$3,$4,repeat('b',64),100,'2026-08-26 10:30+09','2026-08-26 10:31+09',ARRAY[$5::bigint],now())`,
+		clip+2000, clip+1000, fmt.Sprintf("out/%d.mp4", clip), key, clip)
+	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind,sha256,relative_path)
+ VALUES('fixture',$1,'etag',100,30,'video_collated',repeat('c',64),$2)`, key, fmt.Sprintf("out/%d.mp4", clip))
+	// The hold the day lane reads is the one 0189's refresh would record.
+	exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES($1) ON CONFLICT DO NOTHING`, clip)
 }
 
 // gssIndexLineFor is one generations index entry with a stable registry identity.
@@ -237,4 +262,14 @@ func dayReleaseRawInsert(ctx context.Context, pool *pgxpool.Pool, digest string,
 	_, err := pool.Exec(ctx, `INSERT INTO delivery_nas_source_hold_releases(clip_id,roster_sha256)
  SELECT id,$2 FROM unnest($1::bigint[]) id ON CONFLICT (clip_id) DO NOTHING`, clips, digest)
 	return err
+}
+
+// tableExists reports whether one relation is visible in the schema under test.
+func tableExists(t *testing.T, pool *pgxpool.Pool, name string) bool {
+	t.Helper()
+	var exists bool
+	if err := pool.QueryRow(context.Background(), `SELECT to_regclass($1) IS NOT NULL`, name).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	return exists
 }

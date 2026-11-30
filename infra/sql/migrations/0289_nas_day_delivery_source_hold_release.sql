@@ -24,11 +24,14 @@
 -- NAS day lane release and not a page or R2 retirement.
 --
 -- The approval names three delivery families, and nothing else may ride along. A
--- clip is released only when every R2 object protecting it - its own, an output
--- of a recording it belongs to, or any stitched output naming it a source - is
--- one of exactly the two goodplus generations and nightly-collation-v2. An
--- unrelated or unknown source refuses the row even when it is provably nonlive:
--- "stale" is not the same as "approved".
+-- clip is released only when every R2 object that actually causes its hold -
+-- 0189's own contributors: its held raw key, a held output naming it a source,
+-- or an output naming it a source that the dependency ledger records - is one of
+-- exactly the two goodplus generations and nightly-collation-v2. A clip with no
+-- attributable contributing object, and any contributing object from another
+-- family or with no recorded generation, refuses the row even when it is
+-- provably nonlive: "stale" is not the same as "approved", and an unidentified
+-- source is never assumed approved.
 --
 -- Best-14 is the authoritative GSS ledger (#704's ledger, 0287), never a window
 -- derived from keep-20. The pinned keep-20 rows are about three weeks off the
@@ -39,6 +42,8 @@
 --
 -- Migration number: #704 lands 0286-0288, so this file is 0289 and depends on
 -- 0287's ledger migration. It reads the ledger and publishes/deploys nothing.
+-- The only merge conflict with #704 is the adjacent usage text in main.go: keep
+-- both command lines, they are independent entries in the same switch and list.
 
 -- The ledger is read late-bound, so this migration applies whether or not #704
 -- has landed yet; every release refuses while the ledger or its latest load is
@@ -87,21 +92,36 @@ CREATE FUNCTION delivery_nas_source_hold_release_approved(key text) RETURNS bool
   OR key LIKE 'joined/nightly-collation-v2/objects/%'
 $$;
 
--- Every R2 object that can protect a clip's NAS bytes: its own catalogued
--- object, the object of any stitched output of a recording it belongs to, and
--- the object of any stitched output that names it a source. This union is what
--- the approval has to cover; it is index-driven (clip and recording by primary
--- key, outputs by their recording index, the source array by 0201's GIN index).
+-- Exactly the R2 objects that CAUSE this clip's delivery source hold, i.e.
+-- 0189's own three contributors in refresh_delivery_nas_source_holds(), and
+-- nothing else. A raw key that no hold names, or an output of the same
+-- recording that carries no hold, protects nothing and is not part of the set:
+-- it can neither qualify nor disqualify the clip's footage for approval.
+--  * the clip's own catalogued object, when a delivery keep hold names that
+--    exact bucket and key;
+--  * the object of an output that names the clip a source and is itself a held
+--    key;
+--  * the object of an output that names the clip a source and is recorded in
+--    the delivery dependency ledger for its own hour's recording.
+-- Every branch is index-driven: the clip and its hold by primary key, the
+-- outputs by 0201's GIN index over source_clip_ids, the dependency row by its
+-- output primary key.
 CREATE FUNCTION delivery_nas_source_hold_clip_objects(clip bigint)
 RETURNS TABLE (object_key text) LANGUAGE sql STABLE AS $$
- SELECT c.object_key FROM recording_clips c WHERE c.id = clip AND coalesce(c.object_key,'') <> ''
+ SELECT c.object_key
+ FROM recording_clips c
+ JOIN delivery_keep_holds h ON h.bucket = c.bucket AND h.object_key = c.object_key
+ WHERE c.id = clip AND coalesce(c.object_key,'') <> ''
  UNION
- SELECT o.object_key FROM recording_clips c
- JOIN recording_collation_hours h ON h.recording_id = c.recording_id
- JOIN recording_collation_outputs o ON o.collation_hour_id = h.id
- WHERE c.id = clip AND coalesce(o.object_key,'') <> ''
+ SELECT o.object_key
+ FROM recording_collation_outputs o
+ JOIN delivery_keep_holds h ON h.object_key = o.object_key
+ WHERE o.source_clip_ids @> ARRAY[clip] AND coalesce(o.object_key,'') <> ''
  UNION
- SELECT o.object_key FROM recording_collation_outputs o
+ SELECT o.object_key
+ FROM recording_collation_outputs o
+ JOIN recording_collation_hours h ON h.id = o.collation_hour_id
+ JOIN delivery_keep_output_dependencies d ON d.output_id = o.id AND d.recording_id = h.recording_id
  WHERE o.source_clip_ids @> ARRAY[clip] AND coalesce(o.object_key,'') <> ''
 $$;
 

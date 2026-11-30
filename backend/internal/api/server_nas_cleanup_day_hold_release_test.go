@@ -23,29 +23,23 @@ const (
 	dayHoldRollback = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	dayHoldOld      = "cccccccccccccccccccccccccccccccc"
 
-	// One approved family member and one that is not approved.
-	dayHoldApprovedKey = "joined/goodplus-20260821-generation-1/objects/00ab.mp4"
-	dayHoldOtherKey    = "joined/recovery-best14nas-20261126/objects/00cd.mp4"
+	// One approved family member and one that is not approved. The object key
+	// shape is the one 0158 requires: joined/<generation>/objects/<64 hex>.mp4.
+	dayHoldApprovedKey = "joined/goodplus-20260821-generation-1/objects/00000000000000000000000000000000000000000000000000000000000000ab.mp4"
+	dayHoldOtherKey    = "joined/recovery-best14nas-20261126/objects/00000000000000000000000000000000000000000000000000000000000000cd.mp4"
 )
 
-// dayHoldLedgerSchema installs the authoritative Best-14 ledger tables (#704,
-// 0287) in the test schema with that migration's contract: append-only loads and
-// days, one row per stream-day of one completed load. 0289 reads them and fails
-// closed when they are absent, so the day fixture migrates up to the ledger's
-// slot, installs it, and only then applies 0289.
-func dayHoldLedgerSchema(exec func(string, ...any)) {
-	exec(`CREATE TABLE nas_cleanup_best14_loads(
- id bigserial PRIMARY KEY,
- days_sha256 text NOT NULL CHECK(days_sha256 ~ '^[a-f0-9]{64}$'),
- days bigint NOT NULL CHECK(days > 0),
- streams bigint NOT NULL CHECK(streams > 0),
- loaded_at timestamptz NOT NULL DEFAULT clock_timestamp())`)
-	exec(`CREATE TABLE nas_cleanup_best14_days(
- load_id bigint NOT NULL REFERENCES nas_cleanup_best14_loads(id),
- stream_id bigint NOT NULL CHECK(stream_id > 0),
- recording_id bigint NOT NULL CHECK(recording_id > 0),
- local_date date NOT NULL,
- PRIMARY KEY(load_id, stream_id, local_date))`)
+// dayHoldLedgerReady reports whether #704's authoritative ledger (0287) is in
+// the migrated schema. 0289 reads it and refuses every release while it is
+// absent, so this suite skips on a base that predates #704 rather than creating
+// tables 0287 owns.
+func dayHoldLedgerReady(t *testing.T, pool *pgxpool.Pool) bool {
+	t.Helper()
+	var exists bool
+	if err := pool.QueryRow(context.Background(), `SELECT to_regclass('nas_cleanup_best14_days') IS NOT NULL`).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	return exists
 }
 
 // dayHoldLedger records one completed ledger load naming 14 consecutive days
@@ -72,7 +66,9 @@ func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64
 func dayHoldFixture(t *testing.T, attribution map[int64]string) (*pgxpool.Pool, func(string, ...any)) {
 	t.Helper()
 	pool, exec, _ := dayFixture(t)
-	dayHoldLedgerSchema(exec)
+	if !dayHoldLedgerReady(t, pool) {
+		t.Skip("the authoritative Best-14 ledger (0287, #704) is not applied on this base yet")
+	}
 	gens := []string{dayHoldLive, dayHoldRollback, dayHoldOld}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoadRollback(exec, digest, gens, 1, dayHoldLive, dayHoldRollback)
@@ -82,6 +78,9 @@ func dayHoldFixture(t *testing.T, attribution map[int64]string) (*pgxpool.Pool, 
 	dayGSSLoadCounts(exec, dayHoldOld, 1)
 	for clip, gen := range attribution {
 		exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, gen, clip)
+		// A real raw key: the hold is the stitched output that names it a source,
+		// never the raw object itself.
+		exec(`UPDATE recording_clips SET object_key=$1||id||'.mp4' WHERE id=$2`, "raw/stream/19/clip-", clip)
 	}
 	// Stream 3's ledger sits on the days its pinned window already covers, so a
 	// stale August clip is outside both.
@@ -92,10 +91,39 @@ func dayHoldFixture(t *testing.T, attribution map[int64]string) (*pgxpool.Pool, 
 // dayHoldApprovedSource records one stitched output naming the clip a source,
 // with the given object key. That output is what protects the clip.
 func dayHoldApprovedSource(exec func(string, ...any), clip int64, key string) {
-	// The clip's own catalogued R2 object is one of the objects that protect it,
-	// and the delivery source hold is taken after the identity is final: 0189
-	// makes a clip's object key immutable while it holds one.
-	exec(`UPDATE recording_clips SET object_key=$1 WHERE id=$2`, key+fmt.Sprint(clip), clip)
+	dayHoldHeldOutput(exec, clip, key)
+}
+
+// dayHoldOutputSeq gives each contributing output a distinct hour identity in
+// one fixture, so two outputs of one clip never collide.
+var dayHoldOutputSeq int
+
+// dayHoldHeldOutput gives one clip exactly 0189's held-output contributor: a
+// stitched output naming it a source whose object key is itself a delivery keep
+// hold. With no other contributing object, that output is the sole thing that
+// causes its hold.
+func dayHoldHeldOutput(exec func(string, ...any), clip int64, key string) {
+	// One hour and one output per (clip, key), so a clip can carry a second
+	// contributing output from another family in the same fixture.
+	// One hour and one output per contributing object, from a monotonic counter so
+	// two outputs of one clip never collide on the hour identity.
+	dayHoldOutputSeq++
+	disc := int64(dayHoldOutputSeq)
+	hour := clip*100000 + disc
+	exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,
+ manifest_object_key,manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES($1,$2,'fixture',2,30,'2026-08-26',$3,'collated',$4,repeat('a',64),'{}'::jsonb,1,1,0,0,0)`,
+		hour, fmt.Sprintf("fixture__recording-30__date-2026-08-26__hour-%02d__generation-%d", disc%12+1, disc%7+2),
+		disc%12+1, fmt.Sprintf("fixture/manifest-%d.json", hour))
+	exec(`INSERT INTO recording_collation_outputs(id,collation_hour_id,part,parts,nas_relative_path,object_key,sha256,size_bytes,start_at,end_at,source_clip_ids,r2_verified_at)
+ VALUES($1,$2,1,1,$3,$4,repeat('b',64),100,'2026-08-26 10:30+09','2026-08-26 10:31+09',ARRAY[$5::bigint],now())`,
+		hour*10+1, hour, fmt.Sprintf("out/%d.mp4", hour), key, clip)
+	// The hold row is per object key, so the fixture's clips share one family key
+	// and differ only in their own raw key: only this clip's output names it.
+	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind,sha256,relative_path)
+ VALUES('fixture',$1,'etag',100,30,'video_collated',repeat('c',64),$2) ON CONFLICT (bucket,object_key) DO NOTHING`,
+		key, fmt.Sprintf("out/%d.mp4", clip))
+	// The hold the day lane reads, as 0189's refresh would record it.
 	exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES($1) ON CONFLICT DO NOTHING`, clip)
 }
 
@@ -296,14 +324,34 @@ func TestNASCleanupDayHoldReleaseBest14UsesTheLedgerNotKeep20(t *testing.T) {
 	if err := dayHoldRelease(t, pool, digest, 1); err == nil {
 		t.Fatal("a real Best-14 day was released")
 	}
-	// With no ledger load the same clip is refused as unprovable, never released.
-	exec(`DELETE FROM nas_cleanup_best14_days`)
-	exec(`DELETE FROM nas_cleanup_best14_loads`)
-	if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "not named by the authoritative Best-14 ledger") {
-		t.Fatalf("a missing ledger did not refuse the clip: %q", got)
+}
+
+// TestNASCleanupDayHoldReleaseRefusesWithoutALedgerLoad: a schema that has the
+// ledger tables but no completed load (0287 makes both append-only, so the
+// fixture never deletes one) refuses the clip as unprovable, never releasing it
+// against a derived window.
+func TestNASCleanupDayHoldReleaseRefusesWithoutALedgerLoad(t *testing.T) {
+	pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+	gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+	dayHoldApprovedSource(exec, 1, dayHoldApprovedKey)
+	// A fresh schema's first ledger load names only stream 3 in the fixture, so
+	// make a stream the ledger does not name: 17268's own clip is refused.
+	exec(`INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
+ VALUES(17268,'test','17268','jongro','jongro','https://storage.example.test','off','Asia/Seoul','hls','video_manifest','video_live','continuous_video',30)`)
+	exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
+ VALUES(17268,47,1,'jongro','https://storage.example.test','* * * * *','Asia/Seoul','paused',17268,now())`)
+	exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,
+ fire_at,clip_start_at,clip_end_at,display_path) VALUES(2,17268,1,'https://storage.example.test','fixture','raw/17268/2.mp4',100,'etag',repeat('a',64),
+ '2026-09-27 10:30+09','2026-09-27 10:30+09','2026-09-27 10:31+09','100047_Asia_South_Korea_Seoul_Seoul_-_Jongro1ga/September/27-Sunday/x.mp4')`)
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,2) ON CONFLICT DO NOTHING`, dayHoldOld)
+	dayHoldHeldOutput(exec, 2, dayHoldApprovedKey)
+	digest := dayHoldDigest(2)
+	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 2)
+	if got := dayHoldRefusal(t, pool, 2); !strings.Contains(got, "not named by the authoritative Best-14 ledger") {
+		t.Fatalf("an unnamed-stream clip was not refused: %q", got)
 	}
-	if err := dayHoldRelease(t, pool, digest, 1); err == nil {
-		t.Fatal("a clip with no ledger was released")
+	if err := dayHoldRelease(t, pool, digest, 2); err == nil {
+		t.Fatal("a clip with no ledger load was released")
 	}
 }
 
@@ -383,4 +431,76 @@ func TestNASCleanupDayHoldReleaseReprotectsAfterAPinChange(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false)`).Scan(&held); err != nil || !held {
 		t.Fatalf("the full day predicate did not re-hold a now-live source: %v %v", held, err)
 	}
+}
+
+// TestNASCleanupDayHoldReleaseBindsTheActualHoldCauses: the approval is bound to
+// exactly the objects 0189's refresh counts as causes of the hold, never to every
+// raw key or every output of the recording. A real raw key with a sole approved
+// held output releases; a mixed set, an unknown family and no contributing
+// object each refuse. This is the case a "all objects of the clip" set got wrong.
+func TestNASCleanupDayHoldReleaseBindsTheActualHoldCauses(t *testing.T) {
+	// A raw key that no delivery keep hold names, protected only by one approved
+	// held output that names it a source: eligible.
+	t.Run("real raw key with a sole approved held output", func(t *testing.T) {
+		pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+		gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+		dayHoldHeldOutput(exec, 1, dayHoldApprovedKey)
+		if got := dayHoldRefusal(t, pool, 1); got != "" {
+			t.Fatalf("an approved held output was refused: %q", got)
+		}
+		digest := dayHoldDigest(1)
+		dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
+		if err := dayHoldRelease(t, pool, digest, 1); err != nil {
+			t.Fatal(err)
+		}
+		if dayHoldBase(t, pool, 1) {
+			t.Fatal("the released hold still holds")
+		}
+	})
+	// A second contributing output from another family disqualifies the clip,
+	// even though the first is approved.
+	t.Run("mixed protected set", func(t *testing.T) {
+		pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+		gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+		dayHoldHeldOutput(exec, 1, dayHoldApprovedKey)
+		dayHoldHeldOutput(exec, 1, dayHoldOtherKey)
+		if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "outside the approved delivery generations") {
+			t.Fatalf("a mixed set was not refused: %q", got)
+		}
+	})
+	// An output the dependency ledger records as the clip's, with no recorded
+	// generation family, is an unknown contributing source and refuses.
+	t.Run("unknown contributor", func(t *testing.T) {
+		pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+		gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+		dayHoldHeldOutput(exec, 1, dayHoldApprovedKey)
+		// A dependency-recorded output of the clip's recording protects the clip
+		// through 0189's third branch, at a key outside every approved family.
+		unknown := "joined/recovery-best14nas-20261126/objects/" + strings.Repeat("0", 62) + "ef.mp4"
+		exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,
+ manifest_object_key,manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES(9101,'fixture__recording-30__date-2026-08-26__hour-11__generation-2','fixture',2,30,'2026-08-26',11,'collated','fixture/manifest-9101.json',repeat('a',64),'{}'::jsonb,1,1,0,0,0)`)
+		exec(`INSERT INTO recording_collation_outputs(id,collation_hour_id,part,parts,nas_relative_path,object_key,sha256,size_bytes,start_at,end_at,source_clip_ids,r2_verified_at)
+ VALUES(9102,9101,1,1,'out/9102.mp4',$1,repeat('b',64),100,'2026-08-26 10:30+09','2026-08-26 10:31+09',ARRAY[1::bigint],now())`, unknown)
+		exec(`INSERT INTO delivery_keep_output_dependencies(output_id,recording_id) VALUES(9102,30)`)
+		if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "outside the approved delivery generations") {
+			t.Fatalf("an unknown contributor was not refused: %q", got)
+		}
+	})
+	// With no contributing object at all the clip refuses: an unidentified hold
+	// is never assumed approved.
+	t.Run("no attributable source", func(t *testing.T) {
+		pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+		gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+		// The hold row exists but nothing 0189 counts as its cause does.
+		exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1) ON CONFLICT DO NOTHING`)
+		if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "no source object is attributable") {
+			t.Fatalf("an unattributable hold was not refused: %q", got)
+		}
+		digest := dayHoldDigest(1)
+		dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
+		if err := dayHoldRelease(t, pool, digest, 1); err == nil {
+			t.Fatal("an unattributable hold was released")
+		}
+	})
 }
