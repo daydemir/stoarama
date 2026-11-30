@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -104,6 +105,37 @@ func applyMigration(ctx context.Context, pool *pgxpool.Pool, name, body string) 
 	if err != nil {
 		return fmt.Errorf("begin migration tx: %w", err)
 	}
+	defer tx.Rollback(ctx)
+	if err := applyMigrationBody(ctx, tx, name, body); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit migration %s: %w", name, err)
+	}
+	return nil
+}
+
+// ApplyPendingFile applies a release migration in the caller's transaction so
+// the initial Best-14 ledger and the views that select it become visible together.
+func ApplyPendingFile(ctx context.Context, tx pgx.Tx, dir, name string) error {
+	var applied bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM schema_migrations WHERE version=$1)`, name).Scan(&applied); err != nil || applied {
+		return err
+	}
+	if dir == "" {
+		dir = resolveMigrationDir()
+	}
+	body, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(body)) == "" {
+		return fmt.Errorf("migration %s is empty", name)
+	}
+	return applyMigrationBody(ctx, tx, name, string(body))
+}
+
+func applyMigrationBody(ctx context.Context, tx pgx.Tx, name, body string) error {
 	// An ALTER that waits on ACCESS EXCLUSIVE queues every later query behind
 	// it, so a slow lock takes prod down. Fail this attempt quickly instead.
 	// SET LOCAL reverts with the tx.
@@ -112,19 +144,13 @@ func applyMigration(ctx context.Context, pool *pgxpool.Pool, name, body string) 
 	// rewrite ever bites, but that would also kill legitimate backfills.
 	lockTimeout := fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, migrationLock.timeout.Milliseconds())
 	if _, err := tx.Exec(ctx, lockTimeout); err != nil {
-		_ = tx.Rollback(ctx)
 		return fmt.Errorf("set lock_timeout for %s: %w", name, err)
 	}
 	if _, err := tx.Exec(ctx, body); err != nil {
-		_ = tx.Rollback(ctx)
 		return fmt.Errorf("apply migration %s: %w", name, err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); err != nil {
-		_ = tx.Rollback(ctx)
 		return fmt.Errorf("record migration %s: %w", name, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit migration %s: %w", name, err)
 	}
 	return nil
 }

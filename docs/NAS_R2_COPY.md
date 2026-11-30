@@ -362,7 +362,12 @@ supported path is `stoaramactl nas-best14-days cutover`:
 stoaramactl nas-best14-days cutover   --days best14-days.tsv --expected-sha256 <reviewed digest>   --from <served generation> --to <candidate generation>
 ```
 
-It records the candidate ledger and moves the pin in a single transaction. The
+On the first upgrade from #706, run the matching CLI before deploying the API,
+with `MIGRATION_DIR` pointing to the merged release's SQL directory. Use the
+current served generation for both arguments when the pointer is staying put.
+The command applies pending migrations 0290 and 0292, records the reviewed
+ledger, and updates the pin in one transaction. A refusal rolls back the schema
+change too. The subsequent API deployment sees the recorded migrations. The
 load is inert until the pin serves its generation (`nas_cleanup_best14_current`
 only reads the served generation), the pin `UPDATE` is the last statement and
 `--from` is its compare-and-set, and `0290`'s guard requires the load. The commit

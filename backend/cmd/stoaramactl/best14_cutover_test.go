@@ -37,19 +37,17 @@ func TestNASBest14CutoverIsAtomicAcross0288And0290(t *testing.T) {
  INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(1,47,'cutover','fixture');
  INSERT INTO connections(id,account_id,kind,api_key_id) VALUES(13,47,'nas_pull',1);
  INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
-  VALUES(3,'test','3','to','to','https://test.invalid','off','Asia/Tokyo','hls','video_manifest','video_live','continuous_video',30);
+  VALUES(17313,'test','3','to','to','https://test.invalid','off','Europe/Amsterdam','hls','video_manifest','video_live','continuous_video',30);
  INSERT INTO storage_destinations(id,account_id,name,endpoint,region,bucket,access_key_id,secret_access_key_enc)
   VALUES(1,47,'t','https://test.invalid','auto','stoarama','fixture',decode('00','hex'));
  INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
-  VALUES(30,47,1,'r','https://test.invalid','* * * * *','Asia/Tokyo','paused',3,now());`)
-	// 0290's authority is installed and has no load, so the served window is
-	// empty: the fail-closed state, never an expansion. The cutover is what fills
-	// it, and it fills it atomically.
-	if start, _ := cutoverEffective(t, pool, 3); !start.IsZero() {
-		t.Fatal("the served window is already populated before the cutover")
+  VALUES(30,47,1,'r','https://test.invalid','* * * * *','Europe/Amsterdam','paused',17313,now());`)
+	var oldWindows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_media_keep20_effective_windows`).Scan(&oldWindows); err != nil || oldWindows == 0 {
+		t.Fatalf("expected the deployed pinned windows before cutover: %d, %v", oldWindows, err)
 	}
 	// The cutover itself.
-	days, digest := cutoverLedgerFile(t, 3, 30)
+	days, digest := cutoverLedgerFile(t, 17313, 30)
 	cfg := cutoverConfig(t, pool)
 	summary, err := cutoverNASBest14Ledger(ctx, cfg, days, digest, cutoverFrom, cutoverTo)
 	if err != nil {
@@ -73,6 +71,10 @@ func TestNASBest14CutoverIsAtomicAcross0288And0290(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&loadID); err != nil || loadID <= 0 {
 		t.Fatalf("served ledger %d %v", loadID, err)
 	}
+	first, last := cutoverEffective(t, pool, 17313)
+	if first.UTC().Format(time.RFC3339) != "2026-09-15T22:00:00Z" || last.UTC().Format(time.RFC3339) != "2026-10-05T22:00:00Z" {
+		t.Fatalf("unexpected live window %s through %s", first, last)
+	}
 	// Exactly one load was written for the candidate generation.
 	var loads int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads WHERE generation=$1`, cutoverTo).Scan(&loads); err != nil || loads != 1 {
@@ -84,6 +86,18 @@ func TestNASBest14CutoverIsAtomicAcross0288And0290(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads WHERE generation=$1`, cutoverTo).Scan(&loads); err != nil || loads != 1 {
 		t.Fatalf("retry duplicated the load: %d %v", loads, err)
+	}
+	// A second valid TSV with different bytes cannot reuse this generation's load.
+	raw, err := os.ReadFile(days)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	if err := os.WriteFile(days, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cutoverNASBest14Ledger(ctx, cfg, days, nasBest14SHA(raw), cutoverTo, cutoverTo); err == nil || !strings.Contains(err.Error(), "differs from the reviewed digest") {
+		t.Fatalf("expected a refused digest substitution, got %v", err)
 	}
 }
 
@@ -97,12 +111,12 @@ func TestNASBest14CutoverRefusesAWrongParent(t *testing.T) {
  INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(1,47,'c','f');
  INSERT INTO connections(id,account_id,kind,api_key_id) VALUES(13,47,'nas_pull',1);
  INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
-  VALUES(3,'t','3','t','t','https://t.invalid','off','Asia/Tokyo','hls','video_manifest','video_live','continuous_video',30);
+  VALUES(17313,'t','3','t','t','https://t.invalid','off','Europe/Amsterdam','hls','video_manifest','video_live','continuous_video',30);
  INSERT INTO storage_destinations(id,account_id,name,endpoint,region,bucket,access_key_id,secret_access_key_enc)
   VALUES(1,47,'t','https://t.invalid','auto','stoarama','f',decode('00','hex'));
  INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
-  VALUES(30,47,1,'r','https://t.invalid','* * * * *','Asia/Tokyo','paused',3,now());`)
-	days, digest := cutoverLedgerFile(t, 3, 30)
+  VALUES(30,47,1,'r','https://t.invalid','* * * * *','Europe/Amsterdam','paused',17313,now());`)
+	days, digest := cutoverLedgerFile(t, 17313, 30)
 	// The pin still serves the seed generation; claiming another parent refuses.
 	if _, err := cutoverNASBest14Ledger(ctx, cutoverConfig(t, pool), days, digest, cutoverTo, cutoverFrom); err == nil {
 		t.Fatal("cutover accepted a parent the pin does not serve")
@@ -113,6 +127,10 @@ func TestNASBest14CutoverRefusesAWrongParent(t *testing.T) {
 	}
 	if pinned != cutoverSeedGeneration {
 		t.Fatalf("a refused cutover moved the pin: %s", pinned)
+	}
+	var recorded int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations WHERE version LIKE '0290%' OR version LIKE '0292%'`).Scan(&recorded); err != nil || recorded != 0 {
+		t.Fatalf("failed cutover committed migration changes: %d, %v", recorded, err)
 	}
 	var loads int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads`).Scan(&loads); err != nil || loads != 0 {
@@ -159,16 +177,6 @@ func upgradeSchemaTo706(t *testing.T) *pgxpool.Pool {
 	}
 	if err = db.MigrateUp(ctx, pool, dir); err != nil {
 		t.Fatalf("#706 schema: %v", err)
-	}
-	// This test starts from the pre-0290 state, then applies the branch's own
-	// migrations, so the cutover it exercises runs in the state the cutover will
-	// actually run in: 0290's authority installed, zero ledger loads, the seed
-	// pin still serving. Nothing about production reaches this schema.
-	if _, err = pool.Exec(ctx, `SELECT nas_cleanup_best14_current()`); err == nil {
-		t.Fatal("the staged schema already has 0290's authority")
-	}
-	if err = db.MigrateUp(ctx, pool, joinedPurgeMigrationsDir()); err != nil {
-		t.Fatalf("apply this branch's migrations: %v", err)
 	}
 	var loads int
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads`).Scan(&loads); err != nil || loads != 0 {
@@ -219,7 +227,7 @@ func cutoverConfig(t *testing.T, pool *pgxpool.Pool) config.Config {
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	return config.Config{DatabaseURL: dsn + sep + "options=" + url.QueryEscape("-c search_path="+schema)}
+	return config.Config{MigrationDir: joinedPurgeMigrationsDir(), DatabaseURL: dsn + sep + "options=" + url.QueryEscape("-c search_path="+schema)}
 }
 
 // cutoverEffective reads the served window: exactly one row per stream the
@@ -227,9 +235,12 @@ func cutoverConfig(t *testing.T, pool *pgxpool.Pool) config.Config {
 func cutoverEffective(t *testing.T, pool *pgxpool.Pool, stream int64) (time.Time, time.Time) {
 	t.Helper()
 	var start, end time.Time
-	_ = pool.QueryRow(context.Background(),
+	err := pool.QueryRow(context.Background(),
 		`SELECT start_at_effective,end_at_effective FROM nas_media_keep20_effective_windows WHERE stream_id=$1`, stream).
 		Scan(&start, &end)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return start, end
 }
 
@@ -249,12 +260,12 @@ func TestNASBest14CutoverRollbackIsReady(t *testing.T) {
  INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(1,47,'c','f');
  INSERT INTO connections(id,account_id,kind,api_key_id) VALUES(13,47,'nas_pull',1);
  INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
-  VALUES(3,'t','3','t','t','https://t.invalid','off','Asia/Tokyo','hls','video_manifest','video_live','continuous_video',30);
+  VALUES(17313,'t','3','t','t','https://t.invalid','off','Europe/Amsterdam','hls','video_manifest','video_live','continuous_video',30);
  INSERT INTO storage_destinations(id,account_id,name,endpoint,region,bucket,access_key_id,secret_access_key_enc)
   VALUES(1,47,'t','https://t.invalid','auto','stoarama','f',decode('00','hex'));
  INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
-  VALUES(30,47,1,'r','https://t.invalid','* * * * *','Asia/Tokyo','paused',3,now());`)
-	days, digest := cutoverLedgerFile(t, 3, 30)
+  VALUES(30,47,1,'r','https://t.invalid','* * * * *','Europe/Amsterdam','paused',17313,now());`)
+	days, digest := cutoverLedgerFile(t, 17313, 30)
 	cfg := cutoverConfig(t, pool)
 	if _, err := cutoverNASBest14Ledger(ctx, cfg, days, digest, cutoverFrom, cutoverTo); err != nil {
 		t.Fatalf("forward cutover: %v", err)

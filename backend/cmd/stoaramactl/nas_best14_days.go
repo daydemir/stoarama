@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
+	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -387,8 +388,16 @@ func cutoverNASBest14Ledger(ctx context.Context, cfg config.Config, path, expect
 		return nil, errors.New("database unavailable")
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'; LOCK TABLE schema_migrations IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return nil, fmt.Errorf("lock release migrations: %w", err)
+	}
+	for _, name := range []string{"0290_keep20_ledger_window_authority.sql", "0292_delivery_source_hold_release_served_ledger.sql"} {
+		if err := db.ApplyPendingFile(ctx, tx, cfg.MigrationDir, name); err != nil {
+			return nil, fmt.Errorf("initial Best-14 cutover: %w", err)
+		}
+	}
 	var pinned string
-	if err := tx.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin WHERE singleton`).Scan(&pinned); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin WHERE singleton FOR UPDATE`).Scan(&pinned); err != nil {
 		return nil, errors.New("the public delivery generation pin is unavailable")
 	}
 	if pinned != from {
@@ -397,13 +406,19 @@ func cutoverNASBest14Ledger(ctx context.Context, cfg config.Config, path, expect
 	// Reuse a ledger already recorded for this generation, so a retried cutover
 	// neither duplicates it nor skips the pin movement.
 	var loadID int64
-	err = tx.QueryRow(ctx, `SELECT id FROM nas_cleanup_best14_loads WHERE generation=$1 ORDER BY id DESC LIMIT 1`, to).Scan(&loadID)
+	var recordedDigest string
+	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_best14_lock(true)`); err != nil {
+		return nil, errors.New("Best-14 ledger lock unavailable")
+	}
+	err = tx.QueryRow(ctx, `SELECT id,days_sha256 FROM nas_cleanup_best14_loads WHERE generation=$1 ORDER BY id DESC LIMIT 1`, to).Scan(&loadID, &recordedDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if loadID, err = recordNASBest14Ledger(ctx, tx, ledger, to); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
 		return nil, errors.New("Best-14 ledger unavailable")
+	} else if recordedDigest != ledger.Digest {
+		return nil, errors.New("the existing generation ledger differs from the reviewed digest")
 	}
 	// The pin moves LAST inside the transaction. 0290's guard requires `to`'s
 	// load, which is now written; the UPDATE's own predicate keeps a competing
@@ -419,13 +434,12 @@ func cutoverNASBest14Ledger(ctx context.Context, cfg config.Config, path, expect
 	if got != to {
 		return nil, errors.New("pin compare-and-set failed")
 	}
+	var servedLoad int64
+	if err := tx.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&servedLoad); err != nil || servedLoad != loadID {
+		return nil, errors.New("cutover would leave the reviewed ledger inactive")
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, errors.New("cutover commit failed")
-	}
-	// Prove the committed state, not the intent.
-	var servedLoad int64
-	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&servedLoad); err != nil {
-		return nil, errors.New("the cutover left no served-generation ledger")
 	}
 	streams := map[int64]bool{}
 	for _, day := range ledger.Days {
