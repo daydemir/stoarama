@@ -1033,3 +1033,143 @@ func TestNASCleanupDayGSSETagIsOnlySinglePartMD5(t *testing.T) {
 		}
 	}
 }
+
+// dayGSSLoadCounts records the per-load, per-generation distinct clip counts
+// 0284's loader writes in the transaction that attributes them: the one place
+// the day GSS gate reads a completeness count.
+func dayGSSLoadCounts(exec func(string, ...any), generation string, clips int64) {
+	exec(`INSERT INTO nas_cleanup_gss_load_generation_clips_counts(load_id,generation,clips)
+ SELECT max(id),$1,$2 FROM nas_cleanup_gss_roster_loads`, generation, clips)
+}
+
+// TestNASCleanupDayGSSProvenHoldStaysWhileTheLoadCountsAreShortOrMissing: 0284
+// proves the roster complete from the counts the load recorded instead of
+// counting the attribution on every call. A load whose counts row is missing for
+// a protected generation, or short of the index's count, still holds: the gate
+// reads every count from the recorded row once the load has any, so one missing
+// row counts as zero and fails closed.
+func TestNASCleanupDayGSSProvenHoldStaysWhileTheLoadCountsAreShortOrMissing(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_load_counts_short")
+	ctx := context.Background()
+	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	// The attribution itself is complete for both generations, so the only thing
+	// that can hold the clip is the recorded count.
+	dayGSSProduction(t, exec, live, rollback)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
+	// The live generation's count is short of the index's.
+	dayGSSLoadCounts(exec, live, 0)
+	dayGSSLoadCounts(exec, rollback, 1)
+	dayGSSHeldByTheRuleAlone(t, ctx, pool, store, 1)
+	var generation string
+	var known bool
+	if err := pool.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+		t.Fatal(err)
+	}
+	if generation != "" || known {
+		t.Fatalf("a short load count answered %q known=%v, want the unattributed row", generation, known)
+	}
+	// A recorded count is append-only, like the attribution it summarizes.
+	if _, err := pool.Exec(ctx, `UPDATE nas_cleanup_gss_load_generation_clips_counts SET clips=1`); err == nil {
+		t.Fatal("a recorded load count was rewritten")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM nas_cleanup_gss_load_generation_clips_counts`); err == nil {
+		t.Fatal("a recorded load count was deleted")
+	}
+	// A later load that recorded only the live generation's count has no row for
+	// the rollback: every count comes from the recorded rows, so the missing one
+	// counts as zero and the clip stays held rather than falling back.
+	pool2, exec2, _, store2 := dayGSSReady(t, "gss_load_counts_missing")
+	dayGSSProduction(t, exec2, live, rollback)
+	gssClip(t, exec2, 1, "2026-09-12", "103000", 100)
+	exec2(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
+	dayGSSLoadCounts(exec2, live, 1)
+	dayGSSHeldByTheRuleAlone(t, ctx, pool2, store2, 1)
+	// With both counts recorded the same clip is released: the counts, not the
+	// attribution scan, are what the gate reads.
+	dayGSSLoadCounts(exec2, rollback, 1)
+	if held, err := cleanupDayGSSHeld(ctx, pool2, store2, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a complete recorded count held the clip: %v %v", held, err)
+	}
+}
+
+// TestNASCleanupDayGSSLoadCountLookupStaysOffTheAttribution: production's
+// nas_cleanup_gss_source_generation_clips holds 1,708,998 rows and 0283's gate
+// counted one generation of them on every call (a Seq Scan, about 0.15 s per
+// clip), so the preparer and the runner timed out and planned 0 units. 0284
+// reads a per-load count row instead. This seeds 210,000 attribution rows and
+// asserts 500 calls finish well inside two seconds - against 0283's ~75 s - and
+// that no plan for the call touches the attribution table.
+func TestNASCleanupDayGSSLoadCountLookupStaysOffTheAttribution(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_load_counts_scale")
+	ctx := context.Background()
+	live, rollback, third := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	gens := []string{live, rollback, third}
+	digest := cleanupSHA([]byte(strings.Join(gens, ",")))
+	// One index whose every generation expects the 70,000 clips this test
+	// attributes, so the load row below is a complete load of it (0280).
+	if _, err := pool.Exec(ctx, `INSERT INTO nas_cleanup_gss_generation_indexes(generations_sha256,generations,objects,expected)
+ SELECT $1,array_agg(g ORDER BY g),
+  jsonb_object_agg(g,jsonb_build_object('object_key','datasets/global-street-scores-delivery/47/public/generations/'||g||'.json',
+   'size_bytes',1,'sha256',repeat('a',64))),
+  jsonb_object_agg(g,70000::bigint)
+ FROM unnest($2::text[]) g`, digest, gens); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
+ SELECT $1,$2,$3,$4,jsonb_object_agg(g,70000::bigint),210000,210000,70000,0 FROM unnest($5::text[]) g`,
+		cleanupSHA([]byte(digest+"scale")), digest, live, rollback, gens); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	if _, err := pool.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id)
+ SELECT g,n FROM unnest($1::text[]) g CROSS JOIN generate_series(1,70000) n ON CONFLICT DO NOTHING`, gens); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO nas_cleanup_gss_load_generation_clips_counts(load_id,generation,clips)
+ SELECT l.id,g,70000 FROM (SELECT max(id) id FROM nas_cleanup_gss_roster_loads) l CROSS JOIN unnest($1::text[]) g`, gens); err != nil {
+		t.Fatal(err)
+	}
+	exec(`ANALYZE nas_cleanup_gss_source_generation_clips`)
+	// The plan the gate runs must not count or scan the attribution table: its
+	// per-clip lookups are index scans on clip_id and its counts come from the
+	// per-load rows. EXPLAIN ANALYZE marks the pre-0284 fallback branch, which
+	// this load never takes, "(never executed)"; a Seq Scan or Aggregate over
+	// the attribution that actually runs is 0283's cost returning.
+	var plan string
+	if err := pool.QueryRow(ctx, `EXPLAIN (ANALYZE, COSTS OFF) SELECT count(*) FROM
+ (SELECT c.clip,g.* FROM unnest(ARRAY[1::bigint,70000]) c(clip)
+  CROSS JOIN LATERAL nas_cleanup_day_gss_live(c.clip) g) s`).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(plan, "\n") {
+		if !strings.Contains(line, "nas_cleanup_gss_source_generation_clips") || strings.Contains(line, "never executed") {
+			continue
+		}
+		if strings.Contains(line, "Seq Scan") || strings.Contains(line, "Aggregate") {
+			t.Fatalf("the gate still scans or counts the attribution table: %s", plan)
+		}
+	}
+	clips := make([]int64, 500)
+	for i := range clips {
+		clips[i] = int64(i + 1)
+	}
+	started := time.Now()
+	if _, err := cleanupDayGSSSources(ctx, pool, clips); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("500 clips took %v, want under 2s", elapsed)
+	}
+	// The conservative predicate the preparer and runner call per clip takes the
+	// same path.
+	started = time.Now()
+	var held bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held(id,false))`, clips).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("the conservative predicate over 500 clips took %v, want under 2s", elapsed)
+	}
+	_ = store
+}

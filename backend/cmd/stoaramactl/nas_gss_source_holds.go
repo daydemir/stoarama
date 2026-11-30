@@ -799,11 +799,21 @@ func nasGSSImport(ctx context.Context, tx pgx.Tx, rows []nasGSSHoldRow, ids []st
 	// rows_loaded is the sum of the per-generation DISTINCT clip counts, which
 	// the 0280 trigger requires to equal the index's expected total; clips is
 	// the distinct set across generations (a clip shared by two counts once).
-	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
+	// The load's id then anchors the per-generation counts 0284's day gate reads
+	// instead of counting the attribution on every call, written in this same
+	// transaction so a completed load always carries them.
+	var loadID int64
+	if err := tx.QueryRow(ctx, `INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
  SELECT $1,$2,$3,$6,$4::jsonb,s.total,s.total,$5,$7 FROM
-  (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s`,
-		rosterSHA, indexSHA, live, string(countsJSON), clips, rollback, added); err != nil {
+  (SELECT coalesce(sum(v::bigint),0) total FROM jsonb_each_text($4::jsonb) x(k,v)) s
+ RETURNING id`,
+		rosterSHA, indexSHA, live, string(countsJSON), clips, rollback, added).Scan(&loadID); err != nil {
 		return nil, errors.New("GSS roster completion record failed")
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO nas_cleanup_gss_load_generation_clips_counts(load_id,generation,clips)
+ SELECT $1,key,value::bigint FROM jsonb_each_text($2::jsonb)
+ ON CONFLICT (load_id,generation) DO NOTHING`, loadID, string(countsJSON)); err != nil {
+		return nil, errors.New("GSS load generation clip counts failed")
 	}
 	return map[string]any{"phase": "GSS_SOURCE_HOLDS_IMPORTED", "roster_sha256": rosterSHA,
 		"generations_sha256": indexSHA, "live_generation": live, "rollback_generation": rollback, "rows": len(rows), "clips": clips,
