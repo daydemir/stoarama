@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
@@ -21,36 +22,35 @@ import (
 
 // delivery_nas_source_holds (0189) is immutable and every NAS cleanup candidate
 // reads it, so a stale hold on an old delivery generation pins footage the owner
-// already decided not to keep. 0285 adds the one reviewed way to stop such a row
+// already decided not to keep. 0289 adds the one reviewed way to stop such a row
 // holding: an append-only release, by clip id, from a pinned list.
 //
 // Owner (Deniz, Nov 28/29): "Live + 1 rollback"; keep-20 on the NAS, stitched on
 // R2, Best-14 on R2. Chief of staff (Mooney, Nov 30) approved releasing exactly
-// the delivery source holds of the Aug/Sep goodplus and nightly-v2 generations,
-// which are neither live nor rollback. KE and keep-20 stay protected regardless.
+// the delivery source holds of the Aug/Sep goodplus and nightly-v2 generations.
 //
 // Every eligibility rule lives in SQL (delivery_nas_source_hold_release_checks),
-// so the list this command builds is exactly the set the release accepts: the
-// plan step names only rows the checks left unrefused, and the release re-checks
-// every row at insert time under the roster fence.
+// so the list this command builds is exactly the set the release accepts.
 
 const nasDayHoldReleaseUsage = `usage:
   stoaramactl nas-day-hold-release plan --out FILE [--json]
-      Read-only. Lists, by clip id, every delivery source hold (0189) that is
-      eligible for release under 0285: a completed GSS roster load in force, its
-      index recorded, the public pin serving that load's live generation, the
-      clip attributed only to generations that are neither live nor rollback, a
-      non-Keep-Everything stream with a pinned keep-20 window, and no day of the
-      clip inside keep-20 (with its guard band), inside Best-14, or intersecting
-      the keep-20 window. Writes one JSON list, atomically, whose digest the
-      release step pins. Reports every refusal and how many clips it excludes.
+      Read-only. Lists, by clip id, every delivery source hold (0189) eligible
+      for release under 0289: a completed GSS roster load in force, its index
+      recorded, the public pin serving that load's live generation, the clip
+      attributed only to generations that are neither live nor rollback, every
+      source object of the clip inside exactly the two goodplus generations and
+      nightly-collation-v2, a non-Keep-Everything stream, no day of the clip
+      inside keep-20 (with its guard band) or inside the authoritative Best-14
+      ledger. Writes one JSON list, atomically, whose digest the release pins,
+      and reports every refusal by reason.
   stoaramactl nas-day-hold-release release --file FILE --expected-sha256 SHA
       --decision TEXT [--json]
-      Append-only and idempotent. Records the reviewed list digest and one
-      release row per clip in one transaction; any row the checks now refuse
-      aborts it, so nothing is released. Re-running the same list releases
-      nothing new and succeeds. Releases only the NAS day lane's hold: the
-      delivery page and the R2 lanes keep refusing the same row.
+      Append-only and idempotent. Records the reviewed digest and one release
+      row per clip in one transaction; any row the checks now refuse, any set
+      that differs from the recorded rows, or a roster whose load or pin has
+      moved aborts it, so nothing is released. Re-running the same list releases
+      nothing new. Releases only the NAS day lane's hold: the delivery page and
+      the R2 lanes keep refusing the same row.
   stoaramactl nas-day-hold-release status [--json]`
 
 // nasDayHoldReleaseRow is one clip id in the release list.
@@ -70,35 +70,40 @@ type nasDayHoldReleaseList struct {
 	Refusals           map[string]int64       `json:"refusals,omitempty"`
 }
 
-// nasDayHoldReleaseDigest binds the load, the generation pair and the ordered
-// clip ids. Two files naming the same clips against the same load are one
-// reviewed list, whatever their formatting.
-func nasDayHoldReleaseDigest(list nasDayHoldReleaseList) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "gss_load %d\nlive %s\nrollback %s\n", list.GSSLoadID, list.LiveGeneration, list.RollbackGeneration)
-	for _, row := range list.Clips {
-		fmt.Fprintf(&b, "clip %d\n", row.ClipID)
+// nasDayHoldReleaseCanonical is the exact text a digest binds: one ascending
+// distinct clip id per line. The roster stores these bytes, so the digest proves
+// the row set on write rather than a count.
+func nasDayHoldReleaseCanonical(ids []int64) (string, error) {
+	if len(ids) == 0 {
+		return "", errors.New("the release list names no clips")
 	}
-	sum := sha256.Sum256([]byte(b.String()))
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		if id <= 0 || (i > 0 && id <= ids[i-1]) {
+			return "", fmt.Errorf("release row %d is not an ascending distinct clip id", i+1)
+		}
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+// nasDayHoldReleaseDigest is sha256 over the canonical clip-id text.
+func nasDayHoldReleaseDigest(canonical string) string {
+	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])
 }
 
 // nasDayHoldReleaseCurrentLoad is the roster load in force, or an error when
 // none is complete: without one nothing is provably older.
 func nasDayHoldReleaseCurrentLoad(ctx context.Context, pool *pgxpool.Pool) (id int64, live, rollback string, err error) {
-	err = pool.QueryRow(ctx, `SELECT l.id, l.live_generation,
- coalesce(nullif(l.rollback_generation, ''), coalesce((
-  SELECT p.live_generation FROM nas_cleanup_gss_roster_loads p
-  WHERE p.id < l.id AND p.live_generation <> l.live_generation ORDER BY p.id DESC LIMIT 1), ''))
- FROM nas_cleanup_gss_roster_loads l ORDER BY l.id DESC LIMIT 1`).Scan(&id, &live, &rollback)
+	err = pool.QueryRow(ctx, `SELECT p_id,p_live,p_rollback FROM delivery_nas_source_hold_release_current()`).Scan(&id, &live, &rollback)
 	if err != nil {
 		return 0, "", "", errors.New("no completed GSS roster load: nothing is provably older")
 	}
 	return id, live, rollback, nil
 }
 
-// nasDayHoldReleasePlan reads the eligible set: one read-only statement over the
-// checks view plus the load the list is pinned to. It never writes.
+// nasDayHoldReleasePlan reads the eligible set. It never writes.
 func nasDayHoldReleasePlan(ctx context.Context, pool *pgxpool.Pool) (nasDayHoldReleaseList, error) {
 	list := nasDayHoldReleaseList{SchemaVersion: 1, Refusals: map[string]int64{}}
 	load, live, rollback, err := nasDayHoldReleaseCurrentLoad(ctx, pool)
@@ -180,25 +185,32 @@ func readNASDayHoldReleaseList(path string) (nasDayHoldReleaseList, error) {
 	if list.SchemaVersion != 1 || list.GSSLoadID <= 0 || list.LiveGeneration == "" {
 		return list, errors.New("the release list has no schema, load or live generation")
 	}
-	if len(list.Clips) == 0 {
-		return list, errors.New("the release list names no clips")
-	}
+	ids := make([]int64, len(list.Clips))
 	for i, row := range list.Clips {
-		if row.ClipID <= 0 || (i > 0 && row.ClipID <= list.Clips[i-1].ClipID) {
-			return list, fmt.Errorf("release list row %d is not an ascending distinct clip id", i+1)
-		}
+		ids[i] = row.ClipID
+	}
+	if _, err := nasDayHoldReleaseCanonical(ids); err != nil {
+		return list, err
 	}
 	return list, nil
 }
 
 // nasDayHoldReleaseApply records the roster and the release rows in one
-// transaction. The digest must be the file's own, the roster row carries the
-// load and generation pair the plan pinned, and one INSERT releases every clip:
-// any row the checks now refuse raises and the transaction rolls back whole.
+// transaction. The digest must be the file's own, the roster row stores the
+// exact canonical row set the digest binds, and one INSERT releases every clip:
+// any row the checks refuse, any row set that differs from the roster and any
+// roster whose load or pin has moved raises and the transaction rolls back whole.
 func nasDayHoldReleaseApply(ctx context.Context, pool *pgxpool.Pool, list nasDayHoldReleaseList, digest, decision string) (map[string]any, error) {
 	ids := make([]int64, len(list.Clips))
 	for i, row := range list.Clips {
 		ids[i] = row.ClipID
+	}
+	canonical, err := nasDayHoldReleaseCanonical(ids)
+	if err != nil {
+		return nil, err
+	}
+	if got := nasDayHoldReleaseDigest(canonical); got != digest {
+		return nil, errors.New("the release list differs from its approved digest")
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -210,9 +222,9 @@ func nasDayHoldReleaseApply(ctx context.Context, pool *pgxpool.Pool, list nasDay
  WHERE r.clip_id = ANY($1::bigint[]) AND r.roster_sha256 = $2`, ids, digest).Scan(&already); err != nil {
 		return nil, errors.New("release state unavailable")
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO delivery_nas_source_hold_release_rosters(roster_sha256,gss_load_id,live_generation,rollback_generation,clips,decision)
- VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (roster_sha256) DO NOTHING`,
-		digest, list.GSSLoadID, list.LiveGeneration, list.RollbackGeneration, int64(len(ids)), decision); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO delivery_nas_source_hold_release_rosters(roster_sha256,gss_load_id,live_generation,rollback_generation,clip_ids,clips,decision)
+ VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (roster_sha256) DO NOTHING`,
+		digest, list.GSSLoadID, list.LiveGeneration, list.RollbackGeneration, canonical, int64(len(ids)), decision); err != nil {
 		return nil, fmt.Errorf("release roster refused: %w", err)
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO delivery_nas_source_hold_releases(clip_id,roster_sha256)
@@ -275,7 +287,12 @@ func runNASDayHoldRelease(ctx context.Context, cfg config.Config, args []string)
 		if err := writeNASDayHoldReleaseList(*out, list); err != nil {
 			log.Fatal(err)
 		}
-		digest := nasDayHoldReleaseDigest(list)
+		ids := make([]int64, len(list.Clips))
+		for i, row := range list.Clips {
+			ids[i] = row.ClipID
+		}
+		canonical, _ := nasDayHoldReleaseCanonical(ids)
+		digest := nasDayHoldReleaseDigest(canonical)
 		if *asJSON {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"path": *out, "sha256": digest,
 				"clips": len(list.Clips), "gss_load_id": list.GSSLoadID, "live_generation": list.LiveGeneration,
@@ -297,9 +314,6 @@ func runNASDayHoldRelease(ctx context.Context, cfg config.Config, args []string)
 		list, err := readNASDayHoldReleaseList(*file)
 		if err != nil {
 			log.Fatal(err)
-		}
-		if got := nasDayHoldReleaseDigest(list); got != strings.ToLower(*sha) {
-			log.Fatal("the release list differs from its approved digest")
 		}
 		pool, err := r2RetireOpenPool(ctx, cfg, false)
 		if err != nil {
