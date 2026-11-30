@@ -13,9 +13,15 @@
 --
 -- 0288 itself is corrected in place, because it never reached the production
 -- service: a fresh migrate now applies the fixed definitions. This migration
--- exists for schemas that already recorded the original 0288 (CI, staging,
--- scratch): `MigrateUp` skips an applied version, so those databases would
--- otherwise keep the widened Keep Everything admission forever.
+-- exists for two cases:
+--
+--   1. A schema that already recorded the original 0288 (CI, staging, scratch).
+--      `MigrateUp` skips an applied version, so it would otherwise keep the
+--      widened Keep Everything admission forever.
+--   2. A schema that later applies #705's `0290_keep20_ledger_window_authority`,
+--      which restates `span` and `scope` "byte-identical to 0288's" - that is,
+--      with the same missing exclusion. This file sorts after it (0291 > 0290),
+--      so it is the last word on both predicates either way.
 --
 -- It restates exactly the two predicates 0288 changed, with 0236's exclusion
 -- restored and 0288's widened edges kept. 0245's collated and copy admission

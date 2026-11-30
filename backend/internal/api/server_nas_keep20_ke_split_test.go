@@ -352,6 +352,39 @@ $$`)
 	if !strings.Contains(body, "NOT keep_everything") {
 		t.Fatalf("0291's span lost the exclusion:\n%s", body)
 	}
+
+	// #705's 0290 restates the same two predicates "byte-identical to 0288's",
+	// which is to say without the exclusion. It sorts after 0288 and would undo
+	// the correction on a schema that applies both. 0291 sorts after 0290, so it
+	// has to be the last word: applying 0290 and then 0291 must still answer 0.
+	exec(`CREATE OR REPLACE FUNCTION nas_media_keep20_span(stream bigint,tz text,a timestamptz,b timestamptz) RETURNS integer LANGUAGE sql STABLE AS $$
+ SELECT coalesce((SELECT CASE WHEN a IS NULL OR b IS NULL OR b<=a OR a<'2020-01-01' OR b>='2028-01-01'
+  OR timezone<>tz OR tz IS NULL THEN 0
+ WHEN a<end_at_effective AND b>start_at_effective THEN 1 ELSE -1 END
+ FROM nas_media_keep20_effective_windows WHERE stream_id=stream),0)
+$$`)
+	exec(`CREATE OR REPLACE FUNCTION nas_media_keep20_scope(stream bigint,a timestamptz,b timestamptz) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w
+  WHERE w.stream_id=stream AND a>=w.start_at_effective AND b<=w.end_at_effective AND b>a)
+$$`)
+	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_span(78,'Asia/Seoul',$1,$2)`, start, end).Scan(&span); err != nil || span != 1 {
+		t.Fatalf("the 0290-shaped predicate does not reproduce the leak: %d %v", span, err)
+	}
+	if _, err := pool.Exec(ctx, string(repair)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_span(78,'Asia/Seoul',$1,$2),
+ nas_media_keep20_pinned_span(78,'Asia/Seoul',$1,$2),nas_media_keep20_scope(78,$1,$2),
+ nas_media_keep20_copy_item(jsonb_build_object('stream_id',78,'start_at',$1::timestamptz,'end_at',$2::timestamptz))`,
+		start, end).Scan(&span, &pinned, &scoped, &copied); err != nil {
+		t.Fatal(err)
+	}
+	if span != 0 || scoped {
+		t.Fatalf("0291 did not repair a 0290-shaped schema: span=%d scoped=%t", span, scoped)
+	}
+	if pinned != 1 || !copied {
+		t.Fatalf("0291 changed 0245's admission on a 0290-shaped schema: span=%d copied=%t", pinned, copied)
+	}
 }
 
 // The other half of the repair: a fresh migrate never runs 0291 against a broken
