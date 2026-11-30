@@ -34,12 +34,43 @@ func copyTestFixture(t *testing.T) (*cleanupFixture, NASR2CopyItem) {
 	if _, err := f.pool.Exec(f.ctx, `CREATE TABLE nas_inventory_files(connection_id bigint,clip_id bigint,relative_path text,sha256 text,size_bytes bigint,state text,verified_at timestamptz,server_received_at timestamptz,sidecar_relative_path text,sidecar_size_bytes bigint,sidecar_sha256 text)`); err != nil {
 		t.Fatal(err)
 	}
-	policy, w, _ := Keep28Policy()
+	// The copy admission is the live ledger authority (0290). This fixture is a
+	// stub schema, so install that authority for real: the frozen pin row, the
+	// ledger tables, and one completed load for the served generation naming
+	// stream 3's days the way the production loader records them.
+	auth, err := os.ReadFile("../../../infra/sql/migrations/0290_keep20_ledger_window_authority.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(f.ctx, `CREATE TABLE nas_media_keep20_windows(stream_id bigint PRIMARY KEY,timezone text NOT NULL,start_at timestamptz NOT NULL,end_at timestamptz NOT NULL,keep_everything boolean NOT NULL);
+INSERT INTO nas_media_keep20_windows SELECT 3,'Asia/Tokyo',timestamptz '2026-09-15 15:00:00+00',timestamptz '2026-10-05 15:00:00+00',false;
+CREATE TABLE nas_cleanup_best14_loads(id bigserial PRIMARY KEY,days_sha256 text NOT NULL,days bigint NOT NULL,streams bigint NOT NULL,loaded_at timestamptz NOT NULL DEFAULT clock_timestamp());
+CREATE TABLE nas_cleanup_best14_days(load_id bigint NOT NULL,stream_id bigint NOT NULL,recording_id bigint NOT NULL,local_date date NOT NULL,PRIMARY KEY(load_id,stream_id,local_date));
+CREATE TABLE nas_media_keep20_epoch(connection_id bigint PRIMARY KEY,activated_at timestamptz NOT NULL DEFAULT clock_timestamp());`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(f.ctx, string(auth)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(f.ctx, `INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('0',64),14,1,generation FROM gss_public_generation_pin`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(f.ctx, `INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,2,date '2026-09-19' + n FROM generate_series(0,13) n`); err != nil {
+		t.Fatal(err)
+	}
+	policy, _, _ := Keep28Policy()
+	// The fixture item sits on the served ledger's window, so it is a candidate.
+	var live map[int64]Keep28Window
+	if live, err = Keep20AuthorityWindows(f.ctx, f.pool); err != nil {
+		t.Fatal(err)
+	}
 	body := []byte("verified kept R2 footage")
 	hash := sha256.Sum256(body)
-	i := NASR2CopyItem{Kind: "raw", SourceID: 901, RecordingID: 2, StreamID: 3, Bucket: "bucket", ObjectKey: "managed/acct-47/copy.mp4", RelativePath: "p/copy.mp4", SizeBytes: int64(len(body)), SHA256: hex.EncodeToString(hash[:]), StartAt: w[3].Start, EndAt: w[3].Start.Add(time.Minute)}
+	i := NASR2CopyItem{Kind: "raw", SourceID: 901, RecordingID: 2, StreamID: 3, Bucket: "bucket", ObjectKey: "managed/acct-47/copy.mp4", RelativePath: "p/copy.mp4", SizeBytes: int64(len(body)), SHA256: hex.EncodeToString(hash[:]), StartAt: live[3].Start, EndAt: live[3].Start.Add(time.Minute)}
 	f.bucket.put(i.ObjectKey, body)
-	_, err := f.pool.Exec(f.ctx, `INSERT INTO recording_clips(id,recording_id,object_key,sha256,size_bytes,display_path,clip_start_at,clip_end_at,bucket) VALUES($1,2,$2,$3,$4,$5,$6,$7,'bucket')`, i.SourceID, i.ObjectKey, i.SHA256, i.SizeBytes, i.RelativePath, i.StartAt, i.EndAt)
+	_, err = f.pool.Exec(f.ctx, `INSERT INTO recording_clips(id,recording_id,object_key,sha256,size_bytes,display_path,clip_start_at,clip_end_at,bucket) VALUES($1,2,$2,$3,$4,$5,$6,$7,'bucket')`, i.SourceID, i.ObjectKey, i.SHA256, i.SizeBytes, i.RelativePath, i.StartAt, i.EndAt)
 	if err != nil {
 		t.Fatal(err)
 	}

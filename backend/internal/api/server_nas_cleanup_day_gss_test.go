@@ -73,8 +73,11 @@ func dayGSSSeed(t *testing.T, exec func(string, ...any), live, rollback string,
 	exec(`INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
  VALUES($1,$2,$3,$4,$5::jsonb,$6,$6,$7,$7)`, cleanupSHA([]byte(digest+"roster")), digest, live, rollback,
 		string(countsJSON), total, total)
-	// The public delivery serves the live generation the load records.
+	// The public delivery serves the live generation the load records, and the
+	// keep window's authority follows the pin (0290): restamp the ledger so the
+	// served generation's load is the one that defines the window.
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayBest14Restamp(t, exec)
 	for g, clips := range clipsByGeneration {
 		for _, clip := range clips {
 			exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,$2)

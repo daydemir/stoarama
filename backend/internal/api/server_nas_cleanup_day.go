@@ -360,6 +360,15 @@ func cleanupDayModeOf(w cleanupKeepWindow, u nasCleanupDayUnit) nasCleanupDayMod
 	return nasCleanupDayNames
 }
 
+// cleanupDayModeOfStream is cleanupDayModeOf without a live window read, for
+// callers that only hold a historical receipt and a stream id (status
+// aggregation): a mode is a function of the layout and the stream's
+// keep-everything identity, never of the window's edges, so the frozen pin's
+// pin answers it exactly.
+func cleanupDayModeOfStream(stream int64, u nasCleanupDayUnit) nasCleanupDayMode {
+	return cleanupDayModeOf(cleanupKeepWindow{StreamID: stream, KeepEverything: cleanupEmbeddedPolicyWindow(stream).KeepEverything}, u)
+}
+
 // nasCleanupDayEntry is one inventoried file of the unit: a media file or the
 // sidecar beside it, by its name in the directory and exact size.
 type nasCleanupDayEntry struct {
@@ -1504,7 +1513,7 @@ func cleanupDayDeletedMedia(units []nasCleanupDayStatusUnit) (files, bytes int64
 		// A names-mode unit is the one whose permit listed its exact media, and
 		// admission already proved that list matches the mode. A directory-mode
 		// unit names none; its receipts are per attempt.
-		if len(u.Names) > 0 {
+		if cleanupDayModeOfStream(u.StreamID, u.nasCleanupDayUnit) == nasCleanupDayNames {
 			receipts = nil
 			for i := len(u.Receipts) - 1; i >= 0; i-- {
 				if u.Receipts[i].Outcome != nasCleanupDayRefused {

@@ -29,6 +29,22 @@ import (
 // dayBest14Seed records one completed Best-14 ledger load naming streams 3 and
 // 78, the two the day fixtures use, on their pinned windows' own 14 days. A
 // stream the load does not name has no provable Best-14 set, so its days stay.
+// dayBest14Restamp records the latest ledger load again under the generation the
+// public pin now serves, so a fixture that moves the pin keeps the ledger
+// authority valid (0290: the authority is the served generation's load). A
+// fixture with no load is a no-op.
+func dayBest14Restamp(t *testing.T, exec func(string, ...any)) {
+	t.Helper()
+	exec(`WITH prev AS (SELECT * FROM nas_cleanup_best14_loads ORDER BY id DESC LIMIT 1),
+ins AS (
+ INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT days_sha256,days,streams,(SELECT generation FROM gss_public_generation_pin) FROM prev
+ RETURNING id)
+INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+SELECT ins.id,d.stream_id,d.recording_id,d.local_date
+FROM ins, prev, nas_cleanup_best14_days d WHERE d.load_id=prev.id`)
+}
+
 func dayBest14Seed(t *testing.T, exec func(string, ...any)) {
 	t.Helper()
 	// The load is stamped with the generation the public pin serves (0290), so
@@ -441,11 +457,15 @@ func TestNASCleanupDayBest14LedgerIsAuthoritative(t *testing.T) {
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,date '2026-09-25' + n FROM generate_series(0,13) n`)
 	nonKE := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-10-08")),
 		LocalDate: "2026-10-08", StreamID: 3, Files: 1, Bytes: 100}
+	// The ledger refusal itself still names the day: it is the authority's seed.
 	if err := cleanupDayBest14(ctx, f.pool, 3, "2026-10-08"); err == nil || !strings.Contains(err.Error(), nasCleanupDayBest14Block) {
-		t.Fatalf("a ledger Best-14 day outside keep-20 was not refused: %v", err)
+		t.Fatalf("a ledger Best-14 day was not refused by the ledger check: %v", err)
 	}
+	// Under the owner's rule keep-20 IS best-14 plus three days each end, so a
+	// ledger day is now inside the live window: the day lane refuses it there,
+	// which is the same refusal reached one step earlier.
 	if _, err := cleanupDayCheck(ctx, f.pool, nonKE, f.store, cleanupDayGSSProof{}); err == nil ||
-		!strings.Contains(err.Error(), nasCleanupDayBest14Block) {
+		!strings.Contains(err.Error(), "live keep window") {
 		t.Fatalf("non-KE ledger day qualified: %v", err)
 	}
 	// A KE day in its stream's ledger is refused the same way.

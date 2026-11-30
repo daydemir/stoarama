@@ -39,15 +39,38 @@ func TestNASKeep20IsTheLiveLedgerPlusThreeDays(t *testing.T) {
 	if !end.Equal(time.Date(2026, 10, 6, 0, 0, 0, 0, tokyo)) {
 		t.Fatalf("stream 3 window end is not last+3+1 local midnights: %s", end.In(tokyo))
 	}
-	// It differs from the frozen pin, which is what makes it the live rule.
+	// The window is derived from the ledger, not read from the pin: move the
+	// stream's ledger days and the window follows the ledger while the pin stays
+	// exactly where it was.
 	var pinnedStart, pinnedEnd time.Time
 	if err := f.pool.QueryRow(ctx, `SELECT start_at,end_at FROM nas_media_keep20_windows WHERE stream_id=3`).
 		Scan(&pinnedStart, &pinnedEnd); err != nil {
 		t.Fatal(err)
 	}
-	if start.Equal(pinnedStart) && end.Equal(pinnedEnd) {
-		t.Fatal("the window is still exactly the frozen pin; the ledger did not define it")
+	f.exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('5',64),14,1,generation FROM gss_public_generation_pin`)
+	f.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-11-01' + n FROM generate_series(0,13) n`)
+	if movedStart, movedEnd, ok := effective(3); !ok ||
+		!movedStart.Equal(time.Date(2026, 10, 29, 0, 0, 0, 0, tokyo)) ||
+		!movedEnd.Equal(time.Date(2026, 11, 18, 0, 0, 0, 0, tokyo)) {
+		t.Fatalf("the window did not follow the ledger: %s..%s", movedStart.In(tokyo), movedEnd.In(tokyo))
 	}
+	var afterStart, afterEnd time.Time
+	if err := f.pool.QueryRow(ctx, `SELECT start_at,end_at FROM nas_media_keep20_windows WHERE stream_id=3`).
+		Scan(&afterStart, &afterEnd); err != nil {
+		t.Fatal(err)
+	}
+	if !afterStart.Equal(pinnedStart) || !afterEnd.Equal(pinnedEnd) {
+		t.Fatal("the frozen pin moved; it is history, not the window")
+	}
+	// Restore the fixture's ledger so the remaining assertions use it.
+	f.exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('0',64),28,2,generation FROM gss_public_generation_pin`)
+	f.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19' + n FROM generate_series(0,13) n`)
+	f.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,date '2026-08-27' + n FROM generate_series(0,13) n`)
 	// The admission predicates read that window: an interval on a keep day is
 	// inside and the day after the last keep day is outside.
 	var span int

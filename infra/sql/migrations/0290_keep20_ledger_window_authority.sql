@@ -70,6 +70,10 @@ $$;
 -- keep_everything) still come from the frozen pin: they are stream properties,
 -- not window edges.
 --
+-- 0288 published this view with seven columns; CREATE OR REPLACE VIEW may only
+-- append, never reorder or retype. The first seven therefore keep 0288's exact
+-- order and types, and the two ledger-day columns are appended.
+--
 -- The 2020..2028 clamp is the manifest's own reviewed range; a corrupted ledger
 -- row can still never open a stream's whole history.
 CREATE OR REPLACE VIEW nas_media_keep20_effective_windows AS
@@ -82,10 +86,10 @@ WITH ledger AS (
 SELECT w.stream_id, w.timezone, w.keep_everything,
  greatest((l.first_day - 3)::timestamp AT TIME ZONE w.timezone, '2020-01-01T00:00:00+00:00'::timestamptz) AS start_at_effective,
  least(((l.last_day + 3) + 1)::timestamp AT TIME ZONE w.timezone, '2028-01-01T00:00:00+00:00'::timestamptz) AS end_at_effective,
- l.first_day - 3 AS first_keep_day,
- l.last_day + 3 AS last_keep_day,
  w.start_at AS pinned_start_at,
- w.end_at AS pinned_end_at
+ w.end_at AS pinned_end_at,
+ l.first_day - 3 AS first_keep_day,
+ l.last_day + 3 AS last_keep_day
 FROM ledger l
 JOIN nas_media_keep20_windows w ON w.stream_id = l.stream_id;
 
