@@ -72,18 +72,27 @@ func TestNASKeep20WidensOnlyForTheBest14Ledger(t *testing.T) {
 		!end.Equal(time.Date(2026, 10, 6, 0, 0, 0, 0, tokyo)) {
 		t.Fatalf("stream 3 did not widen its start alone: %s..%s", start, end)
 	}
-	// The span predicate follows the effective window: the widened day is inside,
-	// a day before it is outside.
+	// The collated span predicate follows the effective window: the widened day is
+	// inside, a day before it is outside. Stream 78 is Keep Everything, so this is
+	// 0245's collated predicate; 0236's raw span never admits it.
 	var span int
-	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_span(78,'Asia/Seoul',
+	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_pinned_span(78,'Asia/Seoul',
  (date '2026-09-17')::timestamp AT TIME ZONE 'Asia/Seoul',
  ((date '2026-09-17') + 1)::timestamp AT TIME ZONE 'Asia/Seoul')`).Scan(&span); err != nil || span != 1 {
-		t.Fatalf("a widened day is not inside: %d %v", span, err)
+		t.Fatalf("a widened day is not inside the collated span: %d %v", span, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_span(78,'Asia/Seoul',
+	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_pinned_span(78,'Asia/Seoul',
  (date '2026-09-18')::timestamp AT TIME ZONE 'Asia/Seoul',
  ((date '2026-09-18') + 1)::timestamp AT TIME ZONE 'Asia/Seoul')`).Scan(&span); err != nil || span != -1 {
-		t.Fatalf("a day after the widening is not outside: %d %v", span, err)
+		t.Fatalf("a day after the widening is not outside the collated span: %d %v", span, err)
+	}
+	// 0236's raw span keeps excluding Keep Everything even on a widened day: the
+	// effective view has a row for stream 78, so the exclusion has to be in the
+	// predicate, not in the view.
+	if err := pool.QueryRow(ctx, `SELECT nas_media_keep20_span(78,'Asia/Seoul',
+ (date '2026-08-24')::timestamp AT TIME ZONE 'Asia/Seoul',
+ ((date '2026-08-24') + 1)::timestamp AT TIME ZONE 'Asia/Seoul')`).Scan(&span); err != nil || span != 0 {
+		t.Fatalf("the raw span admitted a Keep Everything stream: %d %v", span, err)
 	}
 	// The R2->NAS copy admission accepts an item on the widened day: that is how
 	// the 12 streams' R2-only best-14 days get their NAS copy.
