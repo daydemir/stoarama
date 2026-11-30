@@ -123,15 +123,29 @@ LANGUAGE sql STABLE AS $$
  FROM nas_media_keep20_effective_windows w ORDER BY w.stream_id
 $$;
 
--- 0236/0245/0288's admission predicates keep their names and bodies: they read
--- `nas_media_keep20_effective_windows`, which is now the ledger authority rather
--- than a widening. They are restated here only so this file is the one place
--- that says what the window means; every body is byte-identical to 0288's.
+-- 0236/0245/0288's admission predicates keep their names, arguments and return
+-- types, but every body now reads the ledger authority above instead of a pin.
+--
+-- The 0245 split is preserved exactly, and it is the whole point of the split:
+-- general raw and joined delivery (nas_media_keep20_span) and NAS stitching
+-- admission (nas_media_keep20_scope) refuse Keep Everything streams unless an
+-- explicit KE path admits them; only the collated delivery predicate
+-- (nas_media_keep20_pinned_span) and the R2->NAS copy item predicate
+-- (nas_media_keep20_copy_item) see Keep Everything rows. 0290's window is a
+-- function of the ledger, not a widening, so it inherits no exemption either:
+-- a window that names a stream does not by itself open general delivery for it.
+-- Keep Everything stitching therefore stays closed by design (0245 opened only
+-- collated delivery and copy), and the day/file lanes' KE work rides the
+-- copy + collated paths, never raw/joined delivery or a stitch scope.
+--
+-- `=0` and `false` are both "not admitted": an interval on a stream the
+-- authority does not name, on a Keep Everything stream in the general
+-- predicate, or on any stream with no authoritative load, keeps its bytes.
 CREATE OR REPLACE FUNCTION nas_media_keep20_span(stream bigint,tz text,a timestamptz,b timestamptz) RETURNS integer LANGUAGE sql STABLE AS $$
  SELECT coalesce((SELECT CASE WHEN a IS NULL OR b IS NULL OR b<=a OR a<'2020-01-01' OR b>='2028-01-01'
   OR timezone<>tz OR tz IS NULL THEN 0
  WHEN a<end_at_effective AND b>start_at_effective THEN 1 ELSE -1 END
- FROM nas_media_keep20_effective_windows WHERE stream_id=stream),0)
+ FROM nas_media_keep20_effective_windows WHERE stream_id=stream AND NOT keep_everything),0)
 $$;
 
 CREATE OR REPLACE FUNCTION nas_media_keep20_pinned_span(stream bigint,tz text,a timestamptz,b timestamptz) RETURNS integer LANGUAGE sql STABLE AS $$
@@ -149,14 +163,59 @@ $$;
 
 CREATE OR REPLACE FUNCTION nas_media_keep20_scope(stream bigint,a timestamptz,b timestamptz) RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w
-  WHERE w.stream_id=stream AND a>=w.start_at_effective AND b<=w.end_at_effective AND b>a)
+  WHERE w.stream_id=stream AND NOT w.keep_everything AND a>=w.start_at_effective AND b<=w.end_at_effective AND b>a)
 $$;
 
 -- The controller's NAS work windows, from the same authority. Keep Everything
 -- stays out of the raw lane as before.
+--
+-- A moved pin with no ledger for the new generation therefore yields an EMPTY
+-- raw lane, not a stale one: the previous generation's window is history the
+-- moment the pin moves. That is fail-closed and correct, but it is also why
+-- publication must never move the pin without a load for the generation it is
+-- publishing; the readiness guard below refuses that state at publication time.
 CREATE OR REPLACE VIEW nas_delivery_work_windows AS
  SELECT connection_id,stream_id,timezone,start_at,end_at FROM nas_delivery_retirement_windows
  WHERE NOT EXISTS(SELECT 1 FROM nas_media_keep20_epoch)
  UNION ALL
  SELECT 13,stream_id,timezone,start_at_effective,end_at_effective FROM nas_media_keep20_effective_windows
  WHERE NOT keep_everything AND EXISTS(SELECT 1 FROM nas_media_keep20_epoch);
+
+-- Publication readiness: may the public delivery pin move to this generation?
+--
+-- The keep window, the day lane, the copy queue, the finish tick and the 0289
+-- hold release all read ONE authority: the latest completed ledger load for the
+-- generation `gss_public_generation_pin` serves. A pin movement without such a
+-- load is therefore not a cosmetic gap - it empties nas_delivery_work_windows,
+-- refuses every copy candidate, and makes account collated delivery blank.
+-- The old behaviour (move the pin, load the ledger later) is exactly that gap.
+--
+-- So a movement is allowed only when a completed load already names the target
+-- generation. The publication script loads the candidate ledger transactionally
+-- with the pin movement, which satisfies this; a manual `swap` that moves the
+-- pin first is refused until the ledger is loaded. There is deliberately no
+-- "unloaded is fine" branch and no fallback to the previous generation's load:
+-- either the target generation has a ledger, or the pin does not move.
+CREATE FUNCTION nas_keep20_publication_ready(p_generation text) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT p_generation IS NOT NULL AND p_generation ~ '^[0-9a-f]{32}$'
+  AND EXISTS(SELECT 1 FROM nas_cleanup_best14_loads l WHERE l.generation = p_generation)
+$$;
+
+-- The guard itself. It fires on any pin movement, in either direction, so a
+-- rollback to a generation whose ledger is gone is refused too: a rollback that
+-- silently blanked the lanes would be worse than a held pin. Re-pinning the
+-- generation already in force is allowed (it is a no-op), and the initial seed
+-- row is unaffected because there is no OLD row to compare.
+CREATE FUNCTION nas_keep20_publication_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.generation IS NOT DISTINCT FROM OLD.generation THEN
+  RETURN NEW;
+ END IF;
+ IF NOT nas_keep20_publication_ready(NEW.generation) THEN
+  RAISE EXCEPTION 'publication refused: generation % has no completed Best-14 ledger load', NEW.generation
+   USING ERRCODE = '23514', HINT = 'load the candidate generation''s ledger in the same transaction as the pin movement';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER gss_public_generation_pin_keep20_readiness BEFORE UPDATE ON gss_public_generation_pin
+ FOR EACH ROW EXECUTE FUNCTION nas_keep20_publication_guard();

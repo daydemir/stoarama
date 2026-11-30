@@ -71,6 +71,11 @@ const (
 	// nasCleanupDayWindowUnknownBlock: the live ledger that defines keep-20 does
 	// not name this stream, so it has no provable window and every day stays.
 	nasCleanupDayWindowUnknownBlock = "the stream has no live keep-20 window in the served Best-14 ledger"
+	// nasCleanupDayClientWindowBlock: this NAS release still verifies a day
+	// permit against its embedded frozen pin, and the live ledger window differs
+	// from it. The permit is withheld - not charged - until a release that reads
+	// the permit's own live window is installed.
+	nasCleanupDayClientWindowBlock = "the installed NAS client still verifies the retired pinned keep window"
 	// cleanupDayPermitMargin mirrors the NAS client's CLEANUP_DAY_PERMIT_MARGIN_SEC:
 	// a permit is outstanding until its expiry plus this margin.
 	cleanupDayPermitMargin = 30 * time.Second
@@ -1234,6 +1239,14 @@ type nasCleanupDayPermit struct {
 	LocalDate   string    `json:"local_date"`
 	StreamID    int64     `json:"stream_id"`
 	Timezone    string    `json:"timezone"`
+	// KeepStartAt and KeepEndAt are the authoritative keep window the permit was
+	// issued under, as the live served-generation ledger defines it (0290). The
+	// NAS client's independent cleanup_day_refusal verifies the day against these
+	// instead of its frozen pin, so the client and server agree on one window.
+	// They are omitted for a client that cannot read them, in which case the
+	// server only issues a permit whose live window equals that client's pin.
+	KeepStartAt time.Time `json:"keep_start_at,omitzero"`
+	KeepEndAt   time.Time `json:"keep_end_at,omitzero"`
 	Files       int64     `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	// Mode and Entries go only to nasCleanupDayModeVersions; Entries only in
@@ -1410,6 +1423,23 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		permit.UnitID, permit.Token = unitID, hex.EncodeToString(secret)
 		permit.Timezone = permitWindow.Timezone
 		permit.Mode = cleanupDayModeOf(permitWindow, unit)
+		// A release that verifies against its embedded frozen pin is only issued
+		// a permit when the live window equals that pin, so its independent
+		// cleanup_day_refusal reaches the same answer the server did. The bytes
+		// of a permit such a release cannot confirm are never charged.
+		if nasDayNeedsMatchingPin(req.ClientVersion) {
+			pinned, ok := cleanupEmbeddedWindow(permitWindow.StreamID, permitWindow.Timezone)
+			if !ok || !pinned.start.Equal(permitWindow.start) || !pinned.end.Equal(permitWindow.end) {
+				if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`,
+					unitID, nasCleanupDayClientWindowBlock); err != nil {
+					util.WriteError(w, 500, "day cleanup refusal failed")
+					return
+				}
+				continue
+			}
+		} else {
+			permit.KeepStartAt, permit.KeepEndAt = permitWindow.start, permitWindow.end
+		}
 		if permit.Mode == nasCleanupDayNames {
 			permit.Entries = entries
 			// A names permit leaves a named file on the NAS only while its R2
@@ -1451,6 +1481,23 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 func cleanupEmbeddedPolicyWindow(stream int64) cleanupKeepWindow {
 	policy, _ := cleanupEmbeddedPolicy()
 	return policy.Streams[stream]
+}
+
+// cleanupEmbeddedWindow is the frozen pin's window for a stream, or ok=false
+// when the pin does not name it. It is history and identity only: the live
+// ledger is the window. It is read solely to decide whether an older NAS client
+// - which still verifies against this pin - can independently confirm a permit
+// the live authority issued.
+func cleanupEmbeddedWindow(stream int64, timezone string) (cleanupKeepWindow, bool) {
+	policy, err := cleanupEmbeddedPolicy()
+	if err != nil {
+		return cleanupKeepWindow{}, false
+	}
+	w, ok := policy.Streams[stream]
+	if !ok || w.Timezone != timezone || !w.end.After(w.start) {
+		return cleanupKeepWindow{}, false
+	}
+	return w, true
 }
 
 // cleanupDayCommittedBytes is what a plan has already committed beyond this

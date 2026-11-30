@@ -153,7 +153,11 @@ func TestFinishPartialImportRetainsExactManifest(t *testing.T) {
 		t.Fatalf("manifest evidence missing: %v %v", paths, err)
 	}
 	digest := strings.TrimSuffix(filepath.Base(paths[0]), ".jsonl")
-	header, items, err := readNASCopyBatch(paths[0], digest, nil)
+	windows, err := api.Keep20AuthorityWindows(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, items, err := readNASCopyBatch(paths[0], digest, windows)
 	if err != nil || len(items) != 4 || header.Items != 4 {
 		t.Fatalf("exact input lost: %+v items=%d %v", header, len(items), err)
 	}

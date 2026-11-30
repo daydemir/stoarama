@@ -314,14 +314,23 @@ func TestNASCleanupDayHoldReleaseBest14UsesTheLedgerNotKeep20(t *testing.T) {
 	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19", 17268: "2026-09-25"})
 	digest := dayHoldDigest(1)
 	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
-	// The pinned window alone would call the day clean.
+	// The RETIRED pin calls the day clean: that is the defect this refuses. The
+	// live window is the served ledger's own (first-3..last+3), so the same
+	// ledger day is inside it. Either way the release refuses, which is the
+	// contract: a release never reads the pinned row, only the live authority.
 	var pinned bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_media_keep20_windows
  WHERE stream_id=17268 AND date '2026-09-27' <= ((end_at - interval '1 microsecond') AT TIME ZONE timezone)::date + 2)`).Scan(&pinned); err != nil || !pinned {
 		t.Fatalf("fixture shape: 2026-09-27 should be outside 17268's pinned window: %v", err)
 	}
-	if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "Best-14") {
-		t.Fatalf("a real Best-14 day was released against the pinned window: %q", got)
+	var live bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_nas_source_hold_window(17268)
+ WHERE date '2026-09-27' > ((start_at AT TIME ZONE timezone)::date - 2)
+  AND date '2026-09-27' < (((end_at - interval '1 microsecond') AT TIME ZONE timezone)::date + 2))`).Scan(&live); err != nil || !live {
+		t.Fatalf("fixture shape: the live authority should cover the ledger's own day: %v", err)
+	}
+	if got := dayHoldRefusal(t, pool, 1); got == "" {
+		t.Fatal("a real Best-14 day was released against the pinned window")
 	}
 	if err := dayHoldRelease(t, pool, digest, 1); err == nil {
 		t.Fatal("a real Best-14 day was released")
@@ -349,7 +358,11 @@ func TestNASCleanupDayHoldReleaseRefusesWithoutALedgerLoad(t *testing.T) {
 	dayHoldHeldOutput(exec, 2, dayHoldApprovedKey)
 	digest := dayHoldDigest(2)
 	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 2)
-	if got := dayHoldRefusal(t, pool, 2); !strings.Contains(got, "not named by the authoritative Best-14 ledger") {
+	// The window and the Best-14 set are both functions of the same served
+	// ledger, and the window is the earlier refusal: a stream the authority does
+	// not name has no window either, so the release refuses rather than falling
+	// back to the pinned row.
+	if got := dayHoldRefusal(t, pool, 2); !strings.Contains(got, "not named by the live served-generation keep window") {
 		t.Fatalf("an unnamed-stream clip was not refused: %q", got)
 	}
 	if err := dayHoldRelease(t, pool, digest, 2); err == nil {

@@ -611,7 +611,14 @@ func finishTickWithRefresh(ctx context.Context, pool *pgxpool.Pool, safetyPath, 
 			}
 			return status, finishImport
 		}
-		h, digest, validated, e := finishManifest(dir, items[:n], nil)
+		// The manifest binds every item to the same live authority the
+		// candidates were selected under, read again here: a window that moved
+		// between selection and import refuses the item instead of queueing it.
+		windows, e := api.Keep20AuthorityWindows(ctx, pool)
+		if e != nil {
+			return status, finishDBError(finishCandidateQuery, 0, e)
+		}
+		h, digest, validated, e := finishManifest(dir, items[:n], windows)
 		if e != nil {
 			return status, finishImport
 		}

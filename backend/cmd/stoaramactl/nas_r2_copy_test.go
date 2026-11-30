@@ -16,6 +16,9 @@ import (
 
 func TestNASR2CopyPlanIncludesBlockedCollatedAndPinnedBatches(t *testing.T) {
 	policy, w, _ := api.Keep28Policy()
+	// The plan validates against the live authority, never the pinned selection.
+	authority := map[int64]api.Keep28Window{3: {StreamID: 3, Timezone: w[3].Timezone,
+		Start: w[3].Start, End: w[3].End, KeepEverything: w[3].KeepEverything}}
 	start := w[3].Start
 	item := api.NASR2CopyItem{Kind: "raw", SourceID: 1, RecordingID: 2, StreamID: 3, Bucket: "bucket", ObjectKey: "managed/c.mp4", RelativePath: "p/a.mp4", SizeBytes: 10, SHA256: strings.Repeat("a", 64), StartAt: start, EndAt: start.Add(time.Minute)}
 	collated := item
@@ -39,22 +42,29 @@ func TestNASR2CopyPlanIncludesBlockedCollatedAndPinnedBatches(t *testing.T) {
 	hash := sha256.Sum256(data)
 	digest := hex.EncodeToString(hash[:])
 	out := filepath.Join(dir, "plan")
-	sum, err := planNASR2Copy(path, out, digest, nil)
+	sum, err := planNASR2Copy(path, out, digest, authority)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sum.Raw.Objects != 1 || sum.CollatedBlocked.Objects != 1 || sum.Raw.Bytes != 10 || sum.CollatedBlocked.Bytes != 10 {
 		t.Fatalf("totals %+v", sum)
 	}
-	_, items, err := readNASCopyBatch(filepath.Join(out, "raw-0000.jsonl"), sum.Batches["raw-0000.jsonl"], nil)
+	_, items, err := readNASCopyBatch(filepath.Join(out, "raw-0000.jsonl"), sum.Batches["raw-0000.jsonl"], authority)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("batch %v %v", items, err)
 	}
-	if _, _, err = readNASCopyBatch(filepath.Join(out, "collated-blocked.jsonl"), sum.Batches["collated-blocked.jsonl"], nil); err == nil {
+	if _, _, err = readNASCopyBatch(filepath.Join(out, "collated-blocked.jsonl"), sum.Batches["collated-blocked.jsonl"], authority); err == nil {
 		t.Fatal("blocked collated accepted")
 	}
-	if _, err = planNASR2Copy(path, filepath.Join(dir, "bad"), strings.Repeat("0", 64), nil); err == nil {
+	if _, err = planNASR2Copy(path, filepath.Join(dir, "bad"), strings.Repeat("0", 64), authority); err == nil {
 		t.Fatal("unverified source accepted")
+	}
+	// No authority at all is not the pinned selection: it refuses the plan.
+	if _, err = planNASR2Copy(path, filepath.Join(dir, "no-authority"), digest, nil); err == nil {
+		t.Fatal("a missing keep window authority fell back to the pin")
+	}
+	if _, err = os.Stat(filepath.Join(dir, "no-authority")); !os.IsNotExist(err) {
+		t.Fatal("an unavailable authority created output")
 	}
 	if _, err = os.Stat(filepath.Join(dir, "bad")); !os.IsNotExist(err) {
 		t.Fatal("invalid input created output")

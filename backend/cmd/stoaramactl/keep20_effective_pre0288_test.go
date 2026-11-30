@@ -15,13 +15,16 @@ import (
 // selects candidates. A database that predates 0290 must answer "no window"
 // without aborting that transaction: a query that raises (probe the view, catch
 // 42P01) aborts it, and every later statement fails with 25P02. This pins the
-// non-erroring probe, because the hosted suite's stub schemas predate 0290 and
-// the finish tick would otherwise fail closed on a poisoned transaction rather
-// than on the selection it actually made.
+// non-erroring probe, because a schema that has not yet applied 0290 is a real
+// upgrade state and the finish tick must fail closed on the selection it made,
+// not on a poisoned transaction.
 func TestKeep20AuthorityReadSurvivesAPre0290Transaction(t *testing.T) {
-	pool, _, _ := finishFixture(t, 1)
+	// A bare schema with no 0290 view: the pre-0290 upgrade state.
+	pool := joinedPurgeTestPool(t, "keep20_pre0290")
 	ctx := context.Background()
-	// The stub fixture has no 0290 view: that is the pre-0290 case.
+	if _, err := pool.Exec(ctx, `CREATE TABLE nas_r2_copy_items(id bigint)`); err != nil {
+		t.Fatal(err)
+	}
 	var present bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('nas_media_keep20_effective_windows') IS NOT NULL`).Scan(&present); err != nil {
 		t.Fatal(err)

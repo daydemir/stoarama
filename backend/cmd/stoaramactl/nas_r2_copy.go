@@ -68,12 +68,15 @@ type nasCopySummary struct {
 // built against (a metadata identity, never the window).
 func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Window) (nasCopySummary, error) {
 	sum := nasCopySummary{Streams: map[int64]map[string]nasCopyStat{}, Batches: map[string]string{}}
-	policy, pinned, err := api.Keep28Policy()
+	policy, _, err := api.Keep28Policy()
 	if err != nil {
 		return sum, err
 	}
+	// The window is the live ledger authority, never the pinned selection: a nil
+	// map is "no authority" and refuses every item (unknown keeps) rather than
+	// silently falling back to a window the ledger already superseded.
 	if windows == nil {
-		windows = pinned
+		return sum, errors.New("keep window authority unavailable; no copy may be planned")
 	}
 	sum.PolicySHA256 = policy
 	f, err := os.Open(input)

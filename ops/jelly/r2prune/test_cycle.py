@@ -271,7 +271,10 @@ class AgainstPostgres(PostgresLane):
 RECEIPTS_SCHEMA = """
 CREATE TABLE nas_cleanup_plans(id bigint PRIMARY KEY, manifest jsonb);
 CREATE TABLE nas_cleanup_items(plan_id bigint, ordinal int, item jsonb, delete_ever_issued boolean);
-CREATE TABLE nas_media_keep20_windows(stream_id bigint, start_at timestamptz, end_at timestamptz, keep_everything boolean);
+-- The keep window is the live ledger authority (0290), never the frozen pin:
+-- a stub of the effective view the production RECEIPTS statement reads.
+CREATE TABLE nas_media_keep20_effective_windows(stream_id bigint, timezone text, keep_everything boolean,
+  start_at_effective timestamptz, end_at_effective timestamptz);
 CREATE TABLE recordings(id bigint PRIMARY KEY, stream_id bigint, account_id bigint);
 CREATE INDEX ON recordings(stream_id);
 CREATE TABLE recording_clips(id bigint PRIMARY KEY, recording_id bigint, bucket text, object_key text,
@@ -289,8 +292,9 @@ CREATE TABLE recording_collation_output_acks(output_id bigint, connection_id big
   size_bytes bigint, sha256 text, verified_at timestamptz);
 
 INSERT INTO recordings SELECT i, 100 + i, CASE WHEN i = 6 THEN 48 ELSE 47 END FROM generate_series(1, 6) i;
-INSERT INTO nas_media_keep20_windows SELECT 100 + i, timestamptz '2026-09-01' + i * interval '1 day',
-  timestamptz '2026-09-21' + i * interval '1 day', i = 5 FROM generate_series(1, 6) i;
+INSERT INTO nas_media_keep20_effective_windows SELECT 100 + i, 'UTC', i = 5,
+  timestamptz '2026-09-01' + i * interval '1 day',
+  timestamptz '2026-09-21' + i * interval '1 day' FROM generate_series(1, 6) i;
 -- 120 days of five-minute clips per recording: purged before the window, two in three
 -- purged inside it, live after it; a few in another bucket.
 INSERT INTO recording_clips SELECT r * 100000 + n, r, CASE WHEN n % 97 = 0 THEN 'other' ELSE 'stoarama' END,

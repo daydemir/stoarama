@@ -37,8 +37,17 @@
 -- derived from keep-20. The pinned keep-20 rows are about three weeks off the
 -- ledger for 12 streams; 17268 and 17251, for example, have ledger Best-14 days
 -- 09-25..09-30 while their pinned keep-20 window starts 10-01, so a derived
--- check calls those days clean. This migration reads that ledger and fails
--- closed when its latest completed load does not name the stream.
+-- check calls those days clean.
+--
+-- Both reads are the shared live authority, not a local derivation:
+--   * the ledger load is `nas_cleanup_best14_current()` (0290): the latest load
+--     for the generation the public delivery pin serves. A load for another
+--     generation, or none at all, is not authority, so it refuses.
+--   * the keep window is `delivery_nas_source_hold_window()`, read from the same
+--     `nas_media_keep20_effective_windows` the server, preparer and runner read:
+--     per stream, the served ledger's first day -3 through last day +3 local.
+-- Absent authority refuses. There is no fallback to `max(id)` and none to the
+-- frozen `nas_media_keep20_windows` pin.
 --
 -- Migration number: #704 lands 0286-0288, so this file is 0289 and depends on
 -- 0287's ledger migration. It reads the ledger and publishes/deploys nothing.
@@ -46,40 +55,70 @@
 -- both command lines, they are independent entries in the same switch and list.
 
 -- The ledger is read late-bound, so this migration applies whether or not #704
--- has landed yet; every release refuses while the ledger or its latest load is
--- missing, so a schema without it can never release a Best-14 day.
+-- has landed yet; every release refuses while the ledger or its authoritative
+-- load is missing, so a schema without it can never release a Best-14 day.
 CREATE FUNCTION delivery_nas_source_hold_best14_available() RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT to_regclass('nas_cleanup_best14_loads') IS NOT NULL
   AND to_regclass('nas_cleanup_best14_days') IS NOT NULL
 $$;
 
--- The latest completed ledger load, or NULL when there is none.
+-- The authoritative completed ledger load: the latest load for the generation
+-- the public delivery pin serves (0290's nas_cleanup_best14_current), or NULL
+-- when #704/0290 is absent. It is deliberately NOT max(id): a later load for
+-- another generation is history, and a release must never be decided by a
+-- ledger the page does not serve. An absent authority answers NULL, which every
+-- caller below turns into a refusal.
 CREATE FUNCTION delivery_nas_source_hold_best14_load() RETURNS bigint LANGUAGE plpgsql STABLE AS $$
 DECLARE id bigint;
 BEGIN
  IF NOT delivery_nas_source_hold_best14_available() THEN RETURN NULL; END IF;
- EXECUTE 'SELECT max(id) FROM nas_cleanup_best14_loads' INTO id;
+ IF to_regclass('nas_cleanup_best14_days') IS NULL THEN RETURN NULL; END IF;
+ BEGIN
+  EXECUTE 'SELECT nas_cleanup_best14_current()' INTO id;
+ EXCEPTION WHEN undefined_function THEN
+  RETURN NULL;
+ END;
  RETURN id;
 END $$;
 
--- Whether the latest completed load names this stream at all.
+-- Whether the authoritative load names this stream at all. An absent load
+-- refuses: a stream with no served ledger has no provable Best-14 set, and a
+-- pinned or last-load derivation is never a substitute for it.
 CREATE FUNCTION delivery_nas_source_hold_best14_stream(stream bigint) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
-DECLARE found boolean;
+DECLARE load_id bigint; found boolean;
 BEGIN
- IF delivery_nas_source_hold_best14_load() IS NULL THEN RETURN false; END IF;
+ load_id := delivery_nas_source_hold_best14_load();
+ IF load_id IS NULL THEN RETURN false; END IF;
  EXECUTE 'SELECT EXISTS(SELECT 1 FROM nas_cleanup_best14_days WHERE load_id=$1 AND stream_id=$2)'
-  INTO found USING delivery_nas_source_hold_best14_load(), stream;
+  INTO found USING load_id, stream;
  RETURN found;
 END $$;
 
--- Whether the latest completed load names this exact stream-day.
+-- Whether the authoritative load names this exact stream-day.
 CREATE FUNCTION delivery_nas_source_hold_best14_day(stream bigint, day date) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
-DECLARE found boolean;
+DECLARE load_id bigint; found boolean;
 BEGIN
- IF delivery_nas_source_hold_best14_load() IS NULL THEN RETURN false; END IF;
+ load_id := delivery_nas_source_hold_best14_load();
+ IF load_id IS NULL THEN RETURN false; END IF;
  EXECUTE 'SELECT EXISTS(SELECT 1 FROM nas_cleanup_best14_days WHERE load_id=$1 AND stream_id=$2 AND local_date=$3)'
-  INTO found USING delivery_nas_source_hold_best14_load(), stream, day;
+  INTO found USING load_id, stream, day;
  RETURN found;
+END $$;
+
+-- One stream's live keep window from the same shared authority the server, the
+-- preparer and the runner read (0290's nas_cleanup_day_window over
+-- nas_media_keep20_effective_windows): the served generation's Best-14 days plus
+-- three local days on each end, and the stream's own keep_everything pin. No
+-- rows means the served ledger does not name the stream, so every caller keeps
+-- it. The frozen nas_media_keep20_windows pin is not a window here: it is
+-- history and stream identity only, and it is never a fallback.
+CREATE FUNCTION delivery_nas_source_hold_window(stream bigint)
+RETURNS TABLE (timezone text, start_at timestamptz, end_at timestamptz, keep_everything boolean)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+ IF to_regclass('nas_media_keep20_effective_windows') IS NULL THEN RETURN; END IF;
+ RETURN QUERY EXECUTE 'SELECT w.timezone,w.start_at_effective,w.end_at_effective,w.keep_everything
+  FROM nas_media_keep20_effective_windows w WHERE w.stream_id=$1' USING stream;
 END $$;
 
 -- The approved delivery families: exactly the two goodplus generations and
@@ -201,12 +240,13 @@ WITH load AS (
 ), clips AS (
  SELECT h.clip_id, c.id AS catalogued, c.clip_start_at, c.clip_end_at,
   r.stream_id, w.timezone, w.start_at, w.end_at, w.keep_everything,
+  -- The same local first/last keep days the server's cleanupDayOutside uses.
   (w.start_at AT TIME ZONE w.timezone)::date AS keep_first,
   ((w.end_at - interval '1 microsecond') AT TIME ZONE w.timezone)::date AS keep_last
  FROM delivery_nas_source_holds h
  LEFT JOIN recording_clips c ON c.id = h.clip_id
  LEFT JOIN recordings r ON r.id = c.recording_id
- LEFT JOIN nas_media_keep20_windows w ON w.stream_id = r.stream_id
+ LEFT JOIN LATERAL delivery_nas_source_hold_window(r.stream_id) w ON true
 ), bounds AS (
  SELECT x.*,
   CASE WHEN x.timezone IS NOT NULL AND x.clip_start_at IS NOT NULL
@@ -244,7 +284,7 @@ SELECT x.clip_id,
   WHEN NOT EXISTS (SELECT 1 FROM gss_public_generation_pin p, load l WHERE p.generation = l.p_live)
    THEN 'the public delivery pin does not serve the load''s live generation'
   WHEN x.stream_id IS NULL THEN 'the clip has no catalogued stream'
-  WHEN x.timezone IS NULL THEN 'the stream has no pinned keep-20 window'
+  WHEN x.timezone IS NULL THEN 'the stream is not named by the live served-generation keep window'
   WHEN x.keep_everything THEN 'the stream is Keep Everything'
   WHEN x.clip_start_at IS NULL OR x.clip_end_at IS NULL OR x.clip_end_at <= x.clip_start_at
    THEN 'the clip has no catalogued bounds'

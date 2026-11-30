@@ -721,6 +721,7 @@ class Runner:
         # copy. The pin supplies identity (timezone, keep_everything) only; the
         # window edges come from the live ledger authority (load_day_windows).
         self.pinned_timezones = {r['stream_id']: r['timezone'] for r in rows}
+        self.pinned_rows = {r['stream_id']: r for r in rows}
         self.keep_everything = {r['stream_id'] for r in rows if r['keep_everything'] is True}
         require(len(self.pinned_timezones) == 109, 'incomplete pinned policy')
         require((repo / POLICY).read_bytes() == raw, 'checkout keep20 policy differs from origin/main')

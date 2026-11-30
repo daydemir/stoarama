@@ -79,6 +79,10 @@ INSERT INTO connections VALUES(13);`)
 	if _, err = pool.Exec(ctx, `WITH s AS (INSERT INTO streams VALUES(3,$1) RETURNING id) INSERT INTO recordings SELECT 2,47,id,$1 FROM s`, window.Timezone); err != nil {
 		t.Fatal(err)
 	}
+	// The copy queue admits against the live ledger authority (0290), so the
+	// fixture installs the served generation's load for streams 3 and 78. Its
+	// days reproduce the pinned window the clips below sit in.
+	installKeep20Authority(t, pool)
 	items := make([]api.NASR2CopyItem, count)
 	for n := range items {
 		i := api.NASR2CopyItem{Kind: api.NASR2CopyRaw, SourceID: int64(n + 1), RecordingID: 2, StreamID: 3,
