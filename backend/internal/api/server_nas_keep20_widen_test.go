@@ -39,6 +39,13 @@ func TestNASKeep20IsTheLiveLedgerPlusThreeDays(t *testing.T) {
 	if !end.Equal(time.Date(2026, 10, 6, 0, 0, 0, 0, tokyo)) {
 		t.Fatalf("stream 3 window end is not last+3+1 local midnights: %s", end.In(tokyo))
 	}
+	// Stream 78 retains collated delivery on a ledger day while raw delivery stays fenced.
+	var raw, collated int
+	err := f.pool.QueryRow(ctx, `SELECT nas_media_keep20_span(78,'Asia/Seoul',$1,$2),
+ nas_media_keep20_pinned_span(78,'Asia/Seoul',$1,$2)`, "2026-09-01T00:00:00Z", "2026-09-01T01:00:00Z").Scan(&raw, &collated)
+	if err != nil || raw != 0 || collated != 1 {
+		t.Fatalf("KE delivery admission: raw=%d collated=%d err=%v", raw, collated, err)
+	}
 	// The window is derived from the ledger, not read from the pin: move the
 	// stream's ledger days and the window follows the ledger while the pin stays
 	// exactly where it was.

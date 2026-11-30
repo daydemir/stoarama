@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	osexec "os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +207,13 @@ func TestNASCleanupDayWindowAndScope(t *testing.T) {
 }
 
 func dayTestPool(t *testing.T) *pgxpool.Pool {
+	return dayTestPoolMigratedThrough(t, "")
+}
+
+// dayTestPoolMigratedThrough is dayTestPool with a migration cutoff: it applies
+// only the migrations whose name sorts before the given prefix, so a test can
+// let MigrateUp apply the files under test for real instead of reading them.
+func dayTestPoolMigratedThrough(t *testing.T, before string) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("STOARAMA_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -232,10 +240,45 @@ func dayTestPool(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if err = db.MigrateUp(ctx, pool, findMigrationsDir(t)); err != nil {
+	dir := findMigrationsDir(t)
+	if before != "" {
+		if dir, err = migrationPrefix(t, dir, before); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.MigrateUp(ctx, pool, dir); err != nil {
 		t.Fatal(err)
 	}
 	return pool
+}
+
+// migrationPrefix returns a temporary directory holding only the migrations in
+// dir whose name sorts before the given prefix, so MigrateUp can apply the
+// remaining files later for real.
+func migrationPrefix(t *testing.T, dir, before string) (string, error) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	out, err := os.MkdirTemp("", "migrations-prefix-")
+	if err != nil {
+		return "", err
+	}
+	t.Cleanup(func() { os.RemoveAll(out) })
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() >= before {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return "", err
+		}
+		if err = os.WriteFile(filepath.Join(out, e.Name()), body, 0600); err != nil {
+			return "", err
+		}
+	}
+	return out, nil
 }
 
 func dayCall(h func(http.ResponseWriter, *http.Request), id string, body any) *httptest.ResponseRecorder {
