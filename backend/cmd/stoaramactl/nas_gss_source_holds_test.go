@@ -1097,3 +1097,62 @@ func TestNASGSSLoaderRecordsACompleteImport(t *testing.T) {
 		t.Fatalf("many unresolved rows: %v", err)
 	}
 }
+
+// TestNASGSSLoaderRecordsPerGenerationClipCounts: the 0284 day gate proves a
+// roster complete from the counts a load records, not from counting the
+// attribution on every call, so the loader writes one row per index generation
+// in the same transaction that attributes the clips. Each row is the distinct
+// clip count the load actually imported for that generation.
+func TestNASGSSLoaderRecordsPerGenerationClipCounts(t *testing.T) {
+	pool := gssLoaderFixture(t, "nas_gss_load_counts")
+	ctx := context.Background()
+	live := "549402679c9d5f158cece1c4f77bad16"
+	index := gssIndex([2]any{live, 2}, [2]any{"g2", 1})
+	roster := `{"generation":"` + live + `","clip_id":1}
+{"generation":"` + live + `","relative_path":"recordings/3/continuous/2.mp4"}
+{"generation":"g2","clip_id":1}
+`
+	if _, err := nasGSSImportDatabase(t, pool, roster, index, live); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := pool.Query(ctx, `SELECT c.generation,c.clips FROM nas_cleanup_gss_load_generation_clips_counts c
+ JOIN nas_cleanup_gss_roster_loads l ON l.id=c.load_id ORDER BY c.generation`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[string]int64{}
+	for rows.Next() {
+		var generation string
+		var clips int64
+		if err := rows.Scan(&generation, &clips); err != nil {
+			t.Fatal(err)
+		}
+		got[generation] = clips
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	// The live generation names two distinct clips (clip 1 and clip 2 by path);
+	// g2 names clip 1 once, which the live generation already counted.
+	if len(got) != 2 || got[live] != 2 || got["g2"] != 1 {
+		t.Fatalf("recorded counts %v, want the distinct clips of each index generation", got)
+	}
+	// They are the load's, and the attribution they summarize: a mismatch would
+	// make the gate prove the wrong roster complete.
+	var mismatched int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_gss_load_generation_clips_counts c
+ WHERE c.clips <> (SELECT count(*) FROM nas_cleanup_gss_source_generation_clips sc WHERE sc.generation=c.generation)`).Scan(&mismatched); err != nil {
+		t.Fatal(err)
+	}
+	if mismatched != 0 {
+		t.Fatalf("%d recorded counts disagree with the attribution", mismatched)
+	}
+	// Append-only, like the attribution: a recorded count is never rewritten.
+	if _, err := pool.Exec(ctx, `UPDATE nas_cleanup_gss_load_generation_clips_counts SET clips=9`); err == nil {
+		t.Fatal("a recorded load count was rewritten")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM nas_cleanup_gss_load_generation_clips_counts`); err == nil {
+		t.Fatal("a recorded load count was deleted")
+	}
+}
