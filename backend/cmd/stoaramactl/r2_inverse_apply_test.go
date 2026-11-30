@@ -145,6 +145,9 @@ func TestR2InverseExecutorLifecycle(t *testing.T) {
 	if err := db.MigrateUp(ctx, pool, joinedPurgeMigrationsDir()); err != nil {
 		t.Fatal(err)
 	}
+	// Copy admission is the live ledger authority (0290): install the served
+	// generation's load so the import below is admitted.
+	installKeep20Authority(t, pool)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, query, args...); err != nil {

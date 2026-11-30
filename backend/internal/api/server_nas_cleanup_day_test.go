@@ -1707,21 +1707,24 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 	}
 	// A live pointer outside the completed index refuses enable and permit: the
 	// index must name the generation the public delivery serves.
-	exec(`UPDATE gss_public_generation_pin SET generation='ffffffffffffffffffffffffffffffff'`)
+	// The pin can only move to a generation with a completed ledger (0290), so
+	// that generation gets one; the roster's index still does not name it, which
+	// is the refusal under test.
+	dayGSSPublish(t, exec, "ffffffffffffffffffffffffffffffff")
 	exec(`UPDATE nas_cleanup_day_plans SET mode='dry_run' WHERE id=$1`, id)
 	if w := dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(id), map[string]any{"plan_sha256": sha, "mode": "enabled",
 		"reason": "fixture", "approval_hours": 1}); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayGSSIndexBlock) {
 		t.Fatalf("a live generation outside the index enabled a plan: %d %s", w.Code, w.Body)
 	}
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayGSSLive)
+	dayGSSPublish(t, exec, dayGSSLive)
 	exec(`UPDATE nas_cleanup_day_plans SET mode='enabled',approval_reason='legacy',approved_until=now()+interval '1 hour' WHERE id=$1`, id)
-	exec(`UPDATE gss_public_generation_pin SET generation='ffffffffffffffffffffffffffffffff'`)
+	dayGSSPublish(t, exec, "ffffffffffffffffffffffffffffffff")
 	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasDayInventoryClientVersion)
 	w := cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasDayInventoryClientVersion}, "fixture-boot "+nasDayInventoryClientVersion)
 	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayGSSIndexBlock) {
 		t.Fatalf("a live generation outside the index permitted a unit: %d %s", w.Code, w.Body)
 	}
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayGSSLive)
+	dayGSSPublish(t, exec, dayGSSLive)
 	exec(`UPDATE nas_cleanup_day_plans SET mode='paused',approval_reason='' WHERE id=$1`, id)
 	// A GSS-held source refuses the unit that contains it.
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)

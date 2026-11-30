@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -43,9 +44,22 @@ func dayHoldLedgerReady(t *testing.T, pool *pgxpool.Pool) bool {
 }
 
 // dayHoldLedger records one completed ledger load naming 14 consecutive days
-// for each stream it is given, stamped with the served public generation (0290)
-// so it is the authority.
-func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64]string) {
+// for each stream it is given, stamped with the generation the caller will
+// publish (0290 makes a load authority only for the generation the pin serves).
+// It must run BEFORE the pin moves to that generation: 0290 refuses a movement
+// to a generation with no completed load.
+// dayHoldLedgerGeneration is the generation the pin serves now: a fixture that
+// appends a ledger for it is appending authority, and no pin movement is needed.
+func dayHoldLedgerGeneration(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var generation string
+	if err := pool.QueryRow(context.Background(), `SELECT generation FROM gss_public_generation_pin`).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	return generation
+}
+
+func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64]string, generation string) {
 	t.Helper()
 	var streams, days int64
 	for range streamDays {
@@ -53,7 +67,7 @@ func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64
 		days += 14
 	}
 	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- SELECT repeat('0',64),$1,$2,generation FROM gss_public_generation_pin`, days, streams)
+ VALUES(repeat('0',64),$1,$2,$3)`, days, streams, generation)
 	for stream, first := range streamDays {
 		exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),$1,$2,($3::date + n) FROM generate_series(0,13) n`,
@@ -74,6 +88,10 @@ func dayHoldFixture(t *testing.T, attribution map[int64]string) (*pgxpool.Pool, 
 	gens := []string{dayHoldLive, dayHoldRollback, dayHoldOld}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoadRollback(exec, digest, gens, 1, dayHoldLive, dayHoldRollback)
+	// Publication order: the candidate generation's ledger first, then the pin.
+	// Stream 3's ledger sits on the days its pinned window already covers, so a
+	// stale August clip is outside both the live window and Best-14.
+	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19"}, dayHoldLive)
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayHoldLive)
 	dayGSSLoadCounts(exec, dayHoldLive, 1)
 	dayGSSLoadCounts(exec, dayHoldRollback, 1)
@@ -84,9 +102,6 @@ func dayHoldFixture(t *testing.T, attribution map[int64]string) (*pgxpool.Pool, 
 		// never the raw object itself.
 		exec(`UPDATE recording_clips SET object_key=$1||id||'.mp4' WHERE id=$2`, "raw/stream/19/clip-", clip)
 	}
-	// Stream 3's ledger sits on the days its pinned window already covers, so a
-	// stale August clip is outside both.
-	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19"})
 	return pool, exec
 }
 
@@ -280,7 +295,7 @@ func TestNASCleanupDayHoldReleaseRefusesKeepEverythingStream(t *testing.T) {
  fire_at,clip_start_at,clip_end_at,display_path) VALUES(1,31,1,'https://storage.example.test','fixture','obj-1',100,'etag',repeat('a',64),
  '2026-08-26 10:30+09','2026-08-26 10:30+09','2026-08-26 10:31+09',$1)`, dayPlazaDir(dayFixtureKE, dayDate("2026-08-26"))+"/"+dayPlazaName(dayDate("2026-08-26"), "103000"))
 	dayHoldApprovedSource(exec, 1, dayHoldApprovedKey)
-	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19", 78: "2026-08-27"})
+	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19", 78: "2026-08-27"}, dayHoldLedgerGeneration(t, pool))
 	digest := dayHoldDigest(1)
 	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
 	if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "Keep Everything") {
@@ -311,7 +326,7 @@ func TestNASCleanupDayHoldReleaseBest14UsesTheLedgerNotKeep20(t *testing.T) {
  fire_at,clip_start_at,clip_end_at,display_path) VALUES(1,17268,1,'https://storage.example.test','fixture','obj-1',100,'etag',repeat('a',64),
  '2026-09-27 10:30+09','2026-09-27 10:30+09','2026-09-27 10:31+09',$1)`, dir+"/x.mp4")
 	dayHoldApprovedSource(exec, 1, dayHoldApprovedKey)
-	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19", 17268: "2026-09-25"})
+	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19", 17268: "2026-09-25"}, dayHoldLedgerGeneration(t, pool))
 	digest := dayHoldDigest(1)
 	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
 	// The RETIRED pin calls the day clean: that is the defect this refuses. The
@@ -441,6 +456,8 @@ func TestNASCleanupDayHoldReleaseReprotectsAfterAPinChange(t *testing.T) {
 	if dayHoldBase(t, pool, 1) {
 		t.Fatal("the released clip still holds before the pin moves")
 	}
+	// A different served generation with its own ledger: the load lands first.
+	dayHoldLedger(t, exec, map[int64]string{3: "2026-09-19"}, dayHoldOld)
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayHoldOld)
 	var held bool
 	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false)`).Scan(&held); err != nil || !held {
@@ -518,4 +535,94 @@ func TestNASCleanupDayHoldReleaseBindsTheActualHoldCauses(t *testing.T) {
 			t.Fatal("an unattributable hold was released")
 		}
 	})
+}
+
+// TestNASCleanupDayHoldReleaseIgnoresANewerUnservedLoad: the release decides on
+// the served generation's ledger (0290's nas_cleanup_best14_current). A newer
+// completed load stamped for a generation the public pin does not serve is
+// history: it must not decide a release, and it must not move the window the
+// release checks against.
+func TestNASCleanupDayHoldReleaseIgnoresANewerUnservedLoad(t *testing.T) {
+	pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+	ctx := context.Background()
+	gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+	dayHoldApprovedSource(exec, 1, dayHoldApprovedKey)
+	digest := dayHoldDigest(1)
+	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
+	var served int64
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&served); err != nil || served <= 0 {
+		t.Fatalf("the fixture has no served load: %d %v", served, err)
+	}
+	// A NEWER load for a generation the pin does not serve, on days far from the
+	// clip. Reading max(id) would decide on this load and call 2026-08-26 clean.
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ VALUES(repeat('7',64),14,1,repeat('d',32))`)
+	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-01-01' + n FROM generate_series(0,13) n`)
+	var after int64
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != served {
+		t.Fatalf("an unserved load became the authority: %d -> %d", served, after)
+	}
+	// The served ledger still names stream 3's window, so the stale clip is
+	// eligible exactly as before and the release still works.
+	if got := dayHoldRefusal(t, pool, 1); got != "" {
+		t.Fatalf("a newer unserved load refused the stale clip: %q", got)
+	}
+	if err := dayHoldRelease(t, pool, digest, 1); err != nil {
+		t.Fatalf("the release refused after an unserved load appended: %v", err)
+	}
+	// And the window the checks view reads is the served ledger's, not the newer
+	// load's January days: stream 3 stays in the fixture's September window.
+	var start, end time.Time
+	if err := pool.QueryRow(ctx, `SELECT start_at,end_at FROM delivery_nas_source_hold_window(3)`).Scan(&start, &end); err != nil {
+		t.Fatal(err)
+	}
+	tokyo, _ := time.LoadLocation("Asia/Tokyo")
+	if start.In(tokyo).Year() != 2026 || start.In(tokyo).Month() != time.September {
+		t.Fatalf("the release window moved with an unserved load: %s", start.In(tokyo))
+	}
+}
+
+// TestNASCleanupDayHoldReleaseRefusesWhenOnlyAnUnservedLoadExists: with no load
+// for the served generation, the release refuses. It never falls back to another
+// generation's load, to max(id), or to the frozen pin.
+func TestNASCleanupDayHoldReleaseRefusesWhenOnlyAnUnservedLoadExists(t *testing.T) {
+	pool, exec := dayHoldFixture(t, map[int64]string{1: dayHoldOld})
+	ctx := context.Background()
+	gssClip(t, exec, 1, "2026-08-26", "103000", 100)
+	dayHoldApprovedSource(exec, 1, dayHoldApprovedKey)
+	// Unload the served generation's ledger: only other generations' loads remain
+	// (if any), which are not authority. The tables are append-only for real work,
+	// so this throwaway schema disables its own guard just long enough.
+	exec(`ALTER TABLE nas_cleanup_best14_days DISABLE TRIGGER USER`)
+	exec(`ALTER TABLE nas_cleanup_best14_loads DISABLE TRIGGER USER`)
+	exec(`DELETE FROM nas_cleanup_best14_days`)
+	exec(`DELETE FROM nas_cleanup_best14_loads`)
+	exec(`ALTER TABLE nas_cleanup_best14_days ENABLE TRIGGER USER`)
+	exec(`ALTER TABLE nas_cleanup_best14_loads ENABLE TRIGGER USER`)
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ VALUES(repeat('8',64),14,1,repeat('c',32))`)
+	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-08-20' + n FROM generate_series(0,13) n`)
+	var current *int64
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_best14_current()`).Scan(&current); err != nil {
+		t.Fatal(err)
+	}
+	if current != nil {
+		t.Fatal("the fixture still has an authoritative load")
+	}
+	// The only remaining load names the clip's own day, so a max(id) release
+	// would refuse it and look safe for the wrong reason; the served-authority
+	// release refuses it because the stream has no served window at all.
+	if got := dayHoldRefusal(t, pool, 1); !strings.Contains(got, "not named by the live served-generation keep window") {
+		t.Fatalf("an absent served ledger did not refuse: %q", got)
+	}
+	digest := dayHoldDigest(1)
+	dayHoldRecord(t, exec, dayHoldLoad(t, pool), digest, 1)
+	if err := dayHoldRelease(t, pool, digest, 1); err == nil {
+		t.Fatal("a clip with no served ledger was released")
+	}
 }

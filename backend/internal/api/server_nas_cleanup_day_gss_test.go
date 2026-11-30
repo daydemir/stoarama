@@ -40,6 +40,21 @@ func (o dayGSSOutput) etag() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// dayGSSPublish moves the public delivery pin to generation, loading that
+// generation's Best-14 ledger first in the same statement: 0290 refuses a pin
+// movement to a generation with no completed load, because the move would empty
+// nas_delivery_work_windows and blank account collated delivery.
+func dayGSSPublish(t *testing.T, exec func(string, ...any), generation string) {
+	t.Helper()
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('0',64),28,2,$1
+ WHERE NOT EXISTS(SELECT 1 FROM nas_cleanup_best14_loads WHERE generation=$1)`, generation)
+	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19' + n FROM generate_series(0,13) n
+ WHERE NOT EXISTS(SELECT 1 FROM nas_cleanup_best14_days d WHERE d.load_id=(SELECT max(id) FROM nas_cleanup_best14_loads))`)
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, generation)
+}
+
 // dayGSSSeed records one completed roster load (0280) that attributes each clip
 // of each generation to the outputs it was stitched into (0281), plus the
 // rollback generation the previous load served live.
@@ -76,7 +91,7 @@ func dayGSSSeed(t *testing.T, exec func(string, ...any), live, rollback string,
 	// The public delivery serves the live generation the load records, and the
 	// keep window's authority follows the pin (0290): restamp the ledger so the
 	// served generation's load is the one that defines the window.
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	dayBest14Restamp(t, exec)
 	for g, clips := range clipsByGeneration {
 		for _, clip := range clips {
@@ -317,7 +332,7 @@ func TestNASCleanupDayGSSLegacyLoadDerivesItsRollback(t *testing.T) {
 	digest := dayGSSIndexOnly(exec, []string{first, second, older})
 	dayGSSLoad(exec, digest, []string{first, second, older}, 1, first)
 	dayGSSLoad(exec, digest, []string{first, second, older}, 1, second)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, second)
+	dayGSSPublish(t, exec, second)
 	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1),($2,2)`, first, older)
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1),(2) ON CONFLICT DO NOTHING`)
 	for _, o := range []dayGSSOutput{rollbackOut, olderOut} {
@@ -363,7 +378,7 @@ func TestNASCleanupDayGSSHeldWhileThePinMoved(t *testing.T) {
 	}
 	// The pin moves to another indexed generation: that load no longer proves
 	// which generation is old, so clause 1's hold comes back unattributed.
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, older)
+	dayGSSPublish(t, exec, older)
 	bucket.put(olderOut.key, olderOut.body)
 	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
 		t.Fatalf("a moved pin released an unprovable source: %v %v", held, err)
@@ -393,7 +408,7 @@ func TestNASCleanupDayGSSPreviousLiveSourceIsHeld(t *testing.T) {
 	digest := dayGSSIndexOnly(exec, []string{prev, live})
 	dayGSSLoad(exec, digest, []string{prev, live}, 1, prev)
 	dayGSSLoad(exec, digest, []string{prev, live}, 1, live)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1)`, prev)
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1) ON CONFLICT DO NOTHING`)
 	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
@@ -423,12 +438,13 @@ func dayGSSIndexOnly(exec func(string, ...any), gens []string) string {
 // distinct previous live exists to derive one from. The pin serves the live
 // generation. The rollback is named only by the load's own index. It records no
 // per-generation attribution, which is what a load that predates 0281 leaves.
-func dayGSSProductionIndex(exec func(string, ...any), live, rollback string) string {
+func dayGSSProductionIndex(t *testing.T, exec func(string, ...any), live, rollback string) string {
+	t.Helper()
 	gens := []string{live, rollback}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoad(exec, digest, gens, 1, live)
 	dayGSSLoad(exec, digest, gens, 1, live)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	return digest
 }
 
@@ -437,7 +453,7 @@ func dayGSSProductionIndex(exec func(string, ...any), live, rollback string) str
 // by the rows the GSS rule reads.
 func dayGSSProduction(t *testing.T, exec func(string, ...any), live, rollback string) string {
 	t.Helper()
-	digest := dayGSSProductionIndex(exec, live, rollback)
+	digest := dayGSSProductionIndex(t, exec, live, rollback)
 	dayGSSAttributeCounts(exec, []string{live, rollback}, 1)
 	return digest
 }
@@ -549,7 +565,7 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileThePinMoved(t *testing.T) {
 		t.Fatalf("a proven older-generation-only hold is held: %v %v", held, err)
 	}
 	for _, moved := range []string{rollback, other} {
-		exec(`UPDATE gss_public_generation_pin SET generation=$1`, moved)
+		dayGSSPublish(t, exec, moved)
 		if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
 			t.Fatalf("a pin moved to %s released the hold: %v %v", moved, held, err)
 		}
@@ -579,7 +595,7 @@ func TestNASCleanupDayGSSProvenHoldStaysWithoutAttribution(t *testing.T) {
 	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	// The index and both loads are complete; only the per-generation attribution
 	// is missing, exactly as a pre-0281 import leaves it.
-	dayGSSProductionIndex(exec, live, rollback)
+	dayGSSProductionIndex(t, exec, live, rollback)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
 	dayGSSHeldByTheRuleAlone(t, ctx, pool, store, 1)
@@ -611,7 +627,7 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileAttributionIsShortForLive(t *testin
 	pool, exec, _, store := dayGSSReady(t, "gss_oldgen_short")
 	ctx := context.Background()
 	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
-	dayGSSProductionIndex(exec, live, rollback)
+	dayGSSProductionIndex(t, exec, live, rollback)
 	// The load counted 1 live source clip; only the rollback's row is recorded.
 	dayGSSAttributeCounts(exec, []string{rollback}, 1)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
@@ -640,7 +656,7 @@ func TestNASCleanupDayGSSSupersetIndexReleasesProvenOlderSources(t *testing.T) {
 	gens := []string{live, rollback, third}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoadRollback(exec, digest, gens, 1, live, rollback)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	dayGSSAttributeCounts(exec, gens, 1)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
@@ -677,7 +693,7 @@ func TestNASCleanupDayGSSSupersetIndexStillHoldsLiveAndRollback(t *testing.T) {
 	gens := []string{live, rollback, third}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoadRollback(exec, digest, gens, 1, live, rollback)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	dayGSSAttributeCounts(exec, gens, 1)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
@@ -714,7 +730,7 @@ func TestNASCleanupDayGSSSupersetIndexStillHoldsLiveAndRollback(t *testing.T) {
 	pool2, exec2, _, store2 := dayGSSReady(t, "gss_superset_norollback")
 	digest2 := dayGSSIndexOnly(exec2, gens)
 	dayGSSLoad(exec2, digest2, gens, 1, live)
-	exec2(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec2, live)
 	dayGSSAttributeCounts(exec2, gens, 1)
 	gssClip(t, exec2, 1, "2026-09-12", "103000", 100)
 	exec2(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1)`, third)
@@ -743,10 +759,10 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileThePinMovedBetweenLoads(t *testing.
 	gens := []string{first, second}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoad(exec, digest, gens, 1, first)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, first)
+	dayGSSPublish(t, exec, first)
 	// The pin moves before the second load, which reloads `first` live: the load
 	// in force no longer names the generation the delivery serves.
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, second)
+	dayGSSPublish(t, exec, second)
 	dayGSSLoad(exec, digest, gens, 1, first)
 	dayGSSAttributeCounts(exec, gens, 1)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
@@ -754,7 +770,7 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileThePinMovedBetweenLoads(t *testing.
 	dayGSSHeldByTheRuleAlone(t, ctx, pool, store, 1)
 	// The release and the hold are the pin's, not the roster's: a pin that names
 	// the load's live generation releases the very same clip.
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, first)
+	dayGSSPublish(t, exec, first)
 	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
 		t.Fatalf("a pin naming the load's live generation still held the clip: %v %v", held, err)
 	}
@@ -776,7 +792,7 @@ func TestNASCleanupDayGSSProvenHoldStaysForAnOlderLoadsGeneration(t *testing.T) 
 	gens := []string{first, third}
 	digest := dayGSSIndexOnly(exec, gens)
 	dayGSSLoad(exec, digest, gens, 1, third)
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, third)
+	dayGSSPublish(t, exec, third)
 	dayGSSAttributeCounts(exec, gens, 1)
 	if rollback := dayGSSCurrentRollback(t, pool); rollback != first {
 		t.Fatalf("derived rollback %q, want the previous live %q", rollback, first)
@@ -807,7 +823,7 @@ func TestNASCleanupDayGSSProvenHoldStaysWithoutACompletedLoad(t *testing.T) {
 	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	// The index exists but the import never completed.
 	dayGSSIndexOnly(exec, []string{live, rollback})
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
 	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
@@ -1128,7 +1144,7 @@ func TestNASCleanupDayGSSLoadCountLookupStaysOffTheAttribution(t *testing.T) {
 		cleanupSHA([]byte(digest+"scale")), digest, live, rollback, gens); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSPublish(t, exec, live)
 	if _, err := pool.Exec(ctx, `INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id)
  SELECT g,n FROM unnest($1::text[]) g CROSS JOIN generate_series(1,70000) n ON CONFLICT DO NOTHING`, gens); err != nil {
 		t.Fatal(err)
