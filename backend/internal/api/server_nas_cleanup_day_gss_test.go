@@ -616,30 +616,116 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileAttributionIsShortForLive(t *testin
 	dayGSSHeldByTheRuleAlone(t, ctx, pool, store, 1)
 }
 
-// TestNASCleanupDayGSSProvenHoldStaysWithAThirdIndexedGeneration: an index
-// naming live, rollback and one more generation cannot prove the 0261 hold is an
-// older generation's, so the clip with no generation row stays held.
-func TestNASCleanupDayGSSProvenHoldStaysWithAThirdIndexedGeneration(t *testing.T) {
-	pool, exec, _, store := dayGSSReady(t, "gss_oldgen_three")
+// dayGSSLoadRollback records one completion row of that index that also records
+// the rollback generation, as a 0281-or-later import does.
+func dayGSSLoadRollback(exec func(string, ...any), digest string, gens []string, rows int64, live, rollback string) {
+	exec(`INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added)
+ SELECT $1,$2,$3,$6,jsonb_object_agg(g,$4::bigint),cardinality($5::text[])*$4,cardinality($5::text[])*$4,cardinality($5::text[]),0
+ FROM unnest($5::text[]) g`, cleanupSHA([]byte(digest+"rollback")), digest, live, rows, gens, rollback)
+}
+
+// TestNASCleanupDayGSSSupersetIndexReleasesProvenOlderSources: generations only
+// grow (0280), so once a third generation is published every index names live,
+// rollback and that older one. The load still proves the roster complete over
+// exactly the live and rollback generations, so an older generation's source is
+// still provably not one the owner keeps - where 0282 required the index to be
+// exactly live + rollback and so never released again.
+func TestNASCleanupDayGSSSupersetIndexReleasesProvenOlderSources(t *testing.T) {
+	pool, exec, _, store := dayGSSReady(t, "gss_oldgen_superset")
 	ctx := context.Background()
 	live, rollback, third := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
-	// Live + rollback + one more: the load's index proves nothing about an
-	// unattributed 0261 hold, so it stays held.
 	gens := []string{live, rollback, third}
 	digest := dayGSSIndexOnly(exec, gens)
-	dayGSSLoad(exec, digest, gens, 1, live)
-	dayGSSAttributeCounts(exec, gens, 1)
+	dayGSSLoadRollback(exec, digest, gens, 1, live, rollback)
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSAttributeCounts(exec, gens, 1)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
-	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
-	dayGSSHeldByTheRuleAlone(t, ctx, pool, store, 1)
-	var generation string
-	var known bool
-	if err := pool.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
+	// Clip 1 is a 0261 hold the roster attributed to no generation at all; clip 2
+	// the roster recorded only as a source of the third, older generation. Neither
+	// can be a live or rollback source, so the GSS rule holds neither.
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1),(2)`)
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,2)`, third)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1, 2}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a superset index held an older-generation-only source: %v %v", held, err)
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(1)`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("the unattributed hold answered %d rows, want none: %v", rows, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(2)`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("the older-generation source answered %d rows, want none: %v", rows, err)
+	}
+	var heldSQL bool
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false) OR nas_cleanup_day_clip_held(2,false)`).Scan(&heldSQL); err != nil || heldSQL {
+		t.Fatalf("the conservative SQL predicate still holds an older source: %v %v", heldSQL, err)
+	}
+}
+
+// TestNASCleanupDayGSSSupersetIndexStillHoldsLiveAndRollback: a superset index
+// proves the live and rollback generations, not that their outputs are on R2.
+// A live source with a 404 output stays held, a rollback source with an
+// unverified output stays held, and a load that records no rollback over a
+// three-generation index still counts the third generation as rollback.
+func TestNASCleanupDayGSSSupersetIndexStillHoldsLiveAndRollback(t *testing.T) {
+	pool, exec, bucket, store := dayGSSReady(t, "gss_superset_held")
+	ctx := context.Background()
+	live, rollback, third := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	gens := []string{live, rollback, third}
+	digest := dayGSSIndexOnly(exec, gens)
+	dayGSSLoadRollback(exec, digest, gens, 1, live, rollback)
+	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSAttributeCounts(exec, gens, 1)
+	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
+	gssClip(t, exec, 2, "2026-09-12", "113000", 100)
+	liveOut := dayGSSOutput{generation: live, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("e", 64) + "/manifest", body: []byte{5}}
+	rollbackOut := dayGSSOutput{generation: rollback, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("f", 64) + "/manifest", body: []byte{6, 6}}
+	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1),(2)`)
+	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1),($2,2)`, live, rollback)
+	exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,1,$3,$4)`, liveOut.generation, liveOut.key, liveOut.size(), liveOut.etag())
+	exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ VALUES($1,$2,2,$3,$4)`, rollbackOut.generation, rollbackOut.key, rollbackOut.size(), rollbackOut.etag())
+	// The live source's output 404s in a three-generation index: held, receipted.
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{Phase: "permit"}); err != nil || len(held) != 1 {
+		t.Fatalf("a live source with a 404 output was released: %v %v", held, err)
+	}
+	var verdict string
+	if err := pool.QueryRow(ctx, `SELECT verdict FROM nas_cleanup_day_gss_receipts WHERE clip_id=1 ORDER BY id DESC LIMIT 1`).Scan(&verdict); err != nil {
 		t.Fatal(err)
 	}
-	if generation != "" || known {
-		t.Fatalf("a three-generation index answered %q known=%v, want the unattributed row", generation, known)
+	if verdict != cleanupDayGSSMissing {
+		t.Fatalf("404 verdict: %q", verdict)
+	}
+	// The rollback source's output is unverified: held until its HEAD answers.
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{2}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("an unverified rollback source was released: %v %v", held, err)
+	}
+	bucket.put(rollbackOut.key, rollbackOut.body)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{2}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
+		t.Fatalf("a present rollback output did not release the clip: %v %v", held, err)
+	}
+	// A load that records no rollback and has no distinct previous live over the
+	// same three-generation index counts every non-live generation as rollback,
+	// so the third generation's source stays held too.
+	pool2, exec2, _, store2 := dayGSSReady(t, "gss_superset_norollback")
+	digest2 := dayGSSIndexOnly(exec2, gens)
+	dayGSSLoad(exec2, digest2, gens, 1, live)
+	exec2(`UPDATE gss_public_generation_pin SET generation=$1`, live)
+	dayGSSAttributeCounts(exec2, gens, 1)
+	gssClip(t, exec2, 1, "2026-09-12", "103000", 100)
+	exec2(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,1)`, third)
+	exec2(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1) ON CONFLICT DO NOTHING`)
+	if held, err := cleanupDayGSSHeld(ctx, pool2, store2, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 {
+		t.Fatalf("a no-rollback superset index released the third generation's source: %v %v", held, err)
+	}
+	var generation string
+	var known bool
+	if err := pool2.QueryRow(ctx, `SELECT generation,object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&generation, &known); err != nil {
+		t.Fatal(err)
+	}
+	if generation != third || known {
+		t.Fatalf("no-rollback source answered %q known=%v, want an unattributed %q row", generation, known, third)
 	}
 }
 
