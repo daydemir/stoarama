@@ -182,8 +182,16 @@ func feedKeep28Refresh(ctx context.Context, pool *pgxpool.Pool, o finishRefreshO
 	return admitted, nil
 }
 func queueKeep28Refresh(ctx context.Context, pool *pgxpool.Pool, o finishRefreshOptions, p inverseProtection, epoch int64, i api.NASR2CopyItem, etag, policy string, status *finishStatus) (bool, error) {
-	if api.ValidateNASR2CopyItem(i) != nil {
-		return false, nil
+	// The refresh lane re-admits a verified copy against the live authority,
+	// read here in its own short transaction.
+	{
+		windows, err := api.Keep20AuthorityWindows(ctx, pool)
+		if err != nil {
+			return false, err
+		}
+		if api.ValidateNASR2CopyItemWithWindows(i, windows) != nil {
+			return false, nil
+		}
 	}
 	// Busy locks are awaited with the same bounds as admission itself.
 	begin := func(ctx context.Context) (pgx.Tx, error) {

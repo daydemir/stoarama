@@ -22,7 +22,7 @@ import (
 )
 
 // nas_cleanup_best14_days (0287) is the authoritative Best-14 stream-day set
-// the NAS day lane refuses.
+// the NAS lanes read.
 //
 // The lane used to derive Best-14 from the pinned keep-20 row (best_start =
 // keep_start + 3 d). Production finding (Nov 29): for 12 streams that derivation
@@ -35,12 +35,15 @@ import (
 //
 // A load is one transaction under its own advisory lock: every row names a
 // catalogued recording of one stream and a local date, each recording names 14
-// consecutive days, and a stream's days all come from one recording. The
-// latest completed load is what the server reads, and a stream it does not name
-// has no provable Best-14 set, so every one of its days stays.
+// consecutive days, and a stream's days all come from one recording. The load
+// is stamped with the generation the public delivery pin serves (0290), so the
+// keep window it defines follows publication: a ledger whose generation is not
+// the served one is recorded as history and never becomes authority. A stream
+// the authority does not name has no provable Best-14 set, so every one of its
+// days stays.
 
 const nasBest14Usage = `usage:
-  stoaramactl nas-best14-days load --days TSV --expected-sha256 SHA [--json]
+  stoaramactl nas-best14-days load --days TSV --expected-sha256 SHA [--generation GEN] [--json]
       TSV with a header naming recording_id, stream_id and local_date (the
       GSS ledger's own best14-days.tsv: hours_08_19 and any other columns are
       ignored). --expected-sha256 is required: the load refuses a missing or
@@ -49,6 +52,10 @@ const nasBest14Usage = `usage:
       stream; each recording must name exactly 14 consecutive days, and a
       stream's days must come from one recording. The load is append-only and
       one transaction.
+      The load is stamped with the generation the public delivery pin serves
+      (gss_public_generation_pin), so the keep window it defines follows
+      publication: a ledger loaded while the pin names another generation is
+      recorded as history and is never the authority.
   stoaramactl nas-best14-days status [--json]`
 
 // nasBest14Day is one ledger row: the GSS recording, its stream, and the local
@@ -135,11 +142,12 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 		fs := flag.NewFlagSet("nas-best14-days load", flag.ExitOnError)
 		days := fs.String("days", "", "TSV of the GSS best-14 ledger days")
 		expected := fs.String("expected-sha256", "", "required reviewed ledger digest (64 lowercase hex)")
+		generation := fs.String("generation", "", "the served public generation this ledger describes (default: read it from the live pin)")
 		asJSON := fs.Bool("json", false, "emit a JSON summary")
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" || *expected == "" {
 			log.Fatal(nasBest14Usage)
 		}
-		summary, err := loadNASBest14Days(ctx, cfg, *days, *expected)
+		summary, err := loadNASBest14Days(ctx, cfg, *days, *expected, *generation)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -160,22 +168,35 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 		}
 		defer pool.Close()
 		var loads, streams, dayCount int64
-		var digest *string
+		var digest, generation *string
+		var authoritative *int64
 		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM nas_cleanup_best14_loads),
   (SELECT count(DISTINCT stream_id) FROM nas_cleanup_best14_days)
    ,(SELECT count(*) FROM nas_cleanup_best14_days),
-  (SELECT days_sha256 FROM nas_cleanup_best14_loads ORDER BY id DESC LIMIT 1)`).Scan(&loads, &streams, &dayCount, &digest); err != nil {
+  (SELECT days_sha256 FROM nas_cleanup_best14_loads ORDER BY id DESC LIMIT 1),
+  (SELECT generation FROM nas_cleanup_best14_loads ORDER BY id DESC LIMIT 1),
+  nas_cleanup_best14_current()`).Scan(&loads, &streams, &dayCount, &digest, &generation, &authoritative); err != nil {
 			log.Fatal("Best-14 ledger unavailable")
 		}
 		if *asJSON {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"loads": loads, "loaded": digest != nil,
-				"days_sha256": digest, "streams": streams, "days": dayCount})
+				"days_sha256": digest, "generation": generation, "authoritative_load": authoritative,
+				"streams": streams, "days": dayCount})
 		} else {
 			loaded := "never"
 			if digest != nil {
 				loaded = *digest
 			}
-			fmt.Printf("Best-14 ledger: %d loads, %d streams, %d days (latest load: %s)\n", loads, streams, dayCount, loaded)
+			authority := "none (no load matches the served generation)"
+			if authoritative != nil {
+				authority = strconv.FormatInt(*authoritative, 10)
+			}
+			gen := "none"
+			if generation != nil {
+				gen = *generation
+			}
+			fmt.Printf("Best-14 ledger: %d loads, %d streams, %d days (latest load: %s, generation: %s)\nauthoritative load: %s\n",
+				loads, streams, dayCount, loaded, gen, authority)
 		}
 	default:
 		log.Fatal(nasBest14Usage)
@@ -185,7 +206,7 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 // loadNASBest14Days validates the ledger, proves every row resolves to a
 // catalogued recording of its stream, and records the load in one transaction.
 // A partial import never commits.
-func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected string) (map[string]any, error) {
+func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected, generation string) (map[string]any, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, errors.New("days file unreadable")
@@ -235,9 +256,22 @@ func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected st
 	for _, day := range days {
 		streams[day.StreamID] = true
 	}
+	// Stamp the load with the generation the public delivery pin serves. A
+	// missing pin refuses the load: a ledger with no served generation could
+	// only be history, and recording it as authority would move every window
+	// away from what the page actually serves. --generation restates the pin
+	// the loader already verified live; a different value refuses, so a ledger
+	// built for another generation can never be recorded as the live one.
+	var pinned string
+	if err := tx.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&pinned); err != nil {
+		return nil, errors.New("the public delivery generation pin is unavailable")
+	}
+	if generation != "" && generation != pinned {
+		return nil, fmt.Errorf("the ledger names generation %s but the public delivery pin serves %s", generation, pinned)
+	}
 	var loadID int64
-	if err := tx.QueryRow(ctx, `INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams)
- VALUES($1,$2,$3) RETURNING id`, digest, len(days), len(streams)).Scan(&loadID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ VALUES($1,$2,$3,$4) RETURNING id`, digest, len(days), len(streams), pinned).Scan(&loadID); err != nil {
 		return nil, errors.New("Best-14 ledger completion record failed")
 	}
 	// One transaction, one row per day: the same trigram-free zip the loader
@@ -253,7 +287,7 @@ func loadNASBest14Days(ctx context.Context, cfg config.Config, path, expected st
 	if err := tx.Commit(ctx); err != nil {
 		return nil, errors.New("Best-14 ledger import failed")
 	}
-	return map[string]any{"phase": "BEST14_DAYS_LOADED", "days_sha256": digest, "load_id": loadID,
+	return map[string]any{"phase": "BEST14_DAYS_LOADED", "days_sha256": digest, "load_id": loadID, "generation": pinned,
 		"days": len(days), "streams": len(streams)}, nil
 }
 

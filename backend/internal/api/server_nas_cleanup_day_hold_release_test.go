@@ -43,7 +43,8 @@ func dayHoldLedgerReady(t *testing.T, pool *pgxpool.Pool) bool {
 }
 
 // dayHoldLedger records one completed ledger load naming 14 consecutive days
-// for each stream it is given.
+// for each stream it is given, stamped with the served public generation (0290)
+// so it is the authority.
 func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64]string) {
 	t.Helper()
 	var streams, days int64
@@ -51,7 +52,8 @@ func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64
 		streams++
 		days += 14
 	}
-	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams) VALUES(repeat('0',64),$1,$2)`, days, streams)
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('0',64),$1,$2,generation FROM gss_public_generation_pin`, days, streams)
 	for stream, first := range streamDays {
 		exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),$1,$2,($3::date + n) FROM generate_series(0,13) n`,

@@ -717,11 +717,12 @@ class Runner:
         rows = json.loads(raw)
         require(len(rows) == 109, 'incomplete pinned policy')
         # Keep-everything streams stay whole in R2; their NAS copies use the same
-        # window and, like every file here, leave only with a verified R2 copy.
-        self.windows = {r['stream_id']: (timestamp(r['start_at']), timestamp(r['end_at'])) for r in rows}
-        self.timezones = {r['stream_id']: r['timezone'] for r in rows}
+        # live window and, like every file here, leave only with a verified R2
+        # copy. The pin supplies identity (timezone, keep_everything) only; the
+        # window edges come from the live ledger authority (load_day_windows).
+        self.pinned_timezones = {r['stream_id']: r['timezone'] for r in rows}
         self.keep_everything = {r['stream_id'] for r in rows if r['keep_everything'] is True}
-        require(len(self.windows) == 109, 'incomplete pinned policy')
+        require(len(self.pinned_timezones) == 109, 'incomplete pinned policy')
         require((repo / POLICY).read_bytes() == raw, 'checkout keep20 policy differs from origin/main')
         # The Best-14 winner rides in the retained 28-day selection the active
         # window is derived from; the server validates exactly that provenance.
@@ -729,25 +730,55 @@ class Runner:
         require(hashlib.sha256(legacy).hexdigest() == LEGACY_POLICY_SHA, 'origin/main keep28 policy differs')
         legacy_rows = json.loads(legacy)
         require(len(legacy_rows) == 109, 'incomplete retained policy')
-        # The pinned winner stays provenance; the day lane's Best-14 refusal uses
-        # the live ledger load instead (load_best14_days), which is what the
-        # server enforces.
+        # The pinned winner stays provenance; the day lane's window and its
+        # Best-14 refusal use the live ledger load instead (load_day_windows).
         self.best14_pin = {r['stream_id']: r['best_start'] for r in legacy_rows}
-        require(set(self.best14_pin) == set(self.windows), 'Best-14 pin covers different streams than keep 20')
+        require(set(self.best14_pin) == set(self.pinned_timezones), 'Best-14 pin covers different streams than keep 20')
         folders = command(['git', '-C', str(repo), 'show', 'origin/main:' + FOLDERS])
         require(hashlib.sha256(folders).hexdigest() == FOLDERS_SHA, 'origin/main reviewed folder map differs')
         self.folders = json.loads(folders)
 
+    def load_day_windows(self):
+        """The live keep window authority (0290): the served generation's Best-14
+        days plus three local days on each end, read straight from the database.
+
+        Both the per-file lane and the day lane read these, so both windows are
+        the same function of the same ledger. The frozen pin is not the window: it
+        only says which stream is Keep Everything. An empty authority (no load for
+        the served generation) means no stream is in-window, so nothing is
+        planned - the fail-closed direction."""
+        body = self.query("""SELECT coalesce(json_object_agg(stream_id::text,
+ json_build_object('start_at',start_at,'end_at',end_at,'timezone',timezone,'keep_everything',keep_everything)),'{}'::json)
+ FROM (SELECT stream_id,timezone,start_at,end_at,keep_everything FROM nas_cleanup_day_window_all()) w""",
+                          'keep window authority query')
+        require(isinstance(body, dict), 'keep window authority is invalid')
+        windows, timezones, keep_everything = {}, {}, set()
+        for sid, w in body.items():
+            require(isinstance(w, dict) and isinstance(w.get('timezone'), str) and w['timezone']
+                    and isinstance(w.get('start_at'), str) and isinstance(w.get('end_at'), str)
+                    and type(w.get('keep_everything')) is bool, 'keep window authority is invalid')
+            windows[int(sid)] = (timestamp(w['start_at']), timestamp(w['end_at']))
+            timezones[int(sid)] = w['timezone']
+            if w['keep_everything']:
+                keep_everything.add(int(sid))
+        require(set(keep_everything) <= set(windows), 'keep window authority is invalid')
+        self.windows, self.timezones = windows, timezones
+        # The keep-everything pin is a stream property from the authority row; the
+        # frozen manifest only confirms it for streams the authority names.
+        self.keep_everything = keep_everything
+        return windows
+
     def load_best14_days(self):
-        """The latest completed Best-14 ledger load (0287): stream -> its local dates, and the streams
-        it covers. A stream it does not name has no provable set, so every one of its days stays; an
-        unavailable read refuses the whole day run rather than letting a day through."""
+        """The authoritative Best-14 ledger load (0287 + 0290): stream -> its local dates, and the
+        streams it covers, read from the load the served generation's ledger defines. A stream it
+        does not name has no provable set, so every one of its days stays; an unavailable read refuses
+        the whole day run rather than letting a day through."""
         body = self.query("""SELECT json_build_object(
  'loaded',coalesce((SELECT json_agg(DISTINCT d.stream_id) FROM nas_cleanup_best14_days d
-   WHERE d.load_id=(SELECT max(id) FROM nas_cleanup_best14_loads)),'[]'),
+   WHERE d.load_id=nas_cleanup_best14_current()),'[]'),
  'days',coalesce((SELECT json_object_agg(s.stream_id::text,x.days) FROM (
    SELECT d.stream_id,json_agg(d.local_date::text ORDER BY d.local_date) days FROM nas_cleanup_best14_days d
-   WHERE d.load_id=(SELECT max(id) FROM nas_cleanup_best14_loads) GROUP BY d.stream_id) s),'{}'::json))""",
+   WHERE d.load_id=nas_cleanup_best14_current() GROUP BY d.stream_id) s),'{}'::json))""",
                          'Best-14 ledger query')
         require(isinstance(body, dict) and isinstance(body.get('loaded'), list) and isinstance(body.get('days'), dict),
                 'Best-14 ledger is invalid')
@@ -1650,6 +1681,7 @@ class Runner:
         self.load_policy()
         require(not self.status.get('deferred_streams'),
                 'prior deferred failure requires owner review before restart')
+        self.load_day_windows()
         require({int(k) for k in self.status.get('excluded_streams', {})} <= set(self.windows),
                 'excluded stream outside pinned policy; owner review required')
         self.check_delivery()
@@ -2068,6 +2100,7 @@ class Runner:
             self.validate_owner()
         self.per_file_closed()
         self.load_policy()
+        self.load_day_windows()
         active = self.active()
         pid = self.status.get('current_day_plan')
         require(not active['plans'] and active['batches'] == 0 and active['day_plans'] in ([], [pid]),

@@ -31,7 +31,10 @@ import (
 // stream the load does not name has no provable Best-14 set, so its days stay.
 func dayBest14Seed(t *testing.T, exec func(string, ...any)) {
 	t.Helper()
-	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams) VALUES(repeat('0',64),28,2)`)
+	// The load is stamped with the generation the public pin serves (0290), so
+	// it is the authority; an unstamped load is history and defines no window.
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('0',64),28,2,generation FROM gss_public_generation_pin`)
 	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19' + n FROM generate_series(0,13) n`)
 	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
@@ -430,7 +433,8 @@ func TestNASCleanupDayBest14LedgerIsAuthoritative(t *testing.T) {
 	// A newer completed load moves stream 3's Best-14 days to 2026-09-25..10-08,
 	// three weeks off its pinned window [2026-09-16, 2026-10-06): 2026-10-08 is
 	// outside keep 20 and inside the ledger, which the derived check called clean.
-	f.exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams) VALUES(repeat('1',64),28,2)`)
+	f.exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('1',64),28,2,generation FROM gss_public_generation_pin`)
 	f.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-25' + n FROM generate_series(0,13) n`)
 	f.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)

@@ -141,119 +141,24 @@ type NASR2CopyItem struct {
 	EndAt        time.Time     `json:"end_at"`
 }
 
-// ValidateNASR2CopyItem validates against the pinned 28-day selection. A
-// caller that also applies 0288's derived keep-20 widening uses
-// ValidateNASR2CopyItemWithWindows, so a widened Best-14 day is admitted for
-// copy instead of refused as outside footage.
-func ValidateNASR2CopyItem(i NASR2CopyItem) error {
-	_, windows, err := Keep28Policy()
+// ValidateNASR2CopyItemInAuthority validates one copy item against the
+// authoritative keep window read inside the caller's transaction: the served
+// generation's live Best-14 days widened by three local days on each end. A day
+// it does not name has no window and is refused. This is the only admission the
+// copy queue applies; the frozen 28-day pin is history and never admits a copy.
+func ValidateNASR2CopyItemInAuthority(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, i NASR2CopyItem) error {
+	windows, err := Keep20AuthorityWindows(ctx, q)
 	if err != nil {
 		return err
 	}
 	return ValidateNASR2CopyItemWithWindows(i, windows)
 }
 
-// ValidateNASR2CopyItemInWindows validates one item against a window map the
-// caller reads: the pinned 28-day selection, or the pinned selection widened by
-// 0288. Nil means the pinned selection only.
-func ValidateNASR2CopyItemInWindows(i NASR2CopyItem, windows map[int64]Keep28Window) error {
-	if windows == nil {
-		return ValidateNASR2CopyItem(i)
-	}
-	return ValidateNASR2CopyItemWithWindows(i, windows)
-}
-
-// Keep20EffectiveWindows is the pinned selection widened, per stream, by 0288's
-// effective keep-20 window. The two pins differ (0245's copy rule is bound to the
-// superseded 28-day selection; 0288 derives from the 20-day one), so this takes
-// the union: the earlier start and the later end of the two. It therefore only
-// ever widens, and a stream's R2-only Best-14 days - the 12 streams the live
-// ledger moved outside their pinned window - become copy candidates.
-//
-// A database that predates 0288 answers pinned-only, which is exactly the
-// selection it already enforced, so a missing migration never widens anything. A
-// failed read is an error, never a silent pin.
-func Keep20EffectiveWindows(ctx context.Context, q interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}) (map[int64]Keep28Window, error) {
-	_, windows, err := Keep28Policy()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := readKeep20Effective(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	return widenKeep20Windows(windows, rows), nil
-}
-
-// readKeep20Effective reads 0288's effective windows, or nothing when the
-// migration is not present. A database that predates 0288 answers pinned-only,
-// which is exactly the selection it already enforced, so a missing migration
-// never widens anything. Every other failure propagates.
-//
-// The presence probe is deliberately non-erroring: `to_regclass` answers NULL for
-// a missing relation instead of raising. That matters inside a copy transaction -
-// a query that raises aborts the whole transaction (25P02), so probing by
-// querying the view and swallowing 42P01 would poison every statement after it.
-func readKeep20Effective(ctx context.Context, q interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}) ([]Keep20WindowWidening, error) {
-	const probe = `SELECT to_regclass('nas_media_keep20_effective_windows') IS NOT NULL`
-	present := false
-	rows, err := q.Query(ctx, probe)
-	if err != nil {
-		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
-	}
-	for rows.Next() {
-		if err := rows.Scan(&present); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
-	}
-	if !present {
-		return nil, nil
-	}
-	rows, err = q.Query(ctx, Keep20EffectivesSQL)
-	if err != nil {
-		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
-	}
-	defer rows.Close()
-	var list []Keep20WindowWidening
-	for rows.Next() {
-		var g Keep20WindowWidening
-		if err := rows.Scan(&g.StreamID, &g.Timezone, &g.PinnedFrom, &g.PinnedTo, &g.From, &g.To); err != nil {
-			return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
-		}
-		list = append(list, g)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
-	}
-	return list, nil
-}
-
-// ValidateNASR2CopyItemIn20 validates one copy item against the effective
-// keep-20 windows read inside the copy transaction: the pinned selection
-// widened by 0288. A widened Best-14 day is inside keep-20, so its raw is a
-// copy candidate; a day outside both windows is still refused.
-func ValidateNASR2CopyItemIn20(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) error {
-	windows, err := Keep20EffectiveWindows(ctx, tx)
-	if err != nil {
-		return err
-	}
-	return ValidateNASR2CopyItemWithWindows(i, windows)
-}
-
-// ValidateNASR2CopyItemWithWindows validates one copy item against the windows
-// the caller read: the pinned selection, or the pinned selection widened by
-// 0288. Widening only adds days, so this can admit an item the pinned-only
-// validation refuses and never the reverse.
+// ValidateNASR2CopyItemWithWindows validates one item against a window map the
+// caller read from the authority. An empty map (no authoritative ledger, or a
+// stream it does not name) refuses every item: unknown keeps.
 func ValidateNASR2CopyItemWithWindows(i NASR2CopyItem, windows map[int64]Keep28Window) error {
 	w, ok := windows[i.StreamID]
 	if !ok || (i.Kind != NASR2CopyRaw && i.Kind != NASR2CopyCollated && i.Kind != NASR2CopyStitchOutput) || i.SourceID <= 0 || i.RecordingID <= 0 ||
@@ -261,7 +166,7 @@ func ValidateNASR2CopyItemWithWindows(i NASR2CopyItem, windows map[int64]Keep28W
 		!validNASRelativePath(i.RelativePath) || (i.Kind != NASR2CopyStitchOutput && nasInventoryExcludedPath(i.RelativePath)) ||
 		strings.ContainsRune(i.RelativePath, 0) || strings.HasPrefix(i.RelativePath, ".") ||
 		i.StartAt.IsZero() || !i.EndAt.After(i.StartAt) || !i.StartAt.Before(w.End) || !i.EndAt.After(w.Start) {
-		return errors.New("invalid copy identity or object outside pinned keep28; no item may be silently omitted")
+		return errors.New("invalid copy identity or object outside the live keep window; no item may be silently omitted")
 	}
 	for _, p := range strings.Split(i.RelativePath, "/") {
 		if strings.HasPrefix(p, ".") {
@@ -290,7 +195,7 @@ func (e *NASR2CopySourceReadError) Error() string { return e.Err.Error() }
 func (e *NASR2CopySourceReadError) Unwrap() error { return e.Err }
 
 func LoadNASR2CopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) (json.RawMessage, error) {
-	if err := ValidateNASR2CopyItemIn20(ctx, tx, i); err != nil {
+	if err := ValidateNASR2CopyItemInAuthority(ctx, tx, i); err != nil {
 		return nil, errors.Join(errNASR2CopySourceIdentity, err)
 	}
 	if i.Kind == NASR2CopyStitchOutput {
@@ -310,13 +215,14 @@ func LoadNASR2CopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) (json.
 		}
 		return nil, &NASR2CopySourceReadError{Err: err}
 	}
-	_, windows, err := Keep28Policy()
+	windows, err := Keep20AuthorityWindows(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	if source.streamID != i.StreamID || source.bucket != i.Bucket || source.key != i.ObjectKey || source.sha != i.SHA256 ||
+	w, ok := windows[source.streamID]
+	if !ok || source.streamID != i.StreamID || source.bucket != i.Bucket || source.key != i.ObjectKey || source.sha != i.SHA256 ||
 		source.size != i.SizeBytes || source.path != i.RelativePath || !source.start.Equal(i.StartAt) ||
-		!source.end.Equal(i.EndAt) || source.timezone != windows[source.streamID].Timezone || source.purged || source.held {
+		!source.end.Equal(i.EndAt) || source.timezone != w.Timezone || source.purged || source.held {
 		return nil, fmt.Errorf("%w: %s", errNASR2CopySourceIdentity, "copy source changed, held, retired or outside policy")
 	}
 	// Raw and collated namespaces are disjoint (joined/ is refused above).

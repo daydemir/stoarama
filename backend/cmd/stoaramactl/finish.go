@@ -275,9 +275,9 @@ func finishCandidateSQL(predicate string) string {
 		`) SELECT * FROM eligible c WHERE NOT nas_cleanup_file_reserved('raw',c.id) ORDER BY c.stream_id,c.id LIMIT $3`
 }
 
-// finishPolicyJSON is the pinned selection as window rows. A caller that also
-// admits 0288's widened keep-20 uses finishEffectivePolicyJSON, so the 12
-// streams' R2-only Best-14 days are candidates for their NAS copy.
+// finishPolicyJSON is the frozen pin as window rows. It is provenance only: the
+// finish tick's candidate selection reads the live authority through
+// finishAuthorityPolicyJSON, never this.
 func finishPolicyJSON() ([]byte, error) {
 	_, windows, err := api.Keep28Policy()
 	if err != nil {
@@ -286,12 +286,12 @@ func finishPolicyJSON() ([]byte, error) {
 	return finishWindowsJSON(windows)
 }
 
-// finishEffectivePolicyJSON is the pinned selection widened by 0288's derived
-// keep-20, read inside the candidate transaction. A stream the ledger widens
-// has its Best-14 days inside keep-20, so its raws become copy candidates; a
-// stream the ledger does not name keeps exactly its pinned window.
-func finishEffectivePolicyJSON(ctx context.Context, tx pgx.Tx) ([]byte, error) {
-	windows, err := api.Keep20EffectiveWindows(ctx, tx)
+// finishAuthorityPolicyJSON is the live keep window authority, read inside the
+// candidate transaction: the served generation's Best-14 days plus three local
+// days on each end (0290). A stream the served ledger does not name has no row,
+// so it has no copy candidate. There is no pinned or widen-only fallback.
+func finishAuthorityPolicyJSON(ctx context.Context, tx pgx.Tx) ([]byte, error) {
+	windows, err := api.Keep20AuthorityWindows(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -342,10 +342,10 @@ func finishCandidates(ctx context.Context, pool *pgxpool.Pool, limit int) ([]api
 		if err != nil {
 			return nil, 0, finishDBError(finishCandidateBegin, selection.tier, err)
 		}
-		// The effective keep-20 windows are read in the same transaction as the
-		// candidates, so a widened Best-14 day is selected and an unproven
-		// widening can never widen what a copy takes.
-		data, err := finishEffectivePolicyJSON(ctx, tx)
+		// The live keep window authority is read in the same transaction as the
+		// candidates, so a selected day is one the served ledger names and an
+		// unknown stream can never be selected.
+		data, err := finishAuthorityPolicyJSON(ctx, tx)
 		if err != nil {
 			rollbackFinishCandidateTx(tx)
 			return nil, 0, finishDBError(finishCandidateQuery, selection.tier, err)

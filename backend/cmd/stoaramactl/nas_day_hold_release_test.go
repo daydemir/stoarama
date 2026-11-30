@@ -28,11 +28,13 @@ const (
 )
 
 // dayReleaseBest14 records one completed authoritative Best-14 load (#704, 0287)
-// on the real ledger tables the migrated schema already has. It never creates
+// on the real ledger tables the migrated schema already has, stamped with the
+// served public generation (0290) so it is the authority. It never creates
 // them: 0287 owns their shape, their append-only triggers and their ordering.
 func dayReleaseBest14(t *testing.T, exec func(string, ...any)) {
 	t.Helper()
-	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams) VALUES(repeat('0',64),14,1)`)
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('0',64),14,1,generation FROM gss_public_generation_pin`)
 	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,(date '2026-09-19' + n) FROM generate_series(0,13) n`)
 }

@@ -67,9 +67,12 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		limit = nasR2FastCopyBatchSize
 	}
 	limit = min(max(1, limit), nasR2FastCopyBatchMax)
-	policy, _, err := Keep28Policy()
+	// The queue's admission is the live ledger authority, read once here and
+	// re-read inside the lease transaction below. The frozen copy policy digest
+	// is kept only as the item's recorded identity, never as the window.
+	windows, err := Keep20AuthorityWindows(ctx, s.pool)
 	if err != nil {
-		util.WriteError(w, 503, "copy policy unavailable")
+		util.WriteError(w, 503, "copy window authority unavailable")
 		return
 	}
 	rows, err := s.pool.Query(ctx, `SELECT q.id,q.item,q.policy_sha256,q.work_mode,coalesce(c.etag,'')
@@ -95,18 +98,12 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 
 	// HEAD and signing run without database locks. Nothing is returned until
 	// the copy admission lock protects source revalidation and lease commit.
-	for _, c := range candidates {
-		if c.PolicySHA256 != policy {
-			util.WriteError(w, 409, "copy policy changed")
-			return
-		}
-	}
 	var group errgroup.Group
 	group.SetLimit(16)
 	for i := range candidates {
 		c := &candidates[i]
 		group.Go(func() error {
-			if ValidateNASR2CopyItem(c.Item) != nil || c.Item.Kind != NASR2CopyRaw || c.Item.Bucket != s.r2.Bucket() {
+			if ValidateNASR2CopyItemWithWindows(c.Item, windows) != nil || c.Item.Kind != NASR2CopyRaw || c.Item.Bucket != s.r2.Bucket() {
 				c.reason = NASR2CopySourceChanged
 				return nil
 			}

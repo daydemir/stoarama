@@ -239,19 +239,32 @@ func TestNASR2CopyNoDailyCapWithActiveCleanup(t *testing.T) {
 	}
 }
 
-func TestNASR2CopyWindowIsDisjointFromCleanup(t *testing.T) {
+// TestNASR2CopyAdmissionIsTheLiveWindow: a copy item is admitted only when it
+// overlaps the window map the caller read from the ledger authority, and an
+// empty authority (unknown stream, no served ledger) admits nothing. The frozen
+// 28-day pin is not consulted, so a pinned day outside the live window is
+// refused and a live day outside the pin is admitted.
+func TestNASR2CopyAdmissionIsTheLiveWindow(t *testing.T) {
 	_, i := copyTestFixture(t)
-	p, err := cleanupEmbeddedKeep28Policy()
+	_, frozen, err := Keep28Policy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := p.Streams[i.StreamID]
-	for _, bounds := range [][2]time.Time{{w.start.Add(-time.Minute), w.start}, {w.start, w.start.Add(time.Minute)}, {w.start.Add(-time.Minute), w.start.Add(time.Minute)}, {w.end.Add(-time.Minute), w.end.Add(time.Minute)}, {w.end, w.end.Add(time.Minute)}} {
+	w := frozen[i.StreamID]
+	live := map[int64]Keep28Window{i.StreamID: {StreamID: i.StreamID, Start: w.Start.AddDate(0, 0, 40), End: w.End.AddDate(0, 0, 40)}}
+	for _, bounds := range [][2]time.Time{{w.Start.Add(-time.Minute), w.Start}, {w.Start, w.Start.Add(time.Minute)}} {
 		i.StartAt, i.EndAt = bounds[0], bounds[1]
-		copyAllowed := ValidateNASR2CopyItem(i) == nil
-		if copyAllowed == p.outside(i.StreamID, i.StartAt, i.EndAt) {
-			t.Fatalf("non-complementary bounds %v", bounds)
+		if err := ValidateNASR2CopyItemWithWindows(i, live); err == nil {
+			t.Fatalf("a pinned day outside the live window was admitted: %v", bounds)
 		}
+	}
+	lw := live[i.StreamID]
+	i.StartAt, i.EndAt = lw.Start.Add(time.Minute), lw.Start.Add(2*time.Minute)
+	if err := ValidateNASR2CopyItemWithWindows(i, live); err != nil {
+		t.Fatalf("a live-window item was refused: %v", err)
+	}
+	if err := ValidateNASR2CopyItemWithWindows(i, map[int64]Keep28Window{}); err == nil {
+		t.Fatal("an empty authority admitted the item")
 	}
 }
 

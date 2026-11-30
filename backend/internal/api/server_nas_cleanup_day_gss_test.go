@@ -524,7 +524,7 @@ COMMIT`)
 		t.Fatalf("a KE-only hold now reaches the GSS rule: %v %v", held, err)
 	}
 	for _, day := range []string{"2026-09-20", "2026-09-25"} {
-		if _, _, _, err := cleanupDayStatic(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)),
+		if _, _, _, err := cleanupDayStatic(ctx, pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)),
 			LocalDate: day, StreamID: 3, Files: 1, Bytes: 1}); err == nil {
 			t.Errorf("day %s inside the pinned windows qualified", day)
 		}
@@ -991,7 +991,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	}
 	// keep-20 and Best-14 days are refused before any GSS proof.
 	for _, day := range []string{"2026-09-20", "2026-09-25", "2026-10-05"} {
-		if _, _, _, err := cleanupDayStatic(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)),
+		if _, _, _, err := cleanupDayStatic(ctx, pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)),
 			LocalDate: day, StreamID: 3, Files: 1, Bytes: 1}); err == nil {
 			t.Errorf("day %s inside the pinned windows qualified", day)
 		}
@@ -1008,7 +1008,11 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		t.Fatalf("a missing live output did not hold the unit: %v", err)
 	}
 	_ = entries
-	if err := cleanupDayInventoryCheck(ctx, pool, u, nil); err == nil {
+	w, _, _, werr := cleanupDayStatic(ctx, pool, u)
+	if werr != nil {
+		t.Fatalf("static: %v", werr)
+	}
+	if err := cleanupDayInventoryCheck(ctx, pool, w, u, nil); err == nil {
 		t.Fatal("a directory-mode unit with no inventory qualified")
 	}
 }

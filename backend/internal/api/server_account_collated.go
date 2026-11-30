@@ -128,8 +128,8 @@ var collatedEligibilitySQL = `
 	     AND (EXISTS (SELECT 1 FROM clip_storage_billing_contracts hold
 	      JOIN unnest(o.source_clip_ids) source_id ON source_id=hold.clip_id WHERE hold.mode='` + nasdelivery.HoldContractMode + `')
 	      OR (` + collatedGateSQL + `
-	       AND EXISTS (SELECT 1 FROM nas_media_keep20_windows w
-	        WHERE w.stream_id=r.stream_id AND o.start_at<w.end_at AND o.end_at>w.start_at)))
+	       AND EXISTS (SELECT 1 FROM nas_media_keep20_effective_windows w
+	        WHERE w.stream_id=r.stream_id AND o.start_at<w.end_at_effective AND o.end_at>w.start_at_effective)))
 	     AND NOT EXISTS (SELECT 1 FROM recording_collation_hours newer
 	      WHERE newer.recording_id=h.recording_id AND newer.local_date=h.local_date
 	       AND newer.delivery_hour=h.delivery_hour AND newer.generation>h.generation)
