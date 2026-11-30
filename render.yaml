@@ -62,6 +62,9 @@ services:
   - type: web
     name: stoarama-api
     env: go
+    # SIGTERM to SIGKILL on deploy: Render's maximum, so the API's 290 s
+    # Shutdown can drain in-flight downloads (QA-9 follow-up).
+    maxShutdownDelaySeconds: 300
     rootDir: backend
     autoDeployTrigger: commit
     # Vendor the exact same pinned linux ffmpeg/ffprobe pair as the joined

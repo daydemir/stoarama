@@ -194,7 +194,10 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	cancelRoot()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// Let in-flight requests, above all long GSS downloads, drain on a deploy.
+	// Render waits maxShutdownDelaySeconds (render.yaml, its 300 s maximum)
+	// after SIGTERM before it kills the instance; stop just under that.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 290*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown error: %v", err)
