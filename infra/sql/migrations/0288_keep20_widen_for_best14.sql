@@ -35,6 +35,14 @@
 -- A copy item for a widened best-14 day is therefore admitted, and the day lane
 -- treats the day as in-window. Nothing here grants deletion authority: a window
 -- only ever grows, so every file it already protected still is.
+--
+-- What does NOT move is who each predicate admits. 0236's `nas_media_keep20_span`
+-- and `nas_media_keep20_scope` exclude Keep Everything, and 0245 deliberately
+-- kept that and admitted Keep Everything only through `pinned_span` (collated)
+-- and `copy_item` (copy). The effective view has a row for every pinned stream,
+-- ledger or not, so that exclusion is restated in both predicates here. Dropping
+-- it would widen raw/joined delivery and the stitch scope to Keep Everything
+-- before any ledger load and for days no ledger names.
 
 -- One row per pinned stream: the pinned bounds and the effective ones, which
 -- only ever move outwards.
@@ -60,13 +68,16 @@ SELECT stream_id, timezone, keep_everything,
  end_at AS pinned_end_at
 FROM proposed;
 
--- The raw/collated span: 0236's definition over the effective window. A stream
--- the ledger does not widen answers its pinned bounds unchanged.
+-- The raw span: 0236's definition over the effective window, Keep Everything
+-- still excluded. The effective view has a row for every pinned stream, so the
+-- exclusion has to travel with the predicate; without it a Keep Everything
+-- stream would answer 1 here and 0245's split would be lost. A stream the ledger
+-- does not widen answers its pinned bounds unchanged.
 CREATE OR REPLACE FUNCTION nas_media_keep20_span(stream bigint,tz text,a timestamptz,b timestamptz) RETURNS integer LANGUAGE sql STABLE AS $$
  SELECT coalesce((SELECT CASE WHEN a IS NULL OR b IS NULL OR b<=a OR a<'2020-01-01' OR b>='2028-01-01'
   OR timezone<>tz OR tz IS NULL THEN 0
  WHEN a<end_at_effective AND b>start_at_effective THEN 1 ELSE -1 END
- FROM nas_media_keep20_effective_windows WHERE stream_id=stream),0)
+ FROM nas_media_keep20_effective_windows WHERE stream_id=stream AND NOT keep_everything),0)
 $$;
 
 -- 0245's pinned span over every window, Keep Everything included, effective.
@@ -84,10 +95,12 @@ CREATE OR REPLACE FUNCTION nas_media_keep20_copy_item(i jsonb) RETURNS boolean L
   AND (i->>'start_at')::timestamptz<w.end_at_effective AND (i->>'end_at')::timestamptz>w.start_at_effective)
 $$;
 
--- 0236's stitch-scope admission: an interval wholly inside an effective window.
+-- 0236's stitch-scope admission: an interval wholly inside an effective window,
+-- Keep Everything still excluded exactly as 0236 had it.
 CREATE OR REPLACE FUNCTION nas_media_keep20_scope(stream bigint,a timestamptz,b timestamptz) RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w
-  WHERE w.stream_id=stream AND a>=w.start_at_effective AND b<=w.end_at_effective AND b>a)
+  WHERE w.stream_id=stream AND NOT w.keep_everything
+  AND a>=w.start_at_effective AND b<=w.end_at_effective AND b>a)
 $$;
 
 -- The controller's NAS work windows, effective. Keep Everything stays out of
