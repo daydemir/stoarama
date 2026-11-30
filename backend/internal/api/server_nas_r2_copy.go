@@ -188,15 +188,39 @@ func Keep20EffectiveWindows(ctx context.Context, q interface {
 }
 
 // readKeep20Effective reads 0288's effective windows, or nothing when the
-// migration is not present. The driver's own error is preserved otherwise.
+// migration is not present. A database that predates 0288 answers pinned-only,
+// which is exactly the selection it already enforced, so a missing migration
+// never widens anything. Every other failure propagates.
+//
+// The presence probe is deliberately non-erroring: `to_regclass` answers NULL for
+// a missing relation instead of raising. That matters inside a copy transaction -
+// a query that raises aborts the whole transaction (25P02), so probing by
+// querying the view and swallowing 42P01 would poison every statement after it.
 func readKeep20Effective(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }) ([]Keep20WindowWidening, error) {
-	rows, err := q.Query(ctx, Keep20EffectivesSQL)
+	const probe = `SELECT to_regclass('nas_media_keep20_effective_windows') IS NOT NULL`
+	present := false
+	rows, err := q.Query(ctx, probe)
 	if err != nil {
-		if isUndefinedTable(err) {
-			return nil, nil
+		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
+	}
+	for rows.Next() {
+		if err := rows.Scan(&present); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
 		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
+	}
+	if !present {
+		return nil, nil
+	}
+	rows, err = q.Query(ctx, Keep20EffectivesSQL)
+	if err != nil {
 		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
 	}
 	defer rows.Close()
@@ -212,13 +236,6 @@ func readKeep20Effective(ctx context.Context, q interface {
 		return nil, fmt.Errorf("keep-20 effective windows unavailable: %w", err)
 	}
 	return list, nil
-}
-
-// isUndefinedTable reports PostgreSQL's undefined_table SQLSTATE, the answer of
-// a database that predates a view.
-func isUndefinedTable(err error) bool {
-	var pg *pgconn.PgError
-	return errors.As(err, &pg) && pg.Code == "42P01"
 }
 
 // ValidateNASR2CopyItemIn20 validates one copy item against the effective
