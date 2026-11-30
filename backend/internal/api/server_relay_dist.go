@@ -2,7 +2,6 @@ package api
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -85,7 +84,7 @@ func (s *Server) streamReleaseArtifact(w http.ResponseWriter, r *http.Request, p
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, body)
+	_, _ = copyWithWriteProgress(w, body, -1, streamWriteIdle)
 }
 
 func relayArtifactCacheControl(name string) string {

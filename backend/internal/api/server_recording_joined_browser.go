@@ -704,5 +704,5 @@ func (s *Server) handleAccountRecordingJoinedDownload(w http.ResponseWriter, r *
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_, _ = io.CopyN(w, body, responseBytes)
+	_, _ = copyWithWriteProgress(w, body, responseBytes, streamWriteIdle)
 }
