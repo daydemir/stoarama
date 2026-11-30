@@ -316,6 +316,7 @@ class FakeRunner(r.Runner):
         self.root = Path(root)
         self.status = {'current_plan': None, 'last_error': None, 'owner_id': '00000000-0000-0000-0000-000000000001'}
         self.dry_run = dry_run
+        self.ke_day = False
         self.stopping = False
         self.lock = None
         self.ownership_unreadable = False
@@ -1919,22 +1920,21 @@ class DayVerifyTests(unittest.TestCase):
             self.job.load_policy()
         self.d = r.date
 
-    def verify(self, plan, catalog):
+    def verify(self, plan, catalog, best14=None):
         j = self.job
         # The fixture's flat directory is registered against stream 3 for review.
         folders = dict(j.folders, **{FLAT_FOLDER: 3})
-        return r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, folders, catalog)
+        return r.day_verify(plan, j.windows, j.timezones, j.keep_everything,
+                            {3: ['2026-01-01'], 78: []} if best14 is None else best14, folders, catalog)
 
-    def test_best14_comes_from_the_same_pinned_policy_the_keep20_window_uses(self):
+    def test_best14_pin_stays_provenance_and_the_ledger_load_is_the_refusal(self):
+        # The pinned winner (the 28-day selection) is still read and validated as
+        # provenance; the day lane's refusal uses the live ledger load (0287),
+        # because the pinned derivation is about three weeks off for 12 streams.
         j = self.job
-        self.assertEqual(j.best14[3], '2026-09-19')
-        # Every keep-20 window contains its Best-14 period: keep 20 is
-        # [best-3d, best+17d), so no Best-14 day can lie outside it.
-        for sid, window in j.windows.items():
-            best = self.d.fromisoformat(j.best14[sid])
-            for n in range(14):
-                self.assertFalse(r.day_outside(window, j.timezones[sid], best + r.timedelta(days=n)),
-                                 (sid, best + r.timedelta(days=n)))
+        self.assertEqual(j.best14_pin[3], '2026-09-19')
+        self.assertEqual(j.best14, {})
+        self.assertEqual(j.best14_loaded, set())
 
     def test_non_keep_everything_days_outside_both_windows_pass(self):
         # A non-KE plaza day is a directory-mode unit: no names, one day per unit.
@@ -2007,19 +2007,21 @@ class DayVerifyTests(unittest.TestCase):
         # inside both. Prove the explicit Best-14 predicate itself refuses a day
         # the window check would let through, using a synthetic divergent pin.
         j = self.job
-        best = r.day_best14('2026-10-20')
-        self.assertEqual(best, (self.d(2026, 10, 20), self.d(2026, 11, 2)))
-        self.assertFalse(r.day_outside_best14('2026-10-20', 'Asia/Tokyo', self.d(2026, 10, 25)))
-        self.assertTrue(r.day_outside_best14('2026-10-20', 'Asia/Tokyo', self.d(2026, 11, 5)))
-        self.assertFalse(r.day_outside_best14('', 'Asia/Tokyo', self.d(2026, 11, 5)))  # Unset pin refuses.
+        # The ledger's own days, three weeks off the pinned derivation.
+        ledger = ['2026-10-20', '2026-10-21', '2026-10-22', '2026-10-23', '2026-10-24', '2026-10-25',
+                  '2026-10-26', '2026-10-27', '2026-10-28', '2026-10-29', '2026-10-30', '2026-10-31',
+                  '2026-11-01', '2026-11-02']
+        self.assertFalse(r.day_outside_best14(self.d(2026, 10, 25), ledger))
+        self.assertTrue(r.day_outside_best14(self.d(2026, 11, 5), ledger))
+        self.assertTrue(r.day_outside_best14(self.d(2026, 11, 5), None))  # A day no set names is outside.
         # A pinned Best-14 that outlasts keep 20 refuses the day on its own:
         # 2026-10-08 is clear of the fixture keep window (ends 2026-09-21).
         plan, catalog = day_fixture(self.d(2026, 10, 8), folder=TOKYO)
         j = self.job
         folders = dict(j.folders, **{FLAT_FOLDER: 3})
-        self.assertEqual(r.day_verify(plan, j.windows, j.timezones, j.keep_everything, j.best14, folders, catalog), 100)
+        self.assertEqual(r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: ['2026-10-01']}, folders, catalog), 100)
         with self.assertRaisesRegex(r.Halt, 'Best-14'):
-            r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: '2026-10-05'}, folders, catalog)
+            r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: ['2026-10-08']}, folders, catalog)
 
     def test_gss_source_hold_and_delivery_holds_stop(self):
         for change in ({'held': 1}, {'overlap': 1}, {'dir_held': True}, {'gss': 1}):
@@ -2027,6 +2029,29 @@ class DayVerifyTests(unittest.TestCase):
             catalog[0].update(change)
             with self.subTest(change=change), self.assertRaises(r.Halt):
                 self.verify(plan, catalog)
+
+    def test_a_keep_everything_day_needs_a_live_survivor_for_every_clip(self):
+        # A KE day is names mode and admissible only when every NAS-present clip
+        # has a live stitched survivor. The catalog's `ke` count is the server's
+        # own read-only proof, so any clip it still holds refuses the unit.
+        ke = self.d(2026, 10, 10)
+        plan, catalog = day_fixture(ke, folder=SEOUL, stream=78)
+        plan['units'][0]['names'] = [dict(name=n['name'], size_bytes=100)
+                                     for n in day_names(ke, folder=SEOUL)[:1]]
+        plan['units'][0]['files'], plan['units'][0]['bytes'] = 1, 100
+        plan['files'], plan['bytes'] = 1, 100
+        plan['plan_sha256'] = r.day_digest(plan['units'])
+        catalog[0]['ke'] = 0
+        self.assertEqual(self.verify(plan, catalog), 100)
+        for held in (1, 2):
+            catalog[0]['ke'] = held
+            with self.subTest(held=held), self.assertRaisesRegex(r.Halt, 'live stitched survivor'):
+                self.verify(plan, catalog)
+        # A non-Keep-Everything unit is unaffected by the KE survivor count: the
+        # day lane's non-KE rule never consults it.
+        non_ke, non_ke_catalog = day_fixture(self.d(2026, 10, 8), folder=TOKYO)
+        non_ke_catalog[0]['ke'] = 3
+        self.assertEqual(self.verify(non_ke, non_ke_catalog), 100)
 
     def test_the_gss_prefilter_holds_every_clip_on_any_failure(self):
         # The pre-filter is a read: a 5xx, a transport error or a malformed answer
@@ -2069,7 +2094,9 @@ class FakeDayRunner(FakeRunner):
     def __init__(self, root, dry_run=False):
         super().__init__(root, dry_run)
         self.timezones, self.keep_everything = {3: 'UTC'}, {78}
-        self.best14 = {3: '2026-07-01'}
+        self.best14 = {3: ['2026-07-01']}
+        self.best14_loaded = {3}
+        self.repo = root
         self.folders = {'f': 3}
         self.day, self.day_cat = day_fixture(r.date(2026, 8, 12))
         self.day_picks = [77]
@@ -2082,6 +2109,8 @@ class FakeDayRunner(FakeRunner):
     def day_plan(self, pid): return copy.deepcopy(self.day)
     def day_catalog(self, plan): return self.day_cat
     def day_gss_loaded(self): return True
+    def load_best14_days(self): return self.best14
+    def ke_survivors_loaded(self): return True
     def day_pilot_balance(self): return (r.TRIAL_MAX_UNITS, r.TRIAL_MAX_BYTES)
     def day_pick(self): return self.day_picks.pop(0) if self.day_picks else None
     def finish_health(self): raise AssertionError('the day lane must not read finish health')

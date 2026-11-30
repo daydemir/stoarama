@@ -981,6 +981,32 @@ func TestNASCleanupDayNonKEDefaultsOffAndStrict(t *testing.T) {
 	}
 }
 
+// The Keep Everything day lane has its own strict switch, default false, and is
+// independent of the non-Keep-Everything lane's.
+func TestNASCleanupDayKEDefaultsOffAndStrict(t *testing.T) {
+	t.Setenv("NAS_CLEANUP_DAY_KE_ENABLED", "")
+	t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", "")
+	cfg, err := Load()
+	if err != nil || cfg.NASCleanupDayKEEnabled {
+		t.Fatalf("KE day lane must ship off: %v %v", cfg.NASCleanupDayKEEnabled, err)
+	}
+	t.Setenv("NAS_CLEANUP_DAY_KE_ENABLED", "true")
+	if cfg, err = Load(); err != nil || !cfg.NASCleanupDayKEEnabled || cfg.NASCleanupDayNonKEEnabled {
+		t.Fatalf("the KE switch must not turn the non-KE lane on: %+v %v", cfg, err)
+	}
+	t.Setenv("NAS_CLEANUP_DAY_KE_ENABLED", "false")
+	t.Setenv("NAS_CLEANUP_DAY_NONKE_ENABLED", "true")
+	if cfg, err = Load(); err != nil || cfg.NASCleanupDayKEEnabled || !cfg.NASCleanupDayNonKEEnabled {
+		t.Fatalf("the non-KE switch must not turn the KE lane on: %+v %v", cfg, err)
+	}
+	for _, bad := range []string{"1", "0", "yes", "on", "TRUE!", " true"} {
+		t.Setenv("NAS_CLEANUP_DAY_KE_ENABLED", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}
+
 // The per-file cleanup master stays hard-off even with the env var set: #682
 // keeps per-file permits off regardless of configuration. See
 // TestNASCleanupNewRouterHoldsPerFileMasterOff in internal/api.

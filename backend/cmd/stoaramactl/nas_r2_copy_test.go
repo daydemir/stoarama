@@ -39,21 +39,21 @@ func TestNASR2CopyPlanIncludesBlockedCollatedAndPinnedBatches(t *testing.T) {
 	hash := sha256.Sum256(data)
 	digest := hex.EncodeToString(hash[:])
 	out := filepath.Join(dir, "plan")
-	sum, err := planNASR2Copy(path, out, digest)
+	sum, err := planNASR2Copy(path, out, digest, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sum.Raw.Objects != 1 || sum.CollatedBlocked.Objects != 1 || sum.Raw.Bytes != 10 || sum.CollatedBlocked.Bytes != 10 {
 		t.Fatalf("totals %+v", sum)
 	}
-	_, items, err := readNASCopyBatch(filepath.Join(out, "raw-0000.jsonl"), sum.Batches["raw-0000.jsonl"])
+	_, items, err := readNASCopyBatch(filepath.Join(out, "raw-0000.jsonl"), sum.Batches["raw-0000.jsonl"], nil)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("batch %v %v", items, err)
 	}
-	if _, _, err = readNASCopyBatch(filepath.Join(out, "collated-blocked.jsonl"), sum.Batches["collated-blocked.jsonl"]); err == nil {
+	if _, _, err = readNASCopyBatch(filepath.Join(out, "collated-blocked.jsonl"), sum.Batches["collated-blocked.jsonl"], nil); err == nil {
 		t.Fatal("blocked collated accepted")
 	}
-	if _, err = planNASR2Copy(path, filepath.Join(dir, "bad"), strings.Repeat("0", 64)); err == nil {
+	if _, err = planNASR2Copy(path, filepath.Join(dir, "bad"), strings.Repeat("0", 64), nil); err == nil {
 		t.Fatal("unverified source accepted")
 	}
 	if _, err = os.Stat(filepath.Join(dir, "bad")); !os.IsNotExist(err) {

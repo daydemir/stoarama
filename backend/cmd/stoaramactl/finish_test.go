@@ -213,7 +213,7 @@ func TestFinishManifestCapsAndEquality(t *testing.T) {
 	_, w, _ := api.Keep28Policy()
 	start := w[3].Start
 	i := api.NASR2CopyItem{Kind: api.NASR2CopyRaw, SourceID: 1, RecordingID: 2, StreamID: 3, Bucket: "bucket", ObjectKey: "managed/a", RelativePath: "p/a.mp4", SizeBytes: 1, SHA256: strings.Repeat("a", 64), StartAt: start, EndAt: start.Add(time.Minute)}
-	if _, _, _, err := finishManifest(t.TempDir(), []api.NASR2CopyItem{i, i}); err == nil {
+	if _, _, _, err := finishManifest(t.TempDir(), []api.NASR2CopyItem{i, i}, nil); err == nil {
 		t.Fatal("duplicate accepted")
 	}
 	items := make([]api.NASR2CopyItem, 5001)
@@ -221,7 +221,7 @@ func TestFinishManifestCapsAndEquality(t *testing.T) {
 		items[n] = i
 		items[n].SourceID = int64(n + 1)
 	}
-	if _, _, _, err := finishManifest(t.TempDir(), items); err == nil {
+	if _, _, _, err := finishManifest(t.TempDir(), items, nil); err == nil {
 		t.Fatal("oversized manifest accepted")
 	}
 }
