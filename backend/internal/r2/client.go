@@ -233,19 +233,9 @@ func (c *Client) PresignHeadExactRequest(ctx context.Context, key, etag, version
 // PresignPutCreateOnlyRequest permits one exact immutable object creation. The
 // key, media type, length, checksum, and no-overwrite precondition are signed.
 func (c *Client) PresignPutCreateOnlyRequest(ctx context.Context, key, contentType string, sizeBytes int64, sha256Hex string, ttl time.Duration) (PresignedRequest, error) {
-	return c.presignPutCreateOnly(ctx, key, contentType, sizeBytes, sha256Hex, ttl, false)
-}
-
-// PresignPutCreateOnlyMetadataRequest also signs the uploader-declared SHA metadata.
-// HEAD can corroborate that declaration, but cannot freshly hash the payload.
-func (c *Client) PresignPutCreateOnlyMetadataRequest(ctx context.Context, key, contentType string, sizeBytes int64, sha256Hex string, ttl time.Duration) (PresignedRequest, error) {
-	return c.presignPutCreateOnly(ctx, key, contentType, sizeBytes, sha256Hex, ttl, true)
-}
-
-func (c *Client) presignPutCreateOnly(ctx context.Context, key, contentType string, sizeBytes int64, sha256Hex string, ttl time.Duration, metadata bool) (PresignedRequest, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	in, err := createOnlyPutInput(c.bucket, key, contentType, sizeBytes, sha256Hex, ttl, metadata)
+	in, err := createOnlyPutInput(c.bucket, key, contentType, sizeBytes, sha256Hex, ttl, false)
 	if err != nil {
 		return PresignedRequest{}, err
 	}
@@ -254,6 +244,38 @@ func (c *Client) presignPutCreateOnly(ctx context.Context, key, contentType stri
 		return PresignedRequest{}, err
 	}
 	defer release()
+	return c.signCreateOnlyPut(ctx, in, ttl)
+}
+
+// PresignNASSpaceAuditPut signs the create-only PUT of one frozen NAS space
+// audit artifact, including the uploader-declared SHA metadata: HEAD can
+// corroborate that declaration, but cannot freshly hash the payload. As with a
+// restore, the audit row is the writer admission: tx stamps put_expires_at,
+// which the r2_writer_space_audit trigger (migration 0298) admits past the
+// writer fence only for the exact frozen key, and which the R2 delete gate
+// waits out. Key, length and checksum come from that row, never the caller.
+func (c *Client) PresignNASSpaceAuditPut(ctx context.Context, tx pgx.Tx, connectionID int64, auditID string, ttl time.Duration) (PresignedRequest, error) {
+	if c.writerDB == nil && !c.ungatedWriter {
+		return PresignedRequest{}, errors.New("R2 writes require database admission; unbound client is read-only")
+	}
+	if ttl > 7*24*time.Hour {
+		return PresignedRequest{}, errors.New("R2 PUT capability exceeds seven days")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	var key, sha string
+	var size int64
+	if err := tx.QueryRow(ctx, `UPDATE nas_space_audits
+		SET put_expires_at=GREATEST(put_expires_at,clock_timestamp()+$3::bigint*interval '1 microsecond'+interval '2 minutes')
+		WHERE connection_id=$1 AND audit_id=$2 AND state='uploading'
+		RETURNING artifact_object_key,artifact_size_bytes,artifact_sha256`,
+		connectionID, auditID, ttl.Microseconds()).Scan(&key, &size, &sha); err != nil {
+		return PresignedRequest{}, fmt.Errorf("space audit %s is not an admitted upload: %w", auditID, err)
+	}
+	in, err := createOnlyPutInput(c.bucket, key, "application/gzip", size, sha, ttl, true)
+	if err != nil {
+		return PresignedRequest{}, err
+	}
 	return c.signCreateOnlyPut(ctx, in, ttl)
 }
 

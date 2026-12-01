@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -196,15 +197,26 @@ func (s *Server) handleAccountConnectionSpaceAudit(w http.ResponseWriter, r *htt
 		util.WriteError(w, 500, "commit space audit failed")
 		return
 	}
-	// Freeze the local artifact declaration before requesting a transfer capability.
-	// Writer admission may refuse for the lifetime of a fence. Completion still requires HEAD.
+	// Freeze the local artifact declaration before requesting a transfer capability:
+	// a refused admission keeps it. The row admits only its exact frozen key past
+	// the writer fence. Completion still requires HEAD.
 	if req.State == "uploading" {
 		if s.r2 == nil {
 			util.WriteError(w, 503, "audit artifact storage unavailable")
 			return
 		}
-		signed, err := s.r2.PresignPutCreateOnlyMetadataRequest(ctx, old.ObjectKey, "application/gzip", old.SizeBytes, old.SHA256, 30*time.Minute)
+		signTx, err := s.pool.Begin(ctx)
 		if err != nil {
+			util.WriteError(w, 500, "begin audit upload admission failed")
+			return
+		}
+		defer signTx.Rollback(ctx)
+		signed, err := s.r2.PresignNASSpaceAuditPut(ctx, signTx, connectionID, req.AuditID, 30*time.Minute)
+		if err == nil {
+			err = signTx.Commit(ctx)
+		}
+		if err != nil {
+			log.Printf("space audit connection=%d audit=%s upload signing refused: %v", connectionID, req.AuditID, err)
 			util.WriteError(w, 503, "sign audit upload failed")
 			return
 		}

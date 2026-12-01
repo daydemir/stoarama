@@ -322,12 +322,9 @@ func TestUnboundR2ClientPUTPresignsRejectProviderTTLOverflow(t *testing.T) {
 	if _, err = client.PresignPutCreateOnlyRequest(context.Background(), "managed/x", "video/mp4", 1, strings.Repeat("a", 64), ttl); err == nil {
 		t.Fatal("create-only presign exceeded provider TTL")
 	}
-	if _, err = client.PresignPutCreateOnlyMetadataRequest(context.Background(), "managed/x", "video/mp4", 1, strings.Repeat("a", 64), ttl); err == nil {
-		t.Fatal("metadata presign exceeded provider TTL")
-	}
 }
 
-func TestNASSpaceAuditMetadataPresignAndHead(t *testing.T) {
+func TestNASSpaceAuditHeadReadsDeclaredMetadata(t *testing.T) {
 	sha := strings.Repeat("a", 64)
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodHead {
@@ -340,14 +337,6 @@ func TestNASSpaceAuditMetadataPresignAndHead(t *testing.T) {
 	client, err := New(context.Background(), Config{UngatedWriter: true, AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "bucket", Endpoint: fake.URL})
 	if err != nil {
 		t.Fatal(err)
-	}
-	cap, err := client.PresignPutCreateOnlyMetadataRequest(context.Background(), "nas-space-audits/13/a/"+sha+".jsonl.gz", "application/gzip", 1234, sha, 30*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u := mustURL(t, cap.URL)
-	if cap.Method != "PUT" || cap.Headers.Get("If-None-Match") != "*" || cap.Headers.Get("X-Amz-Meta-Sha256") != sha || !strings.Contains(u.Query().Get("X-Amz-SignedHeaders"), "x-amz-meta-sha256") || u.Query().Get("X-Amz-Expires") != "1800" {
-		t.Fatalf("unbound metadata capability: %v %v", cap.Headers, u.Query())
 	}
 	old, err := client.PresignPutCreateOnlyRequest(context.Background(), "other", "application/gzip", 1234, sha, time.Minute)
 	if err != nil || old.Headers.Get("X-Amz-Meta-Sha256") != "" {
