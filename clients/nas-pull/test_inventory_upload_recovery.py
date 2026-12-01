@@ -23,6 +23,10 @@ class InventoryUploadRecoveryTests(unittest.TestCase):
         identity = mock.patch.object(pull, "open_directory_identity", side_effect=open_identity)
         identity.start()
         self.addCleanup(identity.stop)
+        pathnow = mock.patch.object(pull, "inventory_scratch_path_now",
+                                    side_effect=lambda root, backing: backing)
+        pathnow.start()
+        self.addCleanup(pathnow.stop)
 
     def fixture(self):
         tmp = tempfile.TemporaryDirectory()

@@ -991,8 +991,22 @@ def inventory_scratch_mount_diagnostics(root, mount_id=None, device=None, mount=
                 mount_point=mount, filesystem=filesystem)
 
 
-def inventory_mount_rows():
-    """(mount_id, mount_point, fstype) from /proc/self/mountinfo, bounded."""
+INVENTORY_MOUNTINFO_CACHE_SEC = 1.0
+_mountinfo_cache = {"at": None, "rows": None}
+
+
+def inventory_mount_rows(fresh=True):
+    """(mount_id, mount_point, fstype) from /proc/self/mountinfo, bounded.
+
+    A short-lived cache keeps the per-write path check off the hot loop: the
+    file is parsed at most once per INVENTORY_MOUNTINFO_CACHE_SEC. A caller that
+    must not accept a cached answer passes fresh=False only when it already
+    revalidated the mount through the pinned descriptor.
+    """
+    if not fresh:
+        cached = _mountinfo_cache
+        if cached["rows"] is not None and time.monotonic() - cached["at"] <= INVENTORY_MOUNTINFO_CACHE_SEC:
+            return cached["rows"]
     with open("/proc/self/mountinfo", "rb") as metadata:
         raw = metadata.read(INVENTORY_MOUNTINFO_MAX_BYTES + 1)
     if len(raw) > INVENTORY_MOUNTINFO_MAX_BYTES:
@@ -1006,7 +1020,36 @@ def inventory_mount_rows():
         if len(head) < 6 or not tail:
             raise InventoryProgressError("inventory scratch mount metadata invalid")
         rows.append((head[0], re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), head[4]), tail[0]))
+    _mountinfo_cache["rows"], _mountinfo_cache["at"] = rows, time.monotonic()
     return rows
+
+
+def inventory_scratch_path_now(root, backing, *, fresh=False):
+    """The backing the configured path resolves to now, or None if it cannot.
+
+    Compares only identity, reusing mountinfo for at most one cache window so
+    the per-write hot loop does not re-read the file. The filesystem comes from
+    the backing that was already qualified, so this never widens the allowlist.
+    """
+    try:
+        device = os.stat(root).st_dev
+        if not sys.platform.startswith("linux"):
+            expected = "%d:%d" % (os.major(device), os.minor(device))
+            return backing if expected == backing.mount_id else None
+        fd = os.open(str(root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            with open("/proc/self/fdinfo/%d" % fd, encoding="ascii") as metadata:
+                mount_id = next((row.split()[1] for row in metadata.read(65536).splitlines()
+                                 if row.startswith("mnt_id:")), None)
+        finally:
+            os.close(fd)
+        if mount_id is None:
+            return None
+    except OSError:
+        return None
+    if mount_id == backing.mount_id and device == backing.device:
+        return backing
+    return InventoryScratchBacking(device, backing.filesystem, mount_id)
 
 
 def open_directory_identity(path):
@@ -1048,7 +1091,7 @@ def inventory_scratch_backing(root):
         os.close(descriptor)
 
 
-def inventory_scratch_backing_fd(root, descriptor, device, mount_id):
+def inventory_scratch_backing_fd(root, descriptor, device, mount_id, *, fresh=True):
     """Qualify an already-open directory descriptor; never closes it.
 
     The mount is identified by the descriptor's Linux mount id, resolved to its
@@ -1058,7 +1101,7 @@ def inventory_scratch_backing_fd(root, descriptor, device, mount_id):
     row.
     """
     root = Path(root).resolve(strict=True)
-    rows = [row for row in inventory_mount_rows() if row[0] == mount_id]
+    rows = [row for row in inventory_mount_rows(fresh) if row[0] == mount_id]
     if not rows:
         raise InventoryProgressError("inventory scratch mount id is absent from mountinfo: %s" %
                                      json.dumps(inventory_scratch_mount_diagnostics(root, mount_id, device),
@@ -1096,9 +1139,16 @@ class InventoryPathIndex:
         # replacement of the state path cannot redirect work to another mount.
         self.root_fd, device, mount_id = open_directory_identity(self.root)
         self.resources = ExitStack()
+        # Own the descriptor through the stack, registered before every later
+        # cleanup callback. ExitStack runs all callbacks even when one raises, so
+        # an injected cleanup OSError can never leak this descriptor.
+        self.resources.callback(os.close, self.root_fd)
         try:
             self.backing = inventory_scratch_backing_fd(Path(self.root), self.root_fd, device, mount_id)
-            if inventory_scratch_backing(self.root) != self.backing:
+            # Qualify the configured path through the same resolver the per-write
+            # check uses, so an overmount between opening and qualifying is caught
+            # before any scratch exists.
+            if inventory_scratch_path_now(self.root, self.backing) != self.backing:
                 raise InventoryProgressError("inventory scratch path changed before its scratch was created")
             storage = os.fstatvfs(self.root_fd)
             log("INFO", "inventory path index qualified filesystem=%s device=%d mount_id=%s free_bytes=%d" %
@@ -1114,7 +1164,6 @@ class InventoryPathIndex:
             return self
         except BaseException:
             self.resources.close()
-            os.close(self.root_fd)
             self.root_fd = None
             raise
 
@@ -1137,7 +1186,31 @@ class InventoryPathIndex:
         self.db.commit()
         self.pending = 0
 
+    def require_path_mount(self):
+        """Verify the configured path still resolves to the qualified mount.
+
+        Runs before every write and every checkpoint. The pinned descriptor keeps
+        a valid reference to the originally qualified mount (so DB writes cannot
+        be redirected by an overmount), and this check rejects the overmount the
+        moment it is observed. It bounds the exposure, it does not eliminate it:
+        a mount that appears after this check and before the write is a syscall
+        gap no userspace check can close, and the next check refuses.
+        """
+        # The configured path must still resolve to the qualified mount. This is
+        # checked before every write; it bounds, but cannot close, the syscall
+        # gap between the check and the write.
+        current = inventory_scratch_path_now(self.root, self.backing)
+        if current is None or current != self.backing:
+            now = ("unavailable" if current is None else
+                   "filesystem=%s device=%d mount_id=%s" %
+                   (current.filesystem.value, current.device, current.mount_id))
+            raise InventoryProgressError(
+                "inventory scratch path resolves to a different mount before a write: qualified "
+                "filesystem=%s device=%d mount_id=%s, now %s" %
+                (self.backing.filesystem.value, self.backing.device, self.backing.mount_id, now))
+
     def add(self, path):
+        self.require_path_mount()
         self.db.execute("INSERT OR IGNORE INTO paths VALUES(?)", (path.encode("utf-8", "surrogatepass"),))
         self.pending += 1
         if self.pending >= INVENTORY_SYNC_BATCH:
@@ -1148,9 +1221,7 @@ class InventoryPathIndex:
 
     def __exit__(self, *_):
         self.resources.close()
-        if self.root_fd is not None:
-            os.close(self.root_fd)
-            self.root_fd = None
+        self.root_fd = None
 
 
 class Inventory:
@@ -2425,12 +2496,8 @@ class Runtime:
         # digest, so the controller can bind the running artifact. This is the
         # reviewed installed-byte report path and adds no authority.
         if CLIENT_VERSION in NAS_DIGEST_REPORTING_VERSIONS and release["stable"] and not release["candidate"]:
-            digest = installed_client_sha256(self.release_cfg)
-            # The scratch release additionally withholds bytes that do not match
-            # the executing release's approved digest; receipt-only releases keep
-            # their exact prior behavior.
-            if digest is not None and (CLIENT_VERSION != NAS_INVENTORY_SCRATCH_VERSION
-                                       or digest == executing_release_sha256(self.release_cfg)):
+            digest = installed_digest_attestation(self.release_cfg)
+            if digest is not None:
                 release["artifact_sha256"] = digest
         host_facts = getattr(self, "host_facts", None)
         if host_facts is not None:
@@ -52643,6 +52710,31 @@ def installed_client_sha256(cfg):
             return digest.hexdigest()
     except OSError:
         # Diagnostic only: an unavailable receipt must not interrupt heartbeat.
+        return None
+
+
+def installed_digest_attestation(cfg):
+    """The installed-byte digest for a stable heartbeat, or None.
+
+    Fail-soft by design: any failure to read the promoted file or to obtain and
+    parse its versioned manifest (unreachable, malformed, wrong identity) means
+    the caller sends an ORDINARY heartbeat with no digest field. It must never
+    suppress the heartbeat itself, and it does not touch the heartbeat's own
+    transport or authentication, which run exactly as before.
+    """
+    try:
+        digest = installed_client_sha256(cfg)
+        if digest is None:
+            return None
+        # The scratch release reports only bytes matching the executing
+        # release's approved digest; receipt-only releases keep their prior
+        # behavior and report the stable read as-is.
+        if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION and digest != executing_release_sha256(cfg):
+            return None
+        return digest
+    except Exception:
+        # Manifest fetch, malformed JSON, identity mismatch, filesystem errors:
+        # all are non-authoritative here. Send the heartbeat without a digest.
         return None
 
 

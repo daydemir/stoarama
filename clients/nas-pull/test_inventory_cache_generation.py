@@ -25,6 +25,10 @@ class InventoryGenerationCacheTests(unittest.TestCase):
         identity = mock.patch.object(pull, "open_directory_identity", side_effect=open_identity)
         identity.start()
         self.addCleanup(identity.stop)
+        pathnow = mock.patch.object(pull, "inventory_scratch_path_now",
+                                    side_effect=lambda root, backing: backing)
+        pathnow.start()
+        self.addCleanup(pathnow.stop)
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.cfg = base.NASPullTests().config(Path(self.scratch.name))
