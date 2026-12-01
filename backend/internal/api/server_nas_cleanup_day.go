@@ -60,6 +60,7 @@ const (
 	nasCleanupDayGSSIndexBlock  = "GSS delivery source roster does not cover the plan's generations index"
 	nasCleanupDayNamesOnlyBlock = "day cleanup unit names differ from its permit mode"
 	nasCleanupDayBudgetBlock    = "day cleanup plan's admitted bytes are exhausted"
+	nasCleanupDayHaltBlock      = "day cleanup halted at the first mismatch; reconcile the unit before any successor"
 	nasCleanupDayPilotBlock     = "day cleanup pilot bound is exhausted"
 	// nasCleanupDayInventoryBlock: a directory-mode permit deletes every dated
 	// media file and sidecar in the plaza day directory, so it needs a fresh,
@@ -1320,6 +1321,23 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 	}
 	if !loaded {
 		util.WriteError(w, 409, nasCleanupDayGSSHoldsBlock)
+		return
+	}
+	// The first mismatch stops the lane: a client refusal or a partial receipt
+	// (pending again after an attempt) permits no successor until the operator
+	// closes the plan. A unit the server refuses before any permit never reached
+	// the NAS; it stays. An expired permit resumes: the client's intent journal
+	// refuses to continue past an interrupted unit without its terminal receipt.
+	var halted int64
+	err = tx.QueryRow(ctx, `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
+ WHERE p.connection_id=$1 AND p.mode='enabled' AND (u.state='client_refused' OR (u.state='pending' AND u.attempt>0))
+ ORDER BY u.plan_id,u.ordinal LIMIT 1`, cid).Scan(&halted)
+	if err == nil {
+		util.WriteError(w, 409, fmt.Sprintf("%s: unit %d", nasCleanupDayHaltBlock, halted))
+		return
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		util.WriteError(w, 500, "day cleanup halt check unavailable")
 		return
 	}
 	for range 25 {

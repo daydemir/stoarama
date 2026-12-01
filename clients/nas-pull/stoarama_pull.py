@@ -67,6 +67,9 @@ LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
+# Releases that copy registered collated/joined delivery media; the live-window
+# day release keeps the delivery-copy release's copy and audit behavior.
+NAS_DELIVERY_COPY_VERSIONS = frozenset((NAS_DELIVERY_COPY_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION, NAS_DELIVERY_COPY_VERSION))
 FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION}
 # Both releases support the inventory line's day protocol. The exact live-window
@@ -19596,6 +19599,9 @@ CLEANUP_DAY_PLAZA_DIR_RE = re.compile(r"(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])
 CLEANUP_DAY_FLAT_DIR_RE = re.compile(r"(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)")
 CLEANUP_DAY_PLAZA_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4" % (
     "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
+# Stitched outputs (V85r keep28 runs, collated and joined delivery media) live
+# under these components; a day unit never names one.
+CLEANUP_DAY_STITCHED_PART_RE = re.compile(r"_V85r|_keep28$|^joined$|^collated$")
 CLEANUP_DAY_SECONDS_RE = re.compile(r"([1-9][0-9]{9})\.mp4")
 CLEANUP_DAY_MILLIS_RE = re.compile(r"([1-9][0-9]{12})\.mp4")
 
@@ -19647,6 +19653,8 @@ def cleanup_day_refusal(permit, pins, now):
         if (not parts or parts[0] == JOINED_ROOT or "\\" in directory or "\x00" in directory
                 or any(part in ("", ".", "..") for part in parts)):
             return "invalid NAS directory"
+        if any(CLEANUP_DAY_STITCHED_PART_RE.search(part) for part in parts):
+            return "stitched and delivery outputs are never day units"
         if not (CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) or CLEANUP_DAY_FLAT_DIR_RE.fullmatch(directory)):
             return "directory is not a dated raw NAS layout"
         pinned = pins["folders"].get(cleanup_folder_key(directory + "/media", "raw"))
@@ -19715,17 +19723,18 @@ def cleanup_day_select(descriptor, permit):
         for entry in permit["entries"]:
             if cleanup_day_file_date(permit["relative_dir"], cleanup_day_media_name(entry["name"])[0], zone) != day:
                 return None, "permitted name %r does not name the permitted date" % entry["name"]
-        present, mismatched = set(os.listdir(descriptor)), 0
-        for entry in permit["entries"]:
+        # The whole unit is checked before any unlink: the first permitted name
+        # that is absent, not a regular file, or not its inventoried size
+        # refuses the unit, so a mismatch never leaves a partially cleaned day.
+        for entry in sorted(permit["entries"], key=lambda e: e["name"]):
             name, size = entry["name"], entry["size_bytes"]
-            if name in present:
+            try:
                 info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
-                    mismatched += 1
-                    continue  # Not the inventoried file: it stays.
-            files.append([name, size, entry["sidecar"]])  # Absent ones are already gone.
-        if mismatched:
-            log("WARN", "NAS day unit %d keeps %d permitted names that are not the inventoried regular file" % (permit["unit_id"], mismatched))
+            except FileNotFoundError:
+                return None, "permitted name %r is absent" % name
+            if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
+                return None, "permitted name %r is not the inventoried %d-byte regular file" % (name, size)
+            files.append([name, size, entry["sidecar"]])
         return sorted(files), None
     with os.scandir(descriptor) as entries:
         for entry in entries:
@@ -19742,6 +19751,10 @@ def cleanup_day_select(descriptor, permit):
             if named != day:
                 return None, "entry %r names %s" % (name, named)
             files.append([name, info.st_size, sidecar])
+    media = [size for _, size, sidecar in files if not sidecar]
+    if len(media) != permit["files"] or sum(media) != permit["bytes"]:
+        return None, "directory holds %d media, %d bytes; the permit declares %d, %d" % (
+            len(media), sum(media), permit["files"], permit["bytes"])
     return sorted(files), None
 
 
@@ -52825,7 +52838,7 @@ SPACE_AUDIT_SCHEMA = "nas-space-stat-v1-20261019"
 # This label rolls the epoch once in code so the installed audit walks all of
 # /clips again instead of re-reporting October's scan.
 SPACE_AUDIT_EPOCH = ("folder-closure-20261201"
-                     if CLIENT_VERSION in (NAS_INVENTORY_SCRATCH_VERSION, NAS_DELIVERY_COPY_VERSION)
+                     if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS | {NAS_INVENTORY_SCRATCH_VERSION}
                      else "folder-closure-20261031")
 SPACE_AUDIT_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SPACE_AUDIT_STATE_RESERVE = 256 * 1024 * 1024
@@ -54910,7 +54923,7 @@ def valid_r2_copy_task(task):
     r2_copy_work_mode(task)
     item, clip = task["item"], task["clip"]
     delivery = item.get("kind") in ("collated", "joined")
-    if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION == NAS_DELIVERY_COPY_VERSION):
+    if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS):
         raise ValueError("unsupported copy custody kind")
     if delivery:
         if r2_copy_work_mode(task) is not R2CopyWorkMode.COPY:
@@ -55429,7 +55442,7 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
 
 def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread):
     tasks = [valid_r2_copy_task(task) for task in response["tasks"]]
-    supported = ("raw", "collated", "joined") if CLIENT_VERSION == NAS_DELIVERY_COPY_VERSION else ("raw",)
+    supported = ("raw", "collated", "joined") if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS else ("raw",)
     if (len(tasks) > 64 or any(task["item"]["kind"] not in supported for task in tasks) or
             len({task["id"] for task in tasks}) != len(tasks)):
         raise R2CopyHold("invalid copy batch")

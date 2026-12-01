@@ -8,7 +8,14 @@ import (
 	"testing"
 )
 
+// The live-window day release keeps the delivery-copy release's copy contract.
 func TestNASR2DeliveryFastCopyLeaseAndReceipt(t *testing.T) {
+	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion} {
+		t.Run(version, func(t *testing.T) { testNASR2DeliveryFastCopy(t, version) })
+	}
+}
+
+func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	f, raw := copyTestFixture(t)
 	useFastCopyFixture(t, f)
 	// The cleanup fixture deliberately uses a minimal catalogue schema.
@@ -73,7 +80,7 @@ func TestNASR2DeliveryFastCopyLeaseAndReceipt(t *testing.T) {
 	if len(old) != 1 || old[0].Item.Kind != NASR2CopyRaw {
 		t.Fatalf("old client receives nonraw: %+v", old)
 	}
-	f.useClientVersion(nasDeliveryFastCopyClientVersion)
+	f.useClientVersion(version)
 	if out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: NASR2CopyFloor}); out.Code != 409 {
 		t.Fatalf("floor: %d", out.Code)
 	}

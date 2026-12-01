@@ -82,7 +82,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	etagSQL := "coalesce(c.etag,'')"
 	versionSQL := "''::text"
 	priority := ""
-	if version == nasDeliveryFastCopyClientVersion {
+	if nasDeliveryCopyVersion(version) {
 		eligible = strings.Replace(eligible, "q.kind='raw'", "(q.kind='raw' OR (q.kind IN ('collated','joined') AND q.work_mode='copy'))", 1)
 		sourceJoin = "LEFT JOIN recording_clips c ON q.kind='raw' AND c.id=q.source_id LEFT JOIN recording_joined_artifacts a ON q.kind='joined' AND a.id=q.source_id"
 		etagSQL = "coalesce(c.etag,a.etag,'')"
@@ -120,7 +120,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	for i := range candidates {
 		c := &candidates[i]
 		group.Go(func() error {
-			if ValidateNASR2CopyItemWithWindows(c.Item, windows) != nil || (c.Item.Kind != NASR2CopyRaw && !(version == nasDeliveryFastCopyClientVersion && nasR2DeliveryCopyKind(c.Item.Kind))) || c.Item.Bucket != s.r2.Bucket() {
+			if ValidateNASR2CopyItemWithWindows(c.Item, windows) != nil || (c.Item.Kind != NASR2CopyRaw && !(nasDeliveryCopyVersion(version) && nasR2DeliveryCopyKind(c.Item.Kind))) || c.Item.Bucket != s.r2.Bucket() {
 				c.reason = NASR2CopySourceChanged
 				return nil
 			}
@@ -266,7 +266,7 @@ func (s *Server) handleNASR2FastCopyResults(w http.ResponseWriter, r *http.Reque
 	}
 	seen := make(map[int64]bool, len(req.Results))
 	for _, result := range req.Results {
-		if (result.DeliveryReceipt != nil && (version != nasDeliveryFastCopyClientVersion || result.Completion == "")) || result.ID <= 0 || len(result.Token) != 48 || seen[result.ID] || result.DownloadedBytes < 0 ||
+		if (result.DeliveryReceipt != nil && (!nasDeliveryCopyVersion(version) || result.Completion == "")) || result.ID <= 0 || len(result.Token) != 48 || seen[result.ID] || result.DownloadedBytes < 0 ||
 			(result.Completion == NASR2CopyDownloaded && (result.DownloadedBytes <= 0 || result.DownloadedBytes != result.CommittedBytes)) ||
 			(result.Completion != NASR2CopyDownloaded && (result.CommittedBytes != 0 || result.DownloadedBytes != 0)) ||
 			(result.Completion != "" && result.Completion != NASR2CopyDownloaded && result.Completion != NASR2CopyVerifiedInPlace) {
@@ -295,7 +295,7 @@ func (s *Server) handleNASR2FastCopyResults(w http.ResponseWriter, r *http.Reque
 		nasR2CopyReadyError(w, err)
 		return
 	}
-	if version == nasDeliveryFastCopyClientVersion {
+	if nasDeliveryCopyVersion(version) {
 		var installed string
 		if err := tx.QueryRow(ctx, `SELECT client_version FROM connections WHERE id=13`).Scan(&installed); err != nil || installed != version {
 			util.WriteError(w, 409, "copy session changed during completion")
@@ -314,7 +314,7 @@ func (s *Server) handleNASR2FastCopyResults(w http.ResponseWriter, r *http.Reque
 		err = tx.QueryRow(ctx, `SELECT id,item,work_mode FROM nas_r2_copy_items
  WHERE id=$1 AND connection_id=13 AND (kind='raw' OR ($4 AND kind IN ('collated','joined') AND work_mode='copy')) AND state IN ('leased','refresh_leased')
  AND lease_token=$2 AND lease_expires_at>clock_timestamp() AND policy_sha256=$3 FOR UPDATE`,
-			result.ID, result.Token, policy, version == nasDeliveryFastCopyClientVersion).Scan(&task.ID, &data, &task.WorkMode)
+			result.ID, result.Token, policy, nasDeliveryCopyVersion(version)).Scan(&task.ID, &data, &task.WorkMode)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
