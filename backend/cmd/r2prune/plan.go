@@ -138,11 +138,13 @@ func runPlan(args []string) error {
 		c, reason := r.decide(o)
 		var survivor *survivorRef
 		var sha string
-		// The KE raw cover class is not a delete class, so admit is not reached for
-		// it below. Prove its custody here, so a reported KE row always means the
-		// whole cover was checked rather than merely named by the plan.
+		// The KE raw cover class is not a delete class, so it takes admit's own
+		// path rather than a shortcut: admitKECover is reached only through admit,
+		// which applies the live roster, the K-own-key hold and the allowed-prefix
+		// rule first. A KE analysis that skipped those would report a rostered or
+		// out-of-prefix key as eligible, which is the 428 case.
 		if c == keRawCoverClass {
-			if pc, held := adm.admitKECover(r, o); held {
+			if pc, held := adm.admit(r, o, c); held {
 				c, reason = pc, admissionReason[pc]
 			}
 		}
@@ -180,17 +182,27 @@ func runPlan(args []string) error {
 			// the delete manifest. A manifest can therefore not contain a KE raw at
 			// all, which is what makes delete's refusal a second, independent guard
 			// rather than the only one.
-			sum.KERawCoverRows++
-			keRows = append(keRows, keAnalysisRow{
-				Key: o.Key, Size: o.Size, ETag: o.ETag, SHA256: sha,
-				CoverKey: adm.kePlan.byRaw[o.Key].CoverKey,
-				ProofSHA256: adm.kePlan.byRaw[o.Key].ProofSHA256,
-				Ordinal:     adm.kePlan.byRaw[o.Key].Ordinal,
-				ProofCount:  adm.kePlan.byRaw[o.Key].ProofCount,
-				Reason:      reason,
-			})
-			_, err := fmt.Fprintf(cw, "%s\t%d\t%s\t%s\n", o.Key, o.Size, c, reason)
-			return err
+			//
+			// The row is a retained, protected object like any other: it counts in
+			// Protected with its own verified SHA so the plan's accounting adds up
+			// (Listed = Delete + Protected) and a reviewer sees the digest that was
+			// actually checked. A missing SHA is a failure, not an empty field.
+			sha, ok := adm.candidateSHA(o)
+			if !ok {
+				c, reason = protectCandidateUnverified, admissionReason[protectCandidateUnverified]
+			} else {
+				plan := adm.kePlan.byRaw[o.Key]
+				sum.Protected.add(o.Size)
+				sum.KERawCoverRows++
+				keRows = append(keRows, keAnalysisRow{
+					Key: o.Key, Size: o.Size, ETag: o.ETag, SHA256: sha,
+					CoverKey: plan.CoverKey, ProofSHA256: plan.ProofSHA256,
+					Ordinal: plan.Ordinal, ProofCount: plan.ProofCount,
+					Reason: reason,
+				})
+				_, err := fmt.Fprintf(cw, "%s\t%d\t%s\t%s\n", o.Key, o.Size, c, reason)
+				return err
+			}
 		}
 		if c.deletes() {
 			sum.Delete.add(o.Size)

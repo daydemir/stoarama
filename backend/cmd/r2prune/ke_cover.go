@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,13 +169,23 @@ func parseKECoverPlan(r io.Reader) (map[string]keCoverPlanRow, rawOrder, error) 
 	// The immutable ordered proof: every cover must name exactly
 	// 1..proof_count, each once. A hole or a repeat is a partial or duplicated
 	// cover and refuses the whole plan.
-	for cover, byOrd := range order {
+	//
+	// proof_count is UNIFORM across a cover's siblings: every row naming the same
+	// cover must declare the same count. Taking the maximum would let a partial
+	// unit pad itself with one inflated row, so a disagreement refuses instead.
+	for cover := range order {
 		var count int
 		for _, row := range rows {
-			if row.CoverKey == cover && row.ProofCount > count {
+			if row.CoverKey != cover {
+				continue
+			}
+			if count == 0 {
 				count = row.ProofCount
+			} else if row.ProofCount != count {
+				return nil, nil, fmt.Errorf("cover %q declares two proof counts %d and %d", cover, count, row.ProofCount)
 			}
 		}
+		byOrd := order[cover]
 		if len(byOrd) != count {
 			return nil, nil, fmt.Errorf("cover %q binds %d raws, its proof_count is %d", cover, len(byOrd), count)
 		}
@@ -198,7 +210,10 @@ func parseKECoverPlan(r io.Reader) (map[string]keCoverPlanRow, rawOrder, error) 
 	return rows, order, nil
 }
 
-// loadKECoverPlan reads and validates the pinned analysis plan once.
+// loadKECoverPlan reads, hashes and validates the pinned analysis plan from ONE
+// buffer. The digest and the parsed rows therefore describe the same bytes: a
+// path re-read between the hash and the parse would let the two disagree, which
+// is exactly the mismatch this class must never have.
 func loadKECoverPlan(path string) (*keCoverPlan, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -208,17 +223,15 @@ func loadKECoverPlan(path string) (*keCoverPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	sum := sha256.Sum256(data)
 	covers := map[string]bool{}
 	keys := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		covers[row.CoverKey] = true
 		keys[row.RawKey] = true
 	}
-	sum, err := fileSHA256(path)
-	if err != nil {
-		return nil, err
-	}
-	return &keCoverPlan{byRaw: rows, covers: covers, rows: len(rows), sha: sum}, nil
+	return &keCoverPlan{byRaw: rows, covers: covers, rows: len(rows),
+		sha: hex.EncodeToString(sum[:])}, nil
 }
 
 // keCoverAnalysisEnabled reports whether this run may REPORT the class for
@@ -287,15 +300,28 @@ func (a *admission) admitKECover(r *rules, o object) (class, bool) {
 	if !r.keOutsideWindow(ids) {
 		return protectWindowNotOnNAS, true
 	}
-	if _, c, _ := a.keCoverProof(o, ids, row); c != "" {
+	if _, c, _ := a.keCoverProof(r, o, ids, row); c != "" {
 		return c, true
 	}
 	return "", false
 }
 
+// keUnitFor returns the plan's whole unit for the cover a row names, in ordinal
+// order, so the sibling and cardinality proofs see the unit and not one row.
+func (a *admission) keUnitFor(cover string) []keCoverPlanRow {
+	var out []keCoverPlanRow
+	for _, row := range a.kePlan.byRaw {
+		if row.CoverKey == cover {
+			out = append(out, row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Ordinal < out[j].Ordinal })
+	return out
+}
+
 // keCoverProof proves the cover custody for one planned raw and returns the
 // covering output key, or a protect class and reason. Every clause is mandatory.
-func (a *admission) keCoverProof(o object, ids []identity, row keCoverPlanRow) (string, class, string) {
+func (a *admission) keCoverProof(r *rules, o object, ids []identity, row keCoverPlanRow) (string, class, string) {
 	// The candidate must be exactly the object the plan pinned.
 	if row.RawSize != o.Size {
 		return "", protectCandidateUnverified, "ke_raw_plan_size_differs"
@@ -337,28 +363,195 @@ func (a *admission) keCoverProof(o object, ids []identity, row keCoverPlanRow) (
 	if !k.covers(o.Key, row.RawSize, row.RawSHA256) {
 		return "", protectCoverUnbound, "ke_raw_plan_cover_does_not_name_raw"
 	}
+	// Every sibling edge, not just this raw's: the cover must name exactly the
+	// plan's whole unit at exactly the planned bytes, no more and no fewer. A
+	// cover naming one raw while the K row names others (or names this raw at
+	// different bytes) is not the cover this plan proved.
+	if c, reason := a.keCoverSiblings(row, k); c != "" {
+		return "", c, reason
+	}
+	// The cover must be the catalogued FULL unit for its hour: the plan's unit
+	// cardinality must equal the catalogue's own clip count for that hour. A
+	// partial unit - 349's 34 of 54, 431's 53 of 56 - refuses here.
+	if c, reason := r.keUnitCardinality(a.keUnitFor(row.CoverKey)); c != "" {
+		return "", c, reason
+	}
 	if !a.survivorFrozen(row.CoverKey) {
 		return "", protectSurvivorUnlocked, "ke_raw_plan_cover_not_frozen"
 	}
 	return row.CoverKey, "", ""
 }
 
-// keCoverRefusal reports whether a manifest row names the planning-only KE class.
-// It is the single predicate delete uses to refuse a KE row, whatever flags the
-// run carries and whichever batch the row falls in.
-func keCoverRefusal(row manifestRow) bool { return row.Class == keRawCoverClass }
-
-// deleteRefusesKE is delete's hard gate. Any manifest naming a KE raw row refuses
-// the whole run before a durable intent, a ledger intent or a first wire call,
-// including a mixed manifest and a KE row in a later batch. There is no override:
-// the check does not consult a flag, an acknowledgement or an admission plan.
-func deleteRefusesKE(rows []manifestRow) error {
-	for _, row := range rows {
-		if keCoverRefusal(row) {
-			return fmt.Errorf("%s: %s", errKERawCoverPlanningOnly, row.Key)
+// keCoverSiblings proves the cover's K edge set equals the plan's unit for this
+// cover, raw for raw, at the plan's exact bytes. It is the difference between "a
+// cover names this raw" and "this cover is the whole unit the plan proved".
+func (a *admission) keCoverSiblings(row keCoverPlanRow, k keepObject) (class, string) {
+	unit := map[coverRef]bool{}
+	for _, sibling := range a.kePlan.byRaw {
+		if sibling.CoverKey != row.CoverKey {
+			continue
+		}
+		unit[coverRef{Key: sibling.RawKey, Size: sibling.RawSize, SHA256: sibling.RawSHA256}] = true
+	}
+	if len(unit) != row.ProofCount {
+		return protectCoverUnbound, "ke_raw_plan_unit_differs_from_proof_count"
+	}
+	if len(k.Covers) != len(unit) {
+		return protectCoverUnbound, "ke_raw_plan_cover_edge_count_differs"
+	}
+	for _, edge := range k.Covers {
+		if !unit[coverRef{Key: edge.Key, Size: edge.Size, SHA256: edge.SHA256}] {
+			return protectCoverUnbound, "ke_raw_plan_cover_edge_not_in_unit"
 		}
 	}
-	return nil
+	return "", ""
+}
+
+// keUnitCardinality proves the planned unit is the catalogued full unit for its
+// hour: every raw it names must be a direct catalogued clip of one recording, and
+// the unit's raw count must equal the catalog's own clip count for that hour's
+// interval. A partial unit - 349's 34 of 54, 431's 53 of 56 - therefore refuses
+// on the catalogue's arithmetic, not on a plan author's assertion.
+//
+// The hour is the unit's own span: the earliest start and latest end of its
+// catalogued clips. Every catalogued clip of that recording that starts inside
+// the hour is the denominator, so a unit that leaves clips out cannot pass by
+// declaring a smaller proof_count.
+func (r *rules) keUnitCardinality(unit []keCoverPlanRow) (class, string) {
+	if len(unit) == 0 {
+		return protectCoverUnbound, "ke_raw_plan_unit_empty"
+	}
+	var row keCoverPlanRow
+	stream := int64(0)
+	var start, end int64
+	for i, u := range unit {
+		ids := r.Identities[u.RawKey]
+		if len(ids) != 1 || ids[0].Kind != kindRaw || ids[0].Derived {
+			return protectUnclassified, "ke_raw_plan_unit_identity_not_a_direct_raw"
+		}
+		id := ids[0]
+		if i == 0 {
+			row, stream, start, end = u, id.Stream, id.Start, id.End
+		} else if id.Stream != stream {
+			return protectCoverUnbound, "ke_raw_plan_unit_spans_streams"
+		}
+		if id.Start < start {
+			start = id.Start
+		}
+		if id.End > end {
+			end = id.End
+		}
+	}
+	if r.KECatalog == nil {
+		return protectCoverUnbound, "ke_raw_plan_catalog_absent"
+	}
+	total, ok := r.KECatalog.hourClipCount(stream, start, end)
+	if !ok {
+		return protectCoverUnbound, "ke_raw_plan_catalog_hour_absent"
+	}
+	if total != row.ProofCount || total != len(unit) {
+		return protectCoverUnbound, "ke_raw_plan_unit_cardinality_differs"
+	}
+	return "", ""
+}
+
+// keCatalog is the catalogued clip census the cardinality proof compares against:
+// per stream, every catalogued raw clip's start/end, so a unit can be measured
+// against its own hour without trusting the plan's count. The identities file is
+// per stream, which is exactly the grouping a KE hour needs.
+type keCatalog struct {
+	byStream map[int64][]keCatalogClip
+}
+
+type keCatalogClip struct{ start, end int64 }
+
+// hourClipCount counts catalogued clips of a stream that start inside
+// [start,end), which is the hour's own set.
+func (c *keCatalog) hourClipCount(stream, start, end int64) (int, bool) {
+	clips, ok := c.byStream[stream]
+	if !ok {
+		return 0, false
+	}
+	n := 0
+	for _, clip := range clips {
+		if clip.start >= start && clip.start < end {
+			n++
+		}
+	}
+	return n, true
+}
+
+// loadKECatalog builds the census from the identities this run loaded. A stream
+// whose identities are absent proves nothing, so the caller refuses instead.
+func loadKECatalog(r *rules) *keCatalog {
+	c := &keCatalog{byStream: map[int64][]keCatalogClip{}}
+	for _, ids := range r.Identities {
+		for _, id := range ids {
+			if id.Kind != kindRaw || id.Derived || id.Start <= 0 || id.End <= id.Start {
+				continue
+			}
+			c.byStream[id.Stream] = append(c.byStream[id.Stream],
+				keCatalogClip{start: id.Start, end: id.End})
+		}
+	}
+	if len(c.byStream) == 0 {
+		return nil
+	}
+	return c
+}
+
+// keCoverRefusal reports whether a manifest row is the planning-only KE class OR
+// names a KE identity, whatever class label the row carries.
+//
+// The class label alone is not enough: a row that mislabels itself as an ordinary
+// class but names a raw this run's KE plan pins, or a raw on a Keep Everything
+// stream, is still a KE identity and must refuse. The label is a hint the caller
+// supplies; the identity is a fact the run can check.
+func (a *admission) keCoverRefusal(row manifestRow, r *rules) bool {
+	// The planning-only class itself is refused by name, whatever the key.
+	if row.Class == keRawCoverClass {
+		return true
+	}
+	// A row whose class is not a live delete class can never reach the wire, so it
+	// is a historical or foreign row: the per-row re-decide below already skips it
+	// with a receipt, which is the existing behaviour for a stale manifest and is
+	// not something this class should turn into a whole-run abort.
+	if !row.Class.deletes() {
+		return false
+	}
+	// A live delete class on a KE identity is the dangerous case this preflight
+	// exists for: the row claims it may delete, and the key is Keep Everything.
+	// That is the mislabeled 428 raw, and it refuses the whole run.
+	if a.kePlanKeys[row.Key] {
+		return true
+	}
+	for _, id := range r.Identities[row.Key] {
+		if id.Kind == kindRaw && !id.Derived && r.KE[id.Stream] {
+			return true
+		}
+	}
+	return false
+}
+
+// kePreflight refuses the whole run when any manifest row is a KE identity. It is
+// delete's hard gate and runs after the rules load, before the object store is
+// opened: so no HEAD, no DELETE, no durable intent and no ledger intent can
+// happen for a KE row, including a row mislabeled as an ordinary class and a row
+// in a later batch of a mixed manifest.
+//
+// There is no override: the check consults no flag and no acknowledgement. It is
+// identity-based, so a caller cannot pass by renaming the class.
+func (a *admission) kePreflight(manifest sourceFile, r *rules) error {
+	return manifest.eachLine(func(line string) error {
+		var row manifestRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if a.keCoverRefusal(row, r) {
+			return fmt.Errorf("%s: %s", errKERawCoverPlanningOnly, row.Key)
+		}
+		return nil
+	})
 }
 
 // keAnalysisRow is one row of the plan's KE raw cover analysis: a candidate raw

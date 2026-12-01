@@ -284,6 +284,11 @@ type rules struct {
 	// inventory basis. It is the third keep-20 proof, for an output whose own
 	// NAS row cannot exist.
 	Lineage map[string]lineageRow
+	// KECatalog is the catalogued clip census, built from the identities this run
+	// loaded, so a planned KE unit can be measured against its own hour's clip
+	// count instead of trusting the plan's proof_count. Nil when no identities
+	// loaded, in which case the cardinality proof refuses.
+	KECatalog *keCatalog
 	// KEPlanKeys is the set of raw keys a pinned --ke-raw-cover-plan names. It is
 	// nil unless the operator acknowledged the class, so a KE raw is never a
 	// candidate for keRawCoverClass without both the acknowledgement and the
@@ -709,6 +714,7 @@ func (f ruleFiles) loadWithKECover(in *inputSet, adm *admission) (*rules, error)
 	}
 	if adm != nil && adm.keCoverAnalysisEnabled() {
 		r.KEPlanKeys = adm.kePlanKeys
+		r.KECatalog = loadKECatalog(r)
 	}
 	return r, nil
 }

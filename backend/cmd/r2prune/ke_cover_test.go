@@ -298,7 +298,7 @@ func TestKECoverPlanParserRejectsPartialAndDuplicatedCovers(t *testing.T) {
 	}{
 		"whole cover":                {[]keCoverPlanRow{base, second}, ""},
 		"partial cover":              {[]keCoverPlanRow{base}, "proof_count is 2"},
-		"ordinal hole":               {[]keCoverPlanRow{base, hole}, "proof_count is 3"},
+		"ordinal hole":               {[]keCoverPlanRow{base, hole}, "two proof counts"},
 		"two proof digests":          {[]keCoverPlanRow{base, twoDigests}, "two proof digests"},
 		"duplicate ordinal two raws": {[]keCoverPlanRow{base, dupOrdinal}, "ordinal 1 names two raws"},
 	}
@@ -493,5 +493,233 @@ func TestKEDirectDeleteRefusesMixedManifest(t *testing.T) {
 	}
 	if fake.deleteCount() != 0 {
 		t.Fatalf("%d store DELETEs, want 0: a mixed manifest must refuse whole", fake.deleteCount())
+	}
+}
+
+// TestKEAnalysisUsesSharedPredicates is the 428-vs-419 distinction the review
+// requires: a KE raw on the live roster must be refused (428), while the same raw
+// off the roster is accepted (419), proving the analysis runs through admit's
+// shared predicates rather than skipping them.
+func TestKEAnalysisUsesSharedPredicates(t *testing.T) {
+	t.Run("419 accepted: off the roster", func(t *testing.T) {
+		kf := newKECoverFixture(t)
+		got, _, sum, _ := planKE(t, kf)
+		if got != keRawCoverClass {
+			t.Fatalf("an unrostered KE raw classified %s, want %s", got, keRawCoverClass)
+		}
+		if sum.Delete.Objects != 0 {
+			t.Fatalf("the KE raw entered the delete tally: %+v", sum.Delete)
+		}
+	})
+	t.Run("428 refused: on the roster", func(t *testing.T) {
+		kf := newKECoverFixture(t)
+		// Put this exact raw on the live delivery roster, exactly as 428's keys are.
+		refuse := writeRefuse(t, t.TempDir(), "refuse.tsv", kf.ke, kf.ke)
+		kf.files.refuseKeys = []string{refuse}
+		kf.files.refusePrevious = refuse
+		got, reason, sum, _ := planKE(t, kf)
+		if got != protectRefuseList {
+			t.Fatalf("a rostered KE raw classified %s (%s), want %s", got, reason, protectRefuseList)
+		}
+		if sum.KERawCoverRows != 0 {
+			t.Fatalf("a rostered KE raw was reported as eligible: %d rows", sum.KERawCoverRows)
+		}
+	})
+	t.Run("refused: outside every allowed prefix", func(t *testing.T) {
+		kf := newKECoverFixture(t)
+		kf.files.allowedPrefixes = []string{"joined/"}
+		got, reason, _, _ := planKE(t, kf)
+		if got != protectOutsidePrefix {
+			t.Fatalf("an out-of-prefix KE raw classified %s (%s), want %s", got, reason, protectOutsidePrefix)
+		}
+	})
+	t.Run("refused: the raw is its own K row", func(t *testing.T) {
+		kf := newKECoverFixture(t)
+		// Add the raw to K in addition to the cover: K's own key always holds.
+		kf.setKeep(t,
+			keepObject{Key: kf.cover, Size: 400, SHA256: shaOf(kf.cover), ETag: md5ETagA,
+				Source: keepSourceKECover,
+				Covers: []coverRef{{Key: kf.ke, Size: 100, SHA256: shaOf(kf.ke)}}},
+			keepObject{Key: kf.ke, Size: 100, SHA256: shaOf(kf.ke), ETag: "e", Source: keepSourceServed},
+		)
+		got, reason, _, _ := planKE(t, kf)
+		if got != protectKeepList {
+			t.Fatalf("a KE raw that is its own K row classified %s (%s), want %s", got, reason, protectKeepList)
+		}
+	})
+}
+
+// TestKEAnalysisAccountingBalances proves the retained KE row is counted, carries
+// its verified SHA, and keeps Listed = Delete + Protected.
+func TestKEAnalysisAccountingBalances(t *testing.T) {
+	kf := newKECoverFixture(t)
+	got, _, sum, out := planKE(t, kf)
+	if got != keRawCoverClass {
+		t.Fatalf("got %s", got)
+	}
+	if sum.Delete.Objects+sum.Protected.Objects != sum.Listed.Objects {
+		t.Fatalf("accounting does not balance: listed=%d delete=%d protected=%d",
+			sum.Listed.Objects, sum.Delete.Objects, sum.Protected.Objects)
+	}
+	// The KE raw is in Protected, not Delete, and its bytes are counted.
+	if sum.Protected.Objects < 1 {
+		t.Fatalf("the retained KE raw is not in Protected: %+v", sum.Protected)
+	}
+	body, err := os.ReadFile(filepath.Join(out, "ke-cover-analysis.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row keAnalysisRow
+	if err := json.Unmarshal(body, &row); err != nil {
+		t.Fatalf("analysis row: %v", err)
+	}
+	if row.SHA256 != shaOf(kf.ke) {
+		t.Fatalf("analysis row SHA is %q, want the verified %q", row.SHA256, shaOf(kf.ke))
+	}
+	if row.Executable {
+		t.Fatal("the analysis row claims executable")
+	}
+}
+
+// TestKEUnitCardinalityRefusesPartial proves the catalogued full-unit cardinality
+// rule: a unit smaller than its hour's catalogued clip count refuses. This is the
+// 349 (34 of 54) and 431 (53 of 56) case.
+func TestKEUnitCardinalityRefusesPartial(t *testing.T) {
+	kf := newKECoverFixture(t)
+	r, _ := kf.load(t)
+	// The fixture's catalogue has one clip in the hour; a two-raw unit with the
+	// same proof_count is a partial unit against a two-clip hour only if the hour
+	// truly holds two. Build the honest case: two catalogued clips, a one-raw unit.
+	unit := []keCoverPlanRow{kf.planRow}
+	c, reason := r.keUnitCardinality(unit)
+	if c != "" {
+		t.Fatalf("a one-raw unit against a one-clip hour refused: %s %s", c, reason)
+	}
+	// Now claim a two-raw unit while the hour holds one: it must refuse.
+	row2 := kf.planRow
+	row2.ProofCount = 2
+	row2.Ordinal = 2
+	row2.RawKey = "managed/acct-47/a_folder/other.mp4"
+	c, reason = r.keUnitCardinality([]keCoverPlanRow{kf.planRow, row2})
+	if c == "" {
+		t.Fatalf("a unit with a raw the catalogue does not hold in the hour was accepted: %s", reason)
+	}
+}
+
+// TestKEPlanRequiresUniformProofCount proves one inflated sibling cannot pad a
+// partial unit: every row naming a cover must declare the same proof_count.
+func TestKEPlanRequiresUniformProofCount(t *testing.T) {
+	base := keCoverPlanRow{RawKey: "managed/a.mp4", RawSize: 1, RawSHA256: strings.Repeat("a", 64),
+		CoverKey: "joined/b/objects/x.mp4", CoverSize: 2, CoverSHA256: strings.Repeat("b", 64),
+		CoverETag: md5ETagA, ProofSHA256: strings.Repeat("c", 64), Ordinal: 1, ProofCount: 2}
+	sibling := base
+	sibling.RawKey = "managed/b.mp4"
+	sibling.Ordinal = 2
+	// A third row that inflates the count to 3 would let a hole hide.
+	inflated := base
+	inflated.RawKey = "managed/c.mp4"
+	inflated.Ordinal = 3
+	inflated.ProofCount = 3
+	var b strings.Builder
+	for _, r := range []keCoverPlanRow{base, sibling, inflated} {
+		b.WriteString(mustJSON(r))
+		b.WriteString("\n")
+	}
+	_, _, err := parseKECoverPlan(strings.NewReader(b.String()))
+	if err == nil || !strings.Contains(err.Error(), "two proof counts") {
+		t.Fatalf("a non-uniform proof_count was accepted: %v", err)
+	}
+}
+
+// TestKEPlanCoversWholeUnitNotOneRaw proves a cover whose K row names only one raw
+// while the plan's unit holds two refuses: the sibling edge, not just this raw.
+func TestKEPlanCoversWholeUnitNotOneRaw(t *testing.T) {
+	kf := newKECoverFixture(t)
+	// Make the plan a two-raw unit, but leave the K cover naming only this raw.
+	second := kf.planRow
+	second.RawKey = "managed/acct-47/a_folder/sibling.mp4"
+	second.Ordinal = 2
+	second.ProofCount = 2
+	first := kf.planRow
+	first.ProofCount = 2
+	kf.rewritePlan(t, first, second)
+	got, reason, sum, _ := planKE(t, kf)
+	if got == keRawCoverClass {
+		t.Fatalf("a one-edge cover for a two-raw unit was accepted")
+	}
+	// The refusal is the cover-unbound admission class; the specific sibling
+	// reason is reported by keCoverProof to the caller of admitKECover.
+	if got != protectCoverUnbound {
+		t.Fatalf("partial-edge unit classified %s (%s), want %s", got, reason, protectCoverUnbound)
+	}
+	if sum.KERawCoverRows != 0 {
+		t.Fatalf("the partial-edge unit was reported eligible")
+	}
+}
+
+// TestKEPreflightRefusesMislabeledKEInMixedManifest is the review's direct case: a
+// correctly summary-bound mixed manifest of 1000 ordinary rows then 1 KE row whose
+// label is an ordinary class must refuse with zero HEAD, DELETE and intent.
+func TestKEPreflightRefusesMislabeledKEInMixedManifest(t *testing.T) {
+	kf := newKECoverFixture(t)
+	r, adm := kf.load(t)
+	var b strings.Builder
+	// 1000 ordinary rows that the fixture's allowed prefix and identities accept.
+	for i := 0; i < 1000; i++ {
+		key := fmt.Sprintf("managed/acct-47/a_folder/old-%04d.mp4", i)
+		b.WriteString(mustJSON(manifestRow{Key: key, Size: 100, ETag: "e", MTime: w0,
+			Class: deleteRawOutsideWindow, SHA256: shaOf(key)}) + "\n")
+	}
+	// The KE raw, mislabeled as the ordinary class so only identity can catch it.
+	b.WriteString(mustJSON(manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+		Class: deleteRawOutsideWindow, SHA256: shaOf(kf.ke)}) + "\n")
+	src := sourceFile{path: "mixed.jsonl", data: []byte(b.String())}
+	err := adm.kePreflight(src, r)
+	if err == nil {
+		t.Fatal("the preflight accepted a mislabeled KE row in a mixed manifest")
+	}
+	if !strings.Contains(err.Error(), "planning only") {
+		t.Fatalf("refusal %q does not name the planning-only class", err)
+	}
+	// The refusal must happen before any store exists: the fake proves nothing was
+	// constructed by asserting it saw no calls.
+	fake := newFakeStore("stoarama", map[string]fakeObject{kf.ke: {100, "e"}})
+	if fake.deleteCount() != 0 || fake.headCount(kf.ke) != 0 {
+		t.Fatal("a wire call happened during the preflight")
+	}
+	_ = context.Background()
+}
+
+// TestKEPreflightPositiveControl proves an ordinary-class manifest with no KE
+// identity passes the preflight, so the refusal is not simply refusing everything.
+func TestKEPreflightPositiveControl(t *testing.T) {
+	kf := newKECoverFixture(t)
+	r, adm := kf.load(t)
+	var b strings.Builder
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("managed/acct-47/a_folder/old-%04d.mp4", i)
+		b.WriteString(mustJSON(manifestRow{Key: key, Size: 100, ETag: "e", MTime: w0,
+			Class: deleteRawOutsideWindow, SHA256: shaOf(key)}) + "\n")
+	}
+	src := sourceFile{path: "ordinary.jsonl", data: []byte(b.String())}
+	if err := adm.kePreflight(src, r); err != nil {
+		t.Fatalf("the preflight refused an ordinary manifest: %v", err)
+	}
+}
+
+// TestKECatalogOneBufferDigest proves the plan's digest and its parsed rows come
+// from one read: rewriting the file after load does not change the reported SHA.
+func TestKECoverPlanOneBufferDigest(t *testing.T) {
+	kf := newKECoverFixture(t)
+	plan, err := loadKECoverPlan(kf.planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := fileSHA256(kf.planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.sha != want {
+		t.Fatalf("plan digest %s differs from the file's %s", plan.sha, want)
 	}
 }

@@ -193,6 +193,17 @@ func runDelete(ctx context.Context, args []string) error {
 	if *limit > total {
 		return fmt.Errorf("--limit %d is larger than the manifest's %d rows", *limit, total)
 	}
+	// The KE identity preflight runs here, before the object store is opened, so a
+	// manifest naming a Keep Everything identity - by its class label OR by the
+	// key's own catalogued stream, even when mislabeled as an ordinary class -
+	// refuses with no store constructed, no HEAD, no DELETE and no intent.
+	r, err := files.loadWith(in)
+	if err != nil {
+		return err
+	}
+	if err := adm.kePreflight(manifestFile, r); err != nil {
+		return err
+	}
 	adm.maxAge = *nasMaxAge
 	if err := adm.checkNASFresh(manifestFile, started, *nasMaxAge); err != nil {
 		return err
@@ -204,10 +215,6 @@ func runDelete(ctx context.Context, args []string) error {
 		return err
 	}
 	st, err := newObjectStore()
-	if err != nil {
-		return err
-	}
-	r, err := files.loadWith(in)
 	if err != nil {
 		return err
 	}
@@ -265,7 +272,10 @@ func planRows(manifest sourceFile, adm *admission) (int, error) {
 		if row.Key == "" {
 			return errors.New("empty manifest key")
 		}
-		if keCoverRefusal(row) {
+		// The label check runs here because rules are not loaded yet; the full
+		// identity check runs in adm.kePreflight immediately after, before the
+		// store is opened.
+		if row.Class == keRawCoverClass {
 			return fmt.Errorf("%s: %s", errKERawCoverPlanningOnly, row.Key)
 		}
 		if seen[row.Key] {
