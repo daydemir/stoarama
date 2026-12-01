@@ -169,6 +169,17 @@ INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(123,47
 	if w := call(123, req); w.Code != 503 || heads != 0 || strings.Contains(w.Body.String(), "https://") {
 		t.Fatalf("unexpected denied upload: status=%d heads=%d", w.Code, heads)
 	}
+	lastError := func() string {
+		t.Helper()
+		var text string
+		if err := pool.QueryRow(ctx, `SELECT last_error FROM nas_space_audits WHERE connection_id=$1 AND audit_id=$2`, cid, req.AuditID).Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		return text
+	}
+	if got := lastError(); got != "503 sign audit upload failed: R2 writes require database admission; unbound client is read-only" {
+		t.Fatalf("refusal cause not recorded: %q", got)
+	}
 	failed := spaceAuditValidRequest()
 	failed.State = "failed"
 	failed.Summary = json.RawMessage(`{"error_class":"HTTPError","checkpoint_retained":true}`)
@@ -184,6 +195,9 @@ INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(123,47
 			cid, req.AuditID, req.ArtifactSizeBytes, req.ArtifactSHA256, string(req.Summary)).Scan(&preserved); err != nil || !preserved {
 			t.Fatalf("failed to retain exact local declaration, err=%v", err)
 		}
+	}
+	if got := lastError(); !strings.HasPrefix(got, "503 sign audit upload failed: ") {
+		t.Fatalf("client failure report erased the refusal cause: %q", got)
 	}
 	changedRetry := req
 	changedRetry.ArtifactSizeBytes++
@@ -206,6 +220,9 @@ INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(123,47
 	}
 	if !strings.Contains(resp.Upload.URL, fmt.Sprintf("nas-space-audits/%d/%s/%s.jsonl.gz", cid, req.AuditID, sha)) || resp.Upload.Headers["If-None-Match"] != "*" {
 		t.Fatal("wrong immutable upload capability")
+	}
+	if got := lastError(); got != "" {
+		t.Fatalf("granted capability kept a stale refusal: %q", got)
 	}
 	signedURL, err := url.Parse(resp.Upload.URL)
 	if err != nil {
