@@ -26,8 +26,11 @@ def require(ok, message):
         raise ValueError(message)
 
 def sha(path):
+    h=hashlib.sha256()
     with path.open("rb") as f:
-        return hashlib.file_digest(f,"sha256").hexdigest()
+        for chunk in iter(lambda: f.read(1<<20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 def registry(path):
     with path.open("rb") as f:

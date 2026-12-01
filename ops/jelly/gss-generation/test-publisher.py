@@ -12,8 +12,12 @@ spec=importlib.util.spec_from_file_location("publisher",Path(__file__).with_name
 pub=importlib.util.module_from_spec(spec); spec.loader.exec_module(pub)
 
 def sha_file(path):
+    # Python 3.9 (CI's compatibility job) has no hashlib.file_digest.
+    h=hashlib.sha256()
     with Path(path).open("rb") as f:
-        return hashlib.file_digest(f,"sha256").hexdigest()
+        for chunk in iter(lambda: f.read(1<<20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 class Cycle(unittest.TestCase):
     def setUp(self):
