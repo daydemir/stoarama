@@ -188,7 +188,7 @@ func (s *Server) handleAccountConnectionSpaceAudit(w http.ResponseWriter, r *htt
           THEN EXCLUDED.summary || jsonb_build_object('frozen_scan_summary',nas_space_audits.summary)
         WHEN EXCLUDED.state='failed' AND nas_space_audits.artifact_size_bytes>0 AND nas_space_audits.summary ? 'frozen_scan_summary'
           THEN EXCLUDED.summary || jsonb_build_object('frozen_scan_summary',nas_space_audits.summary->'frozen_scan_summary')
-        ELSE EXCLUDED.summary END,artifact_object_key=EXCLUDED.artifact_object_key,artifact_size_bytes=EXCLUDED.artifact_size_bytes,artifact_sha256=EXCLUDED.artifact_sha256,updated_at=now(),completed_at=EXCLUDED.completed_at`, connectionID, req.AuditID, req.State, req.ClientVersion, string(req.Summary), old.ObjectKey, old.SizeBytes, old.SHA256)
+        ELSE EXCLUDED.summary END,artifact_object_key=EXCLUDED.artifact_object_key,artifact_size_bytes=EXCLUDED.artifact_size_bytes,artifact_sha256=EXCLUDED.artifact_sha256,last_error=CASE WHEN EXCLUDED.state='complete' THEN '' ELSE nas_space_audits.last_error END,updated_at=now(),completed_at=EXCLUDED.completed_at`, connectionID, req.AuditID, req.State, req.ClientVersion, string(req.Summary), old.ObjectKey, old.SizeBytes, old.SHA256)
 	if err != nil {
 		util.WriteError(w, 500, "store space audit failed")
 		return
@@ -213,10 +213,18 @@ func (s *Server) handleAccountConnectionSpaceAudit(w http.ResponseWriter, r *htt
 		defer signTx.Rollback(ctx)
 		signed, err := s.r2.PresignNASSpaceAuditPut(ctx, signTx, connectionID, req.AuditID, 30*time.Minute)
 		if err == nil {
+			_, err = signTx.Exec(ctx, `UPDATE nas_space_audits SET last_error='' WHERE connection_id=$1 AND audit_id=$2`, connectionID, req.AuditID)
+		}
+		if err == nil {
 			err = signTx.Commit(ctx)
 		}
 		if err != nil {
 			log.Printf("space audit connection=%d audit=%s upload signing refused: %v", connectionID, req.AuditID, err)
+			detail := []rune("503 sign audit upload failed: " + err.Error())
+			if _, recordErr := s.pool.Exec(ctx, `UPDATE nas_space_audits SET last_error=$3 WHERE connection_id=$1 AND audit_id=$2`,
+				connectionID, req.AuditID, string(detail[:min(len(detail), 500)])); recordErr != nil {
+				log.Printf("space audit connection=%d audit=%s refusal not recorded: %v", connectionID, req.AuditID, recordErr)
+			}
 			util.WriteError(w, 503, "sign audit upload failed")
 			return
 		}
