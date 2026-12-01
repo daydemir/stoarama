@@ -95,6 +95,8 @@ jobs:
         run: python -m unittest discover -s ops/mooney/gss-uptime -p 'test_*.py' -q
       - name: Test GSS publication and conditional rollback without production access
         run: python -I -B ops/jelly/gss-generation/test_generation.py -v
+      - name: Test the Sunny 419 publisher's ledger and readiness gate without production access
+        run: python3 -I -B ops/jelly/gss-generation/test-publisher.py -v
       - name: Test supervised Jelly cleanup runner without production access
         run: python -m unittest discover -s ops/jelly/cleanup-runner -p 'test_*.py' -q
       - name: Test operator R2 conditional-delete probe without production access
