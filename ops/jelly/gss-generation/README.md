@@ -17,17 +17,22 @@ The publisher and stager must use the same version of the scripts. The old
 one-ID `swap` and `rollback` commands are intentionally no longer supported.
 
 ```text
-gss_gen.py stage DIR
+gss_gen.py stage DIR --ledger-sha256 SHA
 gss_gen.py verify GENERATION
-gss_gen.py swap ATTEMPT_ID EXPECTED_PARENT CANDIDATE
-gss_gen.py rollback ATTEMPT_ID EXPECTED_CANDIDATE PARENT
+gss_gen.py swap ATTEMPT_ID EXPECTED_PARENT CANDIDATE --ledger FILE --ledger-sha256 SHA
+gss_gen.py rollback ATTEMPT_ID EXPECTED_CANDIDATE PARENT [--ledger FILE --ledger-sha256 SHA]
 ```
+
+The cycle exports `GSS_LEDGER_SHA256`, the controller's reviewed digest of
+`best14-days.tsv`, and refuses to start unless that exact file on disk hashes to
+it. `FILE` is relative to `~/stoarama-gss-freeze` unless absolute; a swap sends
+the candidate's build-local copy (`gen-ledger-<id>/best14-days.tsv`).
 
 A forward swap requires both pointers to name the expected parent. A rollback
 allows either pointer to already name the parent, but refuses any generation
 outside the exact candidate/parent pair. Object writes use the ETag returned
-with the object bytes as `If-Match`; database writes use a generation-qualified
-UPDATE. Both exact pointers are read back before reporting success. On a
+with the object bytes as `If-Match`; the pin write is #705's atomic Best-14
+cutover (see below). Both exact pointers are read back before reporting success. On a
 failed forward operation, the stager attempts conditional recovery while
 holding the same Jelly-local lock. It never claims success for an unresolved
 write.
@@ -62,6 +67,37 @@ arrive and change a pointer; recovery must account for that uncertainty at
 the destination, not restore the old ETag or report success based on a
 point-in-time read. Durable records are read directly: only a missing file
 counts as absent, not a filesystem I/O or permission error.
+
+## The pin write carries the Best-14 ledger
+
+Since #705 the keep window is the served generation's live Best-14 ledger, and
+`0290_keep20_ledger_window_authority.sql` refuses **any** movement of
+`gss_public_generation_pin` — forward or rollback — to a generation with no
+completed `nas_cleanup_best14_loads` row. A bare `UPDATE` therefore fails, and it
+used to run after `current.json` had moved, splitting the two pointers.
+
+`gss_gen.py` now makes the pin write the one supported activation:
+`stoaramactl nas-best14-days cutover --days FILE --expected-sha256 SHA
+--from OLD --to NEW`, which records the reviewed ledger and moves the pin in a
+single transaction. The CLI's receipt is read inside the same pending marker the
+old UPDATE used, so a nonzero exit, a lost response or a receipt naming another
+movement stays unresolved (exit 8) instead of clearing the marker.
+
+The reviewed bytes are proven before anything is written:
+
+* `stage` hashes the build's own `best14-days.tsv` against `--ledger-sha256`,
+  checks 14 consecutive days per recording, and requires every recording's
+  window to equal the window the staged registry's own metadata asset serves —
+  the first asset upload and hold insert happen only after that passes;
+* `swap` repeats the proof against the staged registry before its first pointer
+  write, so a build missing its ledger, carrying another build's, or carrying a
+  build whose days moved is refused with exit 3 and no pointer touched.
+
+A rollback needs no ledger when the parent is still backed: 0290's guard proves
+the parent has a load before any pin can name it, so the reverse move is the
+plain conditional UPDATE. A first activation whose parent has no load can pass
+the reviewed parent bytes (`--ledger`), and the reverse leg then records them in
+the same transaction — after which no reachable state has an unbacked pin.
 
 The cycle also holds a Mooney-local lock across the build, swaps, gates, and
 ledger publication. It arms rollback before invoking the remote swap, so a
@@ -109,6 +145,10 @@ sh -n ops/jelly/gss-generation/republish-cycle.sh
 python3 -I ops/jelly/gss-generation/test_generation.py -v
 ```
 
-The tests use in-memory object storage and a mock singleton database row, and
-run the shell cycle with isolated temporary files and fake network commands.
-No production credentials, remote commands, storage or database are accessed.
+The tests use in-memory object storage and an in-memory pin that, like 0290,
+moves only onto a generation with a completed load, and run the shell cycle with
+isolated temporary files and fake network commands. They cover the reviewed
+ledger's digest and window binding, a missing/substituted/other-build ledger
+writing nothing, the cutover receipt, and rollback with and without a parent
+load. No production credentials, remote commands, storage or database are
+accessed.

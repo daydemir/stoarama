@@ -1,11 +1,14 @@
 # Stage / swap / roll back a GSS public generation built by build_generation.py.
 #   gss_gen.py stage  DIR          create-only asset uploads (sha+ETag checked), hold rows (checked against
 #                                  the live hold of each replaced asset), create-only generations/<id>.json
-#   gss_gen.py swap ATTEMPT PARENT CANDIDATE       conditional forward move of both pointers
+#                                  (refuses a candidate whose reviewed Best-14 ledger is missing or wrong)
+#   gss_gen.py swap ATTEMPT PARENT CANDIDATE --ledger FILE --ledger-sha256 SHA
+#                                  conditional forward move of both pointers; the pin write records the
+#                                  candidate's reviewed ledger with it (0290 refuses any other movement)
 #   gss_gen.py rollback ATTEMPT CANDIDATE PARENT   cancel attempt, then repair either/both pointers
 #   gss_gen.py verify ID                   verify both pointers against the staged registry
 # Credentials only via env files; nothing secret is printed.
-import time, csv, gzip, hashlib, json, os, subprocess, sys, urllib.parse
+import time, csv, gzip, hashlib, io, json, datetime, os, subprocess, sys, urllib.parse
 import fcntl
 import re
 import tempfile
@@ -14,6 +17,10 @@ from pathlib import Path
 H = os.path.expanduser('~/stoarama-gss-freeze')
 P = 'datasets/global-street-scores-delivery/47/public'
 AWS = '/Users/jelly/.local/bin/aws'
+# #705's only supported route that records a generation's Best-14 ledger and
+# moves gss_public_generation_pin together. The pin write IS this command.
+CTL = os.path.join(H, 'stoaramactl')
+LEDGER = 'best14-days.tsv'
 
 
 def r2env():
@@ -38,6 +45,11 @@ def s3(*args, check=True, single_attempt=False):
     if check and p.returncode:
         raise SystemExit('s3api failed: ' + p.stderr[-300:])
     return p
+
+
+def ctl(*args):
+    """Run the pin's own writer, with the caller's DATABASE_URL/MIGRATION_DIR."""
+    return subprocess.run([CTL, 'nas-best14-days', *args], capture_output=True, text=True)
 
 
 def head(key):
@@ -91,17 +103,127 @@ def staged(gen):
     return body
 
 
-def pin_id():
-    return generation_id(pg('SELECT generation FROM gss_public_generation_pin WHERE singleton').strip())
+def ledger_windows(path, expected, reg, windows):
+    """Bind a reviewed Best-14 ledger's exact bytes to this generation.
+
+    The digest names the reviewed bytes, and every recording's 14-day window must
+    be the window the generation itself serves. A TSV from another build over the
+    same recordings is refused: the freeze copy and the reviewed copy disagree on
+    three recordings today, so "same recordings" is not proof. The cutover CLI
+    still validates the rows server-side (catalogued recording of its stream,
+    14 consecutive days, one recording per stream).
+    """
+    if not re.fullmatch('[0-9a-f]{64}', expected or ''):
+        raise RuntimeError('the reviewed ledger digest must be 64 lowercase hex characters')
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        raise RuntimeError('the reviewed ledger is unreadable: ' + str(path))
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise RuntimeError('the reviewed ledger bytes differ from the reviewed digest')
+    rows = list(csv.DictReader(io.StringIO(raw.decode('utf-8')), delimiter='\t'))
+    if not rows or not {'recording_id', 'stream_id', 'local_date'} <= set(rows[0]):
+        raise RuntimeError('the reviewed ledger is not the Best-14 days TSV')
+    days = {}
+    for row in rows:
+        try:
+            rec, stream = int(row['recording_id']), int(row['stream_id'])
+            day = datetime.date.fromisoformat(row['local_date'])
+        except (TypeError, ValueError):
+            raise RuntimeError('the reviewed ledger has an invalid row')
+        if rec <= 0 or stream <= 0:
+            raise RuntimeError('the reviewed ledger has an invalid row')
+        by_stream = days.setdefault(rec, {})
+        if day in by_stream.setdefault(stream, set()):
+            raise RuntimeError('the reviewed ledger repeats recording %d day %s' % (rec, day))
+        by_stream[stream].add(day)
+    if set(days) != set(reg['recording_ids']):
+        raise RuntimeError('the reviewed ledger and the staged registry name different recordings')
+    got = {}
+    for rec, by_stream in days.items():
+        if len(by_stream) != 1:
+            raise RuntimeError('recording %d is served on %d streams' % (rec, len(by_stream)))
+        dates = sorted(next(iter(by_stream.values())))
+        if len(dates) != 14 or (dates[-1] - dates[0]).days != 13:
+            raise RuntimeError('recording %d needs 14 consecutive days' % rec)
+        got[rec] = (dates[0].isoformat(), dates[-1].isoformat())
+    if got != windows:
+        raise RuntimeError('the reviewed ledger is not the Best-14 window this generation serves')
+    return got
+
+
+def metadata_windows(raw):
+    """Each recording's best14_start/best14_end from a metadata asset body: the
+    same claim the served page makes about the days it shows."""
+    body = json.loads(gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw)
+    return {s['id']: (s['best14_start'], s['best14_end']) for s in body['streams']}
+
+
+def metadata_key(reg):
+    key = (reg['assets'].get('/public/metadata.json') or {}).get('key')
+    if not key:
+        raise RuntimeError('the staged registry has no metadata asset')
+    return key
+
+
+def staged_windows(directory, reg):
+    """The staged build's own claim about its Best-14 days, from its own objects."""
+    return metadata_windows(Path(directory, 'objects', metadata_key(reg)).read_bytes())
+
+
+def served_windows(reg):
+    """The same claim, read back from the staged registry's metadata asset."""
+    return metadata_windows(get(metadata_key(reg))[0])
+
+
+def pin_writer():
+    """Prove the installed pin writer really has #705's cutover.
+
+    An executable-bit or path check would pass on Jelly's older binary, so ask it
+    for its commands. This runs before a swap's first R2 write, so a stale
+    binary refuses the publication instead of splitting the pointers.
+    """
+    p = ctl('status', '--json')
+    if p.returncode:
+        raise RuntimeError('the installed stoaramactl has no nas-best14-days cutover')
+    try:
+        json.loads(p.stdout)
+    except ValueError:
+        raise RuntimeError('the installed stoaramactl status is unreadable')
+
+
+PIN_STATE_SQL = ("SELECT p.generation, l.days_sha256, l.id FROM gss_public_generation_pin p, "
+                 "LATERAL (SELECT x.id, x.days_sha256 FROM nas_cleanup_best14_loads x "
+                 "WHERE x.generation = p.generation ORDER BY x.id DESC LIMIT 1) l")
+
+
+def pin_state():
+    """The pin and the ledger it serves, as one read.
+
+    A pin on its own proves nothing about the keep window, and after #705 a pin
+    without a load is not a publishable state at all. This is the same join
+    nas_cleanup_best14_current() makes: the latest load for the served
+    generation.
+    """
+    out = pg(PIN_STATE_SQL).strip()
+    fields = out.split('\t')
+    if len(fields) != 3:
+        raise RuntimeError('the served generation has no authoritative Best-14 ledger')
+    gen, sha, load = fields
+    if generation_id(gen) != gen or not re.fullmatch('[0-9a-f]{64}', sha) or not load.isdigit():
+        raise RuntimeError('served ledger readback is unreadable')
+    return gen, sha, int(load)
 
 
 def snapshot(allowed):
+    """Both pointers must name one generation in `allowed`, and the pin must
+    serve a ledger; an unbacked pin is never reported as healthy."""
     body, etag = get(CURRENT)
     current = generation_id(registry(body)['generation'])
-    pin = pin_id()
+    pin, digest, _ = pin_state()
     if current not in allowed or pin not in allowed or body != allowed[current]:
         raise RuntimeError(f'unexpected pointer state: current={current}, pin={pin}')
-    return current, etag, pin
+    return current, etag, pin, digest
 
 
 def verify(gen):
@@ -123,27 +245,67 @@ def put_current(old, etag, new_body, owner):
             '--content-type', 'application/gzip', '--if-match', etag, single_attempt=True))
 
 
-def move_pin(old, new, owner):
-    # Both IDs have been validated. The singleton and expected generation are
-    # part of the UPDATE predicate; a competing pin must never be overwritten.
-    got = guarded_pointer_write(owner, 'pin', lambda: pg(
-        "UPDATE gss_public_generation_pin SET generation='%s', pinned_at=clock_timestamp() "
-        "WHERE singleton AND generation='%s' RETURNING generation" % (new, old), write=True)).strip()
-    if got != new:
-        raise RuntimeError('pin compare-and-set failed')
+def move_pin(old, new, owner, ledger=None, digest=None):
+    # Both IDs have been validated. With a reviewed ledger the pin moves through
+    # #705's cutover, which records that ledger in the same transaction; without
+    # one it is the plain compare-and-set, which 0290's guard admits only because
+    # the target generation already has a completed load.
+    if ledger is None:
+        got = guarded_pointer_write(owner, 'pin', lambda: pg(
+            "UPDATE gss_public_generation_pin SET generation='%s', pinned_at=clock_timestamp() "
+            "WHERE singleton AND generation='%s' RETURNING generation" % (new, old), write=True)).strip()
+        if got != new:
+            raise RuntimeError('pin compare-and-set failed')
+        return
+    guarded_pointer_write(owner, 'pin', lambda: cutover(old, new, ledger, digest))
 
 
-def move(source, target, bodies, initial, owner):
-    current, etag, pin = initial
+def cutover(old, new, ledger, digest):
+    """The pin write, and with it the ledger the pin serves.
+
+    #705's one supported activation records a generation's Best-14 ledger and
+    moves gss_public_generation_pin in a single transaction (0290's guard
+    refuses any movement without the load, forward or back). The receipt is read
+    HERE, inside the caller's pending marker: a nonzero exit, a lost response or
+    a receipt naming another movement leaves the marker set, so every later step
+    is unresolved rather than guessing.
+    """
+    p = ctl('cutover', '--days', ledger, '--expected-sha256', digest,
+            '--from', old, '--to', new, '--json')
+    if p.returncode:
+        raise RuntimeError('pin cutover failed: ' + (p.stderr or p.stdout)[-300:])
+    try:
+        receipt = json.loads(p.stdout)
+        movement = (receipt['from'], receipt['generation'], receipt['days_sha256'])
+        load, served = receipt['load_id'], receipt['authoritative_load']
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError('pin cutover receipt is unreadable')
+    if movement != (old, new, digest):
+        raise RuntimeError('pin cutover receipt names another movement')
+    if not isinstance(load, int) or load <= 0 or served != load:
+        raise RuntimeError('pin cutover left the reviewed ledger inactive')
+
+
+def move(source, target, bodies, initial, owner, ledger=None, digest=None):
+    """Move both pointers to `target`.
+
+    The order is the existing one (object first, then pin) because the page
+    serves generations/<pin>.json: an object that moves ahead of the pin changes
+    nothing live, and the pin write is the publication. A forward move passes the
+    candidate's reviewed ledger, so the pin lands on a backed generation; a
+    rollback passes none, because 0290 already guarantees the parent it returns
+    to is backed, and the database - not this script - holds that invariant.
+    """
+    current, etag, pin, _ = initial
     if current != target:
         put_current(source, etag, bodies[target], owner)
     # Check the object readback before touching the pin, and refuse unrelated
     # state even on a retry after an ambiguous command outcome.
-    current, _, pin = snapshot(bodies)
+    current, _, pin, _ = snapshot(bodies)
     if current != target:
         raise RuntimeError('current.json readback differs')
     if pin != target:
-        move_pin(source, target, owner)
+        move_pin(source, target, owner, ledger, digest)
     snapshot({target: bodies[target]})
     print('verified both pointers', target)
 
@@ -270,7 +432,7 @@ def guarded_pointer_write(owner, kind, write):
     return result
 
 
-def rollback(attempt, candidate, parent, *, initialize=None):
+def rollback(attempt, candidate, parent, *, initialize=None, ledger=None, digest=None):
     try:
         record_attempt(attempt, parent, candidate, cancel=True)
     except FAILURES as error:
@@ -287,14 +449,24 @@ def rollback(attempt, candidate, parent, *, initialize=None):
         bodies = {candidate: staged(candidate), parent: staged(parent)}
         if registry(bodies[candidate]).get('parent_generation') != parent:
             raise RuntimeError('candidate was not built from expected parent')
+        initial = snapshot(bodies)
+        # The pin is never left unbacked: 0290 refuses a movement onto a
+        # generation without a completed load, so the pin now serves the
+        # candidate only because the forward swap wrote that load, and a pin
+        # already on the parent is backed the same way. A reviewed parent ledger
+        # is what makes the reverse leg possible when the parent has no load of
+        # its own yet (the first activation); the database refuses the rest.
+        if ledger is not None:
+            ledger_windows(ledger, digest, registry(bodies[parent]), served_windows(registry(bodies[parent])))
         if not owns_transition(attempt, parent, candidate):
             # Cancellation still fences a delayed original swap. Without
             # ownership, however, only readback of an already-restored parent
             # is allowed; never move a successor's pointers.
-            snapshot({parent: bodies[parent]})
+            if (initial[0], initial[2]) != (parent, parent):
+                raise RuntimeError('a successor does not serve the parent')
             print('verified both parent pointers without transition ownership', parent)
             return 0
-        move(candidate, parent, bodies, snapshot(bodies), attempt_identity(attempt, parent, candidate))
+        move(candidate, parent, bodies, initial, attempt_identity(attempt, parent, candidate), ledger, digest)
     except FAILURES as error:
         # An error response does not prove the last write failed. Only a fresh
         # readback of both exact parent pointers can establish a safe outcome.
@@ -307,7 +479,7 @@ def rollback(attempt, candidate, parent, *, initialize=None):
     return 0
 
 
-def swap(attempt, parent, candidate):
+def swap(attempt, parent, candidate, *, ledger=None, digest=None):
     try:
         # An outstanding request takes precedence over a cancelled or reused
         # attempt: neither a new request nor a replay is a clean refusal.
@@ -322,23 +494,33 @@ def swap(attempt, parent, candidate):
         bodies = {parent: staged(parent), candidate: staged(candidate)}
         if registry(bodies[candidate]).get('parent_generation') != parent:
             raise RuntimeError('candidate was not built from expected parent')
+        # The candidate's reviewed ledger and the pin writer that will record it
+        # are proven before any store is written, so a build missing its inputs
+        # or a Jelly that cannot cut over never stages a pointer write.
+        ledger_windows(ledger, digest, registry(bodies[candidate]), served_windows(registry(bodies[candidate])))
+        pin_writer()
         initial = snapshot({parent: bodies[parent]})
     except FAILURES as error:
         print('REFUSED: swap precondition failed:', error, file=sys.stderr)
         return 3
     try:
         owner = claim_transition(attempt, parent, candidate)
-        move(parent, candidate, bodies, initial, owner)
+        move(parent, candidate, bodies, initial, owner, ledger, digest)
     except FAILURES as error:
         print('swap failed:', error, file=sys.stderr)
         return 8 if rollback(attempt, candidate, parent) else 4
     return 0
 
 
-def stage(directory):
+def stage(directory, digest):
     d = os.path.join(H, directory)
     reg = json.loads(gzip.decompress(open(d + '/registry.json.gz', 'rb').read()))
     gen = generation_id(reg['generation'])
+    # The reviewed ledger the eventual swap will record travels with the build.
+    # Prove it against this build's own metadata before the first asset upload or
+    # hold insert, so a build missing it, or carrying the freeze copy, writes
+    # nothing at all.
+    ledger_windows(os.path.join(d, LEDGER), digest, reg, staged_windows(d, reg))
     ups = list(csv.DictReader(open(d + '/uploads.tsv'), delimiter='\t'))
     for u in ups:
         path = os.path.join(d, u['local_path'])
@@ -390,9 +572,32 @@ def initialize_clients():
     EP = 'https://%s.r2.cloudflarestorage.com' % E['R2_ACCOUNT_ID']
 
 
+def options(args):
+    """Split `--name value` flags from positional arguments."""
+    positional, flags = [], {}
+    while args:
+        arg = args.pop(0)
+        if arg.startswith('--'):
+            if not args or args[0].startswith('--'):
+                raise ValueError('missing value for ' + arg)
+            flags[arg.lstrip('-').replace('-', '_')] = args.pop(0)
+        else:
+            positional.append(arg)
+    return positional, flags
+
+
+USAGE = ('usage: gss_gen.py stage DIR --ledger-sha256 SHA | verify ID | '
+         'swap ATTEMPT PARENT CANDIDATE --ledger FILE --ledger-sha256 SHA | '
+         'rollback ATTEMPT CANDIDATE PARENT [--ledger FILE --ledger-sha256 SHA]')
+
+
 def main(args):
+    args, flags = options(list(args))
+    ledger, digest = flags.get('ledger'), flags.get('ledger_sha256')
     if len(args) == 2 and args[0] in ('stage', 'verify'):
         step, arg = args
+        if step == 'stage' and not digest:
+            raise SystemExit('stage requires --ledger-sha256')
         if step == 'verify':
             generation_id(arg)
     elif len(args) == 4 and args[0] in ('swap', 'rollback'):
@@ -403,7 +608,16 @@ def main(args):
         if arg == target:
             raise ValueError('source and target generations must differ')
     else:
-        raise SystemExit('usage: gss_gen.py stage DIR | verify ID | swap ATTEMPT PARENT CANDIDATE | rollback ATTEMPT CANDIDATE PARENT')
+        raise SystemExit(USAGE)
+    # The reviewed bytes name the generation the pin will serve: the candidate on
+    # a swap, the parent on a rollback. A swap must have them; a rollback may,
+    # because 0290 already guarantees the parent it returns to is backed, and the
+    # reviewed parent bytes make the first activation's reverse leg possible.
+    # `stage` proves the build's own ledger copy before writing anything.
+    if bool(ledger) != bool(digest) or (step == 'swap' and not ledger) or \
+            (step in ('stage', 'verify') and ledger):
+        raise SystemExit(USAGE)
+    ledger = os.path.join(H, ledger) if ledger and not os.path.isabs(ledger) else ledger
     # All supported Jelly operations share a lock; it is released by the OS
     # even if the process dies. Never unlink the lock file.
     try:
@@ -419,7 +633,7 @@ def main(args):
             return 8
         # Cancellation must be durable even if the credentials are missing.
         if step == 'rollback':
-            return rollback(attempt, arg, target, initialize=initialize_clients)
+            return rollback(attempt, arg, target, initialize=initialize_clients, ledger=ledger, digest=digest)
         # Read local uncertainty before initializing any external client. A
         # missing credential cannot disguise an already-recorded unsafe state.
         try:
@@ -429,7 +643,7 @@ def main(args):
             return 8
         initialize_clients()
         if step == 'stage':
-            stage(arg)
+            stage(arg, digest)
         elif step == 'verify':
             try:
                 verify(arg)
@@ -437,7 +651,7 @@ def main(args):
                 print(error, file=sys.stderr)
                 return 8
         else:
-            return swap(attempt, arg, target)
+            return swap(attempt, arg, target, ledger=ledger, digest=digest)
     return 0
 
 

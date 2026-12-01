@@ -73,6 +73,9 @@ if [ "$MODE" = --dry-run ]; then
 else
   $PY "$HERE/build_generation.py" --ledger "$@" --base-holds "$IN/base-holds.json" --grades "$GRADES" \
     --note "Best 14 days from the delivery ledger" --out "$OUT/generation" --ledger-out "$OUT/ledger"
+  # The reviewed bytes travel with the build: the stager and the swapper both
+  # re-hash this exact file, and the swap records it as the generation's ledger.
+  cp "$BEST14" "$OUT/generation/best14-days.tsv"
   cat "$OUT/ledger/best14-ledger-summary.txt"
   $PY "$HERE/viewer_smoke.py" --registry "$OUT/generation/registry.json.gz" --assets "$OUT/generation/objects" "$IN/assets"
   $PY "$HERE/download_smoke.py" --registry "$OUT/generation/registry.json.gz" --assets "$OUT/generation/objects" "$IN/assets"
