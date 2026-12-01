@@ -19751,10 +19751,16 @@ def cleanup_day_select(descriptor, permit):
             if named != day:
                 return None, "entry %r names %s" % (name, named)
             files.append([name, info.st_size, sidecar])
-    media = [size for _, size, sidecar in files if not sidecar]
-    if len(media) != permit["files"] or sum(media) != permit["bytes"]:
+    media = {name: size for name, size, sidecar in files if not sidecar}
+    if len(media) != permit["files"] or sum(media.values()) != permit["bytes"]:
         return None, "directory holds %d media, %d bytes; the permit declares %d, %d" % (
-            len(media), sum(media), permit["files"], permit["bytes"])
+            len(media), sum(media.values()), permit["files"], permit["bytes"])
+    if permit.get("entries") is not None:
+        declared = {e["name"]: e["size_bytes"] for e in permit["entries"] if not e["sidecar"]}
+        for name in sorted(set(media) | set(declared)):
+            if media.get(name) != declared.get(name):
+                return None, "media %r is not the inventoried file (%s on the NAS, %s declared)" % (
+                    name, media.get(name), declared.get(name))
     return sorted(files), None
 
 
@@ -19850,7 +19856,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             try:
                 descriptor = cleanup_day_open(cfg.output_dir, permit["relative_dir"])
             except FileNotFoundError:
-                descriptor = None
+                refusal = "permitted directory is absent"
             except OSError as exc:
                 refusal = "directory unavailable: %s" % type(exc).__name__
         files = []
@@ -19908,6 +19914,9 @@ def cleanup_day_valid_entry(entry):
 def cleanup_day_valid_scope(permit):
     """dir mode carries no entries; names mode carries plain media/sidecar names with sizes."""
     mode, entries = permit.get("mode"), permit.get("entries")
+    if mode == CleanupDayMode.DIR.value and CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION:
+        # The live-window release checks a directory-day name by name.
+        return isinstance(entries, list) and len(entries) > 0 and all(map(cleanup_day_valid_entry, entries))
     if mode == CleanupDayMode.DIR.value:
         return entries is None
     return (mode == CleanupDayMode.NAMES.value and isinstance(entries, list) and len(entries) > 0

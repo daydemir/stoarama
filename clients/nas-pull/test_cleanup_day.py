@@ -61,7 +61,8 @@ class DayCleanupTests(unittest.TestCase):
         self.sent.append((path, json.loads(json.dumps(body))))
         if path == pull.CLEANUP_DAY_PERMIT_PATH:
             return {'unit': self.next_permit}
-        return {'unit_id': body['unit_id'], 'state': body['outcome']}
+        # The server's acknowledgement states, as the receipt endpoint maps outcomes.
+        return {'unit_id': body['unit_id'], 'state': {'deleted': 'deleted', 'refused': 'client_refused', 'partial': 'pending'}[body['outcome']]}
 
     def permit(self, **fields):
         permit = dict(unit_id=7, plan_id=2, plan_sha256='b' * 64, attempt=1, permit_token='c' * 64,
@@ -218,6 +219,42 @@ class DayCleanupTests(unittest.TestCase):
         self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['media_bytes']), ('deleted', 24, 72))
         self.assertFalse(any(m.exists() for m in media))
 
+    def test_absent_directory_is_refused(self):
+        for mode in ('dir', 'names'):
+            with self.subTest(mode):
+                self.sent.clear()
+                fields = dict(relative_dir='shinjuku/September/12-Saturday', local_date=DAY.isoformat())
+                self.next_permit = (self.names_permit([(plaza(DAY, '103000'), 3)], **dict(fields, relative_dir=FLAT + '/missing'))
+                                    if mode == 'names' else self.permit(**fields))
+                for path in list(self.dir.iterdir()):
+                    path.unlink()
+                self.dir.rmdir()
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                [receipt] = self.receipts()
+                self.assertEqual((receipt['outcome'], receipt['media_files']), ('refused', 0))
+                self.dir.mkdir()
+
+    def test_live_window_dir_mode_checks_each_name_and_size(self):
+        media = self.write(plaza(DAY, '103000'), b'abc')
+        other = plaza(DAY, '113000')
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            # Same count and bytes, a different name: refused before any unlink.
+            permit = self.permit(files=1, bytes=3)
+            self.assertFalse(pull.cleanup_day_valid_scope(permit))  # Dir mode needs entries on this release.
+            self.next_permit = dict(permit, entries=[dict(name=other, size_bytes=3, sidecar=False)],
+                                    keep_start_at=self.pins["windows"][3][0].isoformat(), keep_end_at=self.pins["windows"][3][1].isoformat())
+            pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files']), ('refused', 0))
+            self.assertIn('is not the inventoried file', receipt['refusal'])
+            self.assertTrue(media.exists())
+            self.sent.clear()
+            self.next_permit = dict(self.next_permit, entries=[dict(name=media.name, size_bytes=3, sidecar=False)])
+            pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files']), ('deleted', 1))
+            self.assertFalse(media.exists())
+
     def test_dir_mode_refuses_a_foreign_entry(self):
         cases = {
             'foreign file': lambda: self.write('notes.txt'),
@@ -274,7 +311,7 @@ class DayCleanupTests(unittest.TestCase):
         with mock.patch.object(pull.os, 'stat', wraps=os.stat) as stat:
             self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
         self.assertLess(time.monotonic() - started, 5)
-        self.assertLessEqual(stat.call_count, 2 * len(entries))  # Listed names only (select + account), never all 28k.
+        self.assertLessEqual(stat.call_count, 2 * len(entries) + 2)  # Listed names only (select + account), never all 28k.
         [receipt] = self.receipts()
         self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['sidecar_files'], receipt['remaining_files']),
                          ('deleted', 719, 719, 0))

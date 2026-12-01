@@ -714,7 +714,18 @@ print("\x00".join(job.queries))`, string(plan)).Output()
 		len(status.Units) != 2 || status.Units[0].State != "pending" || status.Units[1].State != "pending" {
 		t.Fatalf("receipt accounting: %s", w.Body)
 	}
-	// A client refusal halts the lane the same way.
+	// Pausing and re-enabling the plan does not lift the halt.
+	if w := dayCall(s.handleServiceNASCleanupDayControl, planID, map[string]any{"plan_sha256": sha, "mode": "paused", "reason": "fixture"}); w.Code != 200 {
+		t.Fatalf("pause: %d %s", w.Code, w.Body)
+	}
+	if code, p := permit(nasDayInventoryClientVersion); code != 409 || p != nil {
+		t.Fatalf("permit after pausing a halted plan: %d %+v", code, p)
+	}
+	enable()
+	if code, p := permit(nasDayInventoryClientVersion); code != 409 || p != nil {
+		t.Fatalf("permit after re-enabling a halted plan: %d %+v", code, p)
+	}
+	// A client refusal (receipt state client_refused) halts the lane the same way.
 	if _, err := pool.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='client_refused' WHERE id=$1`, first.UnitID); err != nil {
 		t.Fatal(err)
 	}

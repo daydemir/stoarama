@@ -61,6 +61,8 @@ const (
 	nasCleanupDayNamesOnlyBlock = "day cleanup unit names differ from its permit mode"
 	nasCleanupDayBudgetBlock    = "day cleanup plan's admitted bytes are exhausted"
 	nasCleanupDayHaltBlock      = "day cleanup halted at the first mismatch; reconcile the unit before any successor"
+	// nasCleanupDayLaneLockSQL serializes day permits with day receipts per connection.
+	nasCleanupDayLaneLockSQL = `SELECT pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), $1::int)`
 	nasCleanupDayPilotBlock     = "day cleanup pilot bound is exhausted"
 	// nasCleanupDayInventoryBlock: a directory-mode permit deletes every dated
 	// media file and sidecar in the plaza day directory, so it needs a fresh,
@@ -1251,7 +1253,7 @@ type nasCleanupDayPermit struct {
 	Files       int64     `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	// Mode and Entries go only to nasCleanupDayModeVersions; Entries only in
-	// names mode.
+	// names mode, or in either mode to a live-window release.
 	Mode    nasCleanupDayMode    `json:"mode,omitempty"`
 	Entries []nasCleanupDayEntry `json:"entries,omitempty"`
 	// DroppedNames counts a Keep Everything unit's named files this permit
@@ -1323,14 +1325,20 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		util.WriteError(w, 409, nasCleanupDayGSSHoldsBlock)
 		return
 	}
-	// The first mismatch stops the lane: a client refusal or a partial receipt
-	// (pending again after an attempt) permits no successor until the operator
-	// closes the plan. A unit the server refuses before any permit never reached
-	// the NAS; it stays. An expired permit resumes: the client's intent journal
-	// refuses to continue past an interrupted unit without its terminal receipt.
+	// The first mismatch stops the lane: once a unit was permitted, any state
+	// but deleted, permitted (in flight, or expired and resumable: the client's
+	// intent journal refuses to continue without a terminal receipt) or retired
+	// means a client refusal or a partial receipt. No plan of the connection
+	// gets a successor until the operator closes that unit's plan; pausing or
+	// re-enabling it does not lift the halt. The lane lock serializes this read
+	// with receipts, so a refusal committed meanwhile is always seen.
+	if _, err = tx.Exec(ctx, nasCleanupDayLaneLockSQL, cid); err != nil {
+		util.WriteError(w, 500, "day cleanup lane lock unavailable")
+		return
+	}
 	var halted int64
 	err = tx.QueryRow(ctx, `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
- WHERE p.connection_id=$1 AND p.mode='enabled' AND (u.state='client_refused' OR (u.state='pending' AND u.attempt>0))
+ WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
  ORDER BY u.plan_id,u.ordinal LIMIT 1`, cid).Scan(&halted)
 	if err == nil {
 		util.WriteError(w, 409, fmt.Sprintf("%s: unit %d", nasCleanupDayHaltBlock, halted))
@@ -1458,8 +1466,11 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			util.WriteError(w, 409, err.Error())
 			return
 		}
-		if permit.Mode == nasCleanupDayNames {
+		// A live-window release checks a directory-mode unit name by name too.
+		if permit.Mode == nasCleanupDayNames || nasDayVerifiesLiveWindow[req.ClientVersion] {
 			permit.Entries = entries
+		}
+		if permit.Mode == nasCleanupDayNames {
 			// A names permit leaves a named file on the NAS only while its R2
 			// counterpart is not live (a Keep Everything unit); count those.
 			if files, _ := cleanupDayMedia(entries); files < int64(len(names)) {
@@ -1618,6 +1629,10 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 		return
 	}
 	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, nasCleanupDayLaneLockSQL, cid); err != nil {
+		util.WriteError(w, 500, "day cleanup lane lock unavailable")
+		return
+	}
 	var state string
 	var attempt int
 	var tokenSHA *string
