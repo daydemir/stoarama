@@ -296,35 +296,102 @@ Copy and stitch receipts retain the existing transport and evidence digests.
 Keep the historical finish tick and refresh feeders paused at this boundary.
 Queue independently pinned 20-day manifests through the existing copy command.
 
-### Widened keep-20 for the 12 ledger streams (0288)
+### The keep window is the live ledger (0290)
 
-The live GSS Best-14 ledger (0287) moved 12 streams' Best-14 days outside their
-pinned keep-20 window: ten Keep Everything streams, plus non-KE 17251 and 17268,
-whose ledger days 09-25..09-30 sit before a pinned keep-20 start of 10-01.
-0288 derives an *effective* window per stream — the pinned window widened to
-contain every ledger day, never narrowed — and every admission predicate reads
-it (`nas_media_keep20_effective_windows`, the `nas_media_keep20_span` /
-`nas_media_keep20_pinned_span` / `nas_media_keep20_copy_item` /
-`nas_media_keep20_scope` functions, and `nas_delivery_work_windows`).
+The keep-20 window is one function of the CURRENT served generation's live
+Best-14 ledger: per stream, inclusive local dates first-3 .. last+3 (`0290`, and
+the owner's own rule, verbatim: "keep 20 Is supposed to be best 14 days +3 more
+on each end, just for safety"). It is not a frozen pin and not a widening.
 
-They get their NAS copy by the existing R2→NAS copy path, not a new one:
+* Authority is `nas_cleanup_best14_current()`: the latest completed ledger load
+  for the generation `gss_public_generation_pin` serves. A load recorded for
+  another generation is history; a database with no such load has no window for
+  any stream, and every lane then keeps everything.
+* `nas_media_keep20_effective_windows` derives the window from that load in each
+  stream's own timezone. `nas_media_keep20_windows` (0236) stays as immutable
+  evidence and as the stream's identity (timezone, keep-everything), never as
+  the window's edges.
+* The 0245 admission split is preserved exactly. General raw and joined delivery
+  (`nas_media_keep20_span`) and NAS stitch admission (`nas_media_keep20_scope`)
+  do NOT admit a Keep Everything stream; only collated delivery
+  (`nas_media_keep20_pinned_span`) and the R2->NAS copy item
+  (`nas_media_keep20_copy_item`) do. A window naming a stream never opens
+  general delivery for it.
+* Every consumer reads the same authority: the finish tick's candidates and
+  manifest, the refresh lane, the copy plan/queue/source proof, the fast-copy
+  lease, the day permit and its per-attempt recheck, the 0289 release eligibility,
+  the `r2prune` cycle (`nas_media_keep20_effective_windows`), the Jelly cleanup
+  runner (`nas_cleanup_day_window_all()`), and the preparer
+  (`nas_cleanup_day_window(stream)`).
+* An unknown stream or an empty authority is KEEP, everywhere. There is no
+  fallback to the pin and none to "the latest load" by `max(id)`.
 
-1. The finish tick's candidate selection (`finishCandidates`, tiered exact /
-   early / late) reads the effective windows inside its own read-only
-   transaction, so a raw on a widened day is eligible where the pinned-only
-   selection skipped it.
-2. `stoaramactl nas-r2-copy plan --widened-keep20` reads the same effective
-   windows, so a reviewed classification naming those raws validates;
-   `nas-r2-copy queue` re-validates against them, and every queued item's source
-   is proved by `LoadNASR2CopySource`, which validates the effective windows in
-   the copy transaction.
+They get their NAS copy by the existing R2->NAS copy path, not a new one:
+
+1. The finish tick selects candidates under the authority inside its own
+   read-only transaction and re-reads the authority for the manifest it writes,
+   so a day the ledger does not name is never queued.
+2. `stoaramactl nas-r2-copy plan` reads the authority (a missing authority
+   refuses the plan, it does not fall back to the pin); `nas-r2-copy queue`
+   re-validates against it, and every queued item's source is proved by
+   `LoadNASR2CopySource` in the copy transaction.
 3. The NAS puller copies and verifies each queued raw exactly as any other
    keep-20 item (`nas-r2-copy status`, the `nas_r2_copy_items` states).
 
-A widening is evidence, not delete authority: it only ever adds days a lane
-keeps or copies. `nas_media_keep20_widenings` names the streams a completed
-ledger load widened, and a load that drops a stream returns it to its pinned
-window on the next read, because the widening is derived and never stored.
+`nas_media_keep20_widenings` remains as audit evidence: which streams' live
+window differs from what the frozen pin said.
+
+#### Publication must carry the ledger with the pin
+
+Moving `gss_public_generation_pin` without a completed Best-14 load for the new
+generation would leave every lane with no window: `nas_delivery_work_windows`
+empties, and account collated delivery blanks. `0290` therefore installs
+`nas_keep20_publication_ready(generation)` and a `BEFORE UPDATE` guard that
+refuses any pin movement - forward or rollback - to a generation with no
+completed load.
+
+##### Initial cutover
+
+The first activation has no safe two-step order. `0288`'s effective view is a
+pinned row LEFT JOINed to the newest ledger load and only ever widens, so ANY
+completed load that is not the served generation's widens every old-to-live date
+for other sessions; and moving the pin first empties the served lane. The one
+supported path is `stoaramactl nas-best14-days cutover`:
+
+```
+stoaramactl nas-best14-days cutover   --days best14-days.tsv --expected-sha256 <reviewed digest>   --from <served generation> --to <candidate generation>
+```
+
+On the first upgrade from #706, run the matching CLI before deploying the API,
+with `MIGRATION_DIR` pointing to the merged release's SQL directory. Use the
+current served generation for both arguments when the pointer is staying put.
+The command applies pending migrations 0290 and 0292, records the reviewed
+ledger, and updates the pin in one transaction. A refusal rolls back the schema
+change too. The subsequent API deployment sees the recorded migrations. The
+load is inert until the pin serves its generation (`nas_cleanup_best14_current`
+only reads the served generation), the pin `UPDATE` is the last statement and
+`--from` is its compare-and-set, and `0290`'s guard requires the load. The commit
+publishes both at once, so no other session can observe either half. A retried
+cutover reuses a ledger already recorded for `--to`. The command prints the
+committed served load and fails if the pin and the served ledger disagree.
+Rollback is the same command in the other direction, with the parent
+generation's ledger supplied the same way.
+
+##### Refresh admission
+
+`finish`'s refresh lane reads the live authority inside the admission
+transaction that ends in the copy row's own update, not on a pooled connection
+before it: a window that moved between the read and the update could otherwise
+admit a copy the committed state refuses.
+
+#### NAS client version gate
+
+A NAS release whose independent `cleanup_day_refusal` still verifies the
+embedded frozen pin cannot confirm a live-ledger permit. The server therefore
+issues a day permit to such a release only when the live window equals its pin,
+and otherwise refuses the unit *without charging pilot bytes*. The live-window
+release `r2-copy-v8-live-window-day` reads the permit's own
+`keep_start_at`/`keep_end_at` and is not gated.
 
 ## Copy-v3 upgrade (controller only)
 

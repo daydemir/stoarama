@@ -59,11 +59,20 @@ KEEP20_CLEANUP_CLIENT_VERSION = "r2-copy-v8-keep20-cleanup"
 # leases NAS-only stitched-output restores, and leases read-only stream-day
 # inventories.
 FAST_COPY_CLIENT_VERSION = "r2-copy-v8-inventory"
+# The live-window day release: its independent day refusal verifies the permit's
+# own keep_start_at/keep_end_at, the server's live served-generation ledger
+# window (0290), rather than the embedded frozen pin. Everything else is
+# exactly r2-copy-v8-inventory's.
+LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION))
-FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION}
-LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION))
+FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION}
+# The releases with the inventory line's cleanup behaviour. The live-window day
+# release is the same artifact line; the only difference is that its day refusal
+# reads the permit's live keep window instead of the embedded pin.
+FAST_COPY_VERSIONS = frozenset((FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
+LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 CLEANUP_CERTIFIED_STITCH_REASON = "durham_stitch_certified"
 CLEANUP_CERTIFIED_STITCH_RECOVERY = "nas_stitch_certified"
 CLEANUP_NAME_SIZE_RECOVERY = "r2_name_size_matched"
@@ -2847,7 +2856,7 @@ class CleanupFile:
             self.replacement.check_paths()
 
     def proof(self, *, stitch_readback=False):
-        hash_media = stitch_readback or CLIENT_VERSION != FAST_COPY_CLIENT_VERSION
+        hash_media = stitch_readback or CLIENT_VERSION not in FAST_COPY_VERSIONS
         if not hash_media and self.files[0][2][0] != self.item["size_bytes"]:
             raise RuntimeError("cleanup media size differs from catalog")
         started = time.monotonic()
@@ -17984,7 +17993,7 @@ def cleanup_verified_ack(task, proof, decision):
         and decision.get("delete") is False
         and decision.get("action") == "would_delete"
         and (decision.get("recovery") in ("r2_sha_verified", "r2_md5_etag_matched")
-             or (CLIENT_VERSION == FAST_COPY_CLIENT_VERSION and decision.get("recovery") == CLEANUP_NAME_SIZE_RECOVERY)
+             or (CLIENT_VERSION in FAST_COPY_VERSIONS and decision.get("recovery") == CLEANUP_NAME_SIZE_RECOVERY)
              or (decision.get("recovery") == CLEANUP_CERTIFIED_STITCH_RECOVERY
                  and task.get("item", {}).get("permit_reason") == CLEANUP_CERTIFIED_STITCH_REASON
                  and certified_cleanup_replacement(task["item"], proof)))
@@ -18419,7 +18428,7 @@ CLEANUP_V6_VERSIONS: frozenset[str] = frozenset((CLEANUP_GROUP_VERSION, "r2-copy
 CLEANUP_BULK_VERSION = "cleanup-batch-v7"
 CLEANUP_TRUTH_VERSION = "cleanup-batch-v8"
 CLEANUP_FRESH_PERMIT_VERSION = "v85r-nas-proof-v2.2"
-CLEANUP_BULK_VERSIONS: frozenset[str] = frozenset((CLEANUP_BULK_VERSION, CLEANUP_TRUTH_VERSION, CLEANUP_FRESH_PERMIT_VERSION, CLEANUP_CERTIFIED_STITCH_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, "r2-copy-v2", "r2-copy-v3", "r2-copy-v4", "r2-copy-v5", "r2-copy-v6", "v85r-nas-proof-v1", "v85r-nas-proof-v2", "v85r-nas-proof-v2.1"))
+CLEANUP_BULK_VERSIONS: frozenset[str] = frozenset((CLEANUP_BULK_VERSION, CLEANUP_TRUTH_VERSION, CLEANUP_FRESH_PERMIT_VERSION, CLEANUP_CERTIFIED_STITCH_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION, "r2-copy-v2", "r2-copy-v3", "r2-copy-v4", "r2-copy-v5", "r2-copy-v6", "v85r-nas-proof-v1", "v85r-nas-proof-v2", "v85r-nas-proof-v2.1"))
 CLEANUP_GROUP_VERSIONS: frozenset[str] = CLEANUP_V6_VERSIONS | CLEANUP_BULK_VERSIONS
 CLEANUP_EXECUTION_GROUP = 8
 CLEANUP_EXECUTION_INFLIGHT = 1 # execution includes observation through receipt
@@ -18770,7 +18779,7 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                 files_left, bytes_left = (0, 0) if dry_run_only else cleanup_execution_allowance()
                 if pins_error is not None:
                     files_left = bytes_left = 0  # every deletion would be refused
-                if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION and not dry_run_only:
+                if CLIENT_VERSION in FAST_COPY_VERSIONS and not dry_run_only:
                     # The wire dry_run_limit still keeps the two-item dry
                     # window. Let execution use the available group slots.
                     room = min(max(room, files_left), task_limit - leased)
@@ -19263,7 +19272,7 @@ def cleanup_process_group(cfg, inventory, stop_event, tasks, lane=None, owned=No
                         execution_elapsed_ms=round((time.monotonic() - started) * 1000),
                         unlink_attempted=bool(current and current.unlink_attempted),
                         media_unlinked=bool(current and current.media_unlinked), sidecar_unlinked=bool(current and current.sidecar_unlinked))
-                    if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION:
+                    if CLIENT_VERSION in FAST_COPY_VERSIONS:
                         outcome["group_files"] = len(tasks)
                         stages = outcome["stage_timings"]
                         if permit_ms is not None:
@@ -19409,7 +19418,14 @@ def cleanup_day_file_date(directory, name, zone):
 
 
 def cleanup_day_refusal(permit, pins, now):
-    """None when this client independently confirms the directory-day may leave the NAS."""
+    """None when this client independently confirms the directory-day may leave the NAS.
+
+    The keep window is the one the permit carries when this release can read it:
+    the server's live served-generation ledger window (0290). The embedded pin
+    below is retired as authority and stays only as the fallback that a permit
+    from an older server does not carry the live window for - in which case the
+    server has already proven it equals the pinned window before minting the
+    permit."""
     try:
         directory, stream = permit["relative_dir"], permit["stream_id"]
         parts = directory.split("/") if isinstance(directory, str) else []
@@ -19424,7 +19440,16 @@ def cleanup_day_refusal(permit, pins, now):
         dir_mode = CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
         if permit["mode"] != (CleanupDayMode.DIR if dir_mode else CleanupDayMode.NAMES):
             return "dir mode is for non-Keep-Everything plaza day directories only"
-        keep_start, keep_end, timezone = pins["windows"][stream]
+        if permit.get("keep_start_at") is not None or permit.get("keep_end_at") is not None:
+            if permit.get("keep_start_at") is None or permit.get("keep_end_at") is None:
+                return "permit states half a live keep window"
+            keep_start = parse_certification_timestamp(permit["keep_start_at"], "keep_start_at")
+            keep_end = parse_certification_timestamp(permit["keep_end_at"], "keep_end_at")
+            if not keep_end > keep_start:
+                return "permit live keep window is empty"
+        else:
+            keep_start, keep_end, _pinned_zone = pins["windows"][stream]
+        keep_start, keep_end, timezone = keep_start, keep_end, pins["windows"][stream][2]
         if permit.get("timezone") != timezone:
             return "permit timezone differs from the pinned window"
         zone = ZoneInfo(timezone)
@@ -19682,7 +19707,7 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
         try:
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
-                if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION:
+                if CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
                         if verification_only:
                             cleanup_day_replay(cfg, inventory)

@@ -85,12 +85,17 @@ INSERT INTO storage_destinations(id,account_id,name,endpoint,region,bucket,acces
 INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
  VALUES(30,47,1,'test','https://storage.example.test','* * * * *','Asia/Tokyo','paused',3,now());
 INSERT INTO nas_stitch_corpus(sha256,body) VALUES('5b2765ecb4f6483c8e48b5a6c958c7c0d8082764d4da57901626a22569c6346b',decode('00','hex'));`)
-	_, windows, _ := Keep28Policy()
-	// Certified cleanup retires sources inside the ACTIVE 20-day cleanup
-	// window, which is narrower than (and contained in) the retained 28-day
-	// stitch window. The fixture hour therefore comes from the active window.
-	_, active, _ := CleanupWindowPolicy()
-	hour := active[3].Start.Truncate(time.Hour).UTC()
+	// The copy lease and cleanup checks must see the same served Best-14 ledger.
+	exec(`WITH loaded AS (
+ INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('1',64),14,1,generation FROM gss_public_generation_pin RETURNING id)
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT loaded.id,3,30,date '2026-09-19'+n FROM loaded CROSS JOIN generate_series(0,13) n`)
+	windows, err := Keep20AuthorityWindows(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hour := windows[3].Start.UTC()
 	end := hour.Add(time.Minute)
 	const sourceKey = "managed/durham-fixture.mp4"
 	const captureLease = "00000000-0000-0000-0000-000000000099"
@@ -108,7 +113,7 @@ INSERT INTO nas_stitch_corpus(sha256,body) VALUES('5b2765ecb4f6483c8e48b5a6c958c
 
 	exec(`INSERT INTO nas_stitch_scopes(id,stream_id,start_at,end_at,reason,approved_until)
  VALUES(1,3,$1,$1::timestamptz+interval '6 hours','test',clock_timestamp()+interval '1 hour')`, hour)
-	bestStart := windows[3].Start.AddDate(0, 0, 7)
+	bestStart := hour.AddDate(0, 0, 3)
 	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,
  fire_at,clip_start_at,clip_end_at,display_path) VALUES(30,1,$1,'stoarama','managed/keep-ranking.mp4',100,
  'test-etag',repeat('c',64),$2,$2,$3,'fixture/keep-ranking.mp4')`, provider.URL, bestStart, bestStart.AddDate(0, 0, 14))

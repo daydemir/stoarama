@@ -80,6 +80,19 @@ const nasOutputRestoreClientVersion = "r2-copy-v8-output-restore"
 // capability is exactly output-restore's.
 const nasDayInventoryClientVersion = "r2-copy-v8-inventory"
 
+// The live-window day release is the inventory line whose independent day
+// refusal verifies the permit's own keep_start_at/keep_end_at - the live
+// served-generation ledger window (0290) - instead of its embedded frozen pin.
+// Every other capability is exactly inventory's.
+//
+// This version exists because the frozen pin is retired as authority: a client
+// that verifies against its pin would refuse a correct live-ledger permit (or,
+// worse, accept a day the ledger no longer keeps). A release older than this
+// one is therefore issued a day permit ONLY when the live window equals the
+// window its pin embeds; otherwise the permit is never minted, so no pilot bytes
+// are charged for work that client cannot independently confirm.
+const nasLiveWindowDayClientVersion = "r2-copy-v8-live-window-day"
+
 // Receipt-only releases keep read/copy eligibility.
 const nasInstalledReceiptClientVersion = "r2-copy-v8-inventory-receipt"
 const nasVerificationOnlyClientVersion = "r2-copy-v8-inventory-verify-only"
@@ -89,18 +102,29 @@ func nasReceiptOnlyCopyVersion(version string) bool {
 }
 
 // Only these releases lease stream-day inventories.
-var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion}
+var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion}
 
 // These releases receive day permits with a mode.
-var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
 
 // Only these releases receive Keep Everything day permits (names mode).
-var nasCleanupDayKEVersions = []string{nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+var nasCleanupDayKEVersions = []string{nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
 
-var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
 
 // Only these releases receive day-directory permits.
-var nasCleanupDayVersions = []string{nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+var nasCleanupDayVersions = []string{nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
+
+// nasDayVerifiesLiveWindow reports whether a release verifies a day permit
+// against the permit's own live keep window instead of its embedded frozen pin.
+var nasDayVerifiesLiveWindow = map[string]bool{nasLiveWindowDayClientVersion: true}
+
+// nasDayNeedsMatchingPin reports whether a release still verifies a day permit
+// against its embedded frozen pin. Such a release is only issued a permit whose
+// live window equals that pin, so its independent check and the server's agree.
+func nasDayNeedsMatchingPin(version string) bool {
+	return slices.Contains(nasCleanupDayVersions, version) && !nasDayVerifiesLiveWindow[version]
+}
 
 func nasFastCopyLine(version string) bool {
 	return slices.Contains(nasFastCopyVersions, version)
@@ -114,7 +138,7 @@ func nasR2FastCopyLine(version string) bool {
 // These releases have raw-copy authority only.
 func nasLowMemoryRawCopyOnly(version string) bool {
 	switch version {
-	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
+	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion:
 		return true
 	default:
 		return nasReceiptOnlyCopyVersion(version)
@@ -127,7 +151,7 @@ func nasCopySupportsVersion(version string) bool {
 	switch version {
 	case nasCleanupCertifiedStitchVersion, NASR2CopyPagedClientVersion, nasCleanupR2CopyDiagnosticsClientVersion, nasCleanupR2CopyProgressClientVersion, nasCleanupR2CopyClientVersion, "v85r-nas-proof-v1", nasCleanupProofClientVersion,
 		nasCleanupR2CopyControlClientVersion, nasCleanupItemTruthClientVersion, nasCleanupFreshPermitClientVersion,
-		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
+		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion:
 		return true
 	default:
 		return nasReceiptOnlyCopyVersion(version)

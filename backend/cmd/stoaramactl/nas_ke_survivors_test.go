@@ -282,7 +282,7 @@ func TestNASBest14DaysDigestIsMandatory(t *testing.T) {
 		"mismatched":     strings.Repeat("0", 64),
 		"one hex short":  digest[:63],
 	} {
-		if _, err := loadNASBest14Days(ctx, cfg, path, expected); err == nil {
+		if _, err := loadNASBest14Days(ctx, cfg, path, expected, ""); err == nil {
 			t.Errorf("%s digest was accepted", name)
 		}
 	}
@@ -291,7 +291,7 @@ func TestNASBest14DaysDigestIsMandatory(t *testing.T) {
 		t.Fatalf("a refused digest wrote a load: %d %v", loads, err)
 	}
 	// The same file with its reviewed digest loads exactly once.
-	if _, err := loadNASBest14Days(ctx, cfg, path, digest); err != nil {
+	if _, err := loadNASBest14Days(ctx, cfg, path, digest, ""); err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_best14_loads`).Scan(&loads); err != nil || loads != 1 {

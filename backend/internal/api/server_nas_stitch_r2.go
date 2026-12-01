@@ -378,6 +378,10 @@ func (s *Server) queueDurhamStitchCopies(
 		return errors.New("Durham staged output count differs")
 	}
 	first, last := plan.Clips[0], plan.Clips[len(plan.Clips)-1]
+	windows, err := Keep20AuthorityWindows(ctx, tx)
+	if err != nil {
+		return err
+	}
 	for _, output := range result.Outputs {
 		item := NASR2CopyItem{Kind: NASR2CopyStitchOutput, RecordingID: plan.RecordingID, StreamID: plan.StreamID,
 			RelativePath: output.Path, SHA256: output.SHA, SizeBytes: output.Size, StartAt: first.StartAt, EndAt: last.EndAt}
@@ -388,7 +392,7 @@ func (s *Server) queueDurhamStitchCopies(
 		if err != nil {
 			return err
 		}
-		if err := ValidateNASR2CopyItem(item); err != nil {
+		if err := ValidateNASR2CopyItemWithWindows(item, windows); err != nil {
 			return err
 		}
 		body, _ := json.Marshal(item)

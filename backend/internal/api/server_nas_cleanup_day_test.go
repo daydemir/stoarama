@@ -137,6 +137,11 @@ func TestNASCleanupDayPathDates(t *testing.T) {
 }
 
 func TestNASCleanupDayWindowAndScope(t *testing.T) {
+	// The window is the served ledger's: stream 3's Best-14 days are
+	// 2026-09-19..10-02, so keep-20 is 09-16..10-05 inclusive, and the day lane
+	// keeps a full guard day on each side.
+	f := dayKEReady(t)
+	ctx := context.Background()
 	for date, ok := range map[string]bool{
 		"2026-09-13": true, "2026-09-14": true, "2026-09-15": false, // boundary before the window
 		"2026-09-16": false, "2026-09-30": false, "2026-10-05": false, // inside
@@ -145,7 +150,7 @@ func TestNASCleanupDayWindowAndScope(t *testing.T) {
 		d := dayDate(date)
 		// A non-Keep-Everything plaza day is a directory-mode unit: it names none.
 		u := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), LocalDate: date, StreamID: 3, Files: 1, Bytes: 1}
-		_, _, _, err := cleanupDayStatic(u)
+		_, _, _, err := cleanupDayStatic(ctx, f.pool, u)
 		if (err == nil) != ok {
 			t.Errorf("%s: err=%v, want eligible=%v", date, err, ok)
 		}
@@ -163,9 +168,17 @@ func TestNASCleanupDayWindowAndScope(t *testing.T) {
 			dayMedia(d, "103000", 100)),
 		"flat without names": {RelativeDir: dayFixtureFolder + "/30/continuous", LocalDate: "2026-10-10", StreamID: 3, Files: 1, Bytes: 1},
 	} {
-		if _, _, _, err := cleanupDayStatic(u); err == nil {
+		if _, _, _, err := cleanupDayStatic(ctx, f.pool, u); err == nil {
 			t.Errorf("%s unit qualified", label)
 		}
+	}
+	// A stream the served ledger does not name has no window: every day stays.
+	unk := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-10-10")),
+		LocalDate: "2026-10-10", StreamID: 17268, Files: 1, Bytes: 1}
+	if _, _, _, err := cleanupDayStatic(ctx, f.pool, unk); err == nil {
+		// Stream 17268 must also be in the reviewed folder map for this to reach
+		// the window check; either way the unit may not qualify.
+		t.Error("a stream the served ledger does not name qualified a day")
 	}
 	// Golden digest shared with prepare_keep28_plans.day_digest and the runner.
 	units := []nasCleanupDayUnit{{RelativeDir: "a/September/12-Saturday", LocalDate: "2026-09-12", StreamID: 3, Files: 2, Bytes: 300}}
@@ -179,14 +192,16 @@ func TestNASCleanupDayWindowAndScope(t *testing.T) {
 	}
 	// The client requires dir mode for a non-KE plaza day and names mode for a
 	// flat one and for Keep Everything.
+	nonKE := cleanupKeepWindow{StreamID: 3}
+	keWindow := cleanupKeepWindow{StreamID: 78, KeepEverything: true}
 	plaza := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), StreamID: 3}
-	if cleanupDayModeOf(plaza) != nasCleanupDayDir {
+	if cleanupDayModeOf(nonKE, plaza) != nasCleanupDayDir {
 		t.Fatal("a non-KE plaza unit must be permitted in dir mode")
 	}
-	if cleanupDayModeOf(nasCleanupDayUnit{RelativeDir: dayFixtureFolder + "/30/continuous", StreamID: 3}) != nasCleanupDayNames {
+	if cleanupDayModeOf(nonKE, nasCleanupDayUnit{RelativeDir: dayFixtureFolder + "/30/continuous", StreamID: 3}) != nasCleanupDayNames {
 		t.Fatal("a flat unit must be permitted in names mode")
 	}
-	if cleanupDayModeOf(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureKE, d), StreamID: 78}) != nasCleanupDayNames {
+	if cleanupDayModeOf(keWindow, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureKE, d), StreamID: 78}) != nasCleanupDayNames {
 		t.Fatal("a Keep Everything plaza unit must be permitted in names mode")
 	}
 }
@@ -930,7 +945,11 @@ func dayInventoryDrop(exec func(string, ...any), u nasCleanupDayUnit) {
 func daySeedInventories(t *testing.T, ctx context.Context, pool *pgxpool.Pool, exec func(string, ...any), units ...nasCleanupDayUnit) {
 	t.Helper()
 	for _, u := range units {
-		if cleanupDayModeOf(u) != nasCleanupDayDir {
+		// The fixture's stream 3 is non-Keep-Everything, and only a plaza
+		// directory is directory mode; the mode decides whether a fresh exact
+		// inventory is the permit's authority.
+		w, _, _, werr := cleanupDayStatic(context.Background(), pool, u)
+		if werr != nil || cleanupDayModeOf(w, u) != nasCleanupDayDir {
 			continue
 		}
 		rows, err := pool.Query(ctx, `SELECT relative_path,size_bytes FROM nas_inventory_files
@@ -1212,11 +1231,13 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	// files, each beside its inventoried sidecar. The plaza day is dir mode.
 	entries, err := cleanupDayCheck(ctx, pool, units[0], nil, cleanupDayGSSProof{})
 	want := []nasCleanupDayEntry{{Name: a, SizeBytes: 101}, {Name: a + ".stoarama.json", SizeBytes: 50, Sidecar: true}, {Name: b, SizeBytes: 102}}
-	if err != nil || cleanupDayModeOf(units[0]) != nasCleanupDayNames || fmt.Sprint(entries) != fmt.Sprint(want) {
-		t.Fatalf("names check: %v %v", entries, err)
+	w0, _, _, w0err := cleanupDayStatic(ctx, pool, units[0])
+	if err != nil || w0err != nil || cleanupDayModeOf(w0, units[0]) != nasCleanupDayNames || fmt.Sprint(entries) != fmt.Sprint(want) {
+		t.Fatalf("names check: %v %v %v", entries, err, w0err)
 	}
-	if cleanupDayModeOf(units[1]) != nasCleanupDayDir {
-		t.Fatal("a non-KE plaza unit must be permitted in dir mode")
+	w1, _, _, w1err := cleanupDayStatic(ctx, pool, units[1])
+	if w1err != nil || cleanupDayModeOf(w1, units[1]) != nasCleanupDayDir {
+		t.Fatalf("a non-KE plaza unit must be permitted in dir mode: %v", w1err)
 	}
 	plaza, err := cleanupDayCheck(ctx, pool, units[1], nil, cleanupDayGSSProof{})
 	if pf, pb := cleanupDayMedia(plaza); err != nil || pf != 1 || pb != 500 || len(plaza) != 1 {
@@ -1729,21 +1750,24 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 	}
 	// A live pointer outside the completed index refuses enable and permit: the
 	// index must name the generation the public delivery serves.
-	exec(`UPDATE gss_public_generation_pin SET generation='ffffffffffffffffffffffffffffffff'`)
+	// The pin can only move to a generation with a completed ledger (0290), so
+	// that generation gets one; the roster's index still does not name it, which
+	// is the refusal under test.
+	dayGSSPublish(t, exec, "ffffffffffffffffffffffffffffffff")
 	exec(`UPDATE nas_cleanup_day_plans SET mode='dry_run' WHERE id=$1`, id)
 	if w := dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(id), map[string]any{"plan_sha256": sha, "mode": "enabled",
 		"reason": "fixture", "approval_hours": 1}); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayGSSIndexBlock) {
 		t.Fatalf("a live generation outside the index enabled a plan: %d %s", w.Code, w.Body)
 	}
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayGSSLive)
+	dayGSSPublish(t, exec, dayGSSLive)
 	exec(`UPDATE nas_cleanup_day_plans SET mode='enabled',approval_reason='legacy',approved_until=now()+interval '1 hour' WHERE id=$1`, id)
-	exec(`UPDATE gss_public_generation_pin SET generation='ffffffffffffffffffffffffffffffff'`)
+	dayGSSPublish(t, exec, "ffffffffffffffffffffffffffffffff")
 	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasDayInventoryClientVersion)
 	w := cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasDayInventoryClientVersion}, "fixture-boot "+nasDayInventoryClientVersion)
 	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayGSSIndexBlock) {
 		t.Fatalf("a live generation outside the index permitted a unit: %d %s", w.Code, w.Body)
 	}
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayGSSLive)
+	dayGSSPublish(t, exec, dayGSSLive)
 	exec(`UPDATE nas_cleanup_day_plans SET mode='paused',approval_reason='' WHERE id=$1`, id)
 	// A GSS-held source refuses the unit that contains it.
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
@@ -1752,4 +1776,52 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 		t.Fatalf("GSS-held unit admitted: %d %s", w.Code, w.Body)
 	}
 	exec(`DELETE FROM nas_cleanup_gss_source_holds WHERE clip_id=1`)
+}
+
+func TestNASCleanupDayWindowMismatchDoesNotSpend(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	const day = "2026-08-17"
+	clip(1, day, "103000", 100, dayAt(day, "103000"), dayAt(day, "103100"))
+	unit := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)), LocalDate: day, StreamID: 3, Files: 1, Bytes: 100}
+	daySeedInventories(t, ctx, pool, exec, unit)
+	dayGSSRoster(t, exec, 1)
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('1',64),14,1,generation FROM gss_public_generation_pin`)
+	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-20'+n FROM generate_series(0,13) n`)
+	window, found, err := cleanupDayAuthorityWindow(ctx, pool, 3)
+	pinned, pinnedOK := cleanupEmbeddedWindow(3, window.Timezone)
+	if err != nil || !found || !pinnedOK || (window.start.Equal(pinned.start) && window.end.Equal(pinned.end)) {
+		t.Fatalf("fixture needs a live window different from its frozen pin: %v", err)
+	}
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
+	sha := cleanupDayDigest([]nasCleanupDayUnit{unit})
+	w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "window-spend-repro", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": sha, "files": 1, "bytes": 100, "units": []nasCleanupDayUnit{unit}})
+	var plan struct{ ID int64 }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &plan) != nil {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	w = dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(plan.ID), map[string]any{"plan_sha256": sha, "mode": "enabled",
+		"reason": "fixture", "approval_hours": 1})
+	if w.Code != 200 {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	version := nasDayInventoryClientVersion
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, version)
+	w = cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": version}, "fixture-boot "+version)
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"unit":null}` {
+		t.Fatalf("expected no permit: %d %s", w.Code, w.Body)
+	}
+	var refusal string
+	var spentUnits, spentBytes int64
+	if err := pool.QueryRow(ctx, `SELECT u.refusal,b.spent_units,b.spent_bytes
+ FROM nas_cleanup_day_units u CROSS JOIN nas_cleanup_day_pilot_bounds b WHERE u.plan_id=$1 AND b.singleton`, plan.ID).
+		Scan(&refusal, &spentUnits, &spentBytes); err != nil {
+		t.Fatal(err)
+	}
+	if refusal != nasCleanupDayClientWindowBlock || spentUnits != 0 || spentBytes != 0 {
+		t.Fatalf("refused with %q, but spent units=%d bytes=%d (want 0,0)", refusal, spentUnits, spentBytes)
+	}
 }

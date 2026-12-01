@@ -24,7 +24,8 @@ import (
 // fresh deploy is in until a load lands) and populated (where 0288's widening
 // may move an edge but must not change who is admitted).
 func TestNASKeep20EffectiveWindowsPreserveKeepEverythingExclusions(t *testing.T) {
-	pool := dayTestPool(t)
+	// Exercise the historical 0288 window before the 0290 ledger cutover.
+	pool := dayTestPoolMigratedThrough(t, "0290_")
 	ctx := context.Background()
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -273,7 +274,8 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 // applied on its own, over a schema where 0288 is already applied, it restores
 // the exclusion and leaves 0245's collated and copy admission intact.
 func TestKeep20ExclusionRepairIsSelfContained(t *testing.T) {
-	pool := dayTestPool(t)
+	// Exercise the historical 0288 window before the 0290 ledger cutover.
+	pool := dayTestPoolMigratedThrough(t, "0290_")
 	ctx := context.Background()
 	exec := func(sql string, args ...any) {
 		t.Helper()

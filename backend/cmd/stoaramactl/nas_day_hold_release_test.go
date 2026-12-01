@@ -28,13 +28,23 @@ const (
 )
 
 // dayReleaseBest14 records one completed authoritative Best-14 load (#704, 0287)
-// on the real ledger tables the migrated schema already has. It never creates
-// them: 0287 owns their shape, their append-only triggers and their ordering.
-func dayReleaseBest14(t *testing.T, exec func(string, ...any)) {
+// on the real ledger tables the migrated schema already has, stamped with the
+// generation the caller publishes (0290 makes that the authority). It never
+// creates them: 0287 owns their shape, their append-only triggers and their
+// ordering.
+//
+// 0290 refuses a pin movement to a generation with no completed load, so this
+// must run before the pin is moved to that generation.
+func dayReleaseBest14(t *testing.T, exec func(string, ...any), generation string) {
 	t.Helper()
-	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams) VALUES(repeat('0',64),14,1)`)
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ VALUES(repeat('0',64),28,2,$1)`, generation)
 	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,(date '2026-09-19' + n) FROM generate_series(0,13) n`)
+	// Stream 78 too, so its Keep Everything identity is the reason it refuses
+	// rather than the live window not naming it at all.
+	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,(date '2026-08-27' + n) FROM generate_series(0,13) n`)
 }
 
 // dayReleaseFixture is a migrated schema with a non-Keep-Everything and a Keep
@@ -106,8 +116,11 @@ func dayReleaseFixture(t *testing.T) *pgxpool.Pool {
 		}
 		dayReleaseHeldOutput(t, exec, clip, dir)
 	}
+	// 0290 refuses a pin movement to a generation with no completed ledger load,
+	// so the candidate's load lands first and the pin moves after it - the exact
+	// order publication must use.
+	dayReleaseBest14(t, exec, dayReleaseLive)
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayReleaseLive)
-	dayReleaseBest14(t, exec)
 	return pool
 }
 

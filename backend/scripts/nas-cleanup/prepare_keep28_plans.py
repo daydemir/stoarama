@@ -387,11 +387,11 @@ def pg_timestamp(value):
     return datetime.datetime.fromisoformat(match[1] + '.' + (match[2] or '').ljust(6, '0')[:6] + match[3].replace('Z', '+00:00'))
 
 
-def day_outside(window, date):
-    """The whole local day lies outside the window with a full guard day each side."""
-    zone = zoneinfo.ZoneInfo(window['tz'])
-    first = datetime.datetime.fromisoformat(window['keep_start_utc']).astimezone(zone).date()
-    last = (datetime.datetime.fromisoformat(window['keep_end_utc']) - datetime.timedelta(microseconds=1)).astimezone(zone).date()
+def day_outside(zone, start, end, date):
+    """The whole local day lies outside the window with a full guard day each side.
+    start and end are the authority row's UTC bounds; zone is its named timezone."""
+    first = start.astimezone(zone).date()
+    last = (end - datetime.timedelta(microseconds=1)).astimezone(zone).date()
     return date <= first - datetime.timedelta(days=2) or date >= last + datetime.timedelta(days=2)
 
 
@@ -408,9 +408,10 @@ def day_stream_rows(w, psql):
     """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
     when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
     outputs only a live R2 HEAD can release); the units a live or deleted day plan already claimed; whether
-    a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's actual
-    Best-14 ledger days; and whether a completed KE survivor load (0286) exists. The pilot's balance is the
-    server's (day_pilot_balance), not a per-stream count here."""
+    a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's live
+    keep window from the served ledger authority (0290: first-3 .. last+3 inclusive); and whether a
+    completed KE survivor load (0286) exists. The pilot's balance is the server's (day_pilot_balance), not
+    a per-stream count here."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   nas_cleanup_day_clip_held_base(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
@@ -427,7 +428,9 @@ def day_stream_rows(w, psql):
  'ke_survivors_loaded',EXISTS(SELECT 1 FROM nas_cleanup_ke_survivor_loads),
  'best14_loaded',nas_cleanup_best14_loaded(""" + str(sid) + """),
  'best14',(SELECT coalesce(json_agg(d.local_date::text ORDER BY d.local_date),'[]') FROM nas_cleanup_best14_days d
-   WHERE d.load_id=(SELECT max(id) FROM nas_cleanup_best14_loads) AND d.stream_id=""" + str(sid) + """),
+   WHERE d.load_id=nas_cleanup_best14_current() AND d.stream_id=""" + str(sid) + """),
+ 'window',(SELECT json_build_object('timezone',timezone,'start_at',start_at,'end_at',end_at,'keep_everything',keep_everything)
+   FROM nas_cleanup_day_window(""" + str(sid) + """)),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
 
 
@@ -550,9 +553,18 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         raise SystemExit("the stream's Best-14 ledger days are not loaded: run stoaramactl nas-best14-days load --days FILE")
     if not facts['keep20_active']:
         return [], excluded
-    zone = zoneinfo.ZoneInfo(w['tz'])
-    start = datetime.datetime.fromisoformat(w['keep_start_utc'])
-    end = datetime.datetime.fromisoformat(w['keep_end_utc'])
+    # The window is the live ledger authority (0290): the served generation's
+    # Best-14 days plus three local days on each end. A stream the authority does
+    # not name has no window, so the server refuses every one of its days and
+    # this preparer plans none.
+    window = facts.get('window')
+    if not isinstance(window, dict):
+        return [], excluded
+    zone = zoneinfo.ZoneInfo(window['timezone'])
+    start = pg_timestamp(window['start_at']) if isinstance(window['start_at'], str) else datetime.datetime.fromisoformat(str(window['start_at']))
+    end = pg_timestamp(window['end_at']) if isinstance(window['end_at'], str) else datetime.datetime.fromisoformat(str(window['end_at']))
+    start = start.astimezone(datetime.timezone.utc)
+    end = end.astimezone(datetime.timezone.utc)
     claimed = {(d, day) for d, day, _state, _, _ in facts['claimed']}
     held_dirs = set(facts['held_dirs'])
     best14 = set(facts.get('best14') or ())
@@ -582,7 +594,7 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen))
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
-                        or not any(c[3] >= 0 for c in clips) or not day_outside(w, date) or not day_outside_best14(date, best14)
+                        or not any(c[3] >= 0 for c in clips) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
                         or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in clips))]
     units = []
     for (directory, date), clips in eligible:

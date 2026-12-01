@@ -1,63 +1,133 @@
 package api
 
-import "time"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
 
-// Keep20WindowWidening is one stream's derived keep-20 widening (0288): the
-// effective window is the pinned one widened to contain the live Best-14 ledger
-// days. It only ever widens.
-type Keep20WindowWidening struct {
-	StreamID   int64
-	Timezone   string
-	PinnedFrom time.Time
-	PinnedTo   time.Time
-	From       time.Time
-	To         time.Time
+	"github.com/jackc/pgx/v5"
+)
+
+// Keep20AuthorityWindow is one stream's keep window as the live ledger defines
+// it: the current served generation's Best-14 days, widened by three local days
+// on each end (owner: "keep 20 Is supposed to be best 14 days +3 more on each
+// end, just for safety").
+//
+// It replaces both the frozen pinned window and 0288's widen-only derivation as
+// *authority*. The frozen pin (nas_media_keep20_windows) and the superseded
+// 28-day fence remain immutable history and stream identity (timezone and the
+// keep-everything pin), never the window's edges.
+type Keep20AuthorityWindow struct {
+	StreamID       int64
+	Timezone       string
+	KeepEverything bool
+	From           time.Time
+	To             time.Time
+	FirstKeepDay   time.Time
+	LastKeepDay    time.Time
+	PinnedFrom     time.Time
+	PinnedTo       time.Time
 }
 
-// Keep20WideningsSQL reads 0288's derived effective windows: the pinned window
-// and the effective one per stream. A copy classifier widens a stream's pinned
-// window to it before deciding a Best-14 day is outside keep-20, so a widened
-// day is inside and is copied to the NAS rather than treated as outside footage.
-const Keep20WideningsSQL = `SELECT stream_id,timezone,pinned_start_at,pinned_end_at,start_at_effective,end_at_effective
+// Keep20AuthoritySQL reads the authoritative windows: one row per stream the
+// latest completed ledger load of the generation the public delivery pin serves
+// names. A stream the load does not name has no row, and every caller must then
+// keep it.
+const Keep20AuthoritySQL = `SELECT stream_id,timezone,keep_everything,start_at_effective,end_at_effective,
+ first_keep_day::timestamp,last_keep_day::timestamp,pinned_start_at,pinned_end_at
  FROM nas_media_keep20_effective_windows ORDER BY stream_id`
 
-// Keep20EffectivesSQL is the same read under its effective-window name, so a
-// caller's intent is visible where it is used.
-const Keep20EffectivesSQL = Keep20WideningsSQL
-
-// WidenKeep20Windows is widenKeep20Windows for tools outside this package.
-func WidenKeep20Windows(windows map[int64]Keep28Window, widenings []Keep20WindowWidening) map[int64]Keep28Window {
-	return widenKeep20Windows(windows, widenings)
+// Keep20AuthorityWindows reads the authoritative keep windows inside the
+// caller's transaction or pool. An absent relation (a database older than 0290)
+// or an empty result is no authority at all: the caller keeps everything, which
+// is the existing unknown hold. Any other failure is an error, never a silent
+// pin.
+func Keep20AuthorityWindows(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}) (map[int64]Keep28Window, error) {
+	present, err := keep20AuthorityPresent(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return map[int64]Keep28Window{}, nil
+	}
+	rows, err := q.Query(ctx, Keep20AuthoritySQL)
+	if err != nil {
+		return nil, fmt.Errorf("keep window authority unavailable: %w", err)
+	}
+	defer rows.Close()
+	out := map[int64]Keep28Window{}
+	for rows.Next() {
+		var w Keep20AuthorityWindow
+		if err := rows.Scan(&w.StreamID, &w.Timezone, &w.KeepEverything, &w.From, &w.To,
+			&w.FirstKeepDay, &w.LastKeepDay, &w.PinnedFrom, &w.PinnedTo); err != nil {
+			return nil, fmt.Errorf("keep window authority unavailable: %w", err)
+		}
+		out[w.StreamID] = Keep28Window{StreamID: w.StreamID, Timezone: w.Timezone,
+			BestStart: w.FirstKeepDay.AddDate(0, 0, 3).Format(time.DateOnly),
+			Start:     w.From, End: w.To, KeepEverything: w.KeepEverything}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("keep window authority unavailable: %w", err)
+	}
+	return out, nil
 }
 
-// widenKeep20Windows widens a pinned window map to each row's bounds. It only
-// ever moves an edge outwards: a row whose start is later than the pinned start
-// keeps the pinned start, and a row whose end is earlier keeps the pinned end.
-// The two pins are not the same selection (0245's copy rule is bound to the
-// superseded 28-day one; 0288 derives from the 20-day one), so per-edge union,
-// never a whole-row replace, is the only rule that cannot narrow a window. A
-// read that returns nothing is a no-op, which is what a database without a
-// completed Best-14 ledger load answers.
-func widenKeep20Windows(windows map[int64]Keep28Window, widenings []Keep20WindowWidening) map[int64]Keep28Window {
-	if len(widenings) == 0 {
-		return windows
+// keep20AuthorityPresent probes for 0290's view without raising. A query that
+// raises aborts the whole transaction (25P02), so probing by querying the view
+// and swallowing 42P01 would poison every statement after it.
+func keep20AuthorityPresent(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}) (bool, error) {
+	const probe = `SELECT to_regclass('nas_media_keep20_effective_windows') IS NOT NULL`
+	rows, err := q.Query(ctx, probe)
+	if err != nil {
+		return false, fmt.Errorf("keep window authority unavailable: %w", err)
 	}
-	out := make(map[int64]Keep28Window, len(windows))
-	for id, w := range windows {
-		out[id] = w
+	defer rows.Close()
+	present := false
+	for rows.Next() {
+		if err := rows.Scan(&present); err != nil {
+			return false, fmt.Errorf("keep window authority unavailable: %w", err)
+		}
 	}
-	for _, g := range widenings {
-		w, ok := out[g.StreamID]
-		if !ok {
-			continue
-		}
-		if g.From.Before(w.Start) {
-			w.Start = g.From
-		}
-		if g.To.After(w.End) {
-			w.End = g.To
-		}
-		out[g.StreamID] = w
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("keep window authority unavailable: %w", err)
 	}
-	return out
+	return present, nil
+}
+
+// Keep20DayWindow is one stream's authoritative day-lane window, read from the
+// same view the copy queue reads. found=false means the authoritative ledger
+// does not name the stream: the day lane keeps every one of its days.
+type Keep20DayWindow struct {
+	Timezone       string
+	Start          time.Time
+	End            time.Time
+	KeepEverything bool
+}
+
+// Keep20DayWindowOf reads one stream's day-lane window. A stream the authority
+// does not name is (Keep20DayWindow{}, false, nil), never an error: an unknown
+// stream keeps its days, it does not fail the lane.
+func Keep20DayWindowOf(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, stream int64) (Keep20DayWindow, bool, error) {
+	var tz *string
+	var start, end *time.Time
+	var keep *bool
+	err := q.QueryRow(ctx, `SELECT timezone,start_at,end_at,keep_everything FROM nas_cleanup_day_window($1)`,
+		stream).Scan(&tz, &start, &end, &keep)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Keep20DayWindow{}, false, nil
+	}
+	if err != nil {
+		return Keep20DayWindow{}, false, fmt.Errorf("keep window authority unavailable: %w", err)
+	}
+	if tz == nil || start == nil || end == nil || keep == nil {
+		return Keep20DayWindow{}, false, nil
+	}
+	return Keep20DayWindow{Timezone: *tz, Start: *start, End: *end, KeepEverything: *keep}, true, nil
 }

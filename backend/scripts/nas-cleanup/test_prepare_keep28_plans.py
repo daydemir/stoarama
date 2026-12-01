@@ -298,19 +298,27 @@ SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78 is 
 
 class DayPlanTests(unittest.TestCase):
     def setUp(self):
-        self.policy = k.load_policy(k.POLICY_PATH)  # Stream 3 keeps Tokyo [2026-09-16, 2026-10-06), Best-14 [2026-09-19, 2026-10-03).
+        self.policy = k.load_policy(k.POLICY_PATH)
         self.folders = k.load_folders()
         self.d = k.datetime.date
 
-    # The ledger days the fixture's streams carry (0287), far from the days these
-    # tests plan so the keep-20 check alone decides those.
-    BEST14 = {'best14_loaded': True, 'ke_survivors_loaded': True,
-              'best14': [k.datetime.date(2026, 7, 1) + k.datetime.timedelta(days=n) for n in range(14)]}
-    BEST14 = dict(BEST14, best14=[d.isoformat() for d in BEST14['best14']])
+    # The live window authority (0290) is the served Best-14 ledger widened by
+    # three local days each end, and it is the only window: a fixture states the
+    # ledger and the authority row the same load produces. Stream 3's ledger is
+    # 2026-09-19..10-02 in Asia/Tokyo, so its keep days are 09-16..10-05 local.
+    LEDGER = [k.datetime.date(2026, 9, 19) + k.datetime.timedelta(days=n) for n in range(14)]
+    WINDOW = {'timezone': 'Asia/Tokyo', 'start_at': '2026-09-15T15:00:00+00:00',
+              'end_at': '2026-10-05T15:00:00+00:00', 'keep_everything': False}
+    # Stream 78 is Keep Everything; its Seoul ledger is 2026-08-27..09-09.
+    LEDGER78 = [k.datetime.date(2026, 8, 27) + k.datetime.timedelta(days=n) for n in range(14)]
+    WINDOW78 = {'timezone': 'Asia/Seoul', 'start_at': '2026-08-23T15:00:00+00:00',
+                'end_at': '2026-09-12T15:00:00+00:00', 'keep_everything': True}
 
     def facts(self, *clips, claimed=(), held_dirs=(), gss=True, **extra):
+        base = {'best14_loaded': True, 'ke_survivors_loaded': True,
+                'best14': [d.isoformat() for d in self.LEDGER], 'window': dict(self.WINDOW)}
         return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs),
-                    **{**self.BEST14, **extra}, keep20_active=True, keep_gss_loaded=gss)
+                    **{**base, **extra}, keep20_active=True, keep_gss_loaded=gss)
 
     def units(self, w, facts, gss_held=None, ke_held=None):
         return k.day_units(w, self.folders, facts, gss_held, ke_held)[0]
@@ -371,7 +379,9 @@ class DayPlanTests(unittest.TestCase):
 
     def test_keep_everything_needs_a_survivor_load_and_a_live_cover(self):
         w = self.policy[78]
-        facts = self.facts(clip(self.d(2026, 9, 20), folder=SEOUL))
+        # The Keep Everything stream reads its own authority row and ledger.
+        facts = self.facts(clip(self.d(2026, 9, 20), folder=SEOUL),
+                          best14=[d.isoformat() for d in self.LEDGER78], window=dict(self.WINDOW78))
         with self.assertRaisesRegex(SystemExit, 'Keep Everything survivor load is not loaded'):
             self.units(w, dict(facts, ke_survivors_loaded=False))
         with self.assertRaisesRegex(SystemExit, 'a complete GSS roster is not loaded'):

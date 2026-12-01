@@ -204,6 +204,10 @@ func newKeep28FixtureCount(t *testing.T, count int) keep28Fixture {
 	if err := db.MigrateUp(ctx, pool, joinedPurgeMigrationsDir()); err != nil {
 		t.Fatal(err)
 	}
+	// The copy admission is the live ledger authority (0290): a migrated schema
+	// has the objects but no load, so the fixture installs the served
+	// generation's ledger for streams 3 and 78.
+	installKeep20Authority(t, pool)
 	f := keep28Fixture{ctx: ctx, pool: pool, key: "managed/acct-47/keep28/1.mp4"}
 	exec := func(sql string, args ...any) {
 		t.Helper()

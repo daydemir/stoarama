@@ -68,6 +68,14 @@ const (
 	// nasCleanupDayInventoryMaxAge is how old a completed stream-day inventory
 	// may be when a directory-mode unit is enabled or permitted.
 	nasCleanupDayInventoryMaxAge = 24 * time.Hour
+	// nasCleanupDayWindowUnknownBlock: the live ledger that defines keep-20 does
+	// not name this stream, so it has no provable window and every day stays.
+	nasCleanupDayWindowUnknownBlock = "the stream has no live keep-20 window in the served Best-14 ledger"
+	// nasCleanupDayClientWindowBlock: this NAS release still verifies a day
+	// permit against its embedded frozen pin, and the live ledger window differs
+	// from it. The permit is withheld - not charged - until a release that reads
+	// the permit's own live window is installed.
+	nasCleanupDayClientWindowBlock = "the installed NAS client still verifies the retired pinned keep window"
 	// cleanupDayPermitMargin mirrors the NAS client's CLEANUP_DAY_PERMIT_MARGIN_SEC:
 	// a permit is outstanding until its expiry plus this margin.
 	cleanupDayPermitMargin = 30 * time.Second
@@ -196,6 +204,20 @@ func cleanupDayOutside(w cleanupKeepWindow, day time.Time) bool {
 	return !day.After(first.AddDate(0, 0, -2)) || !day.Before(last.AddDate(0, 0, 2))
 }
 
+// cleanupDayAuthorityWindow resolves one stream's keep window from the live
+// ledger authority (0290): the served generation's Best-14 days plus three local
+// days on each end. found=false means the authority does not name the stream, so
+// the lane keeps every one of its days. The keep-everything pin is the stream's
+// identity and comes from the same row.
+func cleanupDayAuthorityWindow(ctx context.Context, q cleanupDayQuerier, stream int64) (cleanupKeepWindow, bool, error) {
+	w, found, err := Keep20DayWindowOf(ctx, q, stream)
+	if err != nil || !found {
+		return cleanupKeepWindow{}, false, err
+	}
+	return cleanupKeepWindow{StreamID: stream, Timezone: w.Timezone, KeepEverything: w.KeepEverything,
+		start: w.Start, end: w.End}, true, nil
+}
+
 type nasCleanupDayUnit struct {
 	RelativeDir string `json:"relative_dir"`
 	LocalDate   string `json:"local_date"`
@@ -250,11 +272,7 @@ func cleanupDayNamesValid(u nasCleanupDayUnit, day time.Time, loc *time.Location
 // names follow its permit mode: a directory-mode plaza unit names none (the
 // permit covers that date in the directory), a names-mode unit lists its exact
 // media.
-func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.Location, error) {
-	policy, err := cleanupEmbeddedPolicy()
-	if err != nil {
-		return cleanupKeepWindow{}, time.Time{}, nil, err
-	}
+func cleanupDayStatic(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.Location, error) {
 	folders, err := cleanupFolderStreams()
 	if err != nil {
 		return cleanupKeepWindow{}, time.Time{}, nil, err
@@ -265,11 +283,16 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 	if stream, ok := folders[cleanupFolderKey(u.RelativeDir)]; !ok || stream != u.StreamID {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("reviewed folder map does not assign this directory to the stream")
 	}
-	w, ok := policy.Streams[u.StreamID]
-	if !ok {
-		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("stream has no pinned window")
+	// The window is the live ledger's, never an embedded pin: a stream the
+	// served ledger does not name has no window at all, so its day stays.
+	w, found, err := cleanupDayAuthorityWindow(ctx, q, u.StreamID)
+	if err != nil {
+		return cleanupKeepWindow{}, time.Time{}, nil, err
 	}
-	if dir := cleanupDayModeOf(u) == nasCleanupDayDir; dir == (len(u.Names) > 0) {
+	if !found {
+		return cleanupKeepWindow{}, time.Time{}, nil, errors.New(nasCleanupDayWindowUnknownBlock)
+	}
+	if dir := cleanupDayModeOf(w, u) == nasCleanupDayDir; dir == (len(u.Names) > 0) {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("a directory-mode unit names none; a names-mode unit names its exact media")
 	}
 	day, err := time.Parse(time.DateOnly, u.LocalDate)
@@ -282,7 +305,7 @@ func cleanupDayStatic(u nasCleanupDayUnit) (cleanupKeepWindow, time.Time, *time.
 		}
 	}
 	if !cleanupDayOutside(w, day) {
-		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("day is inside or adjacent to the pinned keep window")
+		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("day is inside or adjacent to the live keep window")
 	}
 	loc, err := time.LoadLocation(w.Timezone)
 	if err == nil && len(u.Names) > 0 {
@@ -332,12 +355,23 @@ const (
 // cleanupDayModeOf mirrors the NAS client's cleanup_day_refusal: a
 // non-Keep-Everything plaza day directory is a directory-mode permit, every
 // other layout (flat recordings/<id> directories, and Keep Everything units) is
-// an exact-names permit. Issuing the other mode makes the client refuse.
-func cleanupDayModeOf(u nasCleanupDayUnit) nasCleanupDayMode {
-	if !cleanupEmbeddedPolicyWindow(u.StreamID).KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) {
+// an exact-names permit. Issuing the other mode makes the client refuse. The
+// keep-everything pin is the stream's identity from the authority row, so the
+// mode always agrees with the window the same row names.
+func cleanupDayModeOf(w cleanupKeepWindow, u nasCleanupDayUnit) nasCleanupDayMode {
+	if !w.KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) {
 		return nasCleanupDayDir
 	}
 	return nasCleanupDayNames
+}
+
+// cleanupDayModeOfStream is cleanupDayModeOf without a live window read, for
+// callers that only hold a historical receipt and a stream id (status
+// aggregation): a mode is a function of the layout and the stream's
+// keep-everything identity, never of the window's edges, so the frozen pin's
+// pin answers it exactly.
+func cleanupDayModeOfStream(stream int64, u nasCleanupDayUnit) nasCleanupDayMode {
+	return cleanupDayModeOf(cleanupKeepWindow{StreamID: stream, KeepEverything: cleanupEmbeddedPolicyWindow(stream).KeepEverything}, u)
 }
 
 // nasCleanupDayEntry is one inventoried file of the unit: a media file or the
@@ -467,8 +501,8 @@ func cleanupDayInventoryExact(inv *nasCleanupDayInventoryMedia, entries []nasCle
 // read-only stream-day inventory (0272) of that same directory-day must exist
 // and hold exactly the media the unit declares. A names-mode unit deletes only
 // the files it names, so it needs no inventory.
-func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, entries []nasCleanupDayEntry) error {
-	if cleanupDayModeOf(u) != nasCleanupDayDir {
+func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, w cleanupKeepWindow, u nasCleanupDayUnit, entries []nasCleanupDayEntry) error {
+	if cleanupDayModeOf(w, u) != nasCleanupDayDir {
 		return nil
 	}
 	inv, err := cleanupDayInventory(ctx, q, u)
@@ -497,13 +531,13 @@ func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, u nasCle
 // an empty Phase writes no receipt (the pre-filter the preparer and runner ask
 // for); the server's own checks name their phase and receipt every verdict.
 func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client, proof cleanupDayGSSProof) ([]nasCleanupDayEntry, error) {
-	w, day, loc, err := cleanupDayStatic(u)
+	w, day, loc, err := cleanupDayStatic(ctx, q, u)
 	if err != nil {
 		return nil, err
 	}
-	// The Best-14 refusal uses the stream's actual ledger days (0287), for KE
-	// and non-KE units alike. A stream the latest completed load does not name
-	// has no provable set, so the unit stays.
+	// A day inside the stream's own Best-14 days is the keep window's seed, so
+	// it is already inside the window above; the ledger refusal stays as an
+	// independent second read of the same authority for KE and non-KE units.
 	if err := cleanupDayBest14(ctx, q, u.StreamID, u.LocalDate); err != nil {
 		return nil, err
 	}
@@ -589,7 +623,7 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	}
 	// A directory-mode permit covers the whole directory-day; a names-mode
 	// permit covers only the inventoried files it names, at the inventoried size.
-	dirMode := cleanupDayModeOf(u) == nasCleanupDayDir
+	dirMode := cleanupDayModeOf(w, u) == nasCleanupDayDir
 	keep := func(f present) bool {
 		if dirMode {
 			return true
@@ -1012,7 +1046,14 @@ const nasCleanupDayKESurvivorsBlock = "Keep Everything stitched survivors are no
 // DAY_KE_ENABLED") and the non-Keep-Everything lane ("NAS_CLEANUP_DAY_NONKE_
 // ENABLED") are independent: each flag gates only its own units.
 func (s *Server) cleanupDayLaneEnabled(ctx context.Context, q cleanupDayQuerier, stream int64) error {
-	if cleanupEmbeddedPolicyWindow(stream).KeepEverything {
+	w, found, err := cleanupDayAuthorityWindow(ctx, q, stream)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New(nasCleanupDayWindowUnknownBlock)
+	}
+	if w.KeepEverything {
 		if !s.cfg.NASCleanupDayKEEnabled {
 			return errors.New(nasCleanupDayKEDisabledBlock)
 		}
@@ -1120,7 +1161,12 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 		// exact stream-day inventory of that day must be what the permit covers.
 		entries, err := cleanupDayCheck(ctx, tx, p.unit, s.r2, cleanupDayGSSProof{Phase: "enable", PlanID: id, UnitID: p.id})
 		if err == nil {
-			err = cleanupDayInventoryCheck(ctx, tx, p.unit, entries)
+			w, _, _, werr := cleanupDayStatic(ctx, tx, p.unit)
+			if werr != nil {
+				err = werr
+			} else {
+				err = cleanupDayInventoryCheck(ctx, tx, w, p.unit, entries)
+			}
 		}
 		if err != nil {
 			if _, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, p.id, err.Error()); err != nil {
@@ -1193,6 +1239,14 @@ type nasCleanupDayPermit struct {
 	LocalDate   string    `json:"local_date"`
 	StreamID    int64     `json:"stream_id"`
 	Timezone    string    `json:"timezone"`
+	// KeepStartAt and KeepEndAt are the authoritative keep window the permit was
+	// issued under, as the live served-generation ledger defines it (0290). The
+	// NAS client's independent cleanup_day_refusal verifies the day against these
+	// instead of its frozen pin, so the client and server agree on one window.
+	// They are omitted for a client that cannot read them, in which case the
+	// server only issues a permit whose live window equals that client's pin.
+	KeepStartAt time.Time `json:"keep_start_at,omitzero"`
+	KeepEndAt   time.Time `json:"keep_end_at,omitzero"`
 	Files       int64     `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	// Mode and Entries go only to nasCleanupDayModeVersions; Entries only in
@@ -1303,8 +1357,21 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		}
 		// A unit admitted before its permit mode existed (or one whose names do
 		// not match the mode the client requires) is refused, never permitted,
-		// and the loop moves on to the next unit.
-		if len(names) > 0 != (cleanupDayModeOf(nasCleanupDayUnit{RelativeDir: permit.RelativeDir, StreamID: permit.StreamID}) == nasCleanupDayNames) {
+		// and the loop moves on to the next unit. The mode follows the authority
+		// row for the stream, the same row the permit's window comes from.
+		permitWindow, found, werr := cleanupDayAuthorityWindow(ctx, tx, permit.StreamID)
+		if werr != nil {
+			util.WriteError(w, 500, "day cleanup window unavailable")
+			return
+		}
+		if !found {
+			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, nasCleanupDayWindowUnknownBlock); err != nil {
+				util.WriteError(w, 500, "day cleanup refusal failed")
+				return
+			}
+			continue
+		}
+		if len(names) > 0 != (cleanupDayModeOf(permitWindow, nasCleanupDayUnit{RelativeDir: permit.RelativeDir, StreamID: permit.StreamID}) == nasCleanupDayNames) {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, nasCleanupDayNamesOnlyBlock); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")
 				return
@@ -1335,18 +1402,12 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// exact stream-day inventory of that day may authorize it. The exact check
 		// proves the unit's bytes are the inventory's, so the pilot charge below
 		// is the inventory's bytes.
-		if err = cleanupDayInventoryCheck(ctx, tx, unit, entries); err != nil {
+		if err = cleanupDayInventoryCheck(ctx, tx, permitWindow, unit, entries); err != nil {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")
 				return
 			}
 			continue
-		}
-		// The global pilot budget: a unit counts at its full bytes from its first
-		// permit on, so a resume adds nothing and nothing is ever refunded.
-		if err = cleanupDaySpendPilot(ctx, tx, unitID, unit.Bytes); err != nil {
-			util.WriteError(w, 409, err.Error())
-			return
 		}
 		secret := make([]byte, 32)
 		if _, err = rand.Read(secret); err != nil {
@@ -1354,8 +1415,31 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			return
 		}
 		permit.UnitID, permit.Token = unitID, hex.EncodeToString(secret)
-		permit.Timezone = cleanupEmbeddedPolicyWindow(permit.StreamID).Timezone
-		permit.Mode = cleanupDayModeOf(unit)
+		permit.Timezone = permitWindow.Timezone
+		permit.Mode = cleanupDayModeOf(permitWindow, unit)
+		// A release that verifies against its embedded frozen pin is only issued
+		// a permit when the live window equals that pin, so its independent
+		// cleanup_day_refusal reaches the same answer the server did. The bytes
+		// of a permit such a release cannot confirm are never charged.
+		if nasDayNeedsMatchingPin(req.ClientVersion) {
+			pinned, ok := cleanupEmbeddedWindow(permitWindow.StreamID, permitWindow.Timezone)
+			if !ok || !pinned.start.Equal(permitWindow.start) || !pinned.end.Equal(permitWindow.end) {
+				if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`,
+					unitID, nasCleanupDayClientWindowBlock); err != nil {
+					util.WriteError(w, 500, "day cleanup refusal failed")
+					return
+				}
+				continue
+			}
+		} else {
+			permit.KeepStartAt, permit.KeepEndAt = permitWindow.start, permitWindow.end
+		}
+		// The global pilot budget: a unit counts at its full bytes from its first
+		// permit on, so a resume adds nothing and nothing is ever refunded.
+		if err = cleanupDaySpendPilot(ctx, tx, unitID, unit.Bytes); err != nil {
+			util.WriteError(w, 409, err.Error())
+			return
+		}
 		if permit.Mode == nasCleanupDayNames {
 			permit.Entries = entries
 			// A names permit leaves a named file on the NAS only while its R2
@@ -1390,9 +1474,30 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 	util.WriteJSON(w, 200, map[string]any{"unit": nil})
 }
 
+// cleanupEmbeddedPolicyWindow is the frozen pin's identity row for a stream:
+// timezone and the keep-everything pin. It is never a window: the window is the
+// live ledger authority read through cleanupDayAuthorityWindow. Only the
+// permit's advisory timezone label and non-authoritative reads use this.
 func cleanupEmbeddedPolicyWindow(stream int64) cleanupKeepWindow {
 	policy, _ := cleanupEmbeddedPolicy()
 	return policy.Streams[stream]
+}
+
+// cleanupEmbeddedWindow is the frozen pin's window for a stream, or ok=false
+// when the pin does not name it. It is history and identity only: the live
+// ledger is the window. It is read solely to decide whether an older NAS client
+// - which still verifies against this pin - can independently confirm a permit
+// the live authority issued.
+func cleanupEmbeddedWindow(stream int64, timezone string) (cleanupKeepWindow, bool) {
+	policy, err := cleanupEmbeddedPolicy()
+	if err != nil {
+		return cleanupKeepWindow{}, false
+	}
+	w, ok := policy.Streams[stream]
+	if !ok || w.Timezone != timezone || !w.end.After(w.start) {
+		return cleanupKeepWindow{}, false
+	}
+	return w, true
 }
 
 // cleanupDayCommittedBytes is what a plan has already committed beyond this
@@ -1452,7 +1557,10 @@ type nasCleanupDayStatusUnit struct {
 func cleanupDayDeletedMedia(units []nasCleanupDayStatusUnit) (files, bytes int64) {
 	for _, u := range units {
 		receipts := u.Receipts
-		if cleanupDayModeOf(u.nasCleanupDayUnit) == nasCleanupDayNames {
+		// A names-mode unit is the one whose permit listed its exact media, and
+		// admission already proved that list matches the mode. A directory-mode
+		// unit names none; its receipts are per attempt.
+		if cleanupDayModeOfStream(u.StreamID, u.nasCleanupDayUnit) == nasCleanupDayNames {
 			receipts = nil
 			for i := len(u.Receipts) - 1; i >= 0; i-- {
 				if u.Receipts[i].Outcome != nasCleanupDayRefused {

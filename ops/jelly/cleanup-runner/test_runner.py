@@ -35,6 +35,21 @@ PREPARER = r.Runner(Path(__file__).resolve().parents[3], Path('.')).preparer()
 # The active 20-day window shape: 20 local days, not the legacy 28.
 WINDOWS = {3: (r.timestamp('2026-09-01T00:00:00+00:00'), r.timestamp('2026-09-21T00:00:00+00:00'))}
 
+
+def pin_authority(job):
+    """A fixture's keep-window authority, shaped like load_day_windows' answer.
+
+    Production reads the served ledger (0290) and the pin is never a window. A
+    fixture that builds clips from the reviewed pin therefore installs the
+    ledger whose first keep day IS that pin's start, so the geometry is the same
+    and only the source of the edges differs. Tests that assert the authority
+    itself use the DB fixtures, not this."""
+    job.windows = {sid: (r.timestamp(row['start_at']), r.timestamp(row['end_at']))
+                   for sid, row in job.pinned_rows.items()}
+    job.timezones = dict(job.pinned_timezones)
+    job.keep_everything = {sid for sid, row in job.pinned_rows.items() if row['keep_everything'] is True}
+    return job.windows
+
 _bound_cli_fixture = patch.object(r, 'bound_launcher', return_value=Path('/fixture/stoaramactl.bin'))
 
 def setUpModule():
@@ -87,6 +102,8 @@ class Keep20PolicyTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, job.root)
         with patch.object(r, 'command', side_effect=lambda argv, **kw: (repo / argv[-1].split(':', 1)[1]).read_bytes()):
             job.load_policy()
+        # load_policy is identity only; the window edges come from the authority.
+        pin_authority(job)
         self.assertEqual(len(job.windows), 109)
         self.assertIn(78, job.keep_everything)
         self.assertNotIn(3, job.keep_everything)
@@ -333,6 +350,7 @@ class FakeRunner(r.Runner):
     def finish_health(self): pass
     def validate_owner(self): self.owner_validated = True
     def load_policy(self): pass
+    def load_day_windows(self): return self.windows
     def initialize(self): pass
     def check_delivery(self): pass
     def active(self):
@@ -1918,6 +1936,7 @@ class DayVerifyTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.job.root)
         with patch.object(r, 'command', side_effect=lambda argv, **kw: (repo / argv[-1].split(':', 1)[1]).read_bytes()):
             self.job.load_policy()
+        pin_authority(self.job)
         self.d = r.date
 
     def verify(self, plan, catalog, best14=None):
