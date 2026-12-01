@@ -158,6 +158,37 @@ func TestNASSpaceAuditLifecycle(t *testing.T) {
 	req.State = "uploading"
 	req.ArtifactSizeBytes = 123
 	req.ArtifactSHA256 = sha
+	// With an unbound read-only client, the production presign entry refuses.
+	readOnly, err := r2.New(ctx, r2.Config{AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "bucket", Endpoint: bucket.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.r2 = readOnly
+	if w := call(123, req); w.Code != 503 || heads != 0 || strings.Contains(w.Body.String(), "https://") {
+		t.Fatalf("unexpected denied upload: status=%d heads=%d", w.Code, heads)
+	}
+	failed := spaceAuditValidRequest()
+	failed.State = "failed"
+	failed.Summary = json.RawMessage(`{"error_class":"HTTPError","checkpoint_retained":true}`)
+	for attempt := 0; attempt < 2; attempt++ {
+		if w := call(123, failed); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		var preserved bool
+		if err := pool.QueryRow(ctx, `SELECT state='failed' AND completed_at IS NULL
+            AND artifact_size_bytes=$3 AND artifact_sha256=$4 AND summary->'frozen_scan_summary'=$5::jsonb
+            AND summary->>'error_class'='HTTPError'
+            FROM nas_space_audits WHERE connection_id=$1 AND audit_id=$2`,
+			cid, req.AuditID, req.ArtifactSizeBytes, req.ArtifactSHA256, string(req.Summary)).Scan(&preserved); err != nil || !preserved {
+			t.Fatalf("failed to retain exact local declaration, err=%v", err)
+		}
+	}
+	changedRetry := req
+	changedRetry.ArtifactSizeBytes++
+	if w := call(123, changedRetry); w.Code != 409 {
+		t.Fatalf("changed retry: %d", w.Code)
+	}
+	s.r2 = storage
 	w := call(123, req)
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
