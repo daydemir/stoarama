@@ -504,16 +504,17 @@ func TestNASCleanupDayGSSProvenOlderGenerationOnlyIsReleased(t *testing.T) {
 	}
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
-	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a provably older-generation-only 0261 hold is held: %v %v", held, err)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		// 0300: a 0261 hold no generation attributes stays held.
+		t.Fatalf("an unattributed 0261 hold was released (a provably older-generation-only 0261 hold is held): %v %v", held, err)
 	}
 	var rows int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(1)`).Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("the GSS rule answered %d rows, want none: %v", rows, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(1)`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("the GSS rule answered %d rows, want the unattributed hold row: %v", rows, err)
 	}
 	var gssHeld bool
-	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false)`).Scan(&gssHeld); err != nil || gssHeld {
-		t.Fatalf("the conservative SQL predicate still holds the clip: %v %v", gssHeld, err)
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false)`).Scan(&gssHeld); err != nil || !gssHeld {
+		t.Fatalf("the conservative SQL predicate released an unattributed hold: %v %v", gssHeld, err)
 	}
 	// Every other refusal still refuses the very same clip: a delivery source
 	// hold, and keep-20 and Best-14 days are refused before any GSS proof. The
@@ -538,9 +539,9 @@ COMMIT`)
 	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,true)`).Scan(&keOnly); err != nil || !keOnly {
 		t.Fatalf("a KE unit released a clip its KE predicate holds: %v %v", keOnly, err)
 	}
-	// The GSS rule still releases the clip under its own KE-independent release.
-	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a KE-only hold now reaches the GSS rule: %v %v", held, err)
+	// The GSS rule holds the unattributed hold on its own (0300), independent of KE.
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		t.Fatalf("the GSS rule released an unattributed hold: %v %v", held, err)
 	}
 	for _, day := range []string{"2026-09-20", "2026-09-25"} {
 		if _, _, _, err := cleanupDayStatic(ctx, pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)),
@@ -561,8 +562,9 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileThePinMoved(t *testing.T) {
 	dayGSSProduction(t, exec, live, rollback)
 	gssClip(t, exec, 1, "2026-09-12", "103000", 100)
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1)`)
-	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a proven older-generation-only hold is held: %v %v", held, err)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		// 0300: a 0261 hold no generation attributes stays held.
+		t.Fatalf("an unattributed 0261 hold was released (a proven older-generation-only hold is held): %v %v", held, err)
 	}
 	for _, moved := range []string{rollback, other} {
 		dayGSSPublish(t, exec, moved)
@@ -615,8 +617,9 @@ func TestNASCleanupDayGSSProvenHoldStaysWithoutAttribution(t *testing.T) {
 	// Attribution of exactly the indexed counts is what proves the roster, so
 	// the same clip is released only once those rows exist.
 	dayGSSAttributeCounts(exec, []string{live, rollback}, 1)
-	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a fully attributed roster did not release the clip: %v %v", held, err)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		// 0300: a 0261 hold no generation attributes stays held.
+		t.Fatalf("an unattributed 0261 hold was released (a fully attributed roster did not release the clip): %v %v", held, err)
 	}
 }
 
@@ -665,18 +668,19 @@ func TestNASCleanupDayGSSSupersetIndexReleasesProvenOlderSources(t *testing.T) {
 	// can be a live or rollback source, so the GSS rule holds neither.
 	exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1),(2)`)
 	exec(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES($1,2)`, third)
-	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1, 2}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a superset index held an older-generation-only source: %v %v", held, err)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1, 2}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		// 0300: a 0261 hold no generation attributes stays held.
+		t.Fatalf("an unattributed 0261 hold was released (a superset index held an older-generation-only source): %v %v", held, err)
 	}
 	var rows int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(1)`).Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("the unattributed hold answered %d rows, want none: %v", rows, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(1)`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("the unattributed hold answered %d rows, want one (0300): %v", rows, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_gss_live(2)`).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("the older-generation source answered %d rows, want none: %v", rows, err)
 	}
 	var heldSQL bool
-	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(1,false) OR nas_cleanup_day_clip_held(2,false)`).Scan(&heldSQL); err != nil || heldSQL {
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held(2,false)`).Scan(&heldSQL); err != nil || heldSQL {
 		t.Fatalf("the conservative SQL predicate still holds an older source: %v %v", heldSQL, err)
 	}
 }
@@ -771,8 +775,9 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileThePinMovedBetweenLoads(t *testing.
 	// The release and the hold are the pin's, not the roster's: a pin that names
 	// the load's live generation releases the very same clip.
 	dayGSSPublish(t, exec, first)
-	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a pin naming the load's live generation still held the clip: %v %v", held, err)
+	if held, err := cleanupDayGSSHeld(ctx, pool, store, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		// 0300: a 0261 hold no generation attributes stays held.
+		t.Fatalf("an unattributed 0261 hold was released (a pin naming the load's live generation still held the clip): %v %v", held, err)
 	}
 }
 
@@ -1111,8 +1116,9 @@ func TestNASCleanupDayGSSProvenHoldStaysWhileTheLoadCountsAreShortOrMissing(t *t
 	// With both counts recorded the same clip is released: the counts, not the
 	// attribution scan, are what the gate reads.
 	dayGSSLoadCounts(exec2, rollback, 1)
-	if held, err := cleanupDayGSSHeld(ctx, pool2, store2, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 0 {
-		t.Fatalf("a complete recorded count held the clip: %v %v", held, err)
+	if held, err := cleanupDayGSSHeld(ctx, pool2, store2, []int64{1}, cleanupDayGSSProof{}); err != nil || len(held) != 1 || held[0] != 1 {
+		// 0300: a 0261 hold no generation attributes stays held.
+		t.Fatalf("an unattributed 0261 hold was released (a complete recorded count held the clip): %v %v", held, err)
 	}
 }
 

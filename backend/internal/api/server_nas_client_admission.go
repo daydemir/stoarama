@@ -108,6 +108,13 @@ const nasVerificationOnlyClientVersion = "r2-copy-v8-inventory-verify-only"
 
 const nasDeliveryFastCopyClientVersion = "r2-copy-v8-delivery-copy"
 
+// nasDeliveryCopyVersion reports the releases that copy registered collated and
+// joined delivery media: the delivery-copy release and the live-window day
+// release that supersedes it on connection 13.
+func nasDeliveryCopyVersion(version string) bool {
+	return version == nasDeliveryFastCopyClientVersion || version == nasLiveWindowDayClientVersion
+}
+
 func nasReceiptOnlyCopyVersion(version string) bool {
 	return version == nasInstalledReceiptClientVersion || version == nasVerificationOnlyClientVersion || version == nasDeliveryFastCopyClientVersion
 }

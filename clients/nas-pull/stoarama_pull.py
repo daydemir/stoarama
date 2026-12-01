@@ -67,11 +67,13 @@ LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
+# Releases that copy registered collated/joined delivery media; the live-window
+# day release keeps the delivery-copy release's copy and audit behavior.
+NAS_DELIVERY_COPY_VERSIONS = frozenset((NAS_DELIVERY_COPY_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION, NAS_DELIVERY_COPY_VERSION))
 FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION}
-# The releases with the inventory line's cleanup behaviour. The live-window day
-# release is the same artifact line; the only difference is that its day refusal
-# reads the permit's live keep window instead of the embedded pin.
+# Both releases support the inventory line's day protocol. The exact live-window
+# release also polls day permits while its per-file worker stays verification-only.
 FAST_COPY_VERSIONS = frozenset((FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 # The inventory-scratch release is the inventory line with one client defect
@@ -19597,6 +19599,13 @@ CLEANUP_DAY_PLAZA_DIR_RE = re.compile(r"(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])
 CLEANUP_DAY_FLAT_DIR_RE = re.compile(r"(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)")
 CLEANUP_DAY_PLAZA_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4" % (
     "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
+# Collated delivery media mirror a plaza day under joined/: <folder>/<Month>/<DD-Weekday>.
+# Names follow the collated delivery contract (COLLATED_PATH_RE), media only.
+CLEANUP_DAY_COLLATED_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[01][0-9]|2[0-3])(?:_dst2)?(?:_part_[0-9]{2})?_[0-9]{6}-[0-9]{6}\.mp4" % (
+    "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
+# Stitched outputs (V85r keep28 runs) and any other delivery tree live under
+# these components; a day unit never names one.
+CLEANUP_DAY_STITCHED_PART_RE = re.compile(r"_V85r|_keep28$|^joined$|^collated$")
 CLEANUP_DAY_SECONDS_RE = re.compile(r"([1-9][0-9]{9})\.mp4")
 CLEANUP_DAY_MILLIS_RE = re.compile(r"([1-9][0-9]{12})\.mp4")
 
@@ -19616,7 +19625,8 @@ def cleanup_day_file_date(directory, name, zone):
     """Local date a raw media name in directory names, or None (server and preparer share the rule)."""
     plaza = CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory)
     if plaza:
-        named = CLEANUP_DAY_PLAZA_FILE_RE.fullmatch(name)
+        collated = directory.startswith(JOINED_ROOT + "/")
+        named = (CLEANUP_DAY_COLLATED_FILE_RE if collated else CLEANUP_DAY_PLAZA_FILE_RE).fullmatch(name)
         if not named or named.group(2) != plaza.group(1) or named.group(4) != plaza.group(3):
             return None
         day = int(plaza.group(2))
@@ -19640,29 +19650,35 @@ def cleanup_day_file_date(directory, name, zone):
 def cleanup_day_refusal(permit, pins, now):
     """None when this client independently confirms the directory-day may leave the NAS.
 
-    The keep window is the one the permit carries when this release can read it:
-    the server's live served-generation ledger window (0290). The embedded pin
-    below is retired as authority and stays only as the fallback that a permit
-    from an older server does not carry the live window for - in which case the
-    server has already proven it equals the pinned window before minting the
-    permit."""
+    The live-window release requires both wire bounds. A historical release
+    can use its pinned window after the server checks it against the live window."""
     try:
         directory, stream = permit["relative_dir"], permit["stream_id"]
         parts = directory.split("/") if isinstance(directory, str) else []
-        if (not parts or parts[0] == JOINED_ROOT or "\\" in directory or "\x00" in directory
+        # The live-window release also takes a collated delivery day: the
+        # plaza layout under joined/, always by exact names.
+        # Exactly joined/<folder>/<Month>/<DD-Weekday>, as collated delivery writes it.
+        # A Keep Everything collated day is admitted by the server only against
+        # its exact live R2 object (name and size), as for KE raw names units.
+        collated = (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and len(parts) == 4 and parts[0] == JOINED_ROOT
+                    and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch("/".join(parts[1:])) is not None)
+        if (not parts or (parts[0] == JOINED_ROOT and not collated) or "\\" in directory or "\x00" in directory
                 or any(part in ("", ".", "..") for part in parts)):
             return "invalid NAS directory"
+        if any(CLEANUP_DAY_STITCHED_PART_RE.search(part) for part in parts[1 if collated else 0:]):
+            return "stitched and delivery outputs are never day units"
         if not (CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) or CLEANUP_DAY_FLAT_DIR_RE.fullmatch(directory)):
             return "directory is not a dated raw NAS layout"
-        pinned = pins["folders"].get(cleanup_folder_key(directory + "/media", "raw"))
+        pinned = pins["folders"].get(cleanup_folder_key(directory + "/media", "collated" if collated else "raw"))
         if pinned is None or type(stream) is not int or pinned != stream:
             return "pinned folder map does not assign %r to stream %r" % (directory, stream)
-        dir_mode = CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
+        dir_mode = not collated and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
         if permit["mode"] != (CleanupDayMode.DIR if dir_mode else CleanupDayMode.NAMES):
-            return "dir mode is for non-Keep-Everything plaza day directories only"
-        if permit.get("keep_start_at") is not None or permit.get("keep_end_at") is not None:
+            return "dir mode is for non-Keep-Everything raw plaza day directories only"
+        if (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION or permit.get("keep_start_at") is not None
+                or permit.get("keep_end_at") is not None):
             if permit.get("keep_start_at") is None or permit.get("keep_end_at") is None:
-                return "permit states half a live keep window"
+                return "permit must state both live keep window bounds"
             keep_start = parse_certification_timestamp(permit["keep_start_at"], "keep_start_at")
             keep_end = parse_certification_timestamp(permit["keep_end_at"], "keep_end_at")
             if not keep_end > keep_start:
@@ -19719,17 +19735,18 @@ def cleanup_day_select(descriptor, permit):
         for entry in permit["entries"]:
             if cleanup_day_file_date(permit["relative_dir"], cleanup_day_media_name(entry["name"])[0], zone) != day:
                 return None, "permitted name %r does not name the permitted date" % entry["name"]
-        present, mismatched = set(os.listdir(descriptor)), 0
-        for entry in permit["entries"]:
+        # The whole unit is checked before any unlink: the first permitted name
+        # that is absent, not a regular file, or not its inventoried size
+        # refuses the unit, so a mismatch never leaves a partially cleaned day.
+        for entry in sorted(permit["entries"], key=lambda e: e["name"]):
             name, size = entry["name"], entry["size_bytes"]
-            if name in present:
+            try:
                 info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
-                    mismatched += 1
-                    continue  # Not the inventoried file: it stays.
-            files.append([name, size, entry["sidecar"]])  # Absent ones are already gone.
-        if mismatched:
-            log("WARN", "NAS day unit %d keeps %d permitted names that are not the inventoried regular file" % (permit["unit_id"], mismatched))
+            except FileNotFoundError:
+                return None, "permitted name %r is absent" % name
+            if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
+                return None, "permitted name %r is not the inventoried %d-byte regular file" % (name, size)
+            files.append([name, size, entry["sidecar"]])
         return sorted(files), None
     with os.scandir(descriptor) as entries:
         for entry in entries:
@@ -19746,6 +19763,16 @@ def cleanup_day_select(descriptor, permit):
             if named != day:
                 return None, "entry %r names %s" % (name, named)
             files.append([name, info.st_size, sidecar])
+    media = {name: size for name, size, sidecar in files if not sidecar}
+    if len(media) != permit["files"] or sum(media.values()) != permit["bytes"]:
+        return None, "directory holds %d media, %d bytes; the permit declares %d, %d" % (
+            len(media), sum(media.values()), permit["files"], permit["bytes"])
+    if permit.get("entries") is not None:
+        declared = {e["name"]: e["size_bytes"] for e in permit["entries"] if not e["sidecar"]}
+        for name in sorted(set(media) | set(declared)):
+            if media.get(name) != declared.get(name):
+                return None, "media %r is not the inventoried file (%s on the NAS, %s declared)" % (
+                    name, media.get(name), declared.get(name))
     return sorted(files), None
 
 
@@ -19792,13 +19819,21 @@ def cleanup_day_finish(cfg, inventory, receipt, timings):
     cleanup_timed(timings, "receipt_ledger_ms", cleanup_ledger_append, cfg, dict(
         {k: v for k, v in receipt.items() if k != "permit_token"}, event="day_receipt", timings=dict(timings), at=utc_now_precise()))
     try:
-        cleanup_timed(timings, "receipt_post_ms", cleanup_api_retry, cfg, CLEANUP_DAY_RECEIPT_PATH, receipt)
+        ack = cleanup_timed(timings, "receipt_post_ms", cleanup_api_retry, cfg, CLEANUP_DAY_RECEIPT_PATH, receipt)
+        if CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and (
+                not isinstance(ack, dict) or type(ack.get("unit_id")) is not int
+                or ack["unit_id"] != receipt["unit_id"]
+                or ack.get("state") not in ("deleted", "client_refused", "retired", "pending")):
+            raise CleanupResponseError("day receipt acknowledgement does not identify this unit")
     except urllib.error.HTTPError as exc:
         if exc.code in (408, 429) or exc.code >= 500:
             raise
-        # A definite rejection is evidence for the operator, never retried.
         cleanup_ledger_append(cfg, dict(unit_id=receipt["unit_id"], attempt=receipt["attempt"], http_status=exc.code,
                                         event="day_receipt_rejected", at=utc_now_precise()))
+        if CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION:
+            # Retain the permit, counts and original client label for reconciliation.
+            cleanup_day_journal(inventory, receipt["unit_id"], "rejected", receipt)
+            raise CleanupResponseError("day receipt rejected; reconcile before retry") from exc
     cleanup_timed(timings, "receipt_clear_ms", cleanup_day_journal, inventory, receipt["unit_id"])
     CLEANUP_STATUS.add("day_" + receipt["outcome"])
     log("INFO", "NAS day unit %d attempt %d %s: %d media files, %d bytes, %d remaining; ms %s" % (
@@ -19810,6 +19845,8 @@ def cleanup_day_replay(cfg, inventory):
     """Resend durable receipts and preserve interrupted intents for reconciliation."""
     unresolved = []
     for unit_id, phase, body in cleanup_day_journal(inventory, None):
+        if phase == "rejected":
+            raise CleanupResponseError("NAS day unit %d has an unacknowledged rejected receipt; reconcile before retry" % unit_id)
         if phase != "receipt":
             unresolved.append(unit_id)
         else:
@@ -19831,7 +19868,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             try:
                 descriptor = cleanup_day_open(cfg.output_dir, permit["relative_dir"])
             except FileNotFoundError:
-                descriptor = None
+                refusal = "permitted directory is absent"
             except OSError as exc:
                 refusal = "directory unavailable: %s" % type(exc).__name__
         files = []
@@ -19889,6 +19926,9 @@ def cleanup_day_valid_entry(entry):
 def cleanup_day_valid_scope(permit):
     """dir mode carries no entries; names mode carries plain media/sidecar names with sizes."""
     mode, entries = permit.get("mode"), permit.get("entries")
+    if mode == CleanupDayMode.DIR.value and CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION:
+        # The live-window release checks a directory-day name by name.
+        return isinstance(entries, list) and len(entries) > 0 and all(map(cleanup_day_valid_entry, entries))
     if mode == CleanupDayMode.DIR.value:
         return entries is None
     return (mode == CleanupDayMode.NAMES.value and isinstance(entries, list) and len(entries) > 0
@@ -19927,13 +19967,16 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
         try:
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
+                day_completed = False
                 if CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
-                        if verification_only:
+                        if verification_only and CLIENT_VERSION != LIVE_WINDOW_DAY_CLIENT_VERSION:
                             cleanup_day_replay(cfg, inventory)
                         elif cleanup_day_cycle(cfg, inventory, stop_event):
-                            wait = 0
-                            continue
+                            if not verification_only:
+                                wait = 0
+                                continue
+                            day_completed = True
                     except Exception as exc:
                         log("WARN", "NAS day cleanup deferred: %s" % exc)
                         CLEANUP_STATUS.fail("day: %s: %s" % (type(exc).__name__, exc))
@@ -19945,6 +19988,9 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
                         try:
                             if verification_only:
                                 cleanup_replay_receipts(cfg, inventory, api, budget=CLEANUP_REPLAY_BUDGET_SEC)
+                                if day_completed:
+                                    wait = 0
+                                    continue
                             retry = cleanup_batch_v2(cfg, inventory, stop_event, executor, api,
                                                      verified_event=verified_event, preflight=preflight,
                                                      dry_run_only=verification_only)
@@ -52813,7 +52859,7 @@ SPACE_AUDIT_SCHEMA = "nas-space-stat-v1-20261019"
 # This label rolls the epoch once in code so the installed audit walks all of
 # /clips again instead of re-reporting October's scan.
 SPACE_AUDIT_EPOCH = ("folder-closure-20261201"
-                     if CLIENT_VERSION in (NAS_INVENTORY_SCRATCH_VERSION, NAS_DELIVERY_COPY_VERSION)
+                     if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS | {NAS_INVENTORY_SCRATCH_VERSION}
                      else "folder-closure-20261031")
 SPACE_AUDIT_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SPACE_AUDIT_STATE_RESERVE = 256 * 1024 * 1024
@@ -53662,8 +53708,8 @@ def run(cfg):
         copy_worker.start()
     cleanup_worker = None
     if not cfg.dry_run and CLIENT_VERSION not in NAS_NO_CLEANUP_WORKER_VERSIONS:
-        # The physical unlink path remains held while older capabilities and
-        # out-of-process writers lack independently enforced exclusion.
+        # Per-file work stays verification-only. Only the live-window release
+        # also polls for an independently permitted directory-day.
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
                                           kwargs={"verification_only": True}, daemon=True)
         cleanup_worker.start()
@@ -54898,7 +54944,7 @@ def valid_r2_copy_task(task):
     r2_copy_work_mode(task)
     item, clip = task["item"], task["clip"]
     delivery = item.get("kind") in ("collated", "joined")
-    if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION == NAS_DELIVERY_COPY_VERSION):
+    if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS):
         raise ValueError("unsupported copy custody kind")
     if delivery:
         if r2_copy_work_mode(task) is not R2CopyWorkMode.COPY:
@@ -55417,7 +55463,7 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
 
 def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread):
     tasks = [valid_r2_copy_task(task) for task in response["tasks"]]
-    supported = ("raw", "collated", "joined") if CLIENT_VERSION == NAS_DELIVERY_COPY_VERSION else ("raw",)
+    supported = ("raw", "collated", "joined") if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS else ("raw",)
     if (len(tasks) > 64 or any(task["item"]["kind"] not in supported for task in tasks) or
             len({task["id"] for task in tasks}) != len(tasks)):
         raise R2CopyHold("invalid copy batch")

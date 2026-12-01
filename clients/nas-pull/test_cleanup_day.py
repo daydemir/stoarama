@@ -61,7 +61,8 @@ class DayCleanupTests(unittest.TestCase):
         self.sent.append((path, json.loads(json.dumps(body))))
         if path == pull.CLEANUP_DAY_PERMIT_PATH:
             return {'unit': self.next_permit}
-        return {'unit_id': body['unit_id'], 'state': body['outcome']}
+        # The server's acknowledgement states, as the receipt endpoint maps outcomes.
+        return {'unit_id': body['unit_id'], 'state': {'deleted': 'deleted', 'refused': 'client_refused', 'partial': 'pending'}[body['outcome']]}
 
     def permit(self, **fields):
         permit = dict(unit_id=7, plan_id=2, plan_sha256='b' * 64, attempt=1, permit_token='c' * 64,
@@ -81,6 +82,52 @@ class DayCleanupTests(unittest.TestCase):
 
     def ledger(self):
         return [json.loads(line) for line in (self.cfg.state_dir / pull.CLEANUP_LEDGER_NAME).read_text().splitlines()]
+
+    def test_upgrade_preserves_prior_day_receipt_on_conflict(self):
+        prior = dict(unit_id=7, attempt=1, permit_token="c" * 64,
+                     client_version="r2-copy-v8-inventory", media_files=2, media_bytes=7,
+                     sidecar_files=0, sidecar_bytes=0, remaining_files=0, refusal="", outcome="deleted")
+        pull.cleanup_day_journal(self.inventory, 7, "receipt", prior)
+        expected = pull.cleanup_day_journal(self.inventory, None)[0][2]
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.LIVE_WINDOW_DAY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry", side_effect=pull.urllib.error.HTTPError(
+                    "fixture", 409, "client mismatch", {}, None)) as request:
+            for _ in range(2):
+                with self.assertRaises(pull.CleanupResponseError):
+                    pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                [(unit, phase, payload)] = pull.cleanup_day_journal(self.inventory, None)
+                self.assertEqual((unit, phase, payload), (7, "rejected", expected))
+            request.assert_called_once_with(self.cfg, pull.CLEANUP_DAY_RECEIPT_PATH, prior)
+
+    def test_live_window_day_waits_for_identified_receipt_acknowledgement(self):
+        prior = dict(unit_id=7, attempt=1, permit_token="c" * 64,
+                     client_version=pull.LIVE_WINDOW_DAY_CLIENT_VERSION, media_files=2, media_bytes=7,
+                     sidecar_files=0, sidecar_bytes=0, remaining_files=0, refusal="", outcome="deleted")
+        pull.cleanup_day_journal(self.inventory, 7, "receipt", prior)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.LIVE_WINDOW_DAY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry", side_effect=[{"unit_id": 8, "state": "deleted"},
+                    {"unit_id": 7, "state": "deleted"}, {"unit": None}]) as request:
+            with self.assertRaises(pull.CleanupResponseError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            self.assertEqual(len(pull.cleanup_day_journal(self.inventory, None)), 1)
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+            self.assertEqual([entry.args[1] for entry in request.call_args_list],
+                             [pull.CLEANUP_DAY_RECEIPT_PATH] * 2 + [pull.CLEANUP_DAY_PERMIT_PATH])
+
+    def test_live_window_client_requires_both_permit_bounds(self):
+        start, end, _ = self.pins["windows"][3]
+        bounds = {"keep_start_at": start.isoformat(), "keep_end_at": end.isoformat()}
+        now = datetime.datetime.now(UTC)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            for wire in ({}, {"keep_start_at": bounds["keep_start_at"]},
+                         {"keep_end_at": bounds["keep_end_at"]},
+                         {"keep_start_at": bounds["keep_end_at"], "keep_end_at": bounds["keep_start_at"]}):
+                with self.subTest(wire=wire):
+                    self.assertIsNotNone(pull.cleanup_day_refusal(self.permit(**wire), self.pins, now))
+            self.assertIsNone(pull.cleanup_day_refusal(self.permit(**bounds), self.pins, now))
+            inside = dict(bounds, keep_start_at=(start - datetime.timedelta(days=5)).isoformat())
+            self.assertIn("inside", pull.cleanup_day_refusal(self.permit(**inside), self.pins, now))
 
     def test_path_dates_match_the_server_rule(self):
         tokyo = ZoneInfo('Asia/Tokyo')
@@ -113,7 +160,7 @@ class DayCleanupTests(unittest.TestCase):
 
     def test_day_unit_completes_while_an_app_writer_is_active(self):
         media = self.write(plaza(DAY, '103000'), b'abc')
-        self.next_permit = self.permit(files=1)
+        self.next_permit = self.permit(files=1, bytes=3)
         pull.NAS_MEDIA_FENCE.acquire_delivery()  # A long collated download, never drained.
         self.addCleanup(pull.NAS_MEDIA_FENCE.release_delivery)
         with mock.patch.object(pull, 'CLEANUP_EXECUTION_DRAIN_SEC', 0), mock.patch.object(pull, 'log') as logged:
@@ -142,6 +189,8 @@ class DayCleanupTests(unittest.TestCase):
             'timezone differs': dict(timezone='UTC'),
             'expiring permit': dict(permit_expires_at=(datetime.datetime.now(UTC) + datetime.timedelta(seconds=5)).isoformat()),
             'undated layout': dict(relative_dir='shinjuku/misc'),
+            'stitched output tree': dict(relative_dir='shinjuku_V85r_keep28/September/12-Saturday'),
+            'delivery tree': dict(relative_dir='shinjuku/collated/September/12-Saturday'),
         }
         for name, fields in cases.items():
             with self.subTest(name):
@@ -153,15 +202,87 @@ class DayCleanupTests(unittest.TestCase):
                 self.assertTrue(receipt['refusal'])
                 self.assertTrue(media.exists())
 
-    def test_dir_mode_deletes_uncatalogued_media_of_the_day(self):
-        # Stream 17241's day dirs held 516 files against 145 inventoried: the
-        # whole day is outside the keep window, so the extras go too.
+    def test_dir_mode_refuses_media_the_permit_does_not_declare(self):
+        # The first mismatch stops: a directory holding media beyond the
+        # inventoried files and bytes the permit declares is refused whole.
         media = [self.write(plaza(DAY, '%02d' % hour), b'abc') for hour in range(24)]
         self.next_permit = self.permit(files=1, bytes=3)
         pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
         [receipt] = self.receipts()
+        self.assertEqual((receipt['outcome'], receipt['media_files']), ('refused', 0))
+        self.assertIn('the permit declares 1, 3', receipt['refusal'])
+        self.assertTrue(all(m.exists() for m in media))
+        self.sent.clear()
+        self.next_permit = self.permit(files=24, bytes=72)
+        pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+        [receipt] = self.receipts()
         self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['media_bytes']), ('deleted', 24, 72))
         self.assertFalse(any(m.exists() for m in media))
+
+    def test_live_window_takes_a_collated_day_by_names_only(self):
+        start, end, _ = self.pins["windows"][3]
+        bounds = dict(keep_start_at=start.isoformat(), keep_end_at=end.isoformat())
+        collated_dir = self.cfg.output_dir / 'joined' / DIR
+        collated_dir.mkdir(parents=True)
+        name = plaza(DAY, '10').replace('_hour_10.mp4', '_hour_10_part_01_101000-102000.mp4')
+        (collated_dir / name).write_bytes(b'abcd')
+        raw = self.write(plaza(DAY, '103000'), b'abc')
+        permit = lambda **f: self.names_permit([(name, 4)], **dict(dict(relative_dir='joined/' + DIR, local_date=DAY.isoformat()), **bounds, **f))
+        now = datetime.datetime.now(UTC)
+        # The installed release refuses any joined/ directory.
+        self.assertEqual(pull.cleanup_day_refusal(permit(), self.pins, now), "invalid NAS directory")
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            self.assertIsNone(pull.cleanup_day_refusal(permit(), self.pins, now))
+            self.assertIn('dir mode', pull.cleanup_day_refusal(dict(permit(), mode='dir', entries=None), self.pins, now))
+            for bad in ('joined/legacy/batch/' + DIR, 'joined/shinjuku/sub/September/12-Saturday',
+                        'joined/shinjuku_V85r_keep28/September/12-Saturday', 'joined/' + FLAT):
+                with self.subTest(bad):
+                    self.assertIsNotNone(pull.cleanup_day_refusal(permit(relative_dir=bad), self.pins, now))
+            for bad_name in (name.replace('_101000-102000', '_backup'), name.replace('.mp4', '.manifest.json')):
+                with self.subTest(bad_name):
+                    self.assertIsNone(pull.cleanup_day_file_date('joined/' + DIR, bad_name, TOKYO))
+            self.next_permit = permit()
+            pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['media_bytes']), ('deleted', 1, 4))
+        self.assertFalse((collated_dir / name).exists())
+        self.assertTrue(raw.exists())
+
+    def test_absent_directory_is_refused(self):
+        for mode in ('dir', 'names'):
+            with self.subTest(mode):
+                self.sent.clear()
+                fields = dict(relative_dir='shinjuku/September/12-Saturday', local_date=DAY.isoformat())
+                self.next_permit = (self.names_permit([(plaza(DAY, '103000'), 3)], **dict(fields, relative_dir=FLAT + '/missing'))
+                                    if mode == 'names' else self.permit(**fields))
+                for path in list(self.dir.iterdir()):
+                    path.unlink()
+                self.dir.rmdir()
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                [receipt] = self.receipts()
+                self.assertEqual((receipt['outcome'], receipt['media_files']), ('refused', 0))
+                self.dir.mkdir()
+
+    def test_live_window_dir_mode_checks_each_name_and_size(self):
+        media = self.write(plaza(DAY, '103000'), b'abc')
+        other = plaza(DAY, '113000')
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            # Same count and bytes, a different name: refused before any unlink.
+            permit = self.permit(files=1, bytes=3)
+            self.assertFalse(pull.cleanup_day_valid_scope(permit))  # Dir mode needs entries on this release.
+            self.next_permit = dict(permit, entries=[dict(name=other, size_bytes=3, sidecar=False)],
+                                    keep_start_at=self.pins["windows"][3][0].isoformat(), keep_end_at=self.pins["windows"][3][1].isoformat())
+            pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files']), ('refused', 0))
+            self.assertIn('is not the inventoried file', receipt['refusal'])
+            self.assertTrue(media.exists())
+            self.sent.clear()
+            self.next_permit = dict(self.next_permit, entries=[dict(name=media.name, size_bytes=3, sidecar=False)])
+            pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files']), ('deleted', 1))
+            self.assertFalse(media.exists())
 
     def test_dir_mode_refuses_a_foreign_entry(self):
         cases = {
@@ -201,22 +322,31 @@ class DayCleanupTests(unittest.TestCase):
             (flat / (name + '.stoarama.json')).write_bytes(b'{}')
         day = [n for n in names if datetime.datetime.fromtimestamp(int(n[:-4]), TOKYO).date() == DAY]
         self.assertEqual(len(day), 720)
-        entries = [(n, 3) for n in day[1:]] + [(n + '.stoarama.json', 2) for n in day[1:]] + [(self.flat(datetime.datetime(2026, 9, 12, 23, 59, 1, tzinfo=TOKYO)), 3)]
-        entries[0] = (entries[0][0], 4)  # Inventory size differs: that file stays.
+        entries = [(n, 3) for n in day[1:]] + [(n + '.stoarama.json', 2) for n in day[1:]]
+        # The first mismatch refuses the whole unit before any unlink: a listed
+        # name of another size, or a listed name that is absent.
+        for name, bad in (('size differs', [(entries[0][0], 4)] + entries[1:]),
+                          ('absent', entries + [(self.flat(datetime.datetime(2026, 9, 12, 23, 59, 1, tzinfo=TOKYO)), 3)])):
+            with self.subTest(name):
+                self.sent.clear()
+                self.next_permit = self.names_permit(bad, local_date=DAY.isoformat())
+                self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+                [receipt] = self.receipts()
+                self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['sidecar_files']), ('refused', 0, 0))
+                self.assertEqual(len(os.listdir(flat)), 2 * 14000)
+        self.sent.clear()
         self.next_permit = self.names_permit(entries, local_date=DAY.isoformat())
         started = time.monotonic()
         with mock.patch.object(pull.os, 'stat', wraps=os.stat) as stat:
             self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
         self.assertLess(time.monotonic() - started, 5)
-        self.assertLessEqual(stat.call_count, 2 * len(entries))  # Listed names only (select + account), never all 28k.
+        self.assertLessEqual(stat.call_count, 2 * len(entries) + 2)  # Listed names only (select + account), never all 28k.
         [receipt] = self.receipts()
-        # One listed name is already gone (counted); one has another size (kept).
         self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['sidecar_files'], receipt['remaining_files']),
                          ('deleted', 719, 719, 0))
         self.assertTrue((flat / day[0]).exists() and (flat / (day[0] + '.stoarama.json')).exists())  # Unlisted.
-        self.assertTrue((flat / day[1]).exists())  # Size mismatch.
-        self.assertFalse(any((flat / n).exists() for n in day[2:]))
-        self.assertEqual(len(os.listdir(flat)), 2 * 14000 - 718 - 719)
+        self.assertFalse(any((flat / n).exists() for n in day[1:]))
+        self.assertEqual(len(os.listdir(flat)), 2 * 14000 - 719 - 719)
 
     def test_names_mode_refuses_a_listed_name_of_another_date(self):
         flat = self.cfg.output_dir / FLAT

@@ -696,42 +696,41 @@ print("\x00".join(job.queries))`, string(plan)).Output()
 	if w := receipt(first, nasCleanupDayDeleted, 2, 300, 0); w.Code != 409 {
 		t.Fatalf("contradictory receipt accepted: %d", w.Code)
 	}
-	// The next permit resumes the same unit at attempt 2 and finishes it.
-	code, again := permit(nasDayInventoryClientVersion)
-	if code != 200 || again == nil || again.UnitID != first.UnitID || again.Attempt != 2 {
-		t.Fatalf("resuming permit: %d %+v", code, again)
-	}
-	// A names permit's receipt counts every listed name now absent: both files.
-	if w := receipt(again, nasCleanupDayDeleted, 2, 300, 0); w.Code != 200 {
-		t.Fatal(w.Body.String())
-	}
-	// The second unit is refused by the client and closes the plan's work.
-	code, second := permit(nasDayInventoryClientVersion)
-	if code != 200 || second == nil || second.RelativeDir != units[1].RelativeDir || second.Attempt != 1 {
-		t.Fatalf("second unit permit: %d %+v", code, second)
-	}
-	if w := receipt(second, nasCleanupDayRefused, 0, 0, 0); w.Code != 200 {
-		t.Fatal(w.Body.String())
-	}
-	if code, p := permit(nasDayInventoryClientVersion); code != 200 || p != nil {
-		t.Fatalf("finished plan issued a permit: %+v", p)
+	// The first mismatch stops the lane: a partial receipt permits no successor,
+	// not even the same unit's resume, until the operator closes the plan.
+	if code, p := permit(nasDayInventoryClientVersion); code != 409 || p != nil {
+		t.Fatalf("permit after a partial receipt: %d %+v", code, p)
 	}
 	w = dayCall(s.handleServiceNASCleanupDayStatus, planID, nil)
 	var status struct {
-		Files, DeletedMediaFiles, DeletedMediaBytes int64
-		Units                                       []struct{ State string }
+		Units []struct{ State string }
 	}
 	if json.Unmarshal(w.Body.Bytes(), &status) != nil {
 		t.Fatal(w.Body.String())
 	}
 	var raw map[string]any
 	json.Unmarshal(w.Body.Bytes(), &raw)
-	// A directory-mode unit's receipts keep their original aggregation: each
-	// attempt's receipt counts what that attempt found and unlinked, so they add
-	// up (partial 1/100, then the deleted pass 2/300).
-	if raw["deleted_media_files"] != float64(3) || raw["deleted_media_bytes"] != float64(400) ||
-		len(status.Units) != 2 || status.Units[0].State != "deleted" || status.Units[1].State != "client_refused" {
+	if raw["deleted_media_files"] != float64(1) || raw["deleted_media_bytes"] != float64(100) ||
+		len(status.Units) != 2 || status.Units[0].State != "pending" || status.Units[1].State != "pending" {
 		t.Fatalf("receipt accounting: %s", w.Body)
+	}
+	// Pausing and re-enabling the plan does not lift the halt.
+	if w := dayCall(s.handleServiceNASCleanupDayControl, planID, map[string]any{"plan_sha256": sha, "mode": "paused", "reason": "fixture"}); w.Code != 200 {
+		t.Fatalf("pause: %d %s", w.Code, w.Body)
+	}
+	if code, p := permit(nasDayInventoryClientVersion); code != 409 || p != nil {
+		t.Fatalf("permit after pausing a halted plan: %d %+v", code, p)
+	}
+	enable()
+	if code, p := permit(nasDayInventoryClientVersion); code != 409 || p != nil {
+		t.Fatalf("permit after re-enabling a halted plan: %d %+v", code, p)
+	}
+	// A client refusal (receipt state client_refused) halts the lane the same way.
+	if _, err := pool.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='client_refused' WHERE id=$1`, first.UnitID); err != nil {
+		t.Fatal(err)
+	}
+	if code, p := permit(nasDayInventoryClientVersion); code != 409 || p != nil {
+		t.Fatalf("permit after a client refusal: %d %+v", code, p)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE nas_cleanup_day_units SET receipts='[]' WHERE id=$1`, first.UnitID); err == nil {
 		t.Fatal("receipts are not append-only")
