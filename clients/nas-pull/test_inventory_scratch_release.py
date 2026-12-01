@@ -166,3 +166,47 @@ class InstalledToScratchUpdateTests(unittest.TestCase):
         manifest = {"version": SCRATCH, "artifact": "stoarama-pull-r2-copy-v8-inventory-scratch.py", "sha256": "a" * 64}
         self.assertIsNone(self.stage_with(SCRATCH, manifest))
         self.assertFalse(self.candidate.exists())
+
+
+class InstalledByteDigestTests(unittest.TestCase):
+    """A stable scratch heartbeat reports the actually-installed bytes, and a
+    candidate reports none. Exercised against a real stamped artifact on disk."""
+
+    def stamp(self):
+        """Write a stamped artifact as release-nas-pull.sh and the dry-run do."""
+        source = Path(pull.__file__).read_text()
+        stamped = source.replace('CLIENT_VERSION = "development"',
+                                 'CLIENT_VERSION = "%s"' % SCRATCH, 1)
+        path = Path(tempfile.mkdtemp()) / ("stoarama-pull-%s.py" % SCRATCH)
+        path.write_text(stamped)
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        return path, hashlib.sha256(stamped.encode()).hexdigest()
+
+    def cfg(self, path, candidate=False):
+        return mock.Mock(current_file=path, is_candidate=candidate)
+
+    def test_stable_installed_bytes_are_reported(self):
+        path, digest = self.stamp()
+        with mock.patch.object(pull, "CLIENT_VERSION", SCRATCH), \
+                mock.patch.object(pull, "executing_release_sha256", return_value=digest):
+            self.assertEqual(pull.installed_release_sha256(self.cfg(path)), digest)
+
+    def test_candidate_reports_nothing(self):
+        path, digest = self.stamp()
+        with mock.patch.object(pull, "CLIENT_VERSION", SCRATCH), \
+                mock.patch.object(pull, "executing_release_sha256", return_value=digest):
+            self.assertIsNone(pull.installed_release_sha256(self.cfg(path, candidate=True)))
+
+    def test_digest_that_differs_from_the_executing_release_is_withheld(self):
+        path, _digest = self.stamp()
+        with mock.patch.object(pull, "CLIENT_VERSION", SCRATCH), \
+                mock.patch.object(pull, "executing_release_sha256", return_value="b" * 64):
+            self.assertIsNone(pull.installed_release_sha256(self.cfg(path)))
+
+    def test_missing_file_does_not_raise(self):
+        with mock.patch.object(pull, "CLIENT_VERSION", SCRATCH):
+            self.assertIsNone(pull.installed_release_sha256(self.cfg(Path("/nonexistent/x.py"))))
+
+    def test_installed_label_does_not_report(self):
+        # The installed release's behavior is unchanged: only this label reports.
+        self.assertNotEqual(pull.FAST_COPY_CLIENT_VERSION, SCRATCH)

@@ -2351,6 +2351,12 @@ class Runtime:
                 payload["client_last_error_at"] = self.joined_quarantine_notice_at
             release = {"candidate": self.release_candidate_at_start and not self.stable_marked,
                        "stable": self.stable_marked}
+            # Report the actually-installed bytes for this release, never its
+            # manifest digest, so the controller can bind the running artifact.
+            if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION and release["stable"] and not release["candidate"]:
+                digest = installed_release_sha256(cfg)
+                if digest is not None:
+                    release["artifact_sha256"] = digest
             storage = self.storage.copy() if self.storage is not None else None
             storage_age = time.monotonic() - self.storage_observed_monotonic
             joined_delivery = self.joined_delivery.copy() if self.joined_delivery is not None else None
@@ -50474,6 +50480,26 @@ def stitch_proof_pipeline(cfg,receipt,stop):
         path=Path(cfg.state_dir)/"tools"/("v85r-ffmpeg-"+V85R_TOOL_VERSION)/name
         confined_regular_file(cfg.state_dir,str(path.relative_to(cfg.state_dir)))
         if stitch_proof_digest(path,stop)!=(size,sha):raise StitchHold("tested media tool drift requires new proof")
+
+
+def installed_release_sha256(cfg):
+    """SHA-256 of the promoted, stable installed source itself.
+
+    Diagnostic only. Returns None rather than raising so an unavailable or
+    changing file never interrupts the heartbeat. The read is the same
+    identity-checked one stitch_proof_digest already uses, and a candidate boot
+    reports nothing because it is not the installed release.
+    """
+    if cfg.is_candidate:
+        return None
+    try:
+        stop = threading.Event()  # never set: read the whole file without a latch
+        _size, digest = stitch_proof_digest(cfg.current_file, stop)
+        if digest != executing_release_sha256(cfg):
+            return None
+        return digest
+    except (OSError, StitchHold, RuntimeError):
+        return None
 
 
 def stitch_proof_client(cfg,stop):
