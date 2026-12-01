@@ -861,7 +861,8 @@ class StageTests(unittest.TestCase):
         patch.multiple(gss, s3=s3, pg=self.store.pg, B='fake-bucket', H=str(self.home)).start()
 
     def stage(self, sha):
-        gss.stage('gen', sha)
+        with patch.object(gss, 'initialize_clients'):
+            self.assertEqual(gss.main(['stage', 'gen', '--ledger-sha256', sha]), 0)
 
     def test_missing_ledger_writes_nothing(self):
         with self.assertRaisesRegex(RuntimeError, 'unreadable'):
