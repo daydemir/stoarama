@@ -717,7 +717,7 @@ class StitchSwitches:
     def __init__(self):
         # Both low-memory literals are copy-only; the tuple keeps this class
         # loadable as an isolated contract fixture.
-        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION) and
+        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, NAS_INVENTORY_SCRATCH_VERSION) and
                               env_str("STOARAMA_V85_STITCH_ENABLED", "true").lower() == "true")
         self.local_deletion_enabled = env_str("STOARAMA_V85_STITCH_DELETION_ENABLED", "true").lower() == "true"
         cancel = threading.Event()
@@ -1081,6 +1081,8 @@ class InventoryPathIndex:
         self.resources = ExitStack()
         try:
             self.backing = inventory_scratch_backing_fd(Path(self.root), self.root_fd, device, mount_id)
+            if inventory_scratch_backing(self.root) != self.backing:
+                raise InventoryProgressError("inventory scratch path changed before its scratch was created")
             storage = os.fstatvfs(self.root_fd)
             log("INFO", "inventory path index qualified filesystem=%s device=%d mount_id=%s free_bytes=%d" %
                 (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
@@ -1100,9 +1102,20 @@ class InventoryPathIndex:
             raise
 
     def checkpoint(self):
+        # The pinned descriptor must still name its mount, AND the configured
+        # path must resolve to that same mount now: a directory bind-mounted over
+        # the state path leaves the original descriptor valid, so only reopening
+        # the path reveals it. Writes stay on the pinned descriptor either way.
         if inventory_scratch_backing_fd(Path(self.root), self.root_fd, self.backing.device,
                                         self.backing.mount_id) != self.backing:
             raise InventoryProgressError("inventory scratch backing changed")
+        current = inventory_scratch_backing(self.root)
+        if current != self.backing:
+            raise InventoryProgressError(
+                "inventory scratch path resolves to a different mount: qualified filesystem=%s device=%d "
+                "mount_id=%s, now filesystem=%s device=%d mount_id=%s" %
+                (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
+                 current.filesystem.value, current.device, current.mount_id))
         self.db.commit()
         self.pending = 0
 
@@ -2055,6 +2068,9 @@ class Runtime:
         self.list_succeeded = False
         self.stable_marked = False
         self.release_candidate_at_start = bool(getattr(cfg, "is_candidate", False))
+        # heartbeat_payload has no cfg argument; keep the real config the runtime
+        # was built with so the installed-byte digest reads the promoted file.
+        self.release_cfg = cfg
         self.inventory = inventory
         # Remote authorization is process-local and fail-closed. A restart must
         # negotiate again; no manifest, environment, or progress file enables it.
@@ -2354,7 +2370,7 @@ class Runtime:
             # Report the actually-installed bytes for this release, never its
             # manifest digest, so the controller can bind the running artifact.
             if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION and release["stable"] and not release["candidate"]:
-                digest = installed_release_sha256(cfg)
+                digest = installed_release_sha256(self.release_cfg)
                 if digest is not None:
                     release["artifact_sha256"] = digest
             storage = self.storage.copy() if self.storage is not None else None
