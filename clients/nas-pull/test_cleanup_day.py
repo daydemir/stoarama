@@ -219,6 +219,31 @@ class DayCleanupTests(unittest.TestCase):
         self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['media_bytes']), ('deleted', 24, 72))
         self.assertFalse(any(m.exists() for m in media))
 
+    def test_live_window_takes_a_collated_day_by_names_only(self):
+        start, end, _ = self.pins["windows"][3]
+        bounds = dict(keep_start_at=start.isoformat(), keep_end_at=end.isoformat())
+        collated_dir = self.cfg.output_dir / 'joined' / DIR
+        collated_dir.mkdir(parents=True)
+        name = plaza(DAY, '10').replace('_hour_10.mp4', '_hour_10_part_01_101000-102000.mp4')
+        (collated_dir / name).write_bytes(b'abcd')
+        raw = self.write(plaza(DAY, '103000'), b'abc')
+        permit = lambda **f: self.names_permit([(name, 4)], **dict(dict(relative_dir='joined/' + DIR, local_date=DAY.isoformat()), **bounds, **f))
+        now = datetime.datetime.now(UTC)
+        # The installed release refuses any joined/ directory.
+        self.assertEqual(pull.cleanup_day_refusal(permit(), self.pins, now), "invalid NAS directory")
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            self.assertIsNone(pull.cleanup_day_refusal(permit(), self.pins, now))
+            self.assertIn('dir mode', pull.cleanup_day_refusal(dict(permit(), mode='dir', entries=None), self.pins, now))
+            for bad in ('joined/legacy/batch/' + DIR, 'joined/shinjuku_V85r_keep28/September/12-Saturday', 'joined/' + FLAT):
+                with self.subTest(bad):
+                    self.assertIsNotNone(pull.cleanup_day_refusal(permit(relative_dir=bad), self.pins, now))
+            self.next_permit = permit()
+            pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files'], receipt['media_bytes']), ('deleted', 1, 4))
+        self.assertFalse((collated_dir / name).exists())
+        self.assertTrue(raw.exists())
+
     def test_absent_directory_is_refused(self):
         for mode in ('dir', 'names'):
             with self.subTest(mode):

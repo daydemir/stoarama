@@ -19599,8 +19599,11 @@ CLEANUP_DAY_PLAZA_DIR_RE = re.compile(r"(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])
 CLEANUP_DAY_FLAT_DIR_RE = re.compile(r"(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)")
 CLEANUP_DAY_PLAZA_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4" % (
     "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
-# Stitched outputs (V85r keep28 runs, collated and joined delivery media) live
-# under these components; a day unit never names one.
+# Collated delivery media mirror a plaza day under joined/: <folder>/<Month>/<DD-Weekday>.
+CLEANUP_DAY_COLLATED_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[01][0-9]|2[0-3])_[^/]*\.mp4" % (
+    "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
+# Stitched outputs (V85r keep28 runs) and any other delivery tree live under
+# these components; a day unit never names one.
 CLEANUP_DAY_STITCHED_PART_RE = re.compile(r"_V85r|_keep28$|^joined$|^collated$")
 CLEANUP_DAY_SECONDS_RE = re.compile(r"([1-9][0-9]{9})\.mp4")
 CLEANUP_DAY_MILLIS_RE = re.compile(r"([1-9][0-9]{12})\.mp4")
@@ -19621,7 +19624,8 @@ def cleanup_day_file_date(directory, name, zone):
     """Local date a raw media name in directory names, or None (server and preparer share the rule)."""
     plaza = CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory)
     if plaza:
-        named = CLEANUP_DAY_PLAZA_FILE_RE.fullmatch(name)
+        collated = directory.startswith(JOINED_ROOT + "/")
+        named = (CLEANUP_DAY_COLLATED_FILE_RE if collated else CLEANUP_DAY_PLAZA_FILE_RE).fullmatch(name)
         if not named or named.group(2) != plaza.group(1) or named.group(4) != plaza.group(3):
             return None
         day = int(plaza.group(2))
@@ -19650,19 +19654,23 @@ def cleanup_day_refusal(permit, pins, now):
     try:
         directory, stream = permit["relative_dir"], permit["stream_id"]
         parts = directory.split("/") if isinstance(directory, str) else []
-        if (not parts or parts[0] == JOINED_ROOT or "\\" in directory or "\x00" in directory
+        # The live-window release also takes a collated delivery day: the
+        # plaza layout under joined/, always by exact names.
+        collated = (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and len(parts) > 1 and parts[0] == JOINED_ROOT
+                    and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch("/".join(parts[1:])) is not None)
+        if (not parts or (parts[0] == JOINED_ROOT and not collated) or "\\" in directory or "\x00" in directory
                 or any(part in ("", ".", "..") for part in parts)):
             return "invalid NAS directory"
-        if any(CLEANUP_DAY_STITCHED_PART_RE.search(part) for part in parts):
+        if any(CLEANUP_DAY_STITCHED_PART_RE.search(part) for part in parts[1 if collated else 0:]):
             return "stitched and delivery outputs are never day units"
         if not (CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) or CLEANUP_DAY_FLAT_DIR_RE.fullmatch(directory)):
             return "directory is not a dated raw NAS layout"
-        pinned = pins["folders"].get(cleanup_folder_key(directory + "/media", "raw"))
+        pinned = pins["folders"].get(cleanup_folder_key(directory + "/media", "collated" if collated else "raw"))
         if pinned is None or type(stream) is not int or pinned != stream:
             return "pinned folder map does not assign %r to stream %r" % (directory, stream)
-        dir_mode = CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
+        dir_mode = not collated and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
         if permit["mode"] != (CleanupDayMode.DIR if dir_mode else CleanupDayMode.NAMES):
-            return "dir mode is for non-Keep-Everything plaza day directories only"
+            return "dir mode is for non-Keep-Everything raw plaza day directories only"
         if (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION or permit.get("keep_start_at") is not None
                 or permit.get("keep_end_at") is not None):
             if permit.get("keep_start_at") is None or permit.get("keep_end_at") is None:
