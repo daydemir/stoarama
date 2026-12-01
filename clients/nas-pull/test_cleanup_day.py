@@ -234,9 +234,13 @@ class DayCleanupTests(unittest.TestCase):
         with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
             self.assertIsNone(pull.cleanup_day_refusal(permit(), self.pins, now))
             self.assertIn('dir mode', pull.cleanup_day_refusal(dict(permit(), mode='dir', entries=None), self.pins, now))
-            for bad in ('joined/legacy/batch/' + DIR, 'joined/shinjuku_V85r_keep28/September/12-Saturday', 'joined/' + FLAT):
+            for bad in ('joined/legacy/batch/' + DIR, 'joined/shinjuku/sub/September/12-Saturday',
+                        'joined/shinjuku_V85r_keep28/September/12-Saturday', 'joined/' + FLAT):
                 with self.subTest(bad):
                     self.assertIsNotNone(pull.cleanup_day_refusal(permit(relative_dir=bad), self.pins, now))
+            for bad_name in (name.replace('_101000-102000', '_backup'), name.replace('.mp4', '.manifest.json')):
+                with self.subTest(bad_name):
+                    self.assertIsNone(pull.cleanup_day_file_date('joined/' + DIR, bad_name, TOKYO))
             self.next_permit = permit()
             pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
             [receipt] = self.receipts()

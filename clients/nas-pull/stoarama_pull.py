@@ -19600,7 +19600,8 @@ CLEANUP_DAY_FLAT_DIR_RE = re.compile(r"(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][
 CLEANUP_DAY_PLAZA_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4" % (
     "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
 # Collated delivery media mirror a plaza day under joined/: <folder>/<Month>/<DD-Weekday>.
-CLEANUP_DAY_COLLATED_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[01][0-9]|2[0-3])_[^/]*\.mp4" % (
+# Names follow the collated delivery contract (COLLATED_PATH_RE), media only.
+CLEANUP_DAY_COLLATED_FILE_RE = re.compile(r"[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[01][0-9]|2[0-3])(?:_dst2)?(?:_part_[0-9]{2})?_[0-9]{6}-[0-9]{6}\.mp4" % (
     "|".join(CLEANUP_MONTHS), "|".join(CLEANUP_DAY_WEEKDAYS)))
 # Stitched outputs (V85r keep28 runs) and any other delivery tree live under
 # these components; a day unit never names one.
@@ -19656,7 +19657,10 @@ def cleanup_day_refusal(permit, pins, now):
         parts = directory.split("/") if isinstance(directory, str) else []
         # The live-window release also takes a collated delivery day: the
         # plaza layout under joined/, always by exact names.
-        collated = (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and len(parts) > 1 and parts[0] == JOINED_ROOT
+        # Exactly joined/<folder>/<Month>/<DD-Weekday>, as collated delivery writes it.
+        # A Keep Everything collated day is admitted by the server only against
+        # its exact live R2 object (name and size), as for KE raw names units.
+        collated = (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and len(parts) == 4 and parts[0] == JOINED_ROOT
                     and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch("/".join(parts[1:])) is not None)
         if (not parts or (parts[0] == JOINED_ROOT and not collated) or "\\" in directory or "\x00" in directory
                 or any(part in ("", ".", "..") for part in parts)):
