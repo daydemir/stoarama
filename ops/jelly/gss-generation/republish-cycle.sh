@@ -1,21 +1,35 @@
 #!/bin/sh
 # One GSS republish cycle from Mooney.
-#   republish-cycle.sh REPO_CHECKOUT [EXISTING_BUILD_DIR]
+#   GSS_LEDGER_SHA256=SHA republish-cycle.sh REPO_CHECKOUT [EXISTING_BUILD_DIR]
 # Build/read-only, offline smokes, create-only stage, conditional swap, live
 # preview/viewer/download/ledger gates. Any failure after arming the swap
 # attempts a conditional rollback, and an unverified rollback exits 8.
+#
+# GSS_LEDGER_SHA256 is the controller's reviewed digest of $G/best14-days.tsv.
+# The cycle refuses to start unless that exact file hashes to it, ships the bytes
+# with the staged build, and passes the digest to every remote pointer step, so
+# the generation the pin moves to always carries the ledger that was reviewed.
 set -eu
-[ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: $0 REPO_CHECKOUT [EXISTING_BUILD_DIR]" >&2; exit 2; }
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: GSS_LEDGER_SHA256=SHA $0 REPO_CHECKOUT [EXISTING_BUILD_DIR]" >&2; exit 2; }
+[ -n "${GSS_LEDGER_SHA256:-}" ] || { echo "GSS_LEDGER_SHA256 is required: the reviewed Best-14 ledger digest" >&2; exit 2; }
 REPO=$1; G=$HOME/Build/stoarama/records/finish-plan-20261117/gss-delivery
 S=$REPO/backend/scripts/gss
 API='https://stoarama-api.onrender.com/api/v1/global-street-scores-delivery/asset?path=/public/metadata.json'
 LOCK=$HOME/.stoarama-gss-cycle.lock
+case $GSS_LEDGER_SHA256 in *[!0-9a-f]*|'') echo "GSS_LEDGER_SHA256 is not 64 lowercase hex characters" >&2; exit 2 ;; esac
+[ ${#GSS_LEDGER_SHA256} = 64 ] || { echo "GSS_LEDGER_SHA256 is not 64 lowercase hex characters" >&2; exit 2; }
 mkdir "$LOCK" || { echo "UNRESOLVED: publication lock unavailable at $LOCK; reconcile any prior cycle before retrying" >&2; exit 8; }
+# The reviewed bytes name the generation this cycle publishes. Refuse before
+# the build, the stage or any pointer step if the file on disk is not them.
+python3 -I - "$G/best14-days.tsv" "$GSS_LEDGER_SHA256" <<'PY' || { echo "REFUSED: the reviewed Best-14 ledger bytes changed" >&2; rmdir "$LOCK"; exit 2; }
+import hashlib, sys
+raise SystemExit(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() != sys.argv[2])
+PY
 armed=0
 ledger_tmp=
 ledger_started=0
 remote() {
-  ssh -o BatchMode=yes jelly@jellys-mac-mini "cd ~/stoarama-gss-freeze && /usr/bin/python3 -I gss_gen.py $*"
+  ssh -o BatchMode=yes jelly@jellys-mac-mini "cd ~/stoarama-gss-freeze && GSS_LEDGER_SHA256=$GSS_LEDGER_SHA256 /usr/bin/python3 -I gss_gen.py $*"
 }
 ledger_records() {
   python3 -I - "$1" "$ledger_tmp" "$G" <<'PY'
@@ -195,7 +209,7 @@ for smoke in viewer_smoke.py download_smoke.py; do
 done
 D8=gen-ledger-$(echo "$GEN" | cut -c1-8)
 rsync -a "$OUT/generation/" "jelly@jellys-mac-mini:stoarama-gss-freeze/$D8/"
-if ssh -o BatchMode=yes jelly@jellys-mac-mini "cd ~/stoarama-gss-freeze || exit 1; /usr/bin/python3 -I gss_gen.py stage $D8 > stage-$D8.log 2>&1; stage_rc=\$?; tail -3 stage-$D8.log || :; exit \"\$stage_rc\""; then
+if ssh -o BatchMode=yes jelly@jellys-mac-mini "cd ~/stoarama-gss-freeze || exit 1; /usr/bin/python3 -I gss_gen.py stage $D8 --ledger-sha256 $GSS_LEDGER_SHA256 > stage-$D8.log 2>&1; stage_rc=\$?; tail -3 stage-$D8.log || :; exit \"\$stage_rc\""; then
   :
 else
   status=$?
@@ -208,7 +222,7 @@ else
 fi
 # Arm BEFORE SSH: a disconnect may happen after a successful remote write.
 armed=1
-if remote swap "$ATTEMPT" "$PREV" "$GEN"; then
+if remote swap "$ATTEMPT" "$PREV" "$GEN" --ledger "$D8/best14-days.tsv" --ledger-sha256 "$GSS_LEDGER_SHA256"; then
   :
 else
   status=$?
