@@ -82,6 +82,20 @@ class DayCleanupTests(unittest.TestCase):
     def ledger(self):
         return [json.loads(line) for line in (self.cfg.state_dir / pull.CLEANUP_LEDGER_NAME).read_text().splitlines()]
 
+    def test_live_window_client_requires_both_permit_bounds(self):
+        start, end, _ = self.pins["windows"][3]
+        bounds = {"keep_start_at": start.isoformat(), "keep_end_at": end.isoformat()}
+        now = datetime.datetime.now(UTC)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            for wire in ({}, {"keep_start_at": bounds["keep_start_at"]},
+                         {"keep_end_at": bounds["keep_end_at"]},
+                         {"keep_start_at": bounds["keep_end_at"], "keep_end_at": bounds["keep_start_at"]}):
+                with self.subTest(wire=wire):
+                    self.assertIsNotNone(pull.cleanup_day_refusal(self.permit(**wire), self.pins, now))
+            self.assertIsNone(pull.cleanup_day_refusal(self.permit(**bounds), self.pins, now))
+            inside = dict(bounds, keep_start_at=(start - datetime.timedelta(days=5)).isoformat())
+            self.assertIn("inside", pull.cleanup_day_refusal(self.permit(**inside), self.pins, now))
+
     def test_path_dates_match_the_server_rule(self):
         tokyo = ZoneInfo('Asia/Tokyo')
         self.assertEqual(pull.cleanup_day_file_date(DIR, plaza(DAY, '103000'), tokyo), DAY)

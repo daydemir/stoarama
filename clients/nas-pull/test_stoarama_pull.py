@@ -2057,6 +2057,37 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             self.assertEqual(calls[0]["unmatched_files"], [])
             inventory.close()
 
+    def test_live_window_installed_worker_polls_day_and_only_verifies_files(self):
+        class WorkerTestComplete(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as raw:
+            cfg = self.config(Path(raw))
+            cfg.validate = mock.Mock()
+
+            def thread(target, args=(), kwargs=None, **_):
+                if target is pull.cleanup_loop:
+                    stop = mock.Mock()
+                    stop.wait.side_effect = [False, True]
+                    target(cfg, args[1], stop, **kwargs)
+                    raise WorkerTestComplete()
+                return mock.Mock()
+
+            with mock.patch.multiple(
+                pull, CLIENT_VERSION=pull.LIVE_WINDOW_DAY_CLIENT_VERSION, acquire_lock=mock.DEFAULT,
+                Inventory=mock.DEFAULT, mark_runtime=mock.DEFAULT, CleanupBatchAPI=mock.DEFAULT,
+                cleanup_replay_receipts=mock.DEFAULT, cleanup_day_cycle=mock.DEFAULT,
+                cleanup_batch_v2=mock.DEFAULT, cleanup_batch=mock.DEFAULT,
+            ) as workers, mock.patch.object(pull.threading, "Thread", thread), mock.patch.object(pull.signal, "signal"):
+                workers["cleanup_day_cycle"].return_value = False
+                workers["cleanup_batch_v2"].side_effect = pull.CleanupProtocolUnsupported("fixture")
+                with self.assertRaises(WorkerTestComplete):
+                    pull.run(cfg)
+                workers["cleanup_day_cycle"].assert_called_once()
+                workers["cleanup_replay_receipts"].assert_called_once()
+                self.assertIs(workers["cleanup_batch_v2"].call_args.kwargs["dry_run_only"], True)
+                workers["cleanup_batch"].assert_not_called()
+
     def test_run_activates_quiescent_update_before_storage_work(self):
         with tempfile.TemporaryDirectory() as raw:
             cfg = self.config(Path(raw))

@@ -19640,12 +19640,8 @@ def cleanup_day_file_date(directory, name, zone):
 def cleanup_day_refusal(permit, pins, now):
     """None when this client independently confirms the directory-day may leave the NAS.
 
-    The keep window is the one the permit carries when this release can read it:
-    the server's live served-generation ledger window (0290). The embedded pin
-    below is retired as authority and stays only as the fallback that a permit
-    from an older server does not carry the live window for - in which case the
-    server has already proven it equals the pinned window before minting the
-    permit."""
+    The live-window release requires both wire bounds. A historical release
+    can use its pinned window after the server checks it against the live window."""
     try:
         directory, stream = permit["relative_dir"], permit["stream_id"]
         parts = directory.split("/") if isinstance(directory, str) else []
@@ -19660,9 +19656,10 @@ def cleanup_day_refusal(permit, pins, now):
         dir_mode = CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
         if permit["mode"] != (CleanupDayMode.DIR if dir_mode else CleanupDayMode.NAMES):
             return "dir mode is for non-Keep-Everything plaza day directories only"
-        if permit.get("keep_start_at") is not None or permit.get("keep_end_at") is not None:
+        if (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION or permit.get("keep_start_at") is not None
+                or permit.get("keep_end_at") is not None):
             if permit.get("keep_start_at") is None or permit.get("keep_end_at") is None:
-                return "permit states half a live keep window"
+                return "permit must state both live keep window bounds"
             keep_start = parse_certification_timestamp(permit["keep_start_at"], "keep_start_at")
             keep_end = parse_certification_timestamp(permit["keep_end_at"], "keep_end_at")
             if not keep_end > keep_start:
@@ -19929,7 +19926,7 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
                 v2 = time.monotonic() >= v2_after
                 if CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
-                        if verification_only:
+                        if verification_only and CLIENT_VERSION != LIVE_WINDOW_DAY_CLIENT_VERSION:
                             cleanup_day_replay(cfg, inventory)
                         elif cleanup_day_cycle(cfg, inventory, stop_event):
                             wait = 0
@@ -53662,8 +53659,8 @@ def run(cfg):
         copy_worker.start()
     cleanup_worker = None
     if not cfg.dry_run and CLIENT_VERSION not in NAS_NO_CLEANUP_WORKER_VERSIONS:
-        # The physical unlink path remains held while older capabilities and
-        # out-of-process writers lack independently enforced exclusion.
+        # Per-file work stays verification-only. Only the live-window release
+        # also polls for an independently permitted directory-day.
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
                                           kwargs={"verification_only": True}, daemon=True)
         cleanup_worker.start()
