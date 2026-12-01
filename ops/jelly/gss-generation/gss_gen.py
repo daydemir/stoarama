@@ -614,8 +614,10 @@ def main(args):
     # because 0290 already guarantees the parent it returns to is backed, and the
     # reviewed parent bytes make the first activation's reverse leg possible.
     # `stage` proves the build's own ledger copy before writing anything.
-    if bool(ledger) != bool(digest) or (step == 'swap' and not ledger) or \
-            (step in ('stage', 'verify') and ledger):
+    if step == 'stage':
+        if ledger is not None:
+            raise SystemExit(USAGE)
+    elif bool(ledger) != bool(digest) or (step == 'swap' and not ledger) or (step == 'verify' and ledger):
         raise SystemExit(USAGE)
     ledger = os.path.join(H, ledger) if ledger and not os.path.isabs(ledger) else ledger
     # All supported Jelly operations share a lock; it is released by the OS
