@@ -59,6 +59,21 @@ def body(gen, parent=None):
     return registry(gen, parent)[0]
 
 
+class PublisherDatabaseTest(unittest.TestCase):
+    def test_cli_uses_same_local_database_as_pointer_queries(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
+            path = Path(tmp) / 'Build/stoarama/local/recording-supervisor.env'
+            path.parent.mkdir(parents=True)
+            path.write_text('export DATABASE_URL="postgres://writer:fixture@example.test/ledger"\n')
+            with patch.object(subprocess, 'run') as run:
+                run.return_value.returncode = 0
+                gss.ctl('status', '--json')
+                self.assertEqual(run.call_args.kwargs['env']['DATABASE_URL'], 'postgres://writer:fixture@example.test/ledger')
+                gss.pg('select 1')
+                env = run.call_args.kwargs['env']
+                self.assertEqual((env['PGHOST'], env['PGDATABASE']), ('example.test', 'ledger'))
+
+
 class MockStore:
     """In-memory R2 plus a pin that, like 0290, only moves onto a generation with
     a completed ledger load: `loads` is the digest each generation serves."""
@@ -790,7 +805,7 @@ class LedgerBindingTests(unittest.TestCase):
             self.assertEqual(self.swap(), 3)
         self.assertEqual(self.store.state(), (PARENT, PARENT))
         self.assertEqual(self.store.cutovers, [])
-        self.assertIn('has no nas-best14-days cutover', self.output.getvalue())
+        self.assertIn('could not read Best-14 ledger status', self.output.getvalue())
 
     def test_swap_records_the_reviewed_ledger_with_the_pin(self):
         self.assertEqual(self.swap(), 0)

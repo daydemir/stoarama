@@ -47,9 +47,21 @@ def s3(*args, check=True, single_attempt=False):
     return p
 
 
+def database_url():
+    path = Path.home() / 'Build/stoarama/local/recording-supervisor.env'
+    for line in path.read_text().splitlines():
+        key, _, value = line.strip().removeprefix('export ').partition('=')
+        if key == 'DATABASE_URL':
+            url = value.strip().strip('"\'')
+            if url:
+                return url
+    raise RuntimeError('publisher database is not configured')
+
+
 def ctl(*args):
-    """Run the pin's own writer, with the caller's DATABASE_URL/MIGRATION_DIR."""
-    return subprocess.run([CTL, 'nas-best14-days', *args], capture_output=True, text=True)
+    return subprocess.run([CTL, 'nas-best14-days', *args],
+                          env=dict(os.environ, DATABASE_URL=database_url()),
+                          capture_output=True, text=True)
 
 
 def head(key):
@@ -59,14 +71,11 @@ def head(key):
 
 def pg(sql, write=False):
     e = dict(os.environ)
-    for l in open(os.path.expanduser('~/Build/stoarama/local/recording-supervisor.env')):
-        k, _, v = l.strip().replace('export ', '', 1).partition('=')
-        if k == 'DATABASE_URL':
-            u = urllib.parse.urlsplit(v.strip().strip('"\''))
-            e.update(PGHOST=u.hostname, PGPORT=str(u.port or 5432), PGUSER=urllib.parse.unquote(u.username),
-                     PGPASSWORD=urllib.parse.unquote(u.password), PGDATABASE=u.path.lstrip('/'),
-                     PGOPTIONS='-c statement_timeout=3600000' + ('' if write else ' -c default_transaction_read_only=on'))
-            e.update({'PG' + a.upper(): b for a, b in urllib.parse.parse_qsl(u.query) if a == 'sslmode'})
+    u = urllib.parse.urlsplit(database_url())
+    e.update(PGHOST=u.hostname, PGPORT=str(u.port or 5432), PGUSER=urllib.parse.unquote(u.username),
+             PGPASSWORD=urllib.parse.unquote(u.password), PGDATABASE=u.path.lstrip('/'),
+             PGOPTIONS='-c statement_timeout=3600000' + ('' if write else ' -c default_transaction_read_only=on'))
+    e.update({'PG' + a.upper(): b for a, b in urllib.parse.parse_qsl(u.query) if a == 'sslmode'})
     p = subprocess.run(['/opt/homebrew/opt/libpq/bin/psql', '-XqAt', '-F', '\t', '-v', 'ON_ERROR_STOP=1'],
                        input=sql, env=e, capture_output=True, text=True)
     if p.returncode:
@@ -185,7 +194,7 @@ def pin_writer():
     """
     p = ctl('status', '--json')
     if p.returncode:
-        raise RuntimeError('the installed stoaramactl has no nas-best14-days cutover')
+        raise RuntimeError('installed stoaramactl could not read Best-14 ledger status')
     try:
         json.loads(p.stdout)
     except ValueError:
