@@ -614,7 +614,7 @@ def main(args):
     # because 0290 already guarantees the parent it returns to is backed, and the
     # reviewed parent bytes make the first activation's reverse leg possible.
     # `stage` proves the build's own ledger copy before writing anything.
-    if bool(ledger) != bool(digest) or (step == 'swap' and not ledger) or \
+    if (step != 'stage' and bool(ledger) != bool(digest)) or (step == 'swap' and not ledger) or \
             (step in ('stage', 'verify') and ledger):
         raise SystemExit(USAGE)
     ledger = os.path.join(H, ledger) if ledger and not os.path.isabs(ledger) else ledger
