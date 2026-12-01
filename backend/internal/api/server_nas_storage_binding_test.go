@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -33,7 +34,8 @@ func storageHeartbeatFixture(t *testing.T) (*Server, *pgxpool.Pool) {
 	if _, err := pool.Exec(context.Background(), `ALTER TABLE connections DROP COLUMN nas_storage_client_version,DROP COLUMN nas_storage_challenge_nonce,DROP COLUMN nas_storage_challenge_issued_at,DROP COLUMN nas_storage_budget_at`); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"0203_nas_storage_client_binding.sql", "0208_nas_storage_v6_binding.sql"} {
+	// 0295 is this branch's forward restatement that admits the scratch label.
+	for _, name := range []string{"0203_nas_storage_client_binding.sql", "0208_nas_storage_v6_binding.sql", "0295_nas_inventory_scratch_storage_binding.sql"} {
 		body, err := os.ReadFile("../../../infra/sql/migrations/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -305,5 +307,72 @@ func TestNASStorageBindingV6MigrationPreservesEvidence(t *testing.T) {
 		if _, err = pool.Exec(ctx, sql); err == nil {
 			t.Fatal("invalid v6 proof pair accepted")
 		}
+	}
+}
+
+// The inventory-scratch label is a read/copy release and must keep the real
+// nonce-bound storage contract: the heartbeat issues a challenge and a returned
+// nonce binds the sample, exactly like the installed inventory release.
+func TestInventoryScratchHeartbeatBindsStorageSample(t *testing.T) {
+	s, pool := storageHeartbeatFixture(t)
+	nonce := storageHeartbeat(t, s, nasInventoryScratchClientVersion, storageSample(""))
+	if o := storageObservation(t, pool); o.budget != nil || o.free == nil {
+		t.Fatalf("first sample not display-only: %+v", o)
+	}
+	old := storageObservation(t, pool)
+	next := storageHeartbeat(t, s, nasInventoryScratchClientVersion, storageSample(nonce))
+	o := storageObservation(t, pool)
+	if o.version != nasInventoryScratchClientVersion || o.budget == nil || !o.budget.Equal(*old.issued) || next == nonce || o.nonce != next {
+		t.Fatalf("scratch sample not bound to OLD issuance: %+v", o)
+	}
+	// The installed label still binds identically, so the new one widens nothing.
+	installedNonce := storageHeartbeat(t, s, nasDayInventoryClientVersion, storageSample(""))
+	storageHeartbeat(t, s, nasDayInventoryClientVersion, storageSample(installedNonce))
+	if o := storageObservation(t, pool); o.version != nasDayInventoryClientVersion || o.budget == nil {
+		t.Fatalf("installed label lost its storage contract: %+v", o)
+	}
+}
+
+// A cleanup recovery may not be satisfied by the scratch label's evidence, and
+// the scratch label may not be granted cleanup execution.
+func TestInventoryScratchHasNoCleanupEvidenceOrExecution(t *testing.T) {
+	if nasCleanupRecoveryNameSizeLine(nasInventoryScratchClientVersion) {
+		t.Fatal("scratch label can supply cleanup recovery evidence")
+	}
+	if nasCleanupSupportsExecution(nasInventoryScratchClientVersion) || nasCleanupSupportsGroupedExecution(nasInventoryScratchClientVersion) {
+		t.Fatal("scratch label gained cleanup execution")
+	}
+	if !nasCleanupRecoveryNameSizeLine(nasDayInventoryClientVersion) {
+		t.Fatal("installed inventory label lost its recovery-evidence eligibility")
+	}
+	// Copy/read and inventory-lane admission are kept.
+	if !nasR2FastCopyLine(nasInventoryScratchClientVersion) || !nasCopySupportsVersion(nasInventoryScratchClientVersion) ||
+		!nasLowMemoryRawCopyOnly(nasInventoryScratchClientVersion) || nasStorageBudgetVersion(nasInventoryScratchClientVersion) != nasInventoryScratchClientVersion ||
+		!slices.Contains(nasDayInventoryVersions, nasInventoryScratchClientVersion) {
+		t.Fatal("scratch label lost read/copy/storage/inventory admission")
+	}
+}
+
+// The cleanup recovery-evidence list must be exactly the pre-change copy list
+// minus the inventory-scratch label. Every version that qualified before must
+// still qualify; only scratch is excluded.
+func TestCleanupRecoveryEvidenceMatrixKeepsPriorVersions(t *testing.T) {
+	prior := []string{
+		nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion,
+		nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion,
+		nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion,
+	}
+	for _, version := range prior {
+		if !nasCleanupRecoveryNameSizeLine(version) {
+			t.Fatalf("%q lost its cleanup recovery-evidence eligibility", version)
+		}
+	}
+	if nasCleanupRecoveryNameSizeLine(nasInventoryScratchClientVersion) {
+		t.Fatal("inventory-scratch must not supply cleanup recovery evidence")
+	}
+	// The subject list is the prior set with scratch removed, never more.
+	if len(nasCleanupRecoveryNameSizeVersions) != len(prior) {
+		t.Fatalf("evidence list has %d entries, expected exactly the %d prior versions",
+			len(nasCleanupRecoveryNameSizeVersions), len(prior))
 	}
 }
