@@ -15,10 +15,16 @@ pull = base.pull
 
 class InventoryGenerationCacheTests(unittest.TestCase):
     def setUp(self):
-        disk = mock.patch.object(pull, "inventory_scratch_backing",
-            side_effect=lambda root: (Path(root).stat().st_dev, pull.InventoryScratchFilesystem.EXT4))
+        disk = mock.patch.object(pull, "inventory_scratch_backing_fd",
+            side_effect=lambda root, fd, device, mount_id: pull.InventoryScratchBacking(device, pull.InventoryScratchFilesystem.EXT4, mount_id))
         disk.start()
         self.addCleanup(disk.stop)
+        def open_identity(root):
+            descriptor = os.open(str(root), os.O_RDONLY)
+            return descriptor, os.fstat(descriptor).st_dev, "56"
+        identity = mock.patch.object(pull, "open_directory_identity", side_effect=open_identity)
+        identity.start()
+        self.addCleanup(identity.stop)
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.cfg = base.NASPullTests().config(Path(self.scratch.name))

@@ -32,7 +32,7 @@ class EvidenceTransportTests(unittest.TestCase):
         patch.start();self.addCleanup(patch.stop)
         patch_ns=mock.patch.object(pull.time,"monotonic_ns",side_effect=lambda:int(self.clock[0]*10**9))
         patch_ns.start();self.addCleanup(patch_ns.stop)
-        backing = mock.patch.object(pull,"inventory_scratch_backing",return_value=(0,pull.InventoryScratchFilesystem.EXT4))
+        backing = mock.patch.object(pull,"inventory_scratch_backing",return_value=pull.InventoryScratchBacking(0,pull.InventoryScratchFilesystem.EXT4,"56"))
         backing.start();self.addCleanup(backing.stop)
         self.pacer = pull.StitchEvidencePacer()
         self.key = pull.StitchEvidenceKey(pull.StitchEvidenceKind.READBACK,ID,"a"*64,"b"*64,ID)
@@ -141,7 +141,7 @@ class EvidenceStorageTests(unittest.TestCase):
         self.root=Path(temporary.name).resolve()
         self.cfg=SimpleNamespace(state_dir=self.root,output_dir=self.root/"UNUSED-NO-MEDIA")
         self.stop=threading.Event()
-        backing=mock.patch.object(pull,"inventory_scratch_backing",return_value=(0,pull.InventoryScratchFilesystem.EXT4))
+        backing=mock.patch.object(pull,"inventory_scratch_backing",return_value=pull.InventoryScratchBacking(0,pull.InventoryScratchFilesystem.EXT4,"56"))
         backing.start();self.addCleanup(backing.stop)
 
     def test_locked_atomic_checkpoint_cas_survives_reopen_and_unknown_state_never_defaults(self):

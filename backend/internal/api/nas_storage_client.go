@@ -22,7 +22,7 @@ func SupportsNASStorageBudget(version string) bool {
 	}
 }
 func nasStorageBudgetVersion(version string) string {
-	if SupportsNASStorageBudget(version) || nasReceiptOnlyCopyVersion(version) {
+	if SupportsNASStorageBudget(version) || nasReceiptOnlyCopyVersion(version) || version == nasInventoryScratchClientVersion {
 		return version
 	}
 	return ""

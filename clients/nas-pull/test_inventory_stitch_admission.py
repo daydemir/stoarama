@@ -17,7 +17,11 @@ pull = base.pull
 
 
 def test_backing(root):
-    return Path(root).stat().st_dev, pull.InventoryScratchFilesystem.EXT4
+    return pull.InventoryScratchBacking(Path(root).stat().st_dev, pull.InventoryScratchFilesystem.EXT4, "56")
+
+
+def test_backing_fd(root, descriptor, device, mount_id):
+    return pull.InventoryScratchBacking(device, pull.InventoryScratchFilesystem.EXT4, mount_id)
 
 
 class InventoryPathIndexTests(unittest.TestCase):
@@ -26,27 +30,113 @@ class InventoryPathIndexTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.cfg = base.NASPullTests().config(Path(self.temp.name))
 
-    def mountinfo(self, filesystem):
-        root = self.cfg.state_dir.resolve()
-        dev = root.stat().st_dev
-        return "1 0 %d:%d / %s rw - %s /dev/test rw\n" % (os.major(dev), os.minor(dev), root, filesystem)
+    def open_state(self, mount_id, device=None):
+        """A fresh descriptor per call; the subject closes what it opens."""
+        def open_identity(_root):
+            descriptor = os.open(str(self.cfg.state_dir), os.O_RDONLY)
+            return descriptor, (os.fstat(descriptor).st_dev if device is None else device), mount_id
+        return mock.patch.object(pull, "open_directory_identity", side_effect=open_identity)
+
+    def pinned(self, mount_id="56", device=None):
+        """Patch open_directory_identity while leaving the real mount-id logic to
+        the wrapped function only where it is not being overridden."""
+        return self.open_state(mount_id, device)
+
+    def rows(self, mount_id, filesystem, mount=None):
+        return [(mount_id, str(mount or self.cfg.state_dir.resolve()), filesystem)]
+
+    def test_btrfs_subvolume_qualifies_by_mount_id_not_device_number(self):
+        # The production defect: a btrfs subvolume reports st_dev that no
+        # mountinfo row carries. The descriptor's mount id still names the
+        # disk-backed mount, so the scan must qualify instead of dying.
+        with mock.patch.object(pull, "open_directory_identity", side_effect=lambda _root: (
+                os.open(str(self.cfg.state_dir), os.O_RDONLY), 0x7FFF, "56")), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "btrfs")):
+            backing = pull.inventory_scratch_backing(self.cfg.state_dir)
+        self.assertEqual(backing, pull.InventoryScratchBacking(0x7FFF, pull.InventoryScratchFilesystem.BTRFS, "56"))
 
     def test_backing_requires_positive_disk_filesystem_and_capacity(self):
         for fs in ("btrfs", "ext4", "xfs", "tmpfs", "ramfs", "overlay", "unknown"):
-            with self.subTest(fs=fs), mock.patch.object(pull.Path, "read_text", return_value=self.mountinfo(fs)):
+            with self.subTest(fs=fs), self.open_state("56"), \
+                    mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", fs)):
                 if fs in ("btrfs", "ext4", "xfs"):
-                    self.assertEqual(pull.inventory_scratch_backing(self.cfg.state_dir)[1].value, fs)
+                    self.assertEqual(pull.inventory_scratch_backing(self.cfg.state_dir).filesystem.value, fs)
                 else:
-                    with self.assertRaises(pull.InventoryProgressError): pull.inventory_scratch_backing(self.cfg.state_dir)
-        with mock.patch.object(pull.Path, "read_text", return_value=self.mountinfo("ext4")), \
-                mock.patch.object(pull.os, "statvfs", return_value=SimpleNamespace(f_bavail=0, f_frsize=4096)):
+                    with self.assertRaisesRegex(pull.InventoryProgressError, "disk-backed storage"):
+                        pull.inventory_scratch_backing(self.cfg.state_dir)
+        with mock.patch.object(pull, "open_directory_identity", return_value=(
+                os.open(str(self.cfg.state_dir), os.O_RDONLY), 0x7FFF, "56")), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")), \
+                mock.patch.object(pull.os, "fstatvfs", return_value=SimpleNamespace(f_bavail=0, f_frsize=4096)):
             with self.assertRaisesRegex(pull.InventoryProgressError, "reserve"):
                 pull.inventory_scratch_backing(self.cfg.state_dir)
+
+    def test_unidentified_mount_refusals_name_bounded_non_secret_facts(self):
+        with self.open_state("56"), mock.patch.object(pull, "inventory_mount_rows", return_value=[]):
+            with self.assertRaisesRegex(pull.InventoryProgressError, 'mount id is absent') as absent:
+                pull.inventory_scratch_backing(self.cfg.state_dir)
+        self.assertIn('"mount_id": "56"', str(absent.exception))
+        outside = Path(self.temp.name) / "elsewhere"
+        outside.mkdir()
+        with self.open_state("56"), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "btrfs", mount=outside)):
+            with self.assertRaisesRegex(pull.InventoryProgressError, "does not contain its directory"):
+                pull.inventory_scratch_backing(self.cfg.state_dir)
+        with mock.patch.object(pull, "open_directory_identity",
+                               side_effect=pull.InventoryProgressError("inventory scratch mount identity is unavailable")):
+            with self.assertRaisesRegex(pull.InventoryProgressError, "identity is unavailable"):
+                pull.inventory_scratch_backing(self.cfg.state_dir)
+
+    def test_mountinfo_reader_is_bounded_and_rejects_short_rows(self):
+        with mock.patch.object(pull, "INVENTORY_MOUNTINFO_MAX_BYTES", 8), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"1 0 0:1 / / rw - btrfs x rw\n")):
+            with self.assertRaisesRegex(pull.InventoryProgressError, "exceeds its bound"):
+                pull.inventory_mount_rows()
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"1 0 0:1 / / rw\n")):
+            with self.assertRaisesRegex(pull.InventoryProgressError, "metadata invalid"):
+                pull.inventory_mount_rows()
+
+    def test_index_pins_the_validated_descriptor_through_creation_and_use(self):
+        # The tempdir and SQLite file must be created through the SAME validated
+        # fd, so a remount of the state path between validation and creation
+        # cannot redirect work; closing it only happens at exit.
+        opened = {}
+        real_open = pull.open_directory_identity
+
+        def record(root):
+            descriptor = os.open(str(self.cfg.state_dir), os.O_RDONLY)
+            opened["fd"] = descriptor
+            return descriptor, os.fstat(descriptor).st_dev, "56"
+
+        with mock.patch.object(pull, "open_directory_identity", side_effect=record), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
+            with pull.InventoryPathIndex(self.cfg) as index:
+                os.fstat(opened["fd"])  # still open mid-pass
+                index.add("a")
+                index.checkpoint()
+        # After exit the pinned descriptor is closed and the scratch is gone.
+        self.assertRaises(OSError, os.fstat, opened["fd"])
+        self.assertEqual(list(self.cfg.state_dir.glob("inventory-paths-*")), [])
+
+    def test_same_device_and_filesystem_but_replaced_mount_id_refuses_checkpoint(self):
+        # A bind mount replaced by another mount of the same filesystem keeps
+        # st_dev and fstype identical; only the mount id reveals the swap.
+        device, filesystem = Path(self.cfg.state_dir).stat().st_dev, pull.InventoryScratchFilesystem.EXT4
+        with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=[
+                pull.InventoryScratchBacking(device, filesystem, "56"),
+                pull.InventoryScratchBacking(device, filesystem, "57")]), \
+                self.open_state("56"), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
+            with pull.InventoryPathIndex(self.cfg) as index:
+                index.add("a")
+                with self.assertRaisesRegex(pull.InventoryProgressError, "backing changed"):
+                    index.checkpoint()
 
     def test_index_matches_set_for_duplicates_unicode_and_uncommitted_tail(self):
         paths = ["a.mp4", "a.mp4", "A.mp4", "Česká/clip.mp4", "long/" + "x"*400,
             "surrogate/\udcff.mp4", "surrogate/\ud800.mp4", "nul/\0.mp4"] * 47
-        with mock.patch.object(pull, "inventory_scratch_backing", side_effect=test_backing):
+        with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=test_backing_fd), \
+                mock.patch.object(pull, "open_directory_identity", side_effect=lambda r: (os.open(str(r), os.O_RDONLY), Path(r).stat().st_dev, "56")):
             with pull.InventoryPathIndex(self.cfg) as index:
                 expected = set()
                 for path in paths:
@@ -81,7 +171,8 @@ class InventoryPathIndexTests(unittest.TestCase):
                     proxy.execute.side_effect = execute
                     if operation == "commit": proxy.commit.side_effect = sqlite3.OperationalError("synthetic commit failure")
                     return proxy
-                with mock.patch.object(pull, "inventory_scratch_backing", side_effect=test_backing), \
+                with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=test_backing_fd), \
+                mock.patch.object(pull, "open_directory_identity", side_effect=lambda r: (os.open(str(r), os.O_RDONLY), Path(r).stat().st_dev, "56")), \
                         mock.patch.object(pull.sqlite3, "connect", side_effect=connect), \
                         mock.patch.object(pull, "request_json", side_effect=lambda *a, **k: pages.append(k["body"]) or {}):
                     with self.assertRaises((sqlite3.Error, pull.InventoryProgressError)):
@@ -89,12 +180,6 @@ class InventoryPathIndexTests(unittest.TestCase):
                 self.assertFalse(any(page.get("complete") is True for page in pages))
                 self.assertIsNone(inventory.summary()["scan_completed_at"])
                 self.assertEqual(list(self.cfg.state_dir.glob("inventory-paths-*")), [])
-
-    def test_backing_change_refuses_checkpoint(self):
-        with mock.patch.object(pull, "inventory_scratch_backing", side_effect=[test_backing(self.cfg.state_dir), (0, pull.InventoryScratchFilesystem.EXT4)]):
-            with pull.InventoryPathIndex(self.cfg) as index:
-                index.add("a")
-                with self.assertRaisesRegex(pull.InventoryProgressError, "changed"): index.checkpoint()
 
     def test_accepted_sidecar_path_stays_linked_after_later_hash_failure(self):
         body = b"synthetic"
@@ -104,7 +189,8 @@ class InventoryPathIndexTests(unittest.TestCase):
         path.parent.mkdir();path.write_bytes(body);pull.write_stitch_sidecar(path, clip)
         inventory = pull.Inventory(self.cfg)
         self.addCleanup(inventory.close)
-        with mock.patch.object(pull,"inventory_scratch_backing",side_effect=test_backing), \
+        with mock.patch.object(pull,"inventory_scratch_backing_fd",side_effect=test_backing_fd), \
+                mock.patch.object(pull,"open_directory_identity",side_effect=lambda r: (os.open(str(r), os.O_RDONLY), Path(r).stat().st_dev, "56")), \
                 mock.patch.object(pull,"sha256_file_throttled_stable",side_effect=OSError("synthetic I/O")), \
                 mock.patch.object(pull,"request_json",return_value={}):
             with self.assertRaisesRegex(RuntimeError,"inventory scan incomplete"):
