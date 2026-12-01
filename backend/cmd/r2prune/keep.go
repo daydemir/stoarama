@@ -190,7 +190,21 @@ type admission struct {
 	// GSS release, K write or lock change may happen while it runs.
 	unlocked bool
 	sources  []string
-	maxAge   time.Duration // --nas-max-age, re-checked before every batch
+	// kePlan is the pinned KE raw cover plan, loaded only when the operator
+	// acknowledged --ke-raw-cover-class. Nil disables the class entirely, which
+	// is the default: without it a Keep Everything raw is protected exactly as
+	// before the class existed.
+	kePlan *keCoverPlan
+	// kePlanKeys is the set of raw keys the pinned plan names. It is nil unless
+	// the operator acknowledged the class, so a KE raw is never a candidate for
+	// deleteRawKECovered without both the acknowledgement and the plan. Candidacy
+	// only: admit re-proves every custody fact.
+	kePlanKeys map[string]bool
+	// keIntents is the fsynced intent log the class requires before a wire
+	// call, and keUnresolved the raw keys an earlier run left unresolved.
+	keIntents    *keCoverIntentLog
+	keUnresolved map[string]bool
+	maxAge       time.Duration // --nas-max-age, re-checked before every batch
 	pins     string        // SHA-256 of the pins file as planned
 	loadedAt time.Time
 	// refuse is the live GSS delivery roster keyed by R2 key: every key a live
@@ -464,6 +478,12 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious, f.refuseRelease); err != nil {
 		return nil, err
 	}
+	// The KE raw cover class is loaded last and only when the operator gave the
+	// exact acknowledgement. Anything else leaves it off: no plan, no keys, and a
+	// KE raw is protected exactly as before this class existed.
+	if err := a.loadKECoverClass(f); err != nil {
+		return nil, err
+	}
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
 		return nil, err
 	}
@@ -557,6 +577,56 @@ func (a *admission) loadOldGeneration(in *inputSet, f ruleFiles) error {
 	}
 	a.oldGen = set
 	a.oldGenCount, a.oldGenDigest = len(set), digestOf(oldGenerationPins(set))
+	return nil
+}
+
+// loadKECoverClass enables deleteRawKECovered, but only when the operator gave
+// the exact pinned acknowledgement AND named both a plan and an intent log. The
+// class is default off: an empty flag, a wrong acknowledgement, a missing plan
+// or a missing log all leave it off rather than half-enabled, because a
+// half-enabled class is the one failure mode this path must never have.
+//
+// Enabling is per-run and additive: it never changes another class, and every
+// other protection still applies to each raw it names.
+func (a *admission) loadKECoverClass(f ruleFiles) error {
+	a.kePlanKeys = nil
+	a.kePlan = nil
+	a.keUnresolved = map[string]bool{}
+	if f.keRawCoverClass == "" {
+		if f.keRawCoverPlan != "" || f.keRawCoverIntents != "" {
+			return errors.New("--ke-raw-cover-plan/--ke-raw-cover-intents given without --ke-raw-cover-class " + keRawCoverAck)
+		}
+		return nil
+	}
+	if f.keRawCoverClass != keRawCoverAck {
+		return fmt.Errorf("--ke-raw-cover-class accepts only %q", keRawCoverAck)
+	}
+	// The class rests on an unlocked ke-cover survivor, so it requires the same
+	// acknowledgement every unlocked KE survivor already requires. Without it
+	// there is no freeze on the cover and the class refuses.
+	if !a.unlocked {
+		return errors.New("--ke-raw-cover-class requires --unlocked-survivors-ack " + unlockedSurvivorsAck)
+	}
+	plan, err := loadKECoverPlan(f.keRawCoverPlan)
+	if err != nil {
+		return fmt.Errorf("--ke-raw-cover-plan: %w", err)
+	}
+	unresolved, err := readKECoverIntents(f.keRawCoverIntents)
+	if err != nil {
+		return fmt.Errorf("--ke-raw-cover-intents: %w", err)
+	}
+	log, err := openKECoverIntentLog(f.keRawCoverIntents)
+	if err != nil {
+		return fmt.Errorf("--ke-raw-cover-intents: %w", err)
+	}
+	keys := make(map[string]bool, len(plan.byRaw))
+	for key := range plan.byRaw {
+		keys[key] = true
+	}
+	a.kePlan = plan
+	a.kePlanKeys = keys
+	a.keUnresolved = unresolved
+	a.keIntents = log
 	return nil
 }
 
@@ -780,6 +850,13 @@ func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 	// proof, and not a survivor copy, so it is judged first and on its own.
 	if c == deleteWindow20dLineageOnNAS {
 		return a.admitLineage(r, o)
+	}
+	// The KE raw cover class is judged on its own proof, exactly as the lineage
+	// class is: it is the only class that may release a KE raw, and its whole
+	// authority is the pinned plan plus the cover's live custody. Every other
+	// protection was applied by the rules pass before the class was named.
+	if c == deleteRawKECovered {
+		return a.admitKECover(r, o)
 	}
 	if a.retireWithoutSurvivor(o.Key, c) {
 		// The object is retired, not duplicated, so it carries no survivor row.

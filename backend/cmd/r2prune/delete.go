@@ -207,7 +207,7 @@ func runDelete(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	r, err := files.loadWith(in)
+	r, err := files.loadWithKECover(in, adm)
 	if err != nil {
 		return err
 	}
@@ -326,7 +326,12 @@ type runHeader struct {
 	CompleteDays       int    `json:"best14_complete_days"`
 	NASMaxAge          string `json:"nas_max_age"`
 	Limit              int    `json:"limit"`
-	StartedAt          string `json:"started_at"`
+	// KERawCoverAck records the pinned acknowledgement that enabled the KE raw
+	// cover class, and KERawCoverPlanSHA256 the exact plan it authorised. Both are
+	// empty when the class was off, which is the default.
+	KERawCoverAck        string `json:"ke_raw_cover_ack,omitempty"`
+	KERawCoverPlanSHA256 string `json:"ke_raw_cover_plan_sha256,omitempty"`
+	StartedAt            string `json:"started_at"`
 }
 
 // verifyReviewedInputs refuses unless the manifest, the summary and every rule
@@ -362,6 +367,14 @@ func verifyReviewedInputs(in *inputSet, manifest, summaryPath, expected, expecte
 		return run, fmt.Errorf("--nas-survivor-basis %q is not the plan's %q", files.nasSurvivorBasis, sum.NASSurvivorBasis)
 	}
 	run.NASSurvivorBasis = sum.NASSurvivorBasis
+	// The KE raw cover class is a proof too: a delete under another plan (or none)
+	// rests on different evidence than the reviewed one, so the plan's digest is
+	// pinned in the header and re-proved at every batch boundary.
+	if files.keRawCoverClass != sum.KERawCoverAck {
+		return run, fmt.Errorf("--ke-raw-cover-class %q is not the plan's %q", files.keRawCoverClass, sum.KERawCoverAck)
+	}
+	run.KERawCoverAck = sum.KERawCoverAck
+	run.KERawCoverPlanSHA256 = sum.KERawCoverPlanSHA256
 	run.SummarySHA256 = sumSrc.sha
 	if run.SummarySHA256 != expectedSummary {
 		return run, fmt.Errorf("summary SHA-256 %s is not the reviewed %s", run.SummarySHA256, expectedSummary)
@@ -619,7 +632,7 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		// NAS, so its keep-20 proof is the pinned --lineage rows and its
 		// sources' NAS inventory rows. It is proved by those, never by a
 		// survivor copy.
-		if row.Survivor == nil && row.Class != deleteOldGenerationOnly && row.Class != deleteWindow20dLineageOnNAS {
+		if row.Survivor == nil && row.Class != deleteOldGenerationOnly && row.Class != deleteWindow20dLineageOnNAS && row.Class != deleteRawKECovered {
 			return abortBatch(rows, outcomeSkippedSurvivor, "no_survivor_proof:"+row.Key, record)
 		}
 		o := object{Key: row.Key, Size: row.Size, ETag: row.ETag, MTime: row.MTime}
@@ -632,6 +645,14 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		if c, held := adm.admit(r, o, row.Class); held {
 			return abortBatch(rows, outcomeSkippedSurvivor, "readmit_"+string(c), record)
 		}
+		// The KE raw cover class is the one class whose authority is a pinned
+		// plan and a live cover, not a survivor row. It re-proves both here,
+		// immediately before the wire, and refuses on anything but an exact match.
+		if row.Class == deleteRawKECovered {
+			if err := adm.keCoverWireGate(o, row.KEIntent); err != nil {
+				return abortBatch(rows, outcomeSkippedSurvivor, err.Error(), record)
+			}
+		}
 		if sha, ok := adm.candidateSHA(o); !ok || sha != row.SHA256 {
 			return abortBatch(rows, outcomeSkippedSurvivor, "candidate_unverified:"+row.Key, record)
 		}
@@ -642,6 +663,13 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			// and by checkLineageManifest below.
 			if row.Survivor != nil {
 				return abortBatch(rows, outcomeSkippedSurvivor, "survivorless_row_carries_a_survivor:"+row.Key, record)
+			}
+		} else if row.Class == deleteRawKECovered {
+			// The KE raw cover class names no survivor row either: its authority is
+			// the pinned cover plan, re-proved by keCoverWireGate below. A row that
+			// carries a survivor anyway is not this class's row.
+			if row.Survivor != nil {
+				return abortBatch(rows, outcomeSkippedSurvivor, "ke_cover_row_carries_a_survivor:"+row.Key, record)
 			}
 		} else if proof, ok := adm.survivors[row.Key]; !ok || *row.Survivor != proof.Survivor {
 			return abortBatch(rows, outcomeSkippedSurvivor, "survivor_differs_from_proof:"+row.Key, record)
@@ -784,13 +812,53 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 	for i, row := range rows {
 		keys[i], sizes[row.Key] = row.Key, row.Size
 	}
+	// A KE raw cover DELETE writes its intent durably before the wire, so a crash
+	// between here and the receipt leaves an unresolved intent rather than an
+	// unrecorded deletion. Any other class writes none.
+	keRows := make(map[string]*keCoverIntent, len(rows))
+	for _, row := range rows {
+		if row.Class != deleteRawKECovered {
+			continue
+		}
+		if row.KEIntent == nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, "ke_cover_row_has_no_intent:"+row.Key, record)
+		}
+		if err := adm.writeKEIntent(row.KEIntent, clock().UTC().Format(time.RFC3339)); err != nil {
+			return abortBatch(rows, outcomeSkippedSurvivor, "ke_cover_intent_not_durable:"+row.Key, record)
+		}
+		keRows[row.Key] = row.KEIntent
+	}
 	deleted, failures, err := st.DeleteObjects(ctx, keys)
 	if err != nil {
+		// The wire answered with an error. A held or retired DELETE is a
+		// non-terminal refusal: record it as such, never as an absence, and
+		// never retry the batch blindly.
+		if detail, held := keCoverIntentError(err); held {
+			rows2 := make([]ledgerRow, 0, len(rows))
+			for _, row := range rows {
+				rows2 = append(rows2, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: detail})
+			}
+			return record(rows2)
+		}
 		failedRows := make([]ledgerRow, len(rows))
 		for i, row := range rows {
 			failedRows[i] = ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: err.Error()}
 		}
 		return record(failedRows)
+	}
+	// A KE raw whose DELETE the service did not confirm keeps its intent
+	// unresolved: only a confirmed delete writes the clearing receipt.
+	for key, intent := range keRows {
+		confirmed := false
+		for _, k := range deleted {
+			if k == key {
+				confirmed = true
+				break
+			}
+		}
+		if confirmed {
+			_ = adm.writeKEReceipt(intent, "deleted", "", clock().UTC().Format(time.RFC3339))
+		}
 	}
 	result := make([]ledgerRow, 0, len(rows))
 	for _, k := range deleted {

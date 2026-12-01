@@ -154,6 +154,15 @@ func admissionArgs(f ruleFiles) []string {
 	if f.retireWithoutSurvivor != "" {
 		out = append(out, "--retire-without-survivor", f.retireWithoutSurvivor)
 	}
+	if f.keRawCoverClass != "" {
+		out = append(out, "--ke-raw-cover-class", f.keRawCoverClass)
+	}
+	if f.keRawCoverPlan != "" {
+		out = append(out, "--ke-raw-cover-plan", f.keRawCoverPlan)
+	}
+	if f.keRawCoverIntents != "" {
+		out = append(out, "--ke-raw-cover-intents", f.keRawCoverIntents)
+	}
 	return out
 }
 

@@ -27,6 +27,10 @@ type manifestRow struct {
 	Reason   string       `json:"reason"`
 	SHA256   string       `json:"sha256"`
 	Survivor *survivorRef `json:"survivor"`
+	// KEIntent is written only for deleteRawKECovered: the exact plan binding the
+	// wire gate re-proves. It is nil for every other class, and a row of another
+	// class that carries one is refused rather than trusted.
+	KEIntent *keCoverIntent `json:"ke_intent,omitempty"`
 }
 
 type tally struct {
@@ -54,8 +58,14 @@ type summary struct {
 	// owner's name-and-size proof. A delete under another basis is a different
 	// proof of the same manifest and must not reuse it.
 	NASSurvivorBasis string                      `json:"nas_survivor_basis,omitempty"`
-	Listed           tally                       `json:"listed"`
-	Delete           tally                       `json:"delete"`
+	// KERawCoverAck and KERawCoverPlanSHA256 pin the one acknowledgement and the
+	// exact plan that let this plan name a KE raw for deletion. Both are empty
+	// when the class was off, which is the default, and a delete under another
+	// plan is a different proof and must not reuse this manifest.
+	KERawCoverAck        string `json:"ke_raw_cover_ack,omitempty"`
+	KERawCoverPlanSHA256 string `json:"ke_raw_cover_plan_sha256,omitempty"`
+	Listed               tally  `json:"listed"`
+	Delete               tally  `json:"delete"`
 	Protected        tally                       `json:"protected"`
 	ByClass          map[class]*tally            `json:"by_class"`
 	ByReason         map[class]map[string]*tally `json:"by_class_reason"`
@@ -73,11 +83,13 @@ func runPlan(args []string) error {
 		return errors.New("--snapshot and --out are required")
 	}
 	in := newInputSet()
-	r, err := files.loadWith(in)
+	adm, err := loadAdmission(in, files)
 	if err != nil {
 		return err
 	}
-	adm, err := loadAdmission(in, files)
+	// The plan classifies against the same KE raw cover keys delete will use, so a
+	// planned KE raw is the class delete re-proves, never a different one.
+	r, err := files.loadWithKECover(in, adm)
 	if err != nil {
 		return err
 	}
@@ -96,6 +108,11 @@ func runPlan(args []string) error {
 	// The NAS survivor basis is pinned the same way: the freshness rule and the
 	// inventory proof are two different proofs of one manifest.
 	sum.NASSurvivorBasis = r.NASBasis
+	// The KE raw cover class pins its acknowledgement and plan digest the same way.
+	if adm.keCoverEnabled() {
+		sum.KERawCoverAck = files.keRawCoverClass
+		sum.KERawCoverPlanSHA256 = adm.kePlan.sha
+	}
 	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
 	}
@@ -149,8 +166,16 @@ func runPlan(args []string) error {
 		sum.ByReason[c][reason].add(o.Size)
 		if c.deletes() {
 			sum.Delete.add(o.Size)
-			rows = append(rows, manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
-				Class: c, Reason: reason, SHA256: sha, Survivor: survivor})
+			row := manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
+				Class: c, Reason: reason, SHA256: sha, Survivor: survivor}
+			// The KE raw cover class names no survivor row: its authority is the
+			// pinned plan binding, which the wire gate re-proves. The intent is
+			// written into the manifest so delete cannot admit the row with a
+			// different plan digest than the one this plan recorded.
+			if c == deleteRawKECovered {
+				row.KEIntent = adm.keCoverIntent(o)
+			}
+			rows = append(rows, row)
 		} else {
 			sum.Protected.add(o.Size)
 		}
