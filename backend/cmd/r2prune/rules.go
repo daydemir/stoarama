@@ -30,12 +30,6 @@ const (
 	// whose every source raw is proved on the NAS by --lineage: the output is not
 	// on the NAS itself, so its sources' rows are the keep-20 evidence.
 	deleteWindow20dLineageOnNAS class = "delete_window_20d_lineage_on_nas"
-	// deleteRawKECovered names a Keep Everything raw whose exact bytes a verified
-	// stitched cover in K names, original by original, under a pinned plan. It is
-	// the only class that may ever release a KE raw from R2, it is disabled
-	// unless the operator acknowledged it, and admit re-proves the whole cover.
-	deleteRawKECovered class = "delete_ke_raw_covered"
-
 	protectKeepEverything class = "protect_keep_everything"
 	protectLiveSite       class = "protect_live_site"
 	protectWindowOnNAS    class = "protect_window_20d_on_nas"
@@ -84,7 +78,7 @@ const (
 func (c class) deletes() bool {
 	switch c {
 	case deleteRawOutsideWindow, deleteCollatedOutsideWindow, deleteWindowOnNAS, deleteDuplicateOfPageLink,
-		deleteBest14RawStitched, deleteOldGenerationOnly, deleteWindow20dLineageOnNAS, deleteRawKECovered:
+		deleteBest14RawStitched, deleteOldGenerationOnly, deleteWindow20dLineageOnNAS:
 		return true
 	}
 	return false
@@ -292,7 +286,7 @@ type rules struct {
 	Lineage map[string]lineageRow
 	// KEPlanKeys is the set of raw keys a pinned --ke-raw-cover-plan names. It is
 	// nil unless the operator acknowledged the class, so a KE raw is never a
-	// candidate for deleteRawKECovered without both the acknowledgement and the
+	// candidate for keRawCoverClass without both the acknowledgement and the
 	// plan. It is candidacy only: admit re-proves every custody fact.
 	KEPlanKeys map[string]bool
 	// KEPlan is the loaded plan admit and the wire gate consult: the rows by raw
@@ -332,14 +326,12 @@ type ruleFiles struct {
 	// unlockedAck is --unlocked-survivors-ack: the pinned acknowledgement that
 	// the K deleter, not a bucket lock, is this run's primary guard.
 	unlockedAck string
-	// keRawCoverClass is --ke-raw-cover-class: the pinned acknowledgement that
-	// enables the KE raw cover delete class. keRawCoverPlan is the reviewed plan
-	// file it authorises, and keRawCoverIntents the fsynced intent log the class
-	// requires before any wire call. All three are empty by default and the class
-	// is then unreachable.
-	keRawCoverClass   string
-	keRawCoverPlan    string
-	keRawCoverIntents string
+	// keRawCoverClass is --ke-raw-cover-class: the analysis acknowledgement that
+	// makes a read-only plan report the KE raw cover class. keRawCoverPlan is the
+	// pinned analysis plan it reads. Both are empty by default; the class is
+	// planning only and delete refuses it regardless.
+	keRawCoverClass string
+	keRawCoverPlan  string
 	// oldGenerationKeys are the pinned JSONL lists of keys only older GSS
 	// generations reference: {key,size,generation}. A row here is the second,
 	// alternative basis on which a roster key may be released.
@@ -558,9 +550,8 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.lockReadback, "lock-readback", "", "JSON body of Cloudflare's GET bucket lock response, taken right before the run; only enabled rules with an Indefinite condition and a non-empty prefix admit an R2 survivor, and lock rules must not be modified during the run")
 	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
 	fs.StringVar(&f.unlockedAck, "unlocked-survivors-ack", "", "only valid while every other R2 delete path is held and no GSS release, K write or lock change happens during the run; the only accepted value is "+unlockedSurvivorsAck+", which admits an unlocked survivor only for a K member whose source is served, rollback or ke-cover")
-	fs.StringVar(&f.keRawCoverClass, "ke-raw-cover-class", "", "default off: the only accepted value is \""+keRawCoverAck+"\", which enables the KE raw cover delete class. Requires --ke-raw-cover-plan and --ke-raw-cover-intents, and every other protection still applies")
-	fs.StringVar(&f.keRawCoverPlan, "ke-raw-cover-plan", "", "pinned KE raw cover plan JSONL: one row per original raw, naming its exact stitched cover, the immutable ordered proof ordinal and the cover's proof digest")
-	fs.StringVar(&f.keRawCoverIntents, "ke-raw-cover-intents", "", "fsynced append-only intent/receipt log the KE raw cover class requires before any wire call; a prior intent with no receipt refuses its key")
+	fs.StringVar(&f.keRawCoverClass, "ke-raw-cover-class", "", "planning only: the only accepted value is \""+keRawCoverAnalysisAck+"\", which makes a read-only plan report the KE raw cover class for review. It never enables execution: delete refuses any manifest naming the class")
+	fs.StringVar(&f.keRawCoverPlan, "ke-raw-cover-plan", "", "pinned KE raw cover analysis plan JSONL: one row per original raw, naming its exact stitched cover, the immutable ordered proof ordinal and the cover's proof digest")
 	fs.Func("old-generation-keys", "JSONL of keys only older GSS generations reference (repeatable): {key,size,generation}; requires --current-generations, and is the second basis on which a roster key may be released", func(v string) error {
 		if v == "" {
 			return errors.New("empty --old-generation-keys")
@@ -707,15 +698,16 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 
 func (f ruleFiles) load() (*rules, error) { return f.loadWith(newInputSet()) }
 
-// loadWithKECover loads the rules with the pinned KE raw cover plan's keys, so
-// deleteRawKECovered can name a KE raw as a candidate. The plan itself lives on
-// the admission; only its key set is needed to classify.
+// loadWithKECover loads the rules with the pinned KE raw cover analysis plan's
+// keys, so a read-only plan can report the class. The plan itself lives on the
+// admission; only its key set is needed to classify. Delete never uses this to
+// execute: it refuses the class outright.
 func (f ruleFiles) loadWithKECover(in *inputSet, adm *admission) (*rules, error) {
 	r, err := f.loadWith(in)
 	if err != nil {
 		return nil, err
 	}
-	if adm != nil && adm.keCoverEnabled() {
+	if adm != nil && adm.keCoverAnalysisEnabled() {
 		r.KEPlanKeys = adm.kePlanKeys
 	}
 	return r, nil
@@ -1273,7 +1265,7 @@ func (r *rules) decide(o object) (class, string) {
 	// The lineage class stands on its sources' NAS rows, not on an own row the
 	// output cannot have; its proof is re-run by admission and by the batch
 	// boundary instead, exactly as the old-generation retirement's is.
-	if c.deletes() && c != deleteWindow20dLineageOnNAS && c != deleteRawKECovered {
+	if c.deletes() && c != deleteWindow20dLineageOnNAS {
 		if gc, greason, held := r.inventoryWindowGate(o, r.Identities[o.Key]); held {
 			return gc, greason
 		}
@@ -1314,7 +1306,7 @@ func (r *rules) decideClass(o object) (class, string) {
 		// ambiguous about which stream it belongs to, so it stays KE. This names
 		// only candidacy; the whole custody proof runs in admit.
 		if r.KEPlanKeys[o.Key] && r.keByOwnStream(ids) {
-			return deleteRawKECovered, "ke_cover_plan_names_raw:" + topPrefix(o.Key)
+			return keRawCoverClass, "ke_cover_plan_names_raw_planning_only:" + topPrefix(o.Key)
 		}
 		return protectKeepEverything, keReason
 	}

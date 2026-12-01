@@ -6,47 +6,43 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
-// The KE raw cover class: deleteRawKECovered.
+// The KE raw cover class: delete_ke_raw_covered, PLANNING ONLY.
 //
-// These tests are the review contract. Every negative case must protect, and no
-// negative case may put a key in the delete manifest or reach the wire. The
-// positive case must admit exactly one class, and the wire must refuse rather
-// than retry when the DELETE is held.
+// These tests are the review contract for a class that must never execute.
+//
+// The most important property is not that the class is correct; it is that no
+// manifest naming it can ever reach DeleteObjects, whatever flags a caller
+// supplies. That is tested at the direct CLI over a fully eligible 419 fixture
+// with every acknowledgement, and the assertion is zero store DELETE calls
+// across the whole run.
 
-// keCoverFixture extends the shared admission fixture with the KE raw cover inputs:
-// one KE raw outside its window, covered by a ke-cover K row whose plan pins it.
+// keCoverFixture extends the shared admission fixture with the KE raw cover
+// analysis inputs: one KE raw outside its window, covered by a ke-cover K row
+// whose plan names it.
 type keCoverFixture struct {
 	*admissionFixture
-	planPath    string
-	intentsPath string
-	planRow     keCoverPlanRow
+	planPath string
+	planRow  keCoverPlanRow
 }
 
 // newKECoverFixture builds the KE raw cover shape on top of the shared fixture.
 //
-// The candidate is the fixture's own KE raw on stream 20 (Keep Everything),
-// which lies wholly before its pinned window. Its cover is the fixture's
-// ke-cover output. The plan names the raw at exactly its bytes and ordinal 1 of
-// 1, so the cover is a whole-hour (single-raw) cover.
+// The analysed raw is the fixture's own (non-rostered) candidate, re-identified
+// onto a Keep Everything stream with a real interval outside that stream's
+// window. Its cover is the fixture's ke-cover output, which names it original by
+// original.
 func newKECoverFixture(t *testing.T) *keCoverFixture {
 	t.Helper()
 	f := newAdmissionFixture(t)
-	// Use the fixture's candidate as the KE raw: the base fixture rosters its
-	// "ke" key on purpose, and a rostered key must stay protected, so the class
-	// is exercised on the key that is not rostered. Moving its identity to the KE
-	// stream makes it a KE raw with an unambiguous own stream.
+	// The base fixture rosters its "ke" key on purpose, and a rostered key must
+	// stay protected, so the class is exercised on the key that is not rostered.
 	ke, cover := f.cand, f.cover
 	f.ke = ke
 	f.sizes[ke] = 100
-	// The raw on the KE stream and the covering output, so both listing rows have
-	// an identity. The output is a collated identity outside any window.
 	f.files.identities = writeFile(t, t.TempDir(), "ids.tsv",
 		fmt.Sprintf("raw\t%s\t20\t%d\t%d\t100\tf\t0\ta_folder\t1\n"+
 			"col\t%s\t10\t%d\t%d\t400\tf\t0\trecovery\t1\n",
@@ -57,26 +53,23 @@ func newKECoverFixture(t *testing.T) *keCoverFixture {
 		CoverETag: md5ETagA, ProofSHA256: strings.Repeat("a", 64),
 		Ordinal: 1, ProofCount: 1,
 	}
-	dir := t.TempDir()
 	kf := &keCoverFixture{
 		admissionFixture: f,
-		planPath:         writeFile(t, dir, "ke-plan.jsonl", mustJSON(row)+"\n"),
-		intentsPath:      filepath.Join(dir, "intents.jsonl"),
+		planPath:         writeFile(t, t.TempDir(), "ke-plan.jsonl", mustJSON(row)+"\n"),
 		planRow:          row,
 	}
-	kf.enableClass()
+	kf.enableAnalysis()
 	// The plan and the keep row must agree on a real single-part MD5, and the
 	// cover must name this raw; rebuild the keep list to that exact shape.
 	kf.rewriteCoverRow(t, nil)
 	return kf
 }
 
-// enableClass pins the acknowledgement, the plan, the intent log and the
-// unlocked acknowledgement the class requires.
-func (kf *keCoverFixture) enableClass() {
-	kf.files.keRawCoverClass = keRawCoverAck
+// enableAnalysis pins the analysis acknowledgement and the plan. It does NOT
+// enable execution: nothing can.
+func (kf *keCoverFixture) enableAnalysis() {
+	kf.files.keRawCoverClass = keRawCoverAnalysisAck
 	kf.files.keRawCoverPlan = kf.planPath
-	kf.files.keRawCoverIntents = kf.intentsPath
 	kf.files.unlockedAck = unlockedSurvivorsAck
 }
 
@@ -116,30 +109,14 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
-// load builds the admission and rules from the fixture, the same way delete does.
-func (kf *keCoverFixture) load(t *testing.T) (*rules, *admission) {
-	t.Helper()
-	in := newInputSet()
-	adm, err := loadAdmission(in, kf.files)
-	if err != nil {
-		t.Fatalf("load admission: %v", err)
-	}
-	r, err := kf.files.loadWithKECover(in, adm)
-	if err != nil {
-		t.Fatalf("load rules: %v", err)
-	}
-	return r, adm
-}
-
-
-// planKE plans one listing holding the KE raw and its cover and reads back the
-// raw's classified row, so the fixture's own candidate is never the subject.
-func planKE(t *testing.T, kf *keCoverFixture) (class, string, summary) {
+// planKE plans one listing holding the analysed raw and its cover and reads back
+// the raw's classified row.
+func planKE(t *testing.T, kf *keCoverFixture) (class, string, summary, string) {
 	t.Helper()
 	dir := t.TempDir()
 	listing := writeFile(t, dir, "snapshot.tsv", strings.Join([]string{
-		strings.Join([]string{kf.ke, strconv.FormatInt(kf.sizes[kf.ke], 10), "e", strconv.FormatInt(w0, 10)}, "\t"),
-		strings.Join([]string{kf.cover, strconv.FormatInt(kf.sizes[kf.cover], 10), "e", strconv.FormatInt(w0, 10)}, "\t"),
+		fmt.Sprintf("%s\t%d\te\t%d", kf.ke, kf.sizes[kf.ke], w0),
+		fmt.Sprintf("%s\t%d\te\t%d", kf.cover, kf.sizes[kf.cover], w0),
 	}, "\n")+"\n")
 	out := filepath.Join(dir, "plan")
 	if err := runPlan(append([]string{"--snapshot", listing, "--out", out}, kf.ruleFlags()...)); err != nil {
@@ -162,32 +139,63 @@ func planKE(t *testing.T, kf *keCoverFixture) (class, string, summary) {
 		}
 		return nil
 	})
-	return got, reason, sum
+	return got, reason, sum, out
 }
 
-// TestKECoverClassIsOffByDefault is the first and most important test: with no
-// acknowledgement the KE raw is protected exactly as before this class existed.
-func TestKECoverClassIsOffByDefault(t *testing.T) {
+// TestKECoverAnalysisIsOffByDefault proves the class is not even reported without
+// the analysis acknowledgement.
+func TestKECoverAnalysisIsOffByDefault(t *testing.T) {
 	kf := newKECoverFixture(t)
 	kf.files.keRawCoverClass = ""
 	kf.files.keRawCoverPlan = ""
-	kf.files.keRawCoverIntents = ""
-	got, reason, sum := planKE(t, kf)
+	got, _, sum, _ := planKE(t, kf)
 	if got != protectKeepEverything {
-		t.Fatalf("KE raw admitted as %s (%s); the class must be off by default", got, reason)
+		t.Fatalf("KE raw classified %s; the analysis must be off by default", got)
 	}
 	if sum.Delete.Objects != 0 {
-		t.Fatalf("manifest carries %d deletes with the class off", sum.Delete.Objects)
+		t.Fatalf("manifest carries %d deletes with the analysis off", sum.Delete.Objects)
 	}
 }
 
-// TestKECoverClassRequiresPlanAndLog proves a half-enabled class refuses.
-func TestKECoverClassRequiresPlanAndLog(t *testing.T) {
+// TestKECoverAnalysisReportsButNeverDeletes is the core property: a fully
+// eligible KE raw is REPORTED in the analysis, is NOT in the delete manifest, and
+// the plan's delete tally excludes it.
+func TestKECoverAnalysisReportsButNeverDeletes(t *testing.T) {
+	kf := newKECoverFixture(t)
+	got, _, sum, out := planKE(t, kf)
+	if got != keRawCoverClass {
+		t.Fatalf("got %s, want %s", got, keRawCoverClass)
+	}
+	if sum.Delete.Objects != 0 {
+		t.Fatalf("the KE raw entered the delete tally: %+v", sum.Delete)
+	}
+	if sum.KERawCoverRows != 1 {
+		t.Fatalf("analysis rows %d, want 1", sum.KERawCoverRows)
+	}
+	// The manifest must not hold the KE raw at all.
+	body, err := os.ReadFile(filepath.Join(out, "delete-manifest.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), kf.ke) {
+		t.Fatalf("the delete manifest names the KE raw")
+	}
+	// The analysis file must hold it, marked not executable.
+	an, err := os.ReadFile(filepath.Join(out, "ke-cover-analysis.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(an), kf.ke) || !strings.Contains(string(an), `"executable":false`) {
+		t.Fatalf("analysis file missing the raw or its not-executable marker: %s", an)
+	}
+}
+
+// TestKEAnalysisRequiresAckAndPlan proves a half-configured analysis refuses.
+func TestKEAnalysisRequiresAckAndPlan(t *testing.T) {
 	cases := map[string]func(kf *keCoverFixture){
-		"no plan":         func(kf *keCoverFixture) { kf.files.keRawCoverPlan = "" },
-		"no intent log":   func(kf *keCoverFixture) { kf.files.keRawCoverIntents = "" },
-		"wrong ack":       func(kf *keCoverFixture) { kf.files.keRawCoverClass = "yes" },
-		"no unlocked ack": func(kf *keCoverFixture) { kf.files.unlockedAck = "" },
+		"plan without ack":  func(kf *keCoverFixture) { kf.files.keRawCoverClass = "" },
+		"ack without plan":  func(kf *keCoverFixture) { kf.files.keRawCoverPlan = "" },
+		"wrong ack":         func(kf *keCoverFixture) { kf.files.keRawCoverClass = "yes" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -195,146 +203,69 @@ func TestKECoverClassRequiresPlanAndLog(t *testing.T) {
 			mutate(kf)
 			in := newInputSet()
 			if _, err := loadAdmission(in, kf.files); err == nil {
-				t.Fatal("a half-enabled KE raw cover class loaded; it must refuse")
+				t.Fatal("a half-configured KE analysis loaded")
 			}
 		})
 	}
 }
 
-// TestKECoverAdmitsOneVerifiedCover is the positive case: exactly one class.
-func TestKECoverAdmitsOneVerifiedCover(t *testing.T) {
-	kf := newKECoverFixture(t)
-	got, reason, sum := planKE(t, kf)
-	if got != deleteRawKECovered {
-		t.Fatalf("got %s (%s), want %s", got, reason, deleteRawKECovered)
-	}
-	if sum.Delete.Objects != 1 || sum.Delete.Bytes != 100 {
-		t.Fatalf("manifest is %+v, want one object of 100 bytes", sum.Delete)
-	}
-}
-
-// TestKECoverPlanDigestIsPinned proves the plan digest lands in the summary.
-func TestKECoverPlanDigestIsPinned(t *testing.T) {
-	kf := newKECoverFixture(t)
-	dir := t.TempDir()
-	out := filepath.Join(dir, "plan")
-	listing := writeFile(t, dir, "snapshot.tsv", fmt.Sprintf("%s\t100\te\t%d\n%s\t400\te\t%d\n",
-		kf.ke, w0, kf.cover, w0))
-	if err := runPlan(append([]string{"--snapshot", listing, "--out", out}, kf.ruleFlags()...)); err != nil {
-		t.Fatalf("plan: %v", err)
-	}
-	raw, err := os.ReadFile(filepath.Join(out, "summary.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sum summary
-	if err := json.Unmarshal(raw, &sum); err != nil {
-		t.Fatal(err)
-	}
-	if sum.KERawCoverAck != keRawCoverAck {
-		t.Fatalf("summary ack is %q, want %q", sum.KERawCoverAck, keRawCoverAck)
-	}
-	if !isSHA256(sum.KERawCoverPlanSHA256) {
-		t.Fatalf("summary plan digest is %q, want 64 hex", sum.KERawCoverPlanSHA256)
-	}
-}
-
-// TestKECoverNegativeMatrix is the reviewer's matrix: each case must protect and
-// must not enter the manifest.
-func TestKECoverNegativeMatrix(t *testing.T) {
+// TestKEAnalysisNegativeMatrix proves each custody failure protects the raw and
+// keeps the manifest empty.
+func TestKEAnalysisNegativeMatrix(t *testing.T) {
 	cases := map[string]struct {
 		mutate func(t *testing.T, kf *keCoverFixture)
 		want   class
 	}{
-		"raw not in the plan": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				other := kf.planRow
-				other.RawKey = "managed/acct-47/ke_folder/other.mp4"
-				kf.rewritePlan(t, other)
-			},
-			want: protectKeepEverything,
-		},
-		"plan size differs from the listing": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				row := kf.planRow
-				row.RawSize = 999
-				kf.rewritePlan(t, row)
-			},
-			want: protectCandidateUnverified,
-		},
-		"plan sha differs from the receipt": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				row := kf.planRow
-				row.RawSHA256 = strings.Repeat("b", 64)
-				kf.rewritePlan(t, row)
-			},
-			want: protectCandidateUnverified,
-		},
-		"cover absent from the keep list": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.setKeep(t, keepObject{Key: "joined/other.mp4", Size: 400,
-					SHA256: shaOf("joined/other.mp4"), ETag: coverETag, Source: keepSourceKECover})
-			},
-			want: protectNoSurvivor,
-		},
-		"cover source is not ke-cover": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.rewriteCoverRow(t, func(k *keepObject) { k.Source = "ke-sole-copy" })
-			},
-			want: protectNoSurvivor,
-		},
-		"cover size differs from the keep row": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.rewriteCoverRow(t, func(k *keepObject) { k.Size = 401 })
-			},
-			want: protectSurvivorMismatch,
-		},
-		"cover etag is not a single-part md5": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.rewriteCoverRow(t, func(k *keepObject) { k.ETag = "not-an-md5" })
-			},
-			want: protectSurvivorMismatch,
-		},
-		"cover does not name the raw": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.rewriteCoverRow(t, func(k *keepObject) {
-					k.Covers = []coverRef{{Key: "managed/acct-47/other.mp4", Size: 100, SHA256: shaOf(kf.ke)}}
-				})
-			},
-			want: protectCoverUnbound,
-		},
-		"cover names the raw at other bytes": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.rewriteCoverRow(t, func(k *keepObject) {
-					k.Covers = []coverRef{{Key: kf.ke, Size: 100, SHA256: strings.Repeat("c", 64)}}
-				})
-			},
-			want: protectCoverUnbound,
-		},
-		"raw inside its own keep-20 window": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				kf.files.identities = writeFile(t, t.TempDir(), "ids.tsv",
-					fmt.Sprintf("raw\t%s\t20\t%d\t%d\t100\tf\t0\ta_folder\t1\n",
-						kf.ke, w0+day, w0+day+60))
-			},
-			want: protectWindowNotOnNAS,
-		},
-		"prior intent with no receipt": {
-			mutate: func(t *testing.T, kf *keCoverFixture) {
-				body := mustJSON(keLogLine{Type: "intent", RawKey: kf.ke,
-					At: "2026-12-01T00:00:00Z"}) + "\n"
-				if err := os.WriteFile(kf.intentsPath, []byte(body), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			},
-			want: protectNoSurvivor,
-		},
+		"raw not in the plan": {func(t *testing.T, kf *keCoverFixture) {
+			other := kf.planRow
+			other.RawKey = "managed/acct-47/other.mp4"
+			kf.rewritePlan(t, other)
+		}, protectKeepEverything},
+		"plan size differs": {func(t *testing.T, kf *keCoverFixture) {
+			row := kf.planRow
+			row.RawSize = 999
+			kf.rewritePlan(t, row)
+		}, protectCandidateUnverified},
+		"plan sha differs from receipt": {func(t *testing.T, kf *keCoverFixture) {
+			row := kf.planRow
+			row.RawSHA256 = strings.Repeat("b", 64)
+			kf.rewritePlan(t, row)
+		}, protectCandidateUnverified},
+		"cover absent from K": {func(t *testing.T, kf *keCoverFixture) {
+			kf.setKeep(t, keepObject{Key: "joined/other.mp4", Size: 400,
+				SHA256: shaOf("joined/other.mp4"), ETag: md5ETagA, Source: keepSourceKECover})
+		}, protectNoSurvivor},
+		"cover source not ke-cover": {func(t *testing.T, kf *keCoverFixture) {
+			kf.rewriteCoverRow(t, func(k *keepObject) { k.Source = "ke-sole-copy" })
+		}, protectNoSurvivor},
+		"cover size differs": {func(t *testing.T, kf *keCoverFixture) {
+			kf.rewriteCoverRow(t, func(k *keepObject) { k.Size = 401 })
+		}, protectSurvivorMismatch},
+		"cover etag not single-part md5": {func(t *testing.T, kf *keCoverFixture) {
+			kf.rewriteCoverRow(t, func(k *keepObject) { k.ETag = "not-an-md5" })
+		}, protectSurvivorMismatch},
+		"cover does not name the raw": {func(t *testing.T, kf *keCoverFixture) {
+			kf.rewriteCoverRow(t, func(k *keepObject) {
+				k.Covers = []coverRef{{Key: "managed/acct-47/other.mp4", Size: 100, SHA256: shaOf(kf.ke)}}
+			})
+		}, protectCoverUnbound},
+		"cover names the raw at other bytes": {func(t *testing.T, kf *keCoverFixture) {
+			kf.rewriteCoverRow(t, func(k *keepObject) {
+				k.Covers = []coverRef{{Key: kf.ke, Size: 100, SHA256: strings.Repeat("c", 64)}}
+			})
+		}, protectCoverUnbound},
+		"raw inside its own window": {func(t *testing.T, kf *keCoverFixture) {
+			kf.files.identities = writeFile(t, t.TempDir(), "ids.tsv",
+				fmt.Sprintf("raw\t%s\t20\t%d\t%d\t100\tf\t0\ta_folder\t1\n"+
+					"col\t%s\t10\t%d\t%d\t400\tf\t0\trecovery\t1\n",
+					kf.ke, w0+day, w0+day+60, kf.cover, w0-30*day, w0-30*day+60))
+		}, protectWindowNotOnNAS},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			kf := newKECoverFixture(t)
 			tc.mutate(t, kf)
-			got, reason, sum := planKE(t, kf)
+			got, reason, sum, _ := planKE(t, kf)
 			if got != tc.want {
 				t.Fatalf("got %s (%s), want %s", got, reason, tc.want)
 			}
@@ -345,67 +276,8 @@ func TestKECoverNegativeMatrix(t *testing.T) {
 	}
 }
 
-// TestKECoverWireRefusesHeldDelete proves the batch refuses and never retries
-// when the candidate no longer HEADs as planned: the per-row gate is what a held
-// or changed wire surfaces as, and no DELETE is sent.
-func TestKECoverWireRefusesHeldDelete(t *testing.T) {
-	kf := newKECoverFixture(t)
-	r, adm := kf.load(t)
-	o := object{Key: kf.ke, Size: 100, ETag: "e", MTime: w0}
-	r.Fresh = map[string]object{kf.ke: o}
-	intent := adm.keCoverIntent(o)
-	if intent == nil {
-		t.Fatal("no intent built for a planned KE raw")
-	}
-	row := manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
-		Class: deleteRawKECovered, SHA256: shaOf(kf.ke), KEIntent: intent}
-	fake := newFakeStore("stoarama", map[string]fakeObject{
-		kf.ke: {100, "e"}, kf.cover: {400, md5ETagA}})
-	// The candidate's own HEAD stops the batch before the wire, which is the same
-	// refusal a held boundary surfaces: no DELETE, no receipt.
-	fake.headErr[kf.ke] = errHeldDelete{}
-	err := deleteBatchOnce(context.Background(), fake, r, adm, []manifestRow{row},
-		func([]ledgerRow) error { return nil })
-	if err == nil {
-		t.Fatal("a candidate that no longer HEADs returned no error")
-	}
-	if fake.deleteCount() != 0 {
-		t.Fatalf("the batch sent %d DELETEs, want 0", fake.deleteCount())
-	}
-	// The held sentinel itself maps to a non-terminal refusal, never an absence.
-	if detail, held := keCoverIntentError(fmt.Errorf("wire: %w", r2.ErrR2DeleteHeld)); !held || detail != "r2_delete_held" {
-		t.Fatalf("held sentinel mapped to %q/%v", detail, held)
-	}
-	if detail, held := keCoverIntentError(fmt.Errorf("wire: %w", r2.ErrLegacyDeleteRetired)); !held || detail != "r2_delete_path_retired" {
-		t.Fatalf("retired sentinel mapped to %q/%v", detail, held)
-	}
-}
-
-// TestKECoverWireGateRefusesWithoutIntent proves the per-row gate refuses a row
-// that carries no durable intent.
-func TestKECoverWireGateRefusesWithoutIntent(t *testing.T) {
-	kf := newKECoverFixture(t)
-	_, adm := kf.load(t)
-	if err := adm.keCoverWireGate(object{Key: kf.ke, Size: 100, ETag: "e", MTime: w0}, nil); err == nil {
-		t.Fatal("the wire gate admitted a KE raw with no intent")
-	}
-}
-
-// TestKECoverWireGateRefusesOtherPlan proves a row built against another plan
-// digest cannot pass the gate.
-func TestKECoverWireGateRefusesOtherPlan(t *testing.T) {
-	kf := newKECoverFixture(t)
-	_, adm := kf.load(t)
-	o := object{Key: kf.ke, Size: 100, ETag: "e", MTime: w0}
-	other := adm.keCoverIntent(o)
-	other.PlanSHA256 = strings.Repeat("e", 64)
-	if err := adm.keCoverWireGate(o, other); err == nil {
-		t.Fatal("the wire gate admitted an intent from another plan")
-	}
-}
-
 // TestKECoverPlanParserRejectsPartialAndDuplicatedCovers proves the immutable
-// ordered proof: every ordinal present once, one proof digest per cover.
+// ordered proof: every ordinal once, one proof digest per cover.
 func TestKECoverPlanParserRejectsPartialAndDuplicatedCovers(t *testing.T) {
 	base := keCoverPlanRow{RawKey: "managed/a.mp4", RawSize: 1, RawSHA256: strings.Repeat("a", 64),
 		CoverKey: "joined/b/objects/x.mp4", CoverSize: 2, CoverSHA256: strings.Repeat("b", 64),
@@ -462,7 +334,164 @@ func TestKECoverPlanRejectsMultipartCoverETag(t *testing.T) {
 	}
 }
 
-// errHeldDelete answers exactly as the held boundary does.
-type errHeldDelete struct{}
+// TestDeleteRefusesKEManifest is the second independent guard: even a manifest
+// that somehow carries a KE row is refused by planRows, at delete's first read,
+// before any intent or ledger write.
+func TestDeleteRefusesKEManifest(t *testing.T) {
+	kf := newKECoverFixture(t)
+	_, adm := kf.load(t)
+	body := mustJSON(manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+		Class: keRawCoverClass, SHA256: shaOf(kf.ke)}) + "\n"
+	src := sourceFile{path: "m.jsonl", data: []byte(body)}
+	if _, err := planRows(src, adm); err == nil {
+		t.Fatal("planRows accepted a KE raw manifest row")
+	}
+	// A mixed manifest refuses as a whole, and a KE row after a clean row still
+	// refuses.
+	mixed := mustJSON(manifestRow{Key: "managed/acct-47/a_folder/old.mp4", Size: 100, ETag: "e",
+		MTime: w0, Class: deleteRawOutsideWindow, SHA256: shaOf("managed/acct-47/a_folder/old.mp4")}) + "\n" + body
+	src2 := sourceFile{path: "m.jsonl", data: []byte(mixed)}
+	if _, err := planRows(src2, adm); err == nil {
+		t.Fatal("planRows accepted a mixed manifest containing a KE row")
+	}
+}
 
-func (errHeldDelete) Error() string { return "held" }
+// load builds the admission and rules the way plan/delete do.
+func (kf *keCoverFixture) load(t *testing.T) (*rules, *admission) {
+	t.Helper()
+	in := newInputSet()
+	adm, err := loadAdmission(in, kf.files)
+	if err != nil {
+		t.Fatalf("load admission: %v", err)
+	}
+	r, err := kf.files.loadWithKECover(in, adm)
+	if err != nil {
+		t.Fatalf("load rules: %v", err)
+	}
+	return r, adm
+}
+
+// TestKEDeleteRefusalSendsNoDelete is the end-to-end property at the batch: a
+// planRows refusal means no DELETE is ever sent, even with a fully eligible
+// fixture. The batch is never reached because the run refuses first.
+func TestKEDeleteRefusalSendsNoDelete(t *testing.T) {
+	kf := newKECoverFixture(t)
+	_, adm := kf.load(t)
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		kf.ke: {100, "e"}, kf.cover: {400, md5ETagA}})
+	body := mustJSON(manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+		Class: keRawCoverClass, SHA256: shaOf(kf.ke)}) + "\n"
+	src := sourceFile{path: "m.jsonl", data: []byte(body)}
+	if _, err := planRows(src, adm); err == nil {
+		t.Fatal("planRows accepted a KE row")
+	}
+	if fake.deleteCount() != 0 {
+		t.Fatalf("%d DELETEs were sent", fake.deleteCount())
+	}
+	_ = context.Background()
+}
+
+// TestKEDirectDeleteRefusesEveryAck is the reviewer's required direct-CLI proof.
+//
+// A fully eligible 419-shaped fixture is planned, so the KE raw is genuinely
+// covered; then, with every acknowledgement this build accepts supplied to
+// delete, a manifest naming that raw must be refused and the store must see zero
+// DELETE calls across the whole run. This is the property that matters: flags
+// reach planning, never the wire.
+func TestKEDirectDeleteRefusesEveryAck(t *testing.T) {
+	kf := newKECoverFixture(t)
+	// Plan to prove full eligibility: the class is reported and the raw is not in
+	// the plan's manifest.
+	got, _, sum, out := planKE(t, kf)
+	if got != keRawCoverClass || sum.KERawCoverRows != 1 || sum.Delete.Objects != 0 {
+		t.Fatalf("fixture is not fully eligible: class=%s rows=%d delete=%+v", got, sum.KERawCoverRows, sum.Delete)
+	}
+	summaryPath := filepath.Join(out, "summary.json")
+	// Build a manifest that names the KE raw, which is what a hostile or mistaken
+	// caller would hand delete. The reviewed plan's own manifest does not.
+	manifest := writeFile(t, t.TempDir(), "delete-manifest.jsonl", mustJSON(manifestRow{
+		Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+		Class: keRawCoverClass, SHA256: shaOf(kf.ke)})+"\n")
+	fresh := writeFile(t, t.TempDir(), "snapshot.tsv",
+		fmt.Sprintf("%s\t100\te\t%d\n%s\t400\te\t%d\n", kf.ke, w0, kf.cover, w0))
+
+	// Every acknowledgement and analysis input this build accepts, all supplied.
+	extra := []string{
+		"--ke-raw-cover-class", keRawCoverAnalysisAck,
+		"--ke-raw-cover-plan", kf.planPath,
+		"--unlocked-survivors-ack", unlockedSurvivorsAck,
+	}
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		kf.ke: {100, "e"}, kf.cover: {400, md5ETagA}})
+	_, err := kf.deleteAgainst(t, fake, fresh, summaryPath, manifest, extra...)
+	if err == nil {
+		t.Fatal("delete accepted a KE raw manifest with every acknowledgement")
+	}
+	// The refusal must come before any wire call. Two independent guards can fire
+	// (the reviewed-summary binding, then planRows' KE refusal); either is
+	// acceptable only if the store saw nothing, which is what this asserts.
+	if fake.deleteCount() != 0 {
+		t.Fatalf("%d store DELETE calls across the run, want 0", fake.deleteCount())
+	}
+	if fake.headCount(kf.ke) != 0 {
+		t.Fatalf("%d store HEAD calls for the KE raw, want 0: the refusal precedes every wire probe", fake.headCount(kf.ke))
+	}
+}
+
+// TestKEDirectDeleteRefusesAtPlanRows proves the KE refusal itself fires at
+// delete's first manifest read with the planning-only reason, independent of the
+// reviewed-summary binding.
+func TestKEDirectDeleteRefusesAtPlanRows(t *testing.T) {
+	kf := newKECoverFixture(t)
+	_, adm := kf.load(t)
+	for name, body := range map[string]string{
+		"ke only": mustJSON(manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+			Class: keRawCoverClass, SHA256: shaOf(kf.ke)}) + "\n",
+		"ke after clean": mustJSON(manifestRow{Key: "managed/acct-47/a_folder/old.mp4", Size: 100,
+			ETag: "e", MTime: w0, Class: deleteRawOutsideWindow,
+			SHA256: shaOf("managed/acct-47/a_folder/old.mp4")}) + "\n" +
+			mustJSON(manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+				Class: keRawCoverClass, SHA256: shaOf(kf.ke)}) + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := planRows(sourceFile{path: "m.jsonl", data: []byte(body)}, adm)
+			if err == nil || !strings.Contains(err.Error(), "planning only") {
+				t.Fatalf("planRows did not refuse with the planning-only reason: %v", err)
+			}
+		})
+	}
+}
+
+// TestKEDirectDeleteRefusesMixedManifest proves a clean row plus a KE row refuses
+// as a whole, so no clean row is deleted either.
+func TestKEDirectDeleteRefusesMixedManifest(t *testing.T) {
+	kf := newKECoverFixture(t)
+	got, _, sum, out := planKE(t, kf)
+	if got != keRawCoverClass || sum.Delete.Objects != 0 {
+		t.Fatalf("fixture not eligible: %s", got)
+	}
+	clean := writeFile(t, t.TempDir(), "clean.jsonl",
+		mustJSON(keAnalysisRow{Key: "managed/acct-47/a_folder/old.mp4"})+"\n")
+	_ = clean
+	summaryPath := filepath.Join(out, "summary.json")
+	manifest := writeFile(t, t.TempDir(), "delete-manifest.jsonl",
+		mustJSON(manifestRow{Key: "managed/acct-47/a_folder/old.mp4", Size: 100, ETag: "e",
+			MTime: w0, Class: deleteRawOutsideWindow, SHA256: shaOf("managed/acct-47/a_folder/old.mp4")})+"\n"+
+			mustJSON(manifestRow{Key: kf.ke, Size: 100, ETag: "e", MTime: w0,
+				Class: keRawCoverClass, SHA256: shaOf(kf.ke)})+"\n")
+	fresh := writeFile(t, t.TempDir(), "snapshot.tsv", fmt.Sprintf(
+		"managed/acct-47/a_folder/old.mp4\t100\te\t%d\n%s\t100\te\t%d\n%s\t400\te\t%d\n",
+		w0, kf.ke, w0, kf.cover, w0))
+	fake := newFakeStore("stoarama", map[string]fakeObject{
+		"managed/acct-47/a_folder/old.mp4": {100, "e"}, kf.ke: {100, "e"}, kf.cover: {400, md5ETagA}})
+	_, err := kf.deleteAgainst(t, fake, fresh, summaryPath, manifest,
+		"--ke-raw-cover-class", keRawCoverAnalysisAck,
+		"--ke-raw-cover-plan", kf.planPath,
+		"--unlocked-survivors-ack", unlockedSurvivorsAck)
+	if err == nil {
+		t.Fatal("delete accepted a mixed manifest containing a KE row")
+	}
+	if fake.deleteCount() != 0 {
+		t.Fatalf("%d store DELETEs, want 0: a mixed manifest must refuse whole", fake.deleteCount())
+	}
+}

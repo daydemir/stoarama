@@ -9,50 +9,57 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"sync"
 
-	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
-// Keep Everything raw retirement against a verified stitched cover.
+// Keep Everything raw cover analysis — PLANNING ONLY.
 //
 // Owner (Deniz, Nov 28/29): "Locked single copy"; "keep everything stitched (on
-// r2)"; "stitched copy is enough". Chief of staff (Mooney): a KE NAS raw outside
+// r2)"; "stitched copy is enough". Chief of staff (Mooney): a KE raw outside
 // keep-20 may go when R2 holds its survivor, verified live: its full stitched
 // cover in K via the lineage manifest.
 //
-// This file is the R2 half of that rule and nothing else. It is the ONE place a
-// Keep Everything raw may leave R2, and it is inert unless every clause below
-// holds. Every other lane keeps its absolute KE veto: r2-retire, r2-inverse,
-// r2-nonraw and r2prune's own non-KE classes all still refuse a KE stream, and
-// none of them loads this file's inputs.
+// This file implements the parts of that rule that can be proved today: which KE
+// raws a pinned cover plan names, whether each is genuinely covered original by
+// original at its exact bytes, and whether the cover is a live ke-cover K row.
+// It produces the class `delete_ke_raw_covered` for a READ-ONLY plan, so a
+// reviewer can see the exact candidate set and its proof.
 //
-// The class is deliberately distinct from delete_best14_raw_stitched. That class
-// is a non-KE delivery rule gated on owner coverage rows and a served page;
-// reusing it would silently widen what the owner approved for delivery footage.
+// It deliberately implements NO execution. A plan that names a KE raw is not
+// executable, and delete refuses such a manifest outright:
 //
-// Default off at the wire. The class is unreachable unless the operator passes
-// --ke-raw-cover-class AND --ke-raw-cover-plan with a pinned plan whose digest is
-// re-hashed at every batch boundary. Without both, a KE raw is
-// protect_keep_everything exactly as it was before this file existed.
+//   - the class carries no survivor row, and the R2 DELETE is unconditional (R2
+//     ignores If-Match on DELETE; DeleteObjectExact is retired), so the wire
+//     cannot be bound to the bytes the plan proved;
+//   - hashes of the caller's own files are not an authoritative predecessor: they
+//     prove what the operator showed this run, not what the publisher will serve;
+//   - nothing here excludes a concurrent writer, drains already-issued writes, or
+//     serializes K, roster and hold changes through the DELETE.
+//
+// Those are production blockers, not configuration. Until an authoritative
+// publisher CAS (preserving source and coverage edges, with an immutable
+// recoverable ordered proof across generations), a shared fence that revalidates
+// policy and drains issued writes, and target-replacement serialization through
+// DELETE and reconciliation all exist, the class stays planning-only. There is no
+// acknowledgement, flag or override that enables execution.
 
 const (
-	// keRawCoverClass is the one delete class this path may produce.
+	// keRawCoverClass is the class a read-only plan may report for a KE raw that a
+	// pinned cover plan names and proves. It is never executable: deleteRefusesKE.
 	keRawCoverClass class = "delete_ke_raw_covered"
 
-	// keRawCoverAck is the exact acknowledgement value --ke-raw-cover-class
-	// accepts. A constant, never a configurable string, so enabling the path
-	// takes the operator's literal word and cannot be widened at run time.
-	keRawCoverAck = "ke-raw-covered-by-verified-stitched-cover-20261201"
+	// keRawCoverAnalysisAck is the exact acknowledgement that enables the
+	// PLANNING analysis. It has no execution meaning.
+	keRawCoverAnalysisAck = "ke-raw-cover-analysis-only-20261201"
 
-	errKECoverNotAcknowledged = "KE raw cover class is not enabled: pass " +
-		"--ke-raw-cover-class " + keRawCoverAck + " and a pinned --ke-raw-cover-plan"
+	// errKERawCoverPlanningOnly is the refusal delete returns for any manifest that
+	// names a KE raw. It is never a configuration error: no flag lifts it.
+	errKERawCoverPlanningOnly = "KE raw cover class is planning only: a manifest naming a Keep Everything raw is not executable"
 )
 
-// keCoverPlanRow is one pinned authorisation: one original raw, the exact
-// stitched cover whose K row names it, and the immutable ordered proof that
-// binds the two. The plan is the operator's reviewed decision; nothing here is
-// derived from the keep list at run time.
+// keCoverPlanRow is one pinned analysis row: one original raw, the exact
+// stitched cover whose K row names it, and the immutable ordered proof that binds
+// the two.
 //
 // Shape (one JSON object per line):
 //
@@ -63,7 +70,7 @@ const (
 //
 // ordinal/proof_count are the immutable ordered proof: the raw's position in its
 // hour and how many raws that hour binds to the cover. A cover must name the
-// whole hour, so a partial cover is refused rather than admitted.
+// whole hour, so a partial cover is refused rather than analysed as covered.
 type keCoverPlanRow struct {
 	RawKey      string `json:"raw_key"`
 	RawSize     int64  `json:"raw_size"`
@@ -77,8 +84,8 @@ type keCoverPlanRow struct {
 	ProofCount  int    `json:"proof_count"`
 }
 
-// keCoverPlan is the loaded, validated plan: the rows by raw key and the set of
-// covers they name.
+// keCoverPlan is the loaded, validated analysis plan: the rows by raw key, the
+// covers they name, and the plan's own digest for the plan record.
 type keCoverPlan struct {
 	byRaw  map[string]keCoverPlanRow
 	covers map[string]bool
@@ -162,11 +169,10 @@ func parseKECoverPlan(r io.Reader) (map[string]keCoverPlanRow, rawOrder, error) 
 	// cover and refuses the whole plan.
 	for cover, byOrd := range order {
 		var count int
-		for key, row := range rows {
+		for _, row := range rows {
 			if row.CoverKey == cover && row.ProofCount > count {
 				count = row.ProofCount
 			}
-			_ = key
 		}
 		if len(byOrd) != count {
 			return nil, nil, fmt.Errorf("cover %q binds %d raws, its proof_count is %d", cover, len(byOrd), count)
@@ -192,40 +198,37 @@ func parseKECoverPlan(r io.Reader) (map[string]keCoverPlanRow, rawOrder, error) 
 	return rows, order, nil
 }
 
-// loadKECoverPlan reads and validates the pinned plan once. The returned digest
-// is what the run header records and what every batch boundary re-hashes.
+// loadKECoverPlan reads and validates the pinned analysis plan once.
 func loadKECoverPlan(path string) (*keCoverPlan, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	rows, order, err := parseKECoverPlan(strings.NewReader(string(data)))
+	rows, _, err := parseKECoverPlan(strings.NewReader(string(data)))
 	if err != nil {
 		return nil, err
 	}
 	covers := map[string]bool{}
+	keys := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		covers[row.CoverKey] = true
+		keys[row.RawKey] = true
 	}
 	sum, err := fileSHA256(path)
 	if err != nil {
 		return nil, err
 	}
-	_ = order
 	return &keCoverPlan{byRaw: rows, covers: covers, rows: len(rows), sha: sum}, nil
 }
 
-// keCoverEnabled reports whether this run may produce the KE raw cover class.
-// Both the literal acknowledgement and a loaded plan are required; anything
-// else leaves every KE raw protect_keep_everything.
-func (a *admission) keCoverEnabled() bool {
-	return a.unlocked && a.kePlan != nil
-}
+// keCoverAnalysisEnabled reports whether this run may REPORT the class for
+// planning. It is analysis only: it never authorises a DELETE.
+func (a *admission) keCoverAnalysisEnabled() bool { return a.kePlan != nil }
 
 // keByOwnStream reports whether every identity of the key belongs to a Keep
 // Everything stream, judged on the identity's own stream id. It deliberately
 // ignores the folder set: a key held only by a KE folder's name is not proven to
-// belong to a stream whose window this class may reason about, so it stays KE.
+// belong to a stream whose window this analysis may reason about, so it stays KE.
 func (r *rules) keByOwnStream(ids []identity) bool {
 	if len(ids) == 0 {
 		return false
@@ -244,7 +247,7 @@ func (r *rules) keByOwnStream(ids []identity) bool {
 // included: KE is a separate set (r.KE), never a window filter, so this is the
 // KE-inclusive basis the class needs and not the ordinary gate that excludes KE.
 // A stream the policy does not name, a missing interval and a zero-length span
-// all fail, so the class protects rather than guesses.
+// all fail, so the analysis protects rather than guesses.
 func (r *rules) keOutsideWindow(ids []identity) bool {
 	if len(ids) == 0 {
 		return false
@@ -261,26 +264,22 @@ func (r *rules) keOutsideWindow(ids []identity) bool {
 	return true
 }
 
-// admitKECover is the whole authority of deleteRawKECovered. It proves, in one
-// place, that a Keep Everything raw may leave R2: the class is enabled, the raw
-// is outside its stream's keep-20 window on the KE-inclusive basis, the plan
-// names it at exactly its bytes, its covering output is a ke-cover K row at the
-// plan's bytes, that row names this raw original by original, and the cover is a
-// survivor this run may rest on. Any failure protects with its own class; no
-// clause falls through to a delete.
+// admitKECover is the class's read-only admission. It proves the same facts a
+// reviewer must check before any future execution design: the plan names the raw
+// at exactly its bytes, the raw's own stream is Keep Everything, the raw is
+// outside its stream's window on the KE-inclusive basis, its covering output is a
+// ke-cover K row at the plan's bytes, that row names the raw original by
+// original, and the cover is a protected primary. Any failure protects with its
+// own class.
+//
+// It returns "" and admits the class for the PLAN only. delete refuses it.
 func (a *admission) admitKECover(r *rules, o object) (class, bool) {
-	if !a.keCoverEnabled() {
+	if !a.keCoverAnalysisEnabled() {
 		return protectKeepEverything, true
 	}
 	row, ok := a.kePlan.byRaw[o.Key]
 	if !ok {
 		return protectKeepEverything, true
-	}
-	_ = row
-	// A prior run's intent with no receipt is unresolved: unknown is keep, and a
-	// human reconciles it before this key may move again.
-	if a.keUnresolved[o.Key] {
-		return protectNoSurvivor, true
 	}
 	ids := r.Identities[o.Key]
 	// Outside keep-20 on the KE-inclusive basis. A raw with no interval, a
@@ -288,33 +287,15 @@ func (a *admission) admitKECover(r *rules, o object) (class, bool) {
 	if !r.keOutsideWindow(ids) {
 		return protectWindowNotOnNAS, true
 	}
-	// Only now is the cover worth asking about. keCoverRelease re-proves the
-	// receipt, the plan identity, the cover's K row, its ke-cover source, its
-	// bytes, its covers entry for this raw, and its frozen survivor status.
-	if _, c, _ := a.keCoverRelease(o, ids); c != "" {
+	if _, c, _ := a.keCoverProof(o, ids, row); c != "" {
 		return c, true
 	}
 	return "", false
 }
 
-// keCoverRelease decides one candidate against the pinned plan. It returns the
-// covering output key when the candidate may leave R2, or a protect class and
-// reason otherwise. Every clause is mandatory; the first failure protects.
-//
-// The caller has already applied every existing protection (roster, window,
-// served/rollback, incident, delivery/stitch/copy/restore holds, recent write,
-// lock prefixes, allowed prefixes) before asking this question, so this proves
-// only the cover custody and the plan binding.
-func (a *admission) keCoverRelease(o object, ids []identity) (string, class, string) {
-	if !a.keCoverEnabled() {
-		return "", protectKeepEverything, "ke_raw_cover_class_off"
-	}
-	row, ok := a.kePlan.byRaw[o.Key]
-	if !ok {
-		// A KE raw the pinned plan does not name is not this class's object. It
-		// stays KE: unknown is keep.
-		return "", protectKeepEverything, "ke_raw_not_in_cover_plan"
-	}
+// keCoverProof proves the cover custody for one planned raw and returns the
+// covering output key, or a protect class and reason. Every clause is mandatory.
+func (a *admission) keCoverProof(o object, ids []identity, row keCoverPlanRow) (string, class, string) {
 	// The candidate must be exactly the object the plan pinned.
 	if row.RawSize != o.Size {
 		return "", protectCandidateUnverified, "ke_raw_plan_size_differs"
@@ -329,8 +310,7 @@ func (a *admission) keCoverRelease(o object, ids []identity) (string, class, str
 	if receipt.SHA256 != row.RawSHA256 {
 		return "", protectCandidateUnverified, "ke_raw_plan_sha_differs"
 	}
-	// Every identity must be a direct catalog raw at the listed size: an
-	// output, a derived interval or a size mismatch has no raw custody.
+	// Every identity must be a direct catalog raw at the listed size.
 	if len(ids) == 0 {
 		return "", protectUnclassified, "ke_raw_plan_no_identity"
 	}
@@ -339,9 +319,8 @@ func (a *admission) keCoverRelease(o object, ids []identity) (string, class, str
 			return "", protectUnclassified, "ke_raw_plan_identity_not_a_direct_raw"
 		}
 	}
-	// The covering output must be exactly the K row the plan names, at the
-	// plan's bytes, and it must be a ke-cover row: a copy with no protected
-	// primary (ke-sole-copy) is refused.
+	// The covering output must be exactly the K row the plan names, and it must
+	// be a ke-cover row: a copy with no protected primary is refused.
 	k, kept := a.keep[row.CoverKey]
 	if !kept {
 		return "", protectNoSurvivor, "ke_raw_plan_cover_not_in_keep_list"
@@ -355,229 +334,74 @@ func (a *admission) keCoverRelease(o object, ids []identity) (string, class, str
 	if !singlePartMD5(k.ETag) || row.CoverETag == "" || trimETag(k.ETag) != trimETag(row.CoverETag) {
 		return "", protectSurvivorMismatch, "ke_raw_plan_cover_etag_not_bound"
 	}
-	// The cover must name this raw at exactly its bytes, original by original.
-	// A cover that does not is a partial or unrelated cover, and no raw may
-	// leave on one.
 	if !k.covers(o.Key, row.RawSize, row.RawSHA256) {
 		return "", protectCoverUnbound, "ke_raw_plan_cover_does_not_name_raw"
 	}
-	// The cover itself must be a protected primary this run may rest on: an
-	// unlocked survivor is admitted only for a kept row from served, rollback
-	// or ke-cover, and this row is ke-cover with the exact acknowledgement.
 	if !a.survivorFrozen(row.CoverKey) {
 		return "", protectSurvivorUnlocked, "ke_raw_plan_cover_not_frozen"
 	}
 	return row.CoverKey, "", ""
 }
 
-// keCoverHead re-proves the cover live at the plan's exact bytes. The delete
-// path calls it through the same HEAD guard every other class uses, so a cover
-// rewritten or removed since the plan stops the batch before the wire.
-func (a *admission) keCoverHeadPlan(o object) (keCoverPlanRow, bool) {
-	if !a.keCoverEnabled() {
-		return keCoverPlanRow{}, false
-	}
-	row, ok := a.kePlan.byRaw[o.Key]
-	return row, ok
-}
+// keCoverRefusal reports whether a manifest row names the planning-only KE class.
+// It is the single predicate delete uses to refuse a KE row, whatever flags the
+// run carries and whichever batch the row falls in.
+func keCoverRefusal(row manifestRow) bool { return row.Class == keRawCoverClass }
 
-// keCoverWireGate is the single refusal every KE raw cover DELETE must pass
-// immediately before the wire. It exists so the class can never be enabled by a
-// flag alone: the pinned acknowledgement, the loaded plan and a durable intent
-// are all required, and any missing one refuses with a precise reason.
-//
-// It is default-closed. A caller that has not been given a plan cannot reach it
-// with a non-nil plan, and a plan that fails re-hashing cannot reach it with a
-// current digest.
-func (a *admission) keCoverWireGate(o object, intent *keCoverIntent) error {
-	if !a.keCoverEnabled() {
-		return fmt.Errorf("KE raw cover DELETE refused: %s", errKECoverNotAcknowledged)
+// deleteRefusesKE is delete's hard gate. Any manifest naming a KE raw row refuses
+// the whole run before a durable intent, a ledger intent or a first wire call,
+// including a mixed manifest and a KE row in a later batch. There is no override:
+// the check does not consult a flag, an acknowledgement or an admission plan.
+func deleteRefusesKE(rows []manifestRow) error {
+	for _, row := range rows {
+		if keCoverRefusal(row) {
+			return fmt.Errorf("%s: %s", errKERawCoverPlanningOnly, row.Key)
+		}
 	}
-	row, ok := a.kePlan.byRaw[o.Key]
-	if !ok {
-		return fmt.Errorf("KE raw cover DELETE refused: %q is not in the pinned plan", o.Key)
-	}
-	if intent == nil {
-		return errors.New("KE raw cover DELETE refused: no durable intent")
-	}
-	if intent.RawKey != o.Key || intent.CoverKey != row.CoverKey ||
-		intent.RawSHA256 != row.RawSHA256 || intent.CoverSHA256 != row.CoverSHA256 ||
-		intent.PlanSHA256 != a.kePlan.sha {
-		return errors.New("KE raw cover DELETE refused: durable intent differs from the pinned plan")
-	}
-	// The legacy r2 client holds every DELETE. This class does not unlock the
-	// client: the caller must be on the reviewed r2prune wire, and this gate
-	// only authorises the class, never the transport.
 	return nil
 }
 
-// keCoverIntent builds the exact plan binding a planned row records. It is
-// deterministic from the plan and the listing, so a re-plan of the same inputs
-// produces the same intent.
-func (a *admission) keCoverIntent(o object) *keCoverIntent {
-	if !a.keCoverEnabled() {
-		return nil
-	}
-	row, ok := a.kePlan.byRaw[o.Key]
-	if !ok {
-		return nil
-	}
-	return &keCoverIntent{
-		Version:     1,
-		RawKey:      o.Key,
-		RawSize:     o.Size,
-		RawSHA256:   row.RawSHA256,
-		CoverKey:    row.CoverKey,
-		CoverSHA256: row.CoverSHA256,
-		PlanSHA256:  a.kePlan.sha,
-	}
-}
-
-// writeKEIntent durably records the intent for one raw before its DELETE is
-// attempted, and returns the receipt writer the caller must use after the wire.
-// The append is fsynced, so a crash after this point leaves an intent the next
-// run sees and refuses until a human reconciles it.
-func (a *admission) writeKEIntent(intent *keCoverIntent, at string) error {
-	if a.keIntents == nil {
-		return errors.New("KE raw cover DELETE refused: no intent log")
-	}
-	body := struct {
-		Type string `json:"type"`
-		*keCoverIntent
-		At string `json:"at"`
-	}{Type: "intent", keCoverIntent: intent, At: at}
-	return a.keIntents.append(body)
-}
-
-// writeKEReceipt records the outcome after the wire. Only a receipt clears an
-// intent; an intent without one stays unresolved.
-func (a *admission) writeKEReceipt(intent *keCoverIntent, outcome, detail, at string) error {
-	if a.keIntents == nil {
-		return errors.New("KE raw cover receipt refused: no intent log")
-	}
-	body := struct {
-		Type    string `json:"type"`
-		RawKey  string `json:"raw_key"`
-		Outcome string `json:"outcome"`
-		Detail  string `json:"detail,omitempty"`
-		At      string `json:"at"`
-	}{Type: "receipt", RawKey: intent.RawKey, Outcome: outcome, Detail: detail, At: at}
-	return a.keIntents.append(body)
-}
-
-// keLogLine is the on-disk shape of one intent or receipt line. The reader only
-// needs the type and the raw key; everything else is evidence for a human.
-type keLogLine struct {
-	Type    string `json:"type"`
-	RawKey  string `json:"raw_key"`
-	Outcome string `json:"outcome,omitempty"`
-	Detail  string `json:"detail,omitempty"`
-	At      string `json:"at,omitempty"`
-}
-
-// keCoverIntentError maps a wire refusal to the one non-terminal answer this
-// class may report. A held or legacy delete is never retried and never recorded
-// as an absence.
-func keCoverIntentError(err error) (string, bool) {
-	switch {
-	case errors.Is(err, r2.ErrR2DeleteHeld):
-		return "r2_delete_held", true
-	case errors.Is(err, r2.ErrLegacyDeleteRetired):
-		return "r2_delete_path_retired", true
-	}
-	return "", false
-}
-
-// --- durable intents -------------------------------------------------------
-
-// keCoverIntent is one fsynced, append-only record written before a KE raw
-// cover DELETE is attempted. It is the restart-recoverable evidence: a process
-// that dies after writing the intent and before the receipt leaves an intent
-// with no receipt, and the next run refuses that key until a human reconciles
-// it. Nothing here is inferred from a missing receipt.
-type keCoverIntent struct {
-	Version     int    `json:"version"`
-	RawKey      string `json:"raw_key"`
-	RawSize     int64  `json:"raw_size"`
-	RawSHA256   string `json:"raw_sha256"`
+// keAnalysisRow is one row of the plan's KE raw cover analysis: a candidate raw
+// and its cover proof, for a reviewer. It is deliberately NOT a manifest row:
+// the plan writes it beside the manifest, and delete refuses the class.
+type keAnalysisRow struct {
+	Key         string `json:"key"`
+	Size        int64  `json:"size"`
+	ETag        string `json:"etag"`
+	SHA256      string `json:"sha256"`
 	CoverKey    string `json:"cover_key"`
-	CoverSHA256 string `json:"cover_sha256"`
-	PlanSHA256  string `json:"plan_sha256"`
-	At          string `json:"at"`
+	ProofSHA256 string `json:"proof_sha256"`
+	Ordinal     int    `json:"ordinal"`
+	ProofCount  int    `json:"proof_count"`
+	Reason      string `json:"reason"`
+	Executable  bool   `json:"executable"`
 }
 
-// keCoverIntentLog is an fsynced JSONL of intents and receipts. Every append is
-// followed by fsync before the wire, so a crash cannot lose the intent and a
-// receipt can never exist without one.
-type keCoverIntentLog struct {
-	mu   sync.Mutex
-	path string
-	f    *os.File
-}
-
-func openKECoverIntentLog(path string) (*keCoverIntentLog, error) {
-	if path == "" {
-		return nil, errors.New("KE raw cover class requires --ke-raw-cover-intents")
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	return &keCoverIntentLog{path: path, f: f}, nil
-}
-
-func (l *keCoverIntentLog) append(v any) error {
-	body, err := json.Marshal(v)
+// writeKEAnalysis writes the analysis JSONL. It is create-only, like the plan's
+// other outputs, and every row records executable=false so the file can never be
+// mistaken for a delete manifest.
+func writeKEAnalysis(path string, rows []keAnalysisRow) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, err := l.f.Write(append(body, '\n')); err != nil {
-		return err
-	}
-	return l.f.Sync()
-}
-
-// readKECoverIntents returns every intent and receipt already on disk, keyed by
-// raw. An intent without a matching receipt is unresolved and refuses its key.
-func readKECoverIntents(path string) (unresolved map[string]bool, err error) {
-	unresolved = map[string]bool{}
-	f, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return unresolved, nil
-		}
-		return nil, err
 	}
 	defer f.Close()
-	type record struct {
-		Type string `json:"type"`
-		Raw  string `json:"raw_key"`
-	}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	for sc.Scan() {
-		text := strings.TrimSpace(sc.Text())
-		if text == "" {
-			continue
+	w := bufio.NewWriter(f)
+	for _, row := range rows {
+		row.Executable = false
+		body, err := json.Marshal(row)
+		if err != nil {
+			return err
 		}
-		var r record
-		if err := json.Unmarshal([]byte(text), &r); err != nil {
-			return nil, fmt.Errorf("ke-cover-intents line is not JSON: %w", err)
-		}
-		switch r.Type {
-		case "intent":
-			unresolved[r.Raw] = true
-		case "receipt":
-			delete(unresolved, r.Raw)
+		if _, err := w.Write(append(body, '\n')); err != nil {
+			return err
 		}
 	}
-	return unresolved, sc.Err()
+	return w.Flush()
 }
 
-// sortedRawKeys is used only for stable refusal messages.
-func sortedRawKeys(m map[string]keCoverPlanRow) []string {
+// sortRawKeys is used only for stable plan-record output.
+func sortRawKeys(m map[string]keCoverPlanRow) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)

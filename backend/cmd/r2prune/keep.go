@@ -190,21 +190,15 @@ type admission struct {
 	// GSS release, K write or lock change may happen while it runs.
 	unlocked bool
 	sources  []string
-	// kePlan is the pinned KE raw cover plan, loaded only when the operator
-	// acknowledged --ke-raw-cover-class. Nil disables the class entirely, which
-	// is the default: without it a Keep Everything raw is protected exactly as
-	// before the class existed.
+	// kePlan is the pinned KE raw cover analysis plan, loaded only when the
+	// operator gave the analysis acknowledgement. Nil disables the class
+	// entirely, which is the default. It is READ-ONLY: the plan record is for
+	// review, and delete refuses any manifest naming the class.
 	kePlan *keCoverPlan
-	// kePlanKeys is the set of raw keys the pinned plan names. It is nil unless
-	// the operator acknowledged the class, so a KE raw is never a candidate for
-	// deleteRawKECovered without both the acknowledgement and the plan. Candidacy
-	// only: admit re-proves every custody fact.
+	// kePlanKeys is the set of raw keys the pinned plan names. Candidacy only:
+	// admit re-proves every custody fact, and delete still refuses to execute.
 	kePlanKeys map[string]bool
-	// keIntents is the fsynced intent log the class requires before a wire
-	// call, and keUnresolved the raw keys an earlier run left unresolved.
-	keIntents    *keCoverIntentLog
-	keUnresolved map[string]bool
-	maxAge       time.Duration // --nas-max-age, re-checked before every batch
+	maxAge     time.Duration // --nas-max-age, re-checked before every batch
 	pins     string        // SHA-256 of the pins file as planned
 	loadedAt time.Time
 	// refuse is the live GSS delivery roster keyed by R2 key: every key a live
@@ -478,10 +472,9 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious, f.refuseRelease); err != nil {
 		return nil, err
 	}
-	// The KE raw cover class is loaded last and only when the operator gave the
-	// exact acknowledgement. Anything else leaves it off: no plan, no keys, and a
-	// KE raw is protected exactly as before this class existed.
-	if err := a.loadKECoverClass(f); err != nil {
+	// The KE raw cover analysis is loaded last and only for a read-only plan. It
+	// never enables execution: delete refuses any manifest naming the class.
+	if err := a.loadKECoverAnalysis(f); err != nil {
 		return nil, err
 	}
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
@@ -580,44 +573,28 @@ func (a *admission) loadOldGeneration(in *inputSet, f ruleFiles) error {
 	return nil
 }
 
-// loadKECoverClass enables deleteRawKECovered, but only when the operator gave
-// the exact pinned acknowledgement AND named both a plan and an intent log. The
-// class is default off: an empty flag, a wrong acknowledgement, a missing plan
-// or a missing log all leave it off rather than half-enabled, because a
-// half-enabled class is the one failure mode this path must never have.
-//
-// Enabling is per-run and additive: it never changes another class, and every
-// other protection still applies to each raw it names.
-func (a *admission) loadKECoverClass(f ruleFiles) error {
+// loadKECoverAnalysis loads the pinned KE raw cover analysis plan. It is
+// read-only by construction: it produces a class a plan may report, and delete
+// refuses any manifest naming that class. An empty acknowledgement, a wrong one,
+// or a plan given without one all leave the analysis off rather than half-on.
+func (a *admission) loadKECoverAnalysis(f ruleFiles) error {
 	a.kePlanKeys = nil
 	a.kePlan = nil
-	a.keUnresolved = map[string]bool{}
 	if f.keRawCoverClass == "" {
-		if f.keRawCoverPlan != "" || f.keRawCoverIntents != "" {
-			return errors.New("--ke-raw-cover-plan/--ke-raw-cover-intents given without --ke-raw-cover-class " + keRawCoverAck)
+		if f.keRawCoverPlan != "" {
+			return errors.New("--ke-raw-cover-plan given without --ke-raw-cover-class " + keRawCoverAnalysisAck)
 		}
 		return nil
 	}
-	if f.keRawCoverClass != keRawCoverAck {
-		return fmt.Errorf("--ke-raw-cover-class accepts only %q", keRawCoverAck)
+	if f.keRawCoverClass != keRawCoverAnalysisAck {
+		return fmt.Errorf("--ke-raw-cover-class accepts only %q, and it enables planning only", keRawCoverAnalysisAck)
 	}
-	// The class rests on an unlocked ke-cover survivor, so it requires the same
-	// acknowledgement every unlocked KE survivor already requires. Without it
-	// there is no freeze on the cover and the class refuses.
-	if !a.unlocked {
-		return errors.New("--ke-raw-cover-class requires --unlocked-survivors-ack " + unlockedSurvivorsAck)
+	if f.keRawCoverPlan == "" {
+		return errors.New("--ke-raw-cover-class requires --ke-raw-cover-plan")
 	}
 	plan, err := loadKECoverPlan(f.keRawCoverPlan)
 	if err != nil {
 		return fmt.Errorf("--ke-raw-cover-plan: %w", err)
-	}
-	unresolved, err := readKECoverIntents(f.keRawCoverIntents)
-	if err != nil {
-		return fmt.Errorf("--ke-raw-cover-intents: %w", err)
-	}
-	log, err := openKECoverIntentLog(f.keRawCoverIntents)
-	if err != nil {
-		return fmt.Errorf("--ke-raw-cover-intents: %w", err)
 	}
 	keys := make(map[string]bool, len(plan.byRaw))
 	for key := range plan.byRaw {
@@ -625,8 +602,6 @@ func (a *admission) loadKECoverClass(f ruleFiles) error {
 	}
 	a.kePlan = plan
 	a.kePlanKeys = keys
-	a.keUnresolved = unresolved
-	a.keIntents = log
 	return nil
 }
 
@@ -851,11 +826,10 @@ func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 	if c == deleteWindow20dLineageOnNAS {
 		return a.admitLineage(r, o)
 	}
-	// The KE raw cover class is judged on its own proof, exactly as the lineage
-	// class is: it is the only class that may release a KE raw, and its whole
-	// authority is the pinned plan plus the cover's live custody. Every other
-	// protection was applied by the rules pass before the class was named.
-	if c == deleteRawKECovered {
+	// The KE raw cover class is PLANNING ONLY: admit proves the cover custody so a
+	// read-only plan can report it, and delete refuses the class outright. Nothing
+	// here ever authorises a wire call.
+	if c == keRawCoverClass {
 		return a.admitKECover(r, o)
 	}
 	if a.retireWithoutSurvivor(o.Key, c) {

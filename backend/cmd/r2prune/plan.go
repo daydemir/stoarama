@@ -27,10 +27,6 @@ type manifestRow struct {
 	Reason   string       `json:"reason"`
 	SHA256   string       `json:"sha256"`
 	Survivor *survivorRef `json:"survivor"`
-	// KEIntent is written only for deleteRawKECovered: the exact plan binding the
-	// wire gate re-proves. It is nil for every other class, and a row of another
-	// class that carries one is refused rather than trusted.
-	KEIntent *keCoverIntent `json:"ke_intent,omitempty"`
 }
 
 type tally struct {
@@ -57,15 +53,15 @@ type summary struct {
 	// empty under the --nas-max-age freshness rule, "inventory" under the
 	// owner's name-and-size proof. A delete under another basis is a different
 	// proof of the same manifest and must not reuse it.
-	NASSurvivorBasis string                      `json:"nas_survivor_basis,omitempty"`
-	// KERawCoverAck and KERawCoverPlanSHA256 pin the one acknowledgement and the
-	// exact plan that let this plan name a KE raw for deletion. Both are empty
-	// when the class was off, which is the default, and a delete under another
-	// plan is a different proof and must not reuse this manifest.
-	KERawCoverAck        string `json:"ke_raw_cover_ack,omitempty"`
-	KERawCoverPlanSHA256 string `json:"ke_raw_cover_plan_sha256,omitempty"`
-	Listed               tally  `json:"listed"`
-	Delete               tally  `json:"delete"`
+	NASSurvivorBasis string `json:"nas_survivor_basis,omitempty"`
+	// KERawCoverAnalysis records the KE raw cover plan digest this plan analysed,
+	// and KERawCoverRows how many KE raw rows it reported. The class is PLANNING
+	// ONLY: a manifest naming one is refused by delete, so this is a record of
+	// what a reviewer should inspect, never an authorisation.
+	KERawCoverAnalysis string                      `json:"ke_raw_cover_analysis,omitempty"`
+	KERawCoverRows     int                         `json:"ke_raw_cover_rows,omitempty"`
+	Listed             tally                       `json:"listed"`
+	Delete           tally                       `json:"delete"`
 	Protected        tally                       `json:"protected"`
 	ByClass          map[class]*tally            `json:"by_class"`
 	ByReason         map[class]map[string]*tally `json:"by_class_reason"`
@@ -83,13 +79,18 @@ func runPlan(args []string) error {
 		return errors.New("--snapshot and --out are required")
 	}
 	in := newInputSet()
+	r, err := files.loadWith(in)
+	if err != nil {
+		return err
+	}
 	adm, err := loadAdmission(in, files)
 	if err != nil {
 		return err
 	}
-	// The plan classifies against the same KE raw cover keys delete will use, so a
-	// planned KE raw is the class delete re-proves, never a different one.
-	r, err := files.loadWithKECover(in, adm)
+	// A plan classifies a KE raw against the same pinned analysis delete will
+	// refuse, so a planned KE row is exactly the row delete names as not
+	// executable, never a different one.
+	r, err = files.loadWithKECover(in, adm)
 	if err != nil {
 		return err
 	}
@@ -108,10 +109,11 @@ func runPlan(args []string) error {
 	// The NAS survivor basis is pinned the same way: the freshness rule and the
 	// inventory proof are two different proofs of one manifest.
 	sum.NASSurvivorBasis = r.NASBasis
-	// The KE raw cover class pins its acknowledgement and plan digest the same way.
-	if adm.keCoverEnabled() {
-		sum.KERawCoverAck = files.keRawCoverClass
-		sum.KERawCoverPlanSHA256 = adm.kePlan.sha
+	// The KE raw cover analysis is recorded by digest so a reviewer can see
+	// exactly which plan produced the class. It authorises nothing: delete
+	// refuses every manifest naming the class.
+	if adm.keCoverAnalysisEnabled() {
+		sum.KERawCoverAnalysis = adm.kePlan.sha
 	}
 	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
@@ -131,10 +133,19 @@ func runPlan(args []string) error {
 	defer classified.Close()
 	cw := bufio.NewWriterSize(classified, 1<<20)
 	var rows []manifestRow
+	var keRows []keAnalysisRow
 	err = eachSnapshot(snap.data, func(o object) error {
 		c, reason := r.decide(o)
 		var survivor *survivorRef
 		var sha string
+		// The KE raw cover class is not a delete class, so admit is not reached for
+		// it below. Prove its custody here, so a reported KE row always means the
+		// whole cover was checked rather than merely named by the plan.
+		if c == keRawCoverClass {
+			if pc, held := adm.admitKECover(r, o); held {
+				c, reason = pc, admissionReason[pc]
+			}
+		}
 		if c.deletes() {
 			// A delete class alone is not enough: the keep-list admission must
 			// also hold, or the key is protected and never enters the manifest.
@@ -164,18 +175,27 @@ func runPlan(args []string) error {
 			sum.ByReason[c][reason] = &tally{}
 		}
 		sum.ByReason[c][reason].add(o.Size)
+		if c == keRawCoverClass {
+			// Planning only: report the row and its proof, but never write it into
+			// the delete manifest. A manifest can therefore not contain a KE raw at
+			// all, which is what makes delete's refusal a second, independent guard
+			// rather than the only one.
+			sum.KERawCoverRows++
+			keRows = append(keRows, keAnalysisRow{
+				Key: o.Key, Size: o.Size, ETag: o.ETag, SHA256: sha,
+				CoverKey: adm.kePlan.byRaw[o.Key].CoverKey,
+				ProofSHA256: adm.kePlan.byRaw[o.Key].ProofSHA256,
+				Ordinal:     adm.kePlan.byRaw[o.Key].Ordinal,
+				ProofCount:  adm.kePlan.byRaw[o.Key].ProofCount,
+				Reason:      reason,
+			})
+			_, err := fmt.Fprintf(cw, "%s\t%d\t%s\t%s\n", o.Key, o.Size, c, reason)
+			return err
+		}
 		if c.deletes() {
 			sum.Delete.add(o.Size)
-			row := manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
-				Class: c, Reason: reason, SHA256: sha, Survivor: survivor}
-			// The KE raw cover class names no survivor row: its authority is the
-			// pinned plan binding, which the wire gate re-proves. The intent is
-			// written into the manifest so delete cannot admit the row with a
-			// different plan digest than the one this plan recorded.
-			if c == deleteRawKECovered {
-				row.KEIntent = adm.keCoverIntent(o)
-			}
-			rows = append(rows, row)
+			rows = append(rows, manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
+				Class: c, Reason: reason, SHA256: sha, Survivor: survivor})
 		} else {
 			sum.Protected.add(o.Size)
 		}
@@ -189,6 +209,15 @@ func runPlan(args []string) error {
 		return err
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	// The KE raw cover analysis is written beside the plan, never into it. A
+	// reviewer reads it to see the exact candidates and their proof; delete
+	// refuses any manifest naming the class, and the plan's manifest holds none.
+	if len(keRows) > 0 {
+		sort.Slice(keRows, func(i, j int) bool { return keRows[i].Key < keRows[j].Key })
+		if err := writeKEAnalysis(filepath.Join(*out, "ke-cover-analysis.jsonl"), keRows); err != nil {
+			return err
+		}
+	}
 	if sum.ManifestSHA256, err = writeManifest(filepath.Join(*out, "delete-manifest.jsonl"), rows); err != nil {
 		return err
 	}
