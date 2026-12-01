@@ -160,6 +160,9 @@ func admissionArgs(f ruleFiles) []string {
 	if f.keRawCoverPlan != "" {
 		out = append(out, "--ke-raw-cover-plan", f.keRawCoverPlan)
 	}
+	if f.keRawCoverCatalog != "" {
+		out = append(out, "--ke-catalog", f.keRawCoverCatalog)
+	}
 	return out
 }
 

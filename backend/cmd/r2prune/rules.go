@@ -335,8 +335,9 @@ type ruleFiles struct {
 	// makes a read-only plan report the KE raw cover class. keRawCoverPlan is the
 	// pinned analysis plan it reads. Both are empty by default; the class is
 	// planning only and delete refuses it regardless.
-	keRawCoverClass string
-	keRawCoverPlan  string
+	keRawCoverClass  string
+	keRawCoverPlan   string
+	keRawCoverCatalog string
 	// oldGenerationKeys are the pinned JSONL lists of keys only older GSS
 	// generations reference: {key,size,generation}. A row here is the second,
 	// alternative basis on which a roster key may be released.
@@ -556,7 +557,8 @@ func (f *ruleFiles) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.lockBucket, "lock-bucket", "", "bucket the --lock-readback was taken from; must equal the protect file's bucket and the store's bucket")
 	fs.StringVar(&f.unlockedAck, "unlocked-survivors-ack", "", "only valid while every other R2 delete path is held and no GSS release, K write or lock change happens during the run; the only accepted value is "+unlockedSurvivorsAck+", which admits an unlocked survivor only for a K member whose source is served, rollback or ke-cover")
 	fs.StringVar(&f.keRawCoverClass, "ke-raw-cover-class", "", "planning only: the only accepted value is \""+keRawCoverAnalysisAck+"\", which makes a read-only plan report the KE raw cover class for review. It never enables execution: delete refuses any manifest naming the class")
-	fs.StringVar(&f.keRawCoverPlan, "ke-raw-cover-plan", "", "pinned KE raw cover analysis plan JSONL: one row per original raw, naming its exact stitched cover, the immutable ordered proof ordinal and the cover's proof digest")
+	fs.StringVar(&f.keRawCoverPlan, "ke-raw-cover-plan", "", "pinned KE raw cover analysis plan JSONL: one row per hour, naming its complete ordered parts, each part's exact output identity and its ordered original membership")
+	fs.StringVar(&f.keRawCoverCatalog, "ke-catalog", "", "pinned catalogue the analysis binds to: one row per recording/hour with its complete ordered clip membership (key,size,sha256)")
 	fs.Func("old-generation-keys", "JSONL of keys only older GSS generations reference (repeatable): {key,size,generation}; requires --current-generations, and is the second basis on which a roster key may be released", func(v string) error {
 		if v == "" {
 			return errors.New("empty --old-generation-keys")
@@ -616,7 +618,7 @@ func (f ruleFiles) digestsWith(hash func(string) (string, error)) (map[string]st
 		"nas_keep20": f.nasKeep20, "best14_pins": f.best14Pins, "candidate_receipts": f.candidateReceipts,
 		"keep_previous": f.keepPrevious, "lock_readback": f.lockReadback, "refuse_previous": f.refusePrevious,
 		"nas_mutations": f.nasMutations, "best14_complete_days": f.best14CompleteDays, "lineage": f.lineage,
-		"ke_raw_cover_plan": f.keRawCoverPlan}
+		"ke_raw_cover_plan": f.keRawCoverPlan, "ke_catalog": f.keRawCoverCatalog}
 	for name, p := range files {
 		if p == "" {
 			continue
@@ -714,7 +716,7 @@ func (f ruleFiles) loadWithKECover(in *inputSet, adm *admission) (*rules, error)
 	}
 	if adm != nil && adm.keCoverAnalysisEnabled() {
 		r.KEPlanKeys = adm.kePlanKeys
-		r.KECatalog = loadKECatalog(r)
+		r.KECatalog = adm.keCatalog
 	}
 	return r, nil
 }
@@ -1245,6 +1247,25 @@ func (r *rules) overlapsWindow(ids []identity) bool {
 	return false
 }
 
+// keApplicableProtections is every protection a KE candidate must still pass
+// before the analysis may report it. It is the same set the ordinary path applies
+// after the KE and window questions: the key's own protection, the stitch
+// closure, and a recent write. A key that any of them holds stays protected, so a
+// KE raw in the closure - the sources of an in-window stitched output - or one
+// written recently never reaches the analysis.
+func (r *rules) keApplicableProtections(o object, ids []identity) (class, string, bool) {
+	if c, reason, held := r.keyProtection(o, ids); held {
+		return c, reason, true
+	}
+	if r.Closure[o.Key] {
+		return protectStitchClosure, "ke_raw_in_stitch_closure", true
+	}
+	if o.MTime >= r.RecentFrom {
+		return protectRecentWrite, "ke_raw_recent_write", true
+	}
+	return "", "", false
+}
+
 // keepEverything names why a key is Keep Everything, "" when it is not.
 func (r *rules) keepEverything(key string, ids []identity) string {
 	if r.KEFolders[plazaFolder(key)] {
@@ -1305,16 +1326,21 @@ func (r *rules) decideClass(o object) (class, string) {
 	}
 	keReason := r.keepEverything(o.Key, ids)
 	if keReason != "" {
-		// The one exception to the absolute KE hold, and it is inert unless the
-		// operator pinned both the acknowledgement and a reviewed plan. It also
-		// requires the KE determination to come from the raw's OWN stream
-		// identities: a key held only because it sits in a KE stream's folder is
-		// ambiguous about which stream it belongs to, so it stays KE. This names
-		// only candidacy; the whole custody proof runs in admit.
-		if r.KEPlanKeys[o.Key] && r.keByOwnStream(ids) {
-			return keRawCoverClass, "ke_cover_plan_names_raw_planning_only:" + topPrefix(o.Key)
+		// The KE holds that are not this analysis run FIRST, in the same order every
+		// other key gets them: a key that is its own K row, a live roster key, an
+		// unreadable-but-pinned key, the stitch closure and a recent write all
+		// protect a KE raw exactly as they protect anything else. Only a key that
+		// survives all of them can be analysed, and only when the operator pinned
+		// both the acknowledgement and a reviewed plan, and only when the KE
+		// determination comes from the raw's OWN stream identities (a key held only
+		// by a KE folder's name is ambiguous, so it stays KE).
+		if !r.KEPlanKeys[o.Key] || !r.keByOwnStream(ids) {
+			return protectKeepEverything, keReason
 		}
-		return protectKeepEverything, keReason
+		if c, reason, held := r.keApplicableProtections(o, ids); held {
+			return c, reason
+		}
+		return keRawCoverClass, "ke_cover_plan_names_raw_planning_only:" + topPrefix(o.Key)
 	}
 	// A non-KE best-14 raw whose bytes serve on the public GSS page inside a
 	// stitched output goes from R2 even inside its 20-day window; the window

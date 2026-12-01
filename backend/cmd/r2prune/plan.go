@@ -79,10 +79,6 @@ func runPlan(args []string) error {
 		return errors.New("--snapshot and --out are required")
 	}
 	in := newInputSet()
-	r, err := files.loadWith(in)
-	if err != nil {
-		return err
-	}
 	adm, err := loadAdmission(in, files)
 	if err != nil {
 		return err
@@ -90,7 +86,7 @@ func runPlan(args []string) error {
 	// A plan classifies a KE raw against the same pinned analysis delete will
 	// refuse, so a planned KE row is exactly the row delete names as not
 	// executable, never a different one.
-	r, err = files.loadWithKECover(in, adm)
+	r, err := files.loadWithKECover(in, adm)
 	if err != nil {
 		return err
 	}
@@ -188,16 +184,22 @@ func runPlan(args []string) error {
 			// (Listed = Delete + Protected) and a reviewer sees the digest that was
 			// actually checked. A missing SHA is a failure, not an empty field.
 			sha, ok := adm.candidateSHA(o)
-			if !ok {
+			row, rowOK := adm.keRawRow(o.Key)
+			if !ok || !rowOK {
 				c, reason = protectCandidateUnverified, admissionReason[protectCandidateUnverified]
+			} else if hc, hreason := adm.keHourBound(r, *row.Hour); hc != "" {
+				// The hour must be the catalogue's complete ordered membership
+				// before any of its rows may be reported. A partial, duplicate,
+				// reordered or mismatched hour protects every raw it names.
+				c, reason = hc, hreason
 			} else {
-				plan := adm.kePlan.byRaw[o.Key]
 				sum.Protected.add(o.Size)
 				sum.KERawCoverRows++
 				keRows = append(keRows, keAnalysisRow{
 					Key: o.Key, Size: o.Size, ETag: o.ETag, SHA256: sha,
-					CoverKey: plan.CoverKey, ProofSHA256: plan.ProofSHA256,
-					Ordinal: plan.Ordinal, ProofCount: plan.ProofCount,
+					OutputKey: row.Part.OutputKey, OutputSize: row.Part.OutputSize,
+					ProofSHA256: row.Hour.ProofSHA256,
+					Ordinal: row.Ordinal, ProofCount: row.Count,
 					Reason: reason,
 				})
 				_, err := fmt.Fprintf(cw, "%s\t%d\t%s\t%s\n", o.Key, o.Size, c, reason)

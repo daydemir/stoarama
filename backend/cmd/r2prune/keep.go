@@ -195,6 +195,8 @@ type admission struct {
 	// entirely, which is the default. It is READ-ONLY: the plan record is for
 	// review, and delete refuses any manifest naming the class.
 	kePlan *keCoverPlan
+	// keCatalog is the independently pinned catalogue the analysis binds to.
+	keCatalog *keCatalog
 	// kePlanKeys is the set of raw keys the pinned plan names. Candidacy only:
 	// admit re-proves every custody fact, and delete still refuses to execute.
 	kePlanKeys map[string]bool
@@ -474,7 +476,7 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	}
 	// The KE raw cover analysis is loaded last and only for a read-only plan. It
 	// never enables execution: delete refuses any manifest naming the class.
-	if err := a.loadKECoverAnalysis(f); err != nil {
+	if err := a.loadKECoverAnalysis(in, f); err != nil {
 		return nil, err
 	}
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
@@ -577,7 +579,7 @@ func (a *admission) loadOldGeneration(in *inputSet, f ruleFiles) error {
 // read-only by construction: it produces a class a plan may report, and delete
 // refuses any manifest naming that class. An empty acknowledgement, a wrong one,
 // or a plan given without one all leave the analysis off rather than half-on.
-func (a *admission) loadKECoverAnalysis(f ruleFiles) error {
+func (a *admission) loadKECoverAnalysis(in *inputSet, f ruleFiles) error {
 	a.kePlanKeys = nil
 	a.kePlan = nil
 	if f.keRawCoverClass == "" {
@@ -592,12 +594,31 @@ func (a *admission) loadKECoverAnalysis(f ruleFiles) error {
 	if f.keRawCoverPlan == "" {
 		return errors.New("--ke-raw-cover-class requires --ke-raw-cover-plan")
 	}
-	plan, err := loadKECoverPlan(f.keRawCoverPlan)
+	// Read the plan through the run's own inputSet, so the bytes parsed here are
+	// the same cached bytes the reviewed input digest is computed over. A separate
+	// read could hash one version and parse another.
+	src, err := in.file(f.keRawCoverPlan)
 	if err != nil {
 		return fmt.Errorf("--ke-raw-cover-plan: %w", err)
 	}
-	keys := make(map[string]bool, len(plan.byRaw))
-	for key := range plan.byRaw {
+	plan, err := loadKECoverPlan(src)
+	if err != nil {
+		return fmt.Errorf("--ke-raw-cover-plan: %w", err)
+	}
+	if f.keRawCoverCatalog == "" {
+		return errors.New("--ke-raw-cover-class requires --ke-catalog: the analysis binds the plan to the independently pinned catalogue")
+	}
+	catSrc, err := in.file(f.keRawCoverCatalog)
+	if err != nil {
+		return fmt.Errorf("--ke-catalog: %w", err)
+	}
+	catalog, err := loadKECatalog(catSrc)
+	if err != nil {
+		return fmt.Errorf("--ke-catalog: %w", err)
+	}
+	a.keCatalog = catalog
+	keys := make(map[string]bool, len(plan.partOf))
+	for key := range plan.partOf {
 		keys[key] = true
 	}
 	a.kePlan = plan
