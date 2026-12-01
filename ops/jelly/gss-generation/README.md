@@ -138,6 +138,39 @@ conditional writes and readbacks detect conflicts and explicitly report when
 reconciliation is not proven (they cannot prevent every external race or an
 untrappable process termination).
 
+## Sunny's 419 launchd publisher
+
+`publish-job.py` here is the reviewed source of
+`~/stoarama-delivery-jobs/bin/publish-job.py` on Sunny. It accepts one
+controller-reviewed candidate and runs the cycle above; it is the only thing that
+may request a 419 publication.
+
+`preflight` is read-only and is what a pre-publication check runs:
+
+* both pointers must be live and agree, and `current.json` must be the candidate
+  parent's own registry;
+* `$G/best14-days.tsv` must hash to `LEDGER_SHA`, and the installed cycle must
+  carry the `GSS_LEDGER_SHA256` handshake (otherwise it predates this release);
+* the database must have #705's `nas_keep20_publication_ready`, and the pin must
+  serve a completed Best-14 load **with the reviewed digest** — the pin's
+  generation alone proves nothing about the keep window.
+
+`check_candidate` (run again inside the claim, and once more at `preswap`) then
+requires:
+
+* the candidate build under `candidates/` carries `generation/best14-days.tsv`
+  with exactly the reviewed bytes — that is what the cycle ships and Jelly
+  re-hashes before its first upload;
+* the parent is ready, so a rollback has a served ledger. The **candidate's**
+  load is deliberately not required: it cannot exist before the swap, and the
+  swap's atomic cutover records it with the pin. Requiring it would reintroduce
+  the deadlock this release removes;
+* the removed inputs are exactly the receipted eligible runs, the added files are
+  exactly their receipted outputs, and no unrelated retained 419 file moved.
+
+`run` passes `GSS_LEDGER_SHA256=LEDGER_SHA` to the cycle. Nothing here writes a
+pointer; the claim, the cycle, and Sunny's `preswap` gate do.
+
 ## Offline validation
 
 ```sh
