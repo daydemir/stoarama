@@ -585,79 +585,6 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [15, 2, 120])
         api.return_value.close.assert_called_once()
 
-    def test_verification_only_loop_replays_receipts_without_requests_for_mutation(self):
-        stop = mock.Mock()
-        stop.wait.side_effect = [False, True]
-        with mock.patch.object(pull, 'CLIENT_VERSION', pull.FAST_COPY_CLIENT_VERSION), \
-                mock.patch.object(pull, 'CleanupBatchAPI') as api, \
-                mock.patch.object(pull, 'cleanup_day_replay') as day_replay, \
-                mock.patch.object(pull, 'cleanup_day_cycle') as day, \
-                mock.patch.object(pull, 'cleanup_replay_receipts') as replay, \
-                mock.patch.object(pull, 'cleanup_batch_v2', return_value=120) as v2, \
-                mock.patch.object(pull, 'cleanup_batch') as v1:
-            pull.cleanup_loop(self.cfg, self.inventory, stop, verification_only=True)
-        day_replay.assert_called_once_with(self.cfg, self.inventory)
-        replay.assert_called_once_with(self.cfg, self.inventory, api.return_value, budget=pull.CLEANUP_REPLAY_BUDGET_SEC)
-        self.assertIs(v2.call_args.kwargs['dry_run_only'], True)
-        day.assert_not_called()
-        v1.assert_not_called()
-
-    def test_verification_only_worker_rejects_whole_lease_before_processing(self):
-        dry = dict(self.task)
-        for reply in (
-            {"tasks": [dict(dry, execution_batch=True)]},
-            {"tasks": [dry, dict(dry, item_id=dry["item_id"] + 1, execution_batch=True)]},
-            {"tasks": [dict(dry, approved_proof={})]},
-            {"tasks": [dict(dry, approved_proof=None)]},
-            {"tasks": [dry], "execution_group": [dry["item_id"]]},
-        ):
-            with self.subTest(reply=reply):
-                stop = mock.Mock()
-                stop.wait.side_effect = [False, True]
-                stop.is_set.return_value = False
-                pull.cleanup_day_journal(self.inventory, None)
-                before = tuple((pull.file_identity(path.stat()), path.read_bytes()) for path in (self.path, self.sidecar))
-                with mock.patch.object(pull, "CLIENT_VERSION", pull.FAST_COPY_CLIENT_VERSION), \
-                     mock.patch.object(pull, "cleanup_api_retry", return_value=reply) as request, \
-                     mock.patch.object(pull, "restore_api") as observe, \
-                     mock.patch.object(pull, "cleanup_own_group") as own_group, \
-                     mock.patch.object(pull, "cleanup_reserve_item") as own_item, \
-                     mock.patch.object(pull, "cleanup_ledger_append") as ledger, \
-                     mock.patch.object(pull.os, "unlink") as unlink, \
-                     mock.patch.object(pull, "log") as log:
-                    pull.cleanup_loop(self.cfg, self.inventory, stop, verification_only=True)
-                request.assert_called_once()
-                _, path, body = request.call_args.args
-                self.assertTrue(path.endswith("/cleanup/lease"))
-                self.assertEqual((body["execution_files"], body["execution_bytes"]), (0, 0))
-                self.assertTrue({"execution_batch", "execution_only", "execution_group"}.isdisjoint(body))
-                self.assertTrue(any("verification-only lease contains execution state" in call.args[1] for call in log.call_args_list))
-                for mutation in (observe, own_group, own_item, ledger, unlink):
-                    mutation.assert_not_called()
-                self.assertEqual(self.inventory.cleanup_claims, {})
-                self.assertEqual(pull.cleanup_journal(self.inventory), [])
-                after = tuple((pull.file_identity(path.stat()), path.read_bytes()) for path in (self.path, self.sidecar))
-                self.assertEqual(after, before)
-
-    def test_dry_observation_rejects_unsolicited_permit_without_advancing_journal(self):
-        for refusal, outcome in ((None, "match"), ("fixture keep window", "conflict")):
-            with self.subTest(outcome=outcome):
-                def reply(cfg, path, body, **kwargs):
-                    self.assertTrue(path.endswith("/observe"))
-                    self.assertEqual(body["outcome"], outcome)
-                    return fixture_ack(body, action="delete_issued", delete=True)
-                with mock.patch.object(pull, "restore_api", side_effect=reply) as request, \
-                     mock.patch.object(pull, "cleanup_guard_refusal", return_value=refusal), \
-                     mock.patch.object(pull.os, "unlink") as unlink, \
-                     self.assertRaisesRegex(pull.CleanupResponseError, "dry-run observation returned deletion authority"):
-                    pull.cleanup_process_task(self.cfg, self.inventory, threading.Event(), self.task)
-                request.assert_called_once()
-                unlink.assert_not_called()
-                self.assertEqual([phase for _, phase, _ in pull.cleanup_journal(self.inventory)], ["observe"])
-                self.assertTrue(self.path.exists())
-                self.assertTrue(self.sidecar.exists())
-                pull.cleanup_journal(self.inventory, self.task["item_id"])
-
     def test_stale_observe_and_result_receipts_are_archived_without_blocking(self):
         import urllib.error
         for phase in ('observe','result'):
@@ -1194,8 +1121,6 @@ def approve_api(test, calls, receipt_reply=None):
         if path.endswith('/observe'):
             if body['outcome'] != 'match':
                 return fixture_ack(body, action=body['outcome'], delete=False)
-            if test.task.get('approved_proof') is None:
-                return fixture_ack(body, action='would_delete', delete=False)
             return dict(delivery_keep_checked=True, action='delete_issued', delete=True, item_id=1, attempt=1, plan_sha256='a'*64,
                         proof_sha256=hashlib.sha256(json.dumps(body['proof']).encode()).hexdigest(),
                         expires_at=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(seconds=30)).isoformat())

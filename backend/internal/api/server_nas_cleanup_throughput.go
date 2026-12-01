@@ -448,7 +448,7 @@ func cleanupEnableGates(ctx context.Context, tx pgx.Tx, id int64) (int, map[stri
    recovery=$4 AND outcome->>'client_version'=ANY($6) AND recovery_evidence->>'client_version'=$5,false))
    OR coalesce(recovery_evidence->>'etag','')='' END),
  count(*) FILTER (WHERE i.item->>'permit_reason'=$2) FROM nas_cleanup_items i WHERE plan_id=$1`,
-		id, nasCleanupCertifiedStitchReason, nasCleanupCertifiedStitchRecovery, cleanupRecoveryNameSizeMatched, nasFastCopyClientVersion, nasFastCopyVersions).Scan(&bad, &certified)
+		id, nasCleanupCertifiedStitchReason, nasCleanupCertifiedStitchRecovery, cleanupRecoveryNameSizeMatched, nasFastCopyClientVersion, nasCleanupRecoveryNameSizeVersions).Scan(&bad, &certified)
 	if err != nil || bad != 0 {
 		if certified != 0 {
 			return 409, map[string]any{"error": "fresh complete dry run with exact certified NAS replacement for every item required"}

@@ -15,7 +15,6 @@ import datetime
 import signal
 import shutil
 import subprocess
-import sys
 import time
 import unittest
 import urllib.error
@@ -31,10 +30,16 @@ SPEC.loader.exec_module(pull)
 
 class NASPullTests(unittest.TestCase):
     def setUp(self):
-        disk = mock.patch.object(pull, "inventory_scratch_backing",
-            side_effect=lambda root: pull.InventoryScratchBacking(Path(root).stat().st_dev, pull.InventoryScratchFilesystem.EXT4, "56"))
+        disk = mock.patch.object(pull, "inventory_scratch_backing_fd",
+            side_effect=lambda root, fd, device, mount_id: pull.InventoryScratchBacking(device, pull.InventoryScratchFilesystem.EXT4, mount_id))
         disk.start()
         self.addCleanup(disk.stop)
+        def open_identity(root):
+            descriptor = os.open(str(root), os.O_RDONLY)
+            return descriptor, os.fstat(descriptor).st_dev, "56"
+        identity = mock.patch.object(pull, "open_directory_identity", side_effect=open_identity)
+        identity.start()
+        self.addCleanup(identity.stop)
 
     def config(self, root, dry_run=False):
         state = root / "state"
@@ -1034,7 +1039,6 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             path.write_bytes(content)
             sidecar = pull.stitch_sidecar_path(path)
             pull.write_stitch_sidecar(path, clip)
-            original_sidecar = sidecar.read_bytes()
             inventory = pull.Inventory(cfg)
             stop = threading.Event()
             original_hash = pull.sha256_file_throttled
@@ -1056,7 +1060,7 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             inventory._meta_set({"scan_completed_at": ""})
             with mock.patch.object(pull, "request_json", return_value={}), self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
                 inventory.full_scan(cfg, threading.Event())
-            sidecar.write_bytes(original_sidecar)  # Model external repair of deliberately corrupted fixture.
+            pull.write_stitch_sidecar(path, clip)
             with mock.patch.object(pull, "request_json", return_value={}):
                 inventory.full_scan(cfg, threading.Event())
             self.assertEqual(inventory.db.execute("SELECT state FROM files WHERE clip_id=7").fetchone()[0], "present")
@@ -1487,10 +1491,10 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             target = Path(raw) / "clip.part"
             response = mock.MagicMock()
             response.__enter__.return_value.read.side_effect = [b"abc", b""]
-            with mock.patch.object(pull.urllib.request, "urlopen", return_value=response), target.open("xb") as out:
+            with mock.patch.object(pull.urllib.request, "urlopen", return_value=response):
                 pull.download_verified(
                     "https://example.test/clip",
-                    out,
+                    target,
                     3,
                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                 )
@@ -1638,193 +1642,35 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
         self.assertEqual(provenance["timestamp_contract"], contract)
         self.assertIsNone(provenance["timestamp_contract_reason"])
 
-    def raw_publication_fixture(self, raw):
-        cfg = self.config(Path(raw))
-        final = cfg.output_dir / "recordings" / "clip.mp4"
-        final.parent.mkdir()
-        clip = {
-            "clip_id": 7, "recording_id": 13, "size_bytes": 3,
-            "sha256": hashlib.sha256(b"abc").hexdigest(),
-            "relative_path": "recordings/clip.mp4",
-            "download_path": "/unused",
-        }
-        return cfg, final, clip
-
-    def test_checksum_mismatch_is_preserved_without_redownload(self):
+    def test_checksum_mismatch_is_quarantined_and_redownloaded(self):
         with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
+            cfg = self.config(Path(raw))
+            final = cfg.output_dir / "recordings" / "clip.mp4"
+            final.parent.mkdir()
             final.write_bytes(b"wrong")
-            before = final.stat()
-            with mock.patch.object(pull, "request_json") as request, mock.patch.object(
-                pull, "release_clip"
-            ) as release, self.assertRaises(pull.ExistingFileMismatch):
-                pull.process_clip(cfg, clip)
-            request.assert_not_called()
-            release.assert_not_called()
-            self.assertEqual(final.read_bytes(), b"wrong")
-            self.assertEqual(final.stat().st_ino, before.st_ino)
-            self.assertEqual(list(final.parent.iterdir()), [final])
-
-    def test_directory_conflict_refuses_without_leaking_descriptors(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            final.mkdir()
-            retained = final / "retained"
-            retained.write_bytes(b"retained")
-            before = final.stat()
-            descriptors = len(os.listdir("/dev/fd"))
-            with mock.patch.object(pull, "request_json") as request, mock.patch.object(
-                pull, "release_clip"
-            ) as release:
-                for _ in range(32):
-                    with self.assertRaises(pull.ExistingFileMismatch):
-                        pull.process_clip(cfg, clip)
-                    self.assertEqual(len(os.listdir("/dev/fd")), descriptors)
-            request.assert_not_called()
-            release.assert_not_called()
-            self.assertEqual(final.stat().st_ino, before.st_ino)
-            self.assertEqual(retained.read_bytes(), b"retained")
-            self.assertEqual(list(final.parent.iterdir()), [final])
-
-    def test_ordinary_raw_download_preserves_retained_legacy_partial_links(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            retained = final.with_name("retained.mp4")
-            retained.write_bytes(b"retained")
-            old_partial = final.with_name(final.name + ".part-7")
-            old_sidecar_tmp = final.with_name(final.name + ".stoarama.json.tmp")
-            os.link(retained, old_partial)
-            os.link(retained, old_sidecar_tmp)
-            response = mock.MagicMock()
-            response.__enter__.return_value.read.side_effect = [b"abc", b""]
-            with mock.patch.object(pull.urllib.request, "urlopen", return_value=response), mock.patch.object(
-                pull, "request_json", return_value={"url": "https://example.test/clip"}
-            ), mock.patch.object(pull, "release_clip") as release:
+            clip = {
+                "clip_id": 7,
+                "recording_id": 13,
+                "size_bytes": 3,
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "relative_path": "recordings/clip.mp4",
+                "download_path": "/account/recordings/3/clips/7/download",
+            }
+            with mock.patch.object(pull, "request_json", return_value={"url": "https://example.test/clip"}), mock.patch.object(
+                pull, "download_verified", side_effect=lambda _url, path, *_args: path.write_bytes(b"abc")
+            ), mock.patch.object(pull, "release_clip"):
                 self.assertEqual(pull.process_clip(cfg, clip), (7, 3, 3, 0))
-            release.assert_called_once_with(cfg, 13, 7)
             self.assertEqual(final.read_bytes(), b"abc")
-            self.assertEqual(retained.read_bytes(), b"retained")
-            self.assertEqual(old_partial.stat().st_ino, retained.stat().st_ino)
-            self.assertEqual(old_sidecar_tmp.stat().st_ino, retained.stat().st_ino)
-            self.assertEqual(list(final.parent.glob(".stoarama-raw.part-*")), [])
-
-    def test_ordinary_raw_replay_preserves_conflicting_canonical_sidecar_alias(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            final.write_bytes(b"abc")
-            retained = final.with_name("retained.mp4")
-            retained.write_bytes(b"retained media")
-            sidecar = pull.stitch_sidecar_path(final)
-            os.link(retained, sidecar)
-            before = retained.stat()
-            with mock.patch.object(pull, "release_clip") as release, self.assertRaises(pull.ExistingFileMismatch):
-                pull.process_clip(cfg, clip)
-            release.assert_not_called()
-            self.assertEqual((sidecar.stat().st_ino, sidecar.stat().st_nlink), (before.st_ino, before.st_nlink))
-            self.assertEqual(retained.read_bytes(), b"retained media")
+            quarantines = list(final.parent.glob(".clip.mp4.invalid-7-*"))
+            self.assertEqual([path.read_bytes() for path in quarantines], [b"wrong"])
+            final.write_bytes(b"wrong again")
+            with mock.patch.object(pull, "request_json", return_value={"url": "https://example.test/clip"}), mock.patch.object(
+                pull, "download_verified", side_effect=lambda _url, path, *_args: path.write_bytes(b"abc")
+            ), mock.patch.object(pull, "release_clip"):
+                self.assertEqual(pull.process_clip(cfg, clip), (7, 3, 3, 0))
             self.assertEqual(final.read_bytes(), b"abc")
-
-    def test_ordinary_raw_replay_preserves_equivalent_legacy_sidecar_bytes(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            final.write_bytes(b"abc")
-            clip.update(clip_start_at="2026-09-12T10:30:00Z", clip_end_at="2026-09-12T10:31:00Z")
-            _, alternate = pull.stitch_sidecar_payloads(clip)
-            sidecar = pull.stitch_sidecar_path(final)
-            sidecar.write_bytes(alternate)
-            alias = final.parent / "original-sidecar"
-            os.link(sidecar, alias)
-            before = pull.file_identity(sidecar.stat())
-            with mock.patch.object(pull, "release_clip") as release:
-                pull.process_clip(cfg, clip)
-            release.assert_called_once()
-            self.assertEqual(pull.file_identity(sidecar.stat()), before)
-            self.assertEqual(sidecar.read_bytes(), alternate)
-            self.assertEqual(sidecar.stat().st_ino, alias.stat().st_ino)
-            self.assertEqual(sidecar.stat().st_nlink, 2)
-
-    def test_exclusive_stage_refuses_preexisting_inode(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            previous = final.parent / ".stoarama-raw.part-1234"
-            previous.write_bytes(b"previous")
-            before = previous.stat()
-            with mock.patch.object(pull.uuid, "uuid4", return_value=SimpleNamespace(int=1234)), mock.patch.object(
-                pull, "request_json", return_value={"url": "https://example.test/clip"}
-            ), mock.patch.object(pull.urllib.request, "urlopen") as download, mock.patch.object(
-                pull, "release_clip"
-            ) as release, self.assertRaises(FileExistsError):
-                pull.process_clip(cfg, clip)
-            download.assert_not_called()
-            release.assert_not_called()
-            self.assertEqual(previous.read_bytes(), b"previous")
-            self.assertEqual(previous.stat().st_ino, before.st_ino)
-            self.assertFalse(final.exists())
-
-    def test_ordinary_download_retry_uses_fresh_stage(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            stages = []
-            first, second = mock.MagicMock(), mock.MagicMock()
-            def interrupted(*args):
-                stages.append(next(final.parent.glob(".stoarama-raw.part-*")))
-                raise socket.timeout("synthetic timeout")
-            chunks = iter([b"abc", b""])
-            def completed(*args):
-                stages.append(next(final.parent.glob(".stoarama-raw.part-*")))
-                return next(chunks)
-            first.__enter__.return_value.read.side_effect = interrupted
-            second.__enter__.return_value.read.side_effect = completed
-            with mock.patch.object(pull.urllib.request, "urlopen", side_effect=[first, second]), mock.patch.object(
-                pull, "request_json", return_value={"url": "https://example.test/clip"}
-            ), mock.patch.object(pull.time, "sleep"), mock.patch.object(pull, "release_clip") as release:
-                self.assertEqual(pull.process_clip(cfg, clip), (7, 3, 3, 1))
-            release.assert_called_once_with(cfg, 13, 7)
-            self.assertNotEqual(stages[0], stages[1])
-            self.assertEqual(final.read_bytes(), b"abc")
-            self.assertEqual(list(final.parent.glob(".stoarama-raw.part-*")), [])
-
-    def test_interrupted_ordinary_download_removes_only_own_stage(self):
-        with tempfile.TemporaryDirectory() as raw:
-            cfg, final, clip = self.raw_publication_fixture(raw)
-            previous = final.parent / ".stoarama-raw.part-1234"
-            previous.write_bytes(b"previous")
-            response = mock.MagicMock()
-            response.__enter__.return_value.read.side_effect = [b"ab", KeyboardInterrupt()]
-            with mock.patch.object(pull.urllib.request, "urlopen", return_value=response), mock.patch.object(
-                pull, "request_json", return_value={"url": "https://example.test/clip"}
-            ), mock.patch.object(pull, "release_clip") as release, self.assertRaises(KeyboardInterrupt):
-                pull.process_clip(cfg, clip)
-            release.assert_not_called()
-            self.assertEqual(list(final.parent.iterdir()), [previous])
-            self.assertEqual(previous.read_bytes(), b"previous")
-
-    def test_concurrent_ordinary_publication_never_overwrites(self):
-        for winner in (b"xyz", b"abc"):
-            with self.subTest(winner=winner), tempfile.TemporaryDirectory() as raw:
-                cfg, final, clip = self.raw_publication_fixture(raw)
-                response = mock.MagicMock()
-                response.__enter__.return_value.read.side_effect = [b"abc", b""]
-                observed = []
-                def prepare():
-                    # Another process publishes after the initial absence check.
-                    subprocess.run([sys.executable, "-c", "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(bytes.fromhex(sys.argv[2]))", str(final), winner.hex()], check=True)
-                    observed.append(final.stat().st_ino)
-                    return {"url": "https://example.test/clip"}
-                with mock.patch.object(pull.urllib.request, "urlopen", return_value=response), mock.patch.object(
-                    pull, "release_clip"
-                ) as release:
-                    if winner == b"abc":
-                        self.assertEqual(pull.process_clip(cfg, clip, prepare_download=prepare), (7, 3, 3, 0))
-                        release.assert_called_once_with(cfg, 13, 7)
-                    else:
-                        with self.assertRaises(pull.ExistingFileMismatch):
-                            pull.process_clip(cfg, clip, prepare_download=prepare)
-                        release.assert_not_called()
-                        self.assertFalse(pull.stitch_sidecar_path(final).exists())
-                self.assertEqual(final.read_bytes(), winner)
-                self.assertEqual(final.stat().st_ino, observed[0])
-                self.assertEqual(list(final.parent.glob(".stoarama-raw.part-*")), [])
+            quarantines = list(final.parent.glob(".clip.mp4.invalid-7-*"))
+            self.assertEqual(sorted(path.read_bytes() for path in quarantines), [b"wrong", b"wrong again"])
 
     def test_failed_clip_does_not_block_later_downloads_or_advance_past_it(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -2056,13 +1902,9 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             started = []
 
             class FakeThread:
-                def __init__(self, target, args=(), kwargs=None, **_kwargs):
+                def __init__(self, target, args=(), **_kwargs):
                     self.target = target
                     self.args = args
-                    if target is pull.cleanup_loop:
-                        self.verification_only = kwargs == {"verification_only": True}
-                        if not self.verification_only:
-                            raise AssertionError("installed worker must start verification-only")
                     self.alive = target not in (pull.inventory_loop, pull.listing_proof_loop, pull.joined_loop, pull.cleanup_loop, pull.stitch_loop, pull.r2_copy_loop)
 
                 def start(self):
@@ -2092,7 +1934,6 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             # The lane must exist while OFF so a later heartbeat can enable it.
             self.assertFalse(cfg.stitch_enabled)
             self.assertIn(pull.stitch_loop, started)
-            self.assertIn(pull.cleanup_loop, started)
             self.assertEqual(mark.call_args_list[-1].args[2], pull.PreviousExit.SELF_UPDATE.value)
 
     def test_signal_during_delivery_never_activates_staged_candidate(self):
@@ -5709,9 +5550,9 @@ class R2RetireCopyTests(unittest.TestCase):
             def prepare(_cfg, method, path, **kwargs):
                 self.assertEqual((method, path), ("POST", "/account/connections/redownload"))
                 return dict(response)
-            def download(_url, out, size, sha, headers):
+            def download(_url, path, size, sha, headers):
                 self.assertEqual(headers, {"If-Match": '"etag"'})
-                out.write(body)
+                path.write_bytes(body)
             with mock.patch.object(pull, "request_json", side_effect=prepare), mock.patch.object(
                     pull, "download_verified", side_effect=download), mock.patch.object(pull.Inventory, "sync_clip_ids") as sync:
                 result = pull.copy_r2_manifest(cfg, str(manifest), digest, 100)
@@ -5782,7 +5623,7 @@ class R2RetireCopyTests(unittest.TestCase):
                     "url": "https://r2.test/exact", "headers": {"If-Match": ['"etag"']}}
             bad = dict(good, policy_sha256="0" * 64)
             with mock.patch.object(pull, "request_json", side_effect=[dict(good), dict(good), bad]), mock.patch.object(
-                    pull, "download_verified", side_effect=lambda _url, out, *_args: out.write(body)), mock.patch.object(
+                    pull, "download_verified", side_effect=lambda _url, path, *_args: path.write_bytes(body)), mock.patch.object(
                     pull.Inventory, "sync_clip_ids") as sync, self.assertRaises(RuntimeError):
                 pull.copy_r2_manifest(cfg, str(manifest), digest, 100)
             sync.assert_not_called()

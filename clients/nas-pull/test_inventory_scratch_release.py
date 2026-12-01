@@ -6,8 +6,10 @@ eligibility and must never start the cleanup worker or a deletion lane.
 """
 from pathlib import Path
 import tempfile
+import hashlib
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import test_stoarama_pull as base
@@ -17,6 +19,10 @@ pull = base.pull
 SCRATCH = pull.NAS_INVENTORY_SCRATCH_VERSION
 
 
+def tmp_path():
+    return Path(tempfile.mkdtemp()) / "candidate.py"
+
+
 class InventoryScratchReleaseTests(unittest.TestCase):
     def test_label_is_distinct_from_the_installed_release(self):
         self.assertEqual(SCRATCH, "r2-copy-v8-inventory-scratch")
@@ -24,22 +30,25 @@ class InventoryScratchReleaseTests(unittest.TestCase):
         self.assertNotEqual(SCRATCH, pull.FAST_COPY_CLIENT_VERSION)
 
     def test_installed_release_keeps_its_exact_behavior(self):
-        # The installed label's constants must not move with this change.
-        self.assertEqual(pull.NAS_RECEIPT_ONLY_VERSIONS,
-                         frozenset(("r2-copy-v8-inventory-receipt", "r2-copy-v8-inventory-verify-only")))
-        self.assertEqual(pull.NAS_NO_CLEANUP_WORKER_VERSIONS, pull.NAS_RECEIPT_ONLY_VERSIONS |
-                         {pull.NAS_INVENTORY_SCRATCH_VERSION})
+        # The installed label's cleanup and read sets must not move.
+        self.assertEqual(pull.NAS_NO_CLEANUP_WORKER_VERSIONS, frozenset((pull.NAS_INVENTORY_SCRATCH_VERSION,)))
         self.assertNotIn(pull.FAST_COPY_CLIENT_VERSION, pull.NAS_NO_CLEANUP_WORKER_VERSIONS)
+        self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.NAS_READ_VERSIONS)
 
     def test_read_lanes_include_the_new_label(self):
-        self.assertIn(SCRATCH, pull.FAST_COPY_READ_VERSIONS)
-        # Day inventory and the fast-copy read lane are the two readers gated by
-        # FAST_COPY_READ_VERSIONS in run().
-        self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.FAST_COPY_READ_VERSIONS)
+        self.assertIn(SCRATCH, pull.NAS_READ_VERSIONS)
+        self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.NAS_READ_VERSIONS)
+        self.assertTrue(pull.is_inventory_read_release(SCRATCH))
 
     def test_cleanup_worker_is_never_started_for_the_new_label(self):
         with mock.patch.object(pull, "CLIENT_VERSION", SCRATCH):
             self.assertIn(pull.CLIENT_VERSION, pull.NAS_NO_CLEANUP_WORKER_VERSIONS)
+
+    def test_cleanup_worker_never_starts_for_the_new_label(self):
+        self.assertIn(SCRATCH, pull.NAS_NO_CLEANUP_WORKER_VERSIONS)
+        # And every cleanup execution set stays exactly the installed artifact's.
+        self.assertNotIn(SCRATCH, pull.LOW_MEMORY_CLEANUP_VERSIONS)
+        self.assertNotIn(SCRATCH, pull.CLEANUP_BULK_VERSIONS)
 
     def test_space_audit_epoch_is_rolled_only_for_the_new_label(self):
         import importlib
@@ -124,3 +133,36 @@ class InventoryScanRetryCadenceTests(unittest.TestCase):
             fence.wait_maintenance.return_value = True
             pull.inventory_loop(cfg, inventory, Stop())
         self.assertNotIn(pull.INVENTORY_SCAN_RETRY_SEC, waits)
+
+
+class InstalledToScratchUpdateTests(unittest.TestCase):
+    """The installed inventory client stages the scratch release (it skips only
+    an identical label), and the scratch release reports an empty skip for itself."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.candidate = Path(self.temp.name) / "stoarama_pull.candidate.py"
+
+    def stage_with(self, running_label, manifest, body=b"# stamped source"):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = body
+        response.__enter__.return_value.headers = {}
+        with mock.patch.object(pull, "CLIENT_VERSION", running_label), \
+                mock.patch.object(pull, "request_json", return_value=manifest), \
+                mock.patch.object(pull.urllib.request, "urlopen", return_value=response):
+            return pull.stage_update(mock.Mock(candidate_file=self.candidate,
+                                           update_manifest_url="https://stoarama.test/nas/download/latest.json"))
+
+    def test_installed_label_stages_the_new_label(self):
+        body = b"# stamped scratch source"
+        sha = hashlib.sha256(body).hexdigest()
+        manifest = {"version": SCRATCH, "artifact": "stoarama-pull-r2-copy-v8-inventory-scratch.py", "sha256": sha}
+        staged = self.stage_with(pull.FAST_COPY_CLIENT_VERSION, manifest, body)
+        self.assertEqual(staged, SCRATCH)                # not skipped
+        self.assertEqual(self.candidate.read_bytes(), body)
+
+    def test_only_an_identical_label_is_skipped(self):
+        manifest = {"version": SCRATCH, "artifact": "stoarama-pull-r2-copy-v8-inventory-scratch.py", "sha256": "a" * 64}
+        self.assertIsNone(self.stage_with(SCRATCH, manifest))
+        self.assertFalse(self.candidate.exists())

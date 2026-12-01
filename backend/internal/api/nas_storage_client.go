@@ -22,7 +22,10 @@ func SupportsNASStorageBudget(version string) bool {
 	}
 }
 func nasStorageBudgetVersion(version string) string {
-	if SupportsNASStorageBudget(version) || nasReceiptOnlyCopyVersion(version) {
+	// The inventory-scratch label is the inventory release plus a client-side
+	// scratch fix. It keeps the same nonce-bound storage evidence contract, so
+	// its heartbeat must keep receiving and proving a storage challenge.
+	if SupportsNASStorageBudget(version) || nasReceiptOnlyCopyVersion(version) || version == nasInventoryScratchClientVersion {
 		return version
 	}
 	return ""

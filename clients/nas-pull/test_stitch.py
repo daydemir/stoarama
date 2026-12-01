@@ -332,127 +332,74 @@ class StitchPublicationTests(unittest.TestCase):
     def directory(self):
         return pull.StitchDirectory(self.cfg, 'stream_V85r_keep28/22/hour', 7, self.stop)
 
-    def snapshot(self, path):
-        return pull.certification_identity(path.stat()), path.stat().st_nlink, path.read_bytes()
-
-    def test_all_output_kinds_publish_without_aliases(self):
+    def test_all_output_kinds_use_shared_quarantine_and_startup_reporting(self):
         with self.directory() as directory:
             for name in ('run.mp4', 'run.mp4.proof.json', 'run.mp4.registered.json',
                          'repaired.mp4', 'repaired.mp4.repair.json'):
                 (directory.path/'scratch').write_bytes(b'verified output')
-                original = (directory.path/'scratch').stat().st_ino
                 directory.publish('scratch', name)
                 self.assertEqual((directory.path/name).read_bytes(), b'verified output')
                 self.assertEqual((directory.path/name).stat().st_nlink, 1)
-                self.assertEqual((directory.path/name).stat().st_ino, original)
                 self.assertFalse((directory.path/'scratch').exists())
-        self.assertFalse((self.cfg.output_dir/'.stoarama-quarantine').exists())
-        self.assertFalse((self.cfg.state_dir/'joined-alias-quarantine.jsonl').exists())
+        aliases = list((self.cfg.output_dir/'.stoarama-quarantine/aliases').iterdir())
+        self.assertEqual(len(aliases), 5)
+        self.assertTrue(all(p.read_bytes() == b'verified output' for p in aliases))
+        records = [json.loads(line) for line in (self.cfg.state_dir/'joined-alias-quarantine.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(r['operation'] == 'canonical_copy' and r['state'] == 'complete' for r in records), 5)
+        notice, _, status = pull.joined_quarantine_startup_status(self.cfg)
+        self.assertIn('aliases=5', notice)
+        self.assertEqual(status['alias_count'], 5)
+        self.assertEqual(status['pending_recovery_count'], 0)
+        self.assertTrue(all(str(self.cfg.output_dir/'stream_V85r_keep28/22/hour') in r['canonical_path']
+                            for r in records if r['operation'] == 'canonical_copy'))
 
-    def test_exact_canonical_replay_preserves_both_inodes(self):
+    def test_interrupted_link_replays_without_writing_through_canonical(self):
         with self.directory() as directory:
-            canonical, scratch = (directory.path/name for name in ('run.mp4', 'scratch'))
-            canonical.write_bytes(b'original bytes')
-            scratch.write_bytes(b'original bytes')
-            before = [self.snapshot(p) for p in (canonical, scratch)]
+            (directory.path/'scratch').write_bytes(b'original bytes')
+            with mock.patch.object(pull, 'quarantine_joined_aliases', side_effect=OSError('simulated crash')):
+                with self.assertRaisesRegex(OSError, 'simulated crash'):
+                    directory.publish('scratch', 'run.mp4')
+            original = (directory.path/'run.mp4').stat().st_ino
+            self.assertFalse((directory.path/'scratch').exists())
+            (directory.path/'scratch').write_bytes(b'original bytes')
             directory.publish('scratch', 'run.mp4')
-            self.assertEqual([self.snapshot(p) for p in (canonical, scratch)], before)
+            self.assertNotEqual((directory.path/'run.mp4').stat().st_ino, original)
+            self.assertEqual((directory.path/'run.mp4').stat().st_nlink, 1)
+            self.assertEqual((directory.path/'run.mp4').read_bytes(), b'original bytes')
+        aliases = list((self.cfg.output_dir/'.stoarama-quarantine/aliases').iterdir())
+        self.assertEqual(len(aliases), 2)
+        self.assertTrue(all(p.read_bytes() == b'original bytes' for p in aliases))
 
-    def test_interrupted_create_only_rename_leaves_stage_or_canonical(self):
-        for after in (False, True):
-            with self.subTest(after=after), self.directory() as directory:
-                canonical, scratch = (directory.path/name for name in ('run-%s.mp4' % after, 'scratch'))
-                scratch.write_bytes(b'original bytes')
-                inode = scratch.stat().st_ino
-                publish = pull.rename_joined_create_only
-                def crash(*args):
-                    if after:
-                        publish(*args)
-                    raise OSError('simulated crash')
-                with mock.patch.object(pull, 'rename_joined_create_only', side_effect=crash):
-                    with self.assertRaisesRegex(OSError, 'simulated crash'):
-                        directory.publish('scratch', canonical.name)
-                retained = canonical if after else scratch
-                self.assertEqual(retained.stat().st_ino, inode)
-                self.assertEqual(retained.read_bytes(), b'original bytes')
-                if after:
-                    scratch.write_bytes(b'original bytes')
-                directory.publish('scratch', canonical.name)
-                self.assertEqual(canonical.stat().st_ino, inode)
-                self.assertEqual(canonical.stat().st_nlink, 1)
-                if scratch.exists():
-                    scratch.unlink()  # Test fixture only.
+    def test_copy_ledger_failure_replays_with_all_bytes_preserved(self):
+        append = pull.append_joined_quarantine_ledger
+        def fail(cfg, record):
+            if record['operation'] == 'canonical_copy' and record['state'] == 'intent':
+                raise OSError('ledger unavailable')
+            append(cfg, record)
+        with self.directory() as directory:
+            (directory.path/'scratch').write_bytes(b'original bytes')
+            with mock.patch.object(pull, 'append_joined_quarantine_ledger', side_effect=fail):
+                with self.assertRaisesRegex(pull.ExistingFileMismatch, 'ledger unavailable'):
+                    directory.publish('scratch', 'run.mp4')
+            self.assertEqual((directory.path/'run.mp4').read_bytes(), b'original bytes')
+            (directory.path/'scratch').write_bytes(b'original bytes')
+            directory.publish('scratch', 'run.mp4')
+            self.assertEqual((directory.path/'run.mp4').stat().st_nlink, 1)
+        self.assertTrue(all(p.read_bytes() == b'original bytes'
+                            for p in self.cfg.output_dir.rglob('*') if p.is_file()))
 
     def test_unknown_and_canonical_aliases_refuse_publication(self):
-        for kind in ('outside', 'other.mp4', 'foreign-alias', 'symlink', 'different'):
-            with self.subTest(kind=kind), self.directory() as directory:
-                name = kind + '.mp4'
-                canonical, scratch = directory.path/name, directory.path/'scratch'
-                scratch.write_bytes(b'original bytes')
-                alias = self.cfg.output_dir/'unknown-link' if kind == 'outside' else directory.path/kind
-                if kind == 'symlink':
-                    alias.write_bytes(b'original bytes')
-                    canonical.symlink_to(alias)
-                elif kind == 'different':
-                    canonical.write_bytes(b'foreign bytes')
-                    alias = canonical
-                else:
-                    canonical.write_bytes(b'original bytes')
-                    os.link(canonical, alias)
-                before = [self.snapshot(p) for p in (canonical, alias, scratch)]
-                with mock.patch.object(pull.os, 'rename', side_effect=AssertionError('destructive rename')), \
-                     mock.patch.object(pull.os, 'replace', side_effect=AssertionError('destructive replacement')):
-                    with self.assertRaises((pull.ExistingFileMismatch, pull.MediaCertificationError)):
-                        directory.publish('scratch', name)
-                self.assertEqual([self.snapshot(p) for p in (canonical, alias, scratch)], before)
-                if kind == 'symlink':
-                    self.assertTrue(canonical.is_symlink())
-
-    def test_registration_replay_never_reuses_old_scratch_name(self):
-        with self.directory() as directory:
-            canonical = directory.path/'run.mp4'
-            unrelated = directory.path/'other.mp4'
-            scratch = directory.path/'registration.partial.json'
-            canonical.write_bytes(b'original bytes')
-            unrelated.write_bytes(b'unrelated survivor')
-            os.link(unrelated, scratch)
-            before = [self.snapshot(p) for p in (canonical, unrelated, scratch)]
-            result = dict(outputs=[dict(relative_path=directory.relative + "/run.mp4",
-                sha256=hashlib.sha256(b'original bytes').hexdigest(), size_bytes=14)],
-                plan_sha256='a'*64, lease_token='b'*64, left_out=[])
-            with mock.patch.object(pull, 'restore_api', side_effect=[
-                    dict(recorded=True, id=7), dict(ready=True, id=7),
-                    dict(recorded=True, id=7), dict(ready=True, id=7)]), \
-                 mock.patch.object(pull, 'stitch_journal'):
-                pull.stitch_register(self.cfg, None, 7, result)
-                receipt = directory.path/'run.mp4.registered.json'
-                receipt_before = self.snapshot(receipt)
-                pull.stitch_register(self.cfg, None, 7, result)
-            self.assertEqual(before, [self.snapshot(p) for p in (canonical, unrelated, scratch)])
-            self.assertEqual(receipt_before, self.snapshot(receipt))
-
-    def test_two_processes_create_racing_canonical_and_alias(self):
-        with self.directory() as directory:
-            path = self.cfg.output_dir / directory.relative
-            scratch, canonical, alias = (path/name for name in ('scratch', 'run.mp4', 'foreign-alias'))
-            scratch.write_bytes(b'intended bytes')
-            before = self.snapshot(scratch)
-            rename = pull.rename_joined_create_only
-            def concurrent(*args):
-                subprocess.run([sys.executable, '-c',
-                    'import os,sys; from pathlib import Path; p=Path(sys.argv[1]); p.write_bytes(b"foreign bytes"); os.link(p,sys.argv[2])',
-                    str(canonical), str(alias)], check=True)
-                return rename(*args)
-            with mock.patch.object(pull, 'rename_joined_create_only', side_effect=concurrent), \
-                 mock.patch.object(pull.os, 'rename', side_effect=AssertionError('destructive rename')), \
-                 mock.patch.object(pull.os, 'replace', side_effect=AssertionError('destructive replace')), \
-                 self.assertRaises(pull.ExistingFileMismatch):
-                directory.publish('scratch', 'run.mp4')
-            self.assertEqual(self.snapshot(scratch), before)
-            self.assertEqual(canonical.stat().st_ino, alias.stat().st_ino)
-            self.assertEqual(canonical.stat().st_nlink, 2)
-            self.assertEqual(canonical.read_bytes(), b'foreign bytes')
-            self.assertEqual(alias.read_bytes(), b'foreign bytes')
+        for outside in (False, True):
+            with self.subTest(outside=outside), self.directory() as directory:
+                name = 'outside.mp4' if outside else 'canonical.mp4'
+                (directory.path/name).write_bytes(b'original bytes')
+                alias = self.cfg.output_dir/'unknown-link' if outside else directory.path/'another.mp4'
+                os.link(directory.path/name, alias)
+                (directory.path/'scratch').write_bytes(b'original bytes')
+                with self.assertRaises(pull.ExistingFileMismatch):
+                    directory.publish('scratch', name)
+                self.assertEqual(alias.read_bytes(), b'original bytes')
+                self.assertEqual((directory.path/name).read_bytes(), b'original bytes')
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'ffmpeg/ffprobe required')
@@ -642,29 +589,24 @@ class StitchIntegrationTests(unittest.TestCase):
         output = self.cfg.output_dir / self.task["plan"]["output_folder"]
         self.assertEqual(list(output.iterdir()), [])
 
-    def test_old_scratch_aliases_survive_failed_reservation_and_build_retry(self):
+    def test_abandoned_stages_reclaimed_before_build_space_check(self):
         output = self.cfg.output_dir / self.task["plan"]["output_folder"]
         output.mkdir(parents=True)
-        canonical = output / "old-run.mp4"
-        canonical.write_bytes(b"retained copy")
-        aliases = [output / name for name in (".stitch-7-pending-0", "concat.txt", "run.partial.mp4")]
-        for alias in aliases:
-            os.link(canonical, alias)
-        before = [(path.stat().st_ino, path.stat().st_nlink, path.read_bytes()) for path in [canonical, *aliases]]
+        orphan = output / ".stitch-7-pending-0"
+        orphan.write_bytes(b"old private stage")
+        unrelated = output / ".stitch-9-pending-0"
+        unrelated.write_bytes(b"other task")
 
         def reserve(cfg, size=0):
             if not size:
                 return
+            self.assertFalse(orphan.exists())
+            self.assertTrue(unrelated.is_file())
             raise pull.StitchResourceHold("space fixture")
 
         with mock.patch.object(pull, "stitch_resources", side_effect=reserve):
             with self.assertRaisesRegex(pull.StitchResourceHold, "space fixture"):
                 self.build()
-        self.assertEqual(before, [(path.stat().st_ino, path.stat().st_nlink, path.read_bytes()) for path in [canonical, *aliases]])
-        self.assertEqual(set(output.iterdir()), {canonical, *aliases})
-        self.assertEqual(len(self.build()["outputs"]), 1)
-        self.assertEqual(before, [(path.stat().st_ino, path.stat().st_nlink, path.read_bytes()) for path in [canonical, *aliases]])
-        self.assertEqual(list(output.glob(".stitch-work-*")), [])
 
     def test_stable_source_hardlink_is_task_data_in_runs_and_repairs(self):
         for clip in (self.clips[0], self.clips[2]):

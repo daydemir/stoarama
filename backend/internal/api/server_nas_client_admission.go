@@ -106,7 +106,18 @@ var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCle
 // Only these releases receive Keep Everything day permits (names mode).
 var nasCleanupDayKEVersions = []string{nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
 
+// The fast raw-copy lane. The inventory-scratch label belongs here: it is the
+// inventory release plus a client scan fix and keeps that read/copy contract.
 var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+
+// Releases whose name+size recovery may stand as cleanup evidence. The
+// inventory-scratch label is deliberately absent: it can observe, but it must
+// never authorise a deletion, so it cannot supply cleanup recovery evidence.
+var nasCleanupRecoveryNameSizeVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+
+func nasCleanupRecoveryNameSizeLine(version string) bool {
+	return slices.Contains(nasCleanupRecoveryNameSizeVersions, version)
+}
 
 // Only these releases receive day-directory permits.
 var nasCleanupDayVersions = []string{nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}

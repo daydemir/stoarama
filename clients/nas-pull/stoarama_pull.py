@@ -59,20 +59,22 @@ KEEP20_CLEANUP_CLIENT_VERSION = "r2-copy-v8-keep20-cleanup"
 # leases NAS-only stitched-output restores, and leases read-only stream-day
 # inventories.
 FAST_COPY_CLIENT_VERSION = "r2-copy-v8-inventory"
-# The inventory-scratch release is the installed inventory line with one defect
-# fixed: the inventory scratch mount is identified by its Linux mount id from
-# the open state directory, not by a device-number match that btrfs subvolumes
-# fail. It is a distinct immutable label so the installed release's admission,
-# artifact and behavior stay byte-for-byte unchanged. It keeps the inventory
-# release's read, raw-copy, stream-day inventory and space-audit lanes, and it
-# is never admitted for cleanup execution, so it can delete nothing.
+# The inventory-scratch release is the installed inventory artifact with exactly
+# one defect fixed: the full-scan scratch mount is identified by the Linux mount
+# id of the state directory's own open descriptor instead of a device-number
+# match that btrfs subvolumes fail. It is a distinct immutable label so
+# stage_update does not skip it and the installed artifact stays untouched.
+# Every other behavior, including the joined-sidecar recovery paths, is the
+# installed artifact's; it never starts the cleanup worker, so it cannot delete.
 NAS_INVENTORY_SCRATCH_VERSION = "r2-copy-v8-inventory-scratch"
-NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
-NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
-NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION))
-# Releases that must not start the physical cleanup worker at all.
-NAS_NO_CLEANUP_WORKER_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {NAS_INVENTORY_SCRATCH_VERSION}
-FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, NAS_INVENTORY_SCRATCH_VERSION}
+NAS_READ_VERSIONS = frozenset((FAST_COPY_CLIENT_VERSION, NAS_INVENTORY_SCRATCH_VERSION))
+NAS_NO_CLEANUP_WORKER_VERSIONS = frozenset((NAS_INVENTORY_SCRATCH_VERSION,))
+
+
+def is_inventory_read_release(version):
+    """The installed inventory release and its scan-fix successor share every
+    read/copy lane; the newer label adds no authority, only the scratch fix."""
+    return version in NAS_READ_VERSIONS
 LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION))
 CLEANUP_CERTIFIED_STITCH_REASON = "durham_stitch_certified"
 CLEANUP_CERTIFIED_STITCH_RECOVERY = "nas_stitch_certified"
@@ -92,9 +94,8 @@ DEFAULT_MIN_FREE_BYTES = 1_250_000_000_000
 CAPACITY_RESUME_HYSTERESIS_BYTES = 100_000_000_000
 UPDATE_INTERVAL_SEC = 600
 INVENTORY_SCAN_INTERVAL_SEC = 24 * 60 * 60
-# A failed full scan is retried soon instead of a full day later. A successful
-# pass keeps the 24h cadence. A scan that only stopped because the process is
-# shutting down is not a failure and must not shorten the next cadence.
+# A failed full scan is retried soon instead of a full day later; a successful
+# pass keeps the 24h cadence. A scan stopped only by shutdown is not a failure.
 INVENTORY_SCAN_RETRY_SEC = 15 * 60
 INVENTORY_SYNC_BATCH = 200
 INVENTORY_SHUTDOWN_TIMEOUT_SEC = HTTP_TIMEOUT_SEC + 5
@@ -716,8 +717,7 @@ class StitchSwitches:
     def __init__(self):
         # Both low-memory literals are copy-only; the tuple keeps this class
         # loadable as an isolated contract fixture.
-        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION) and
-                              CLIENT_VERSION not in FAST_COPY_READ_VERSIONS and
+        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION) and
                               env_str("STOARAMA_V85_STITCH_ENABLED", "true").lower() == "true")
         self.local_deletion_enabled = env_str("STOARAMA_V85_STITCH_DELETION_ENABLED", "true").lower() == "true"
         cancel = threading.Event()
@@ -795,7 +795,7 @@ class Config:
         self.poll_interval_sec = env_int("STOARAMA_POLL_INTERVAL_SEC", 60)
         self.download_workers = env_int("STOARAMA_DOWNLOAD_WORKERS", DEFAULT_DOWNLOAD_WORKERS)
         self.restore_workers = env_int("STOARAMA_RESTORE_WORKERS", DEFAULT_RESTORE_WORKERS)
-        if CLIENT_VERSION in FAST_COPY_READ_VERSIONS:
+        if is_inventory_read_release(CLIENT_VERSION):
             self.fast_copy_reread = env_str("STOARAMA_R2_FAST_COPY_REREAD", "false").lower() == "true"
         self.inventory_scan_interval_sec = env_int("STOARAMA_INVENTORY_SCAN_INTERVAL_SEC", INVENTORY_SCAN_INTERVAL_SEC)
         # Hash throughput already bounds disk pressure. An additional per-file
@@ -953,23 +953,23 @@ INVENTORY_MOUNTINFO_MAX_BYTES = 1024 * 1024
 
 
 class InventoryScratchBacking(NamedTuple):
-    """Immutable identity of the scratch mount, stable across one scan pass.
+    """Immutable identity of the scratch mount across one scan pass.
 
     device and filesystem alone cannot detect a bind mount replaced by another
     mount of the same filesystem: both keep the same st_dev and fstype while the
-    directory beneath now belongs to a different mount. mount_id is the Linux
-    mount id from the open descriptor, so the pair is compared on all three.
+    directory beneath belongs to a different mount. mount_id comes from the open
+    descriptor, so the identity is compared on all three.
     """
     device: int
     filesystem: "InventoryScratchFilesystem"
     mount_id: str
 
 
-def inventory_scratch_mount_diagnostics(root, mount_id=None, device=None, row=None):
+def inventory_scratch_mount_diagnostics(root, mount_id=None, device=None, mount=None, filesystem=None):
     """Bounded, non-secret mount facts for a refused scratch directory."""
     return dict(path=str(root), mount_id=mount_id,
                 st_dev="%d:%d" % (os.major(device), os.minor(device)) if device is not None else None,
-                mount_point=None if row is None else row[1], filesystem=None if row is None else row[2])
+                mount_point=mount, filesystem=filesystem)
 
 
 def inventory_mount_rows():
@@ -986,22 +986,26 @@ def inventory_mount_rows():
         head, tail = fields.split(), filesystem.split()
         if len(head) < 6 or not tail:
             raise InventoryProgressError("inventory scratch mount metadata invalid")
-        mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), head[4])
-        rows.append((head[0], mount, tail[0]))
+        rows.append((head[0], re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), head[4]), tail[0]))
     return rows
 
 
 def open_directory_identity(path):
-    """(fd, st_dev, Linux mount id) for a directory, from its own open descriptor."""
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(str(path), flags)
+    """(fd, st_dev, Linux mount id) from the directory's own open descriptor.
+
+    The caller owns the returned descriptor and must close it. The mount id is
+    Linux-specific (st_dev cannot distinguish a btrfs subvolume); elsewhere the
+    device number stands in so the same code path still qualifies a mount.
+    """
+    descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) |
+                         getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
         device = os.fstat(descriptor).st_dev
-        mount_id = None
-        if sys.platform.startswith("linux"):
-            with open("/proc/self/fdinfo/%d" % descriptor, encoding="ascii") as metadata:
-                mount_id = next((row.split()[1] for row in metadata.read(65536).splitlines()
-                                 if row.startswith("mnt_id:")), None)
+        if not sys.platform.startswith("linux"):
+            return descriptor, device, "%d:%d" % (os.major(device), os.minor(device))
+        with open("/proc/self/fdinfo/%d" % descriptor, encoding="ascii") as metadata:
+            mount_id = next((row.split()[1] for row in metadata.read(65536).splitlines()
+                             if row.startswith("mnt_id:")), None)
         if mount_id is None:
             raise InventoryProgressError("inventory scratch mount identity is unavailable")
         return descriptor, device, mount_id
@@ -1013,44 +1017,50 @@ def open_directory_identity(path):
 def inventory_scratch_backing(root):
     """Require positive disk backing, not a FILE pragma on an unknown /tmp.
 
-    The state volume is identified by the Linux mount id that belongs to the
-    directory's own open descriptor (/proc/self/fdinfo), then resolved to its
-    mountinfo row. Matching mountinfo by st_dev major:minor is not sufficient:
-    a btrfs subvolume reports a device number no mountinfo row carries, so a
-    correct disk-backed directory was previously refused as unknown and every
-    full inventory scan died before its first row.
+    Opens the directory once, qualifies that exact descriptor, and closes it.
+    Callers that keep working in the directory must instead pin their own fd and
+    use inventory_scratch_backing_fd, so validation and use share one mount.
     """
     root = Path(root).resolve(strict=True)
     descriptor, device, mount_id = open_directory_identity(root)
     try:
-        rows = inventory_mount_rows()
-        matches = [row for row in rows if row[0] == mount_id]
-        if not matches:
-            raise InventoryProgressError("inventory scratch mount id is absent from mountinfo: %s" %
-                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id, device),
-                                                    sort_keys=True))
-        mount_id_, mount, name = max(matches, key=lambda row: len(Path(row[1]).parts))
-        if not (root == Path(mount) or Path(mount) in root.parents):
-            raise InventoryProgressError("inventory scratch mount does not contain its directory: %s" %
-                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id_, device,
-                                                                                        (mount_id_, mount, name)),
-                                                    sort_keys=True))
-        try:
-            filesystem = InventoryScratchFilesystem(name)
-        except ValueError:
-            raise InventoryProgressError("inventory scratch requires disk-backed storage: %s" %
-                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id_, device,
-                                                                                        (mount_id_, mount, name)),
-                                                    sort_keys=True)) from None
-        storage = os.fstatvfs(descriptor)
-        if storage.f_bavail * (storage.f_frsize or storage.f_bsize) < 1024**3:
-            raise InventoryProgressError("inventory scratch reserve reached: %s" %
-                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id_, device,
-                                                                                        (mount_id_, mount, name)),
-                                                    sort_keys=True))
-        return InventoryScratchBacking(device, filesystem, mount_id_)
+        return inventory_scratch_backing_fd(root, descriptor, device, mount_id)
     finally:
         os.close(descriptor)
+
+
+def inventory_scratch_backing_fd(root, descriptor, device, mount_id):
+    """Qualify an already-open directory descriptor; never closes it.
+
+    The mount is identified by the descriptor's Linux mount id, resolved to its
+    mountinfo row. Matching mountinfo by st_dev major:minor is not enough: a
+    btrfs subvolume reports a device number no row carries, so a disk-backed
+    directory was refused as unknown and every full scan died before its first
+    row.
+    """
+    root = Path(root).resolve(strict=True)
+    rows = [row for row in inventory_mount_rows() if row[0] == mount_id]
+    if not rows:
+        raise InventoryProgressError("inventory scratch mount id is absent from mountinfo: %s" %
+                                     json.dumps(inventory_scratch_mount_diagnostics(root, mount_id, device),
+                                                sort_keys=True))
+    mount_id, mount, name = max(rows, key=lambda row: len(Path(row[1]).parts))
+    if not (root == Path(mount) or Path(mount) in root.parents):
+        raise InventoryProgressError("inventory scratch mount does not contain its directory: %s" %
+                                     json.dumps(inventory_scratch_mount_diagnostics(
+                                         root, mount_id, device, mount, name), sort_keys=True))
+    try:
+        filesystem = InventoryScratchFilesystem(name)
+    except ValueError:
+        raise InventoryProgressError("inventory scratch requires disk-backed storage: %s" %
+                                     json.dumps(inventory_scratch_mount_diagnostics(
+                                         root, mount_id, device, mount, name), sort_keys=True)) from None
+    storage = os.fstatvfs(descriptor)
+    if storage.f_bavail * (storage.f_frsize or storage.f_bsize) < 1024**3:
+        raise InventoryProgressError("inventory scratch reserve reached: %s" %
+                                     json.dumps(inventory_scratch_mount_diagnostics(
+                                         root, mount_id, device, mount, name), sort_keys=True))
+    return InventoryScratchBacking(device, filesystem, mount_id)
 
 
 class InventoryPathIndex:
@@ -1058,16 +1068,26 @@ class InventoryPathIndex:
     def __init__(self, cfg):
         self.root = Path(cfg.state_dir).resolve(strict=True)
         self.pending = 0
+        self.root_fd = None
+        self.backing = None
 
     def __enter__(self):
-        self.backing = inventory_scratch_backing(self.root)
-        storage = os.statvfs(self.root)
-        log("INFO", "inventory path index qualified filesystem=%s device=%d mount_id=%s free_bytes=%d" %
-            (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
-             storage.f_bavail * storage.f_frsize))
+        # Keep the validated directory descriptor open for the whole pass. The
+        # scratch tempdir and SQLite file are created, used and removed through
+        # that same fd (/proc/self/fd/N), so a remount or replacement of the
+        # state path between validation and creation cannot redirect the work
+        # onto a different filesystem.
+        self.root_fd, device, mount_id = open_directory_identity(self.root)
         self.resources = ExitStack()
         try:
-            directory = self.resources.enter_context(tempfile.TemporaryDirectory(prefix="inventory-paths-", dir=self.root))
+            self.backing = inventory_scratch_backing_fd(Path(self.root), self.root_fd, device, mount_id)
+            storage = os.fstatvfs(self.root_fd)
+            log("INFO", "inventory path index qualified filesystem=%s device=%d mount_id=%s free_bytes=%d" %
+                (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
+                 storage.f_bavail * (storage.f_frsize or storage.f_bsize)))
+            anchor = Path("/proc/self/fd/%d" % self.root_fd) if sys.platform.startswith("linux") else self.root
+            directory = self.resources.enter_context(
+                tempfile.TemporaryDirectory(prefix="inventory-paths-", dir=anchor))
             self.db = sqlite3.connect(str(Path(directory) / "paths.sqlite3"))
             self.resources.callback(self.db.close)
             self.db.execute("PRAGMA cache_size=-2048")
@@ -1075,17 +1095,14 @@ class InventoryPathIndex:
             return self
         except BaseException:
             self.resources.close()
+            os.close(self.root_fd)
+            self.root_fd = None
             raise
 
     def checkpoint(self):
-        current = inventory_scratch_backing(self.root)
-        if current != self.backing:
-            # A bind mount replaced by another mount of the same filesystem keeps
-            # both device and fstype; only mount_id exposes that swap.
-            raise InventoryProgressError(
-                "inventory scratch backing changed from filesystem=%s device=%d mount_id=%s to filesystem=%s device=%d mount_id=%s" %
-                (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
-                 current.filesystem.value, current.device, current.mount_id))
+        if inventory_scratch_backing_fd(Path(self.root), self.root_fd, self.backing.device,
+                                        self.backing.mount_id) != self.backing:
+            raise InventoryProgressError("inventory scratch backing changed")
         self.db.commit()
         self.pending = 0
 
@@ -1100,6 +1117,9 @@ class InventoryPathIndex:
 
     def __exit__(self, *_):
         self.resources.close()
+        if self.root_fd is not None:
+            os.close(self.root_fd)
+            self.root_fd = None
 
 
 class Inventory:
@@ -1995,9 +2015,8 @@ def inventory_loop(cfg, inventory, stop_event):
                     return
                 inventory.full_scan(cfg, stop_event)
         except Exception as exc:
-            # Do NOT retry a scan that stopped only because the process is
-            # shutting down: that is not a failure, and shortening the cadence
-            # around every restart would defeat the 24h success interval.
+            # A scan stopped only by shutdown is not a failure and must not
+            # shorten the next cadence.
             if not stop_event.is_set():
                 log("WARN", "inventory scan/sync failed: %s; retrying in %ds" % (exc, INVENTORY_SCAN_RETRY_SEC))
                 stop_event.wait(INVENTORY_SCAN_RETRY_SEC)
@@ -2036,7 +2055,6 @@ class Runtime:
         self.list_succeeded = False
         self.stable_marked = False
         self.release_candidate_at_start = bool(getattr(cfg, "is_candidate", False))
-        self.release_cfg = cfg
         self.inventory = inventory
         # Remote authorization is process-local and fail-closed. A restart must
         # negotiate again; no manifest, environment, or progress file enables it.
@@ -2373,10 +2391,6 @@ class Runtime:
                     raise StitchHold("bounded proof status unavailable")
             payload["stitch"] = redact_diagnostics(dict(stitch, last_error=error, last_error_at=at))
         payload["client_last_error"] = redact_diagnostics(payload["client_last_error"])
-        if CLIENT_VERSION in NAS_RECEIPT_ONLY_VERSIONS and release["stable"] and not release["candidate"]:
-            digest = installed_client_sha256(self.release_cfg)
-            if digest is not None:
-                release["artifact_sha256"] = digest
         host_facts = getattr(self, "host_facts", None)
         if host_facts is not None:
             try:
@@ -2953,7 +2967,7 @@ class CleanupFile:
             self.replacement.check_paths()
 
     def proof(self, *, stitch_readback=False):
-        hash_media = stitch_readback or CLIENT_VERSION != FAST_COPY_CLIENT_VERSION
+        hash_media = stitch_readback or not is_inventory_read_release(CLIENT_VERSION)
         if not hash_media and self.files[0][2][0] != self.item["size_bytes"]:
             raise RuntimeError("cleanup media size differs from catalog")
         started = time.monotonic()
@@ -17887,7 +17901,7 @@ def cleanup_quarantined_items(inventory):
         return {row[0] for row in inventory.db.execute("SELECT DISTINCT item_id FROM cleanup_quarantine")}
 
 
-def cleanup_validate_ack(item_id, phase, body, response, *, allow_delete=True):
+def cleanup_validate_ack(item_id, phase, body, response):
     """Only a positive response bound to this exact checkpoint retires it.
     Older servers lacking identity echoes leave evidence available for replay.
     """
@@ -17905,8 +17919,6 @@ def cleanup_validate_ack(item_id, phase, body, response, *, allow_delete=True):
             raise CleanupResponseError("invalid cleanup observation action")
         if type(response.get("delete")) is not bool or response["delete"] != (action == "delete_issued"):
             raise CleanupResponseError("inconsistent cleanup permit response")
-        if response["delete"] and not allow_delete:
-            raise CleanupResponseError("dry-run observation returned deletion authority")
     elif response.get("ok") is not True:
         raise CleanupResponseError("cleanup result not acknowledged")
 
@@ -18090,7 +18102,7 @@ def cleanup_verified_ack(task, proof, decision):
         and decision.get("delete") is False
         and decision.get("action") == "would_delete"
         and (decision.get("recovery") in ("r2_sha_verified", "r2_md5_etag_matched")
-             or (CLIENT_VERSION == FAST_COPY_CLIENT_VERSION and decision.get("recovery") == CLEANUP_NAME_SIZE_RECOVERY)
+             or (is_inventory_read_release(CLIENT_VERSION) and decision.get("recovery") == CLEANUP_NAME_SIZE_RECOVERY)
              or (decision.get("recovery") == CLEANUP_CERTIFIED_STITCH_RECOVERY
                  and task.get("item", {}).get("permit_reason") == CLEANUP_CERTIFIED_STITCH_REASON
                  and certified_cleanup_replacement(task["item"], proof)))
@@ -18290,7 +18302,7 @@ def _cleanup_process_task(cfg, inventory, stop_event, task, api, owner, timings,
             finally:
                 observe_elapsed_ms = round((time.monotonic() - permit_request_started) * 1000)
                 timings["observe_ms"] = observe_elapsed_ms
-            cleanup_validate_ack(item_id, "observe", body, decision, allow_delete=fenced)
+            cleanup_validate_ack(item_id, "observe", body, decision)
             execution_outcome["outcome"] = decision["action"]
             if decision.get("delete") is True:
                 receipt = {"attempt": attempt, "plan_sha256": task["plan_sha256"], "proof_sha256": decision.get("proof_sha256"), "outcome": "unverified", "error": "", "observe_elapsed_ms": observe_elapsed_ms}
@@ -18361,7 +18373,7 @@ def _cleanup_process_task(cfg, inventory, stop_event, task, api, owner, timings,
         body.update(outcome="conflict" if isinstance(exc, (OSError, ValueError, RuntimeError)) else "unverified", proof=None, error=str(exc)[:500])
         cleanup_journal(inventory, item_id, "observe", body, owner=owner)
         response = api.observe(cfg, item_id, body)
-        cleanup_validate_ack(item_id, "observe", body, response, allow_delete=False)
+        cleanup_validate_ack(item_id, "observe", body, response)
         cleanup_journal(inventory, item_id, owner=owner)
     finally:
         if fenced:
@@ -18778,28 +18790,16 @@ def cleanup_execution_allowance():
     return files, CLEANUP_EXECUTION_BYTES
 
 
-def cleanup_require_dry_lease(lease):
-    authority_fields = ("approved_proof", "execution_batch", "execution_group", "execution_only",
-                        "delete", "permit_token", "permit_expires_at")
-    if any(field in record for record in (lease, *lease["tasks"]) for field in authority_fields):
-        raise CleanupResponseError("verification-only lease contains execution state")
-
-
 def cleanup_lease_v2(cfg, limit, execution_files, execution_bytes, execution_only=False):
     started = time.monotonic()
     if type(limit) is not int or not 1 <= limit <= CLEANUP_V2_LEASE:
         raise ValueError("invalid cleanup lease bound")
     execution_files = max(0, min(int(execution_files), CLEANUP_V2_LEASE))
     execution_bytes = max(0, int(execution_bytes))
-    execution_capable = execution_files > 0 and execution_bytes > 0
-    if not execution_capable:
-        execution_files = execution_bytes = 0
-        if execution_only:
-            raise ValueError("execution-only lease requires nonzero caps")
     body = {"client_version": CLIENT_VERSION, "protocol": 2, "limit": limit, "execution_files": execution_files,
             "execution_bytes": execution_bytes, "request_id": uuid.uuid4().hex,
             "reconciliation_protocol": CLEANUP_RECONCILIATION_PROTOCOL}
-    if execution_capable and CLIENT_VERSION in CLEANUP_GROUP_VERSIONS:
+    if CLIENT_VERSION in CLEANUP_GROUP_VERSIONS:
         body["execution_batch"] = True
     if CLIENT_VERSION in CLEANUP_BULK_VERSIONS:
         body["dry_run_limit"] = min(2, limit)  # No long local queue ahead of execution.
@@ -18820,8 +18820,6 @@ def cleanup_lease_v2(cfg, limit, execution_files, execution_bytes, execution_onl
         raise RuntimeError("invalid cleanup task identity")
     if len({task["item_id"] for task in tasks}) != len(tasks):
         raise RuntimeError("duplicate cleanup task identity")
-    if not execution_capable:
-        cleanup_require_dry_lease(lease)
     executing = [task for task in tasks if task.get("approved_proof") is not None]
     if execution_only and len(executing) != len(tasks):
         raise CleanupResponseError("dry-run work in execution-only lease")
@@ -18855,7 +18853,6 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
     replay = (dict(failed=0) if dry_run_only else
               cleanup_replay_receipts(cfg, inventory, api, budget=CLEANUP_REPLAY_BUDGET_SEC))
     pins, pins_error = cleanup_pins()
-    poll_execution = not dry_run_only and pins_error is None and CLIENT_VERSION in CLEANUP_BULK_VERSIONS
     pending = {}
     leased = 0
     processed = 0
@@ -18869,21 +18866,19 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
             verified_event.set()
     try:
         while not stop_event.is_set() and (active is None or active.is_set()):
-            while not exhausted and not stop_event.is_set() and (active is None or active.is_set()) and error is None and (len(pending) < inflight or (pending and poll_execution)) and leased < task_limit:
+            while not exhausted and not stop_event.is_set() and (active is None or active.is_set()) and error is None and (len(pending) < inflight or (pending and not dry_run_only and CLIENT_VERSION in CLEANUP_BULK_VERSIONS)) and leased < task_limit:
                 lane.before_lease()
-                execution_poll = bool(pending) and poll_execution
+                execution_poll = bool(pending) and not dry_run_only and CLIENT_VERSION in CLEANUP_BULK_VERSIONS
                 room = min(cleanup_execution_group_size() if execution_poll else min(CLEANUP_V2_LEASE, inflight - len(pending)), task_limit - leased)
                 files_left, bytes_left = (0, 0) if dry_run_only else cleanup_execution_allowance()
                 if pins_error is not None:
                     files_left = bytes_left = 0  # every deletion would be refused
-                if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION and not dry_run_only:
+                if is_inventory_read_release(CLIENT_VERSION) and not dry_run_only:
                     # The wire dry_run_limit still keeps the two-item dry
                     # window. Let execution use the available group slots.
                     room = min(max(room, files_left), task_limit - leased)
                 lease = (cleanup_lease_v2(cfg, room, files_left, bytes_left, execution_only=True)
                          if execution_poll else cleanup_lease_v2(cfg, room, files_left, bytes_left))
-                if dry_run_only:
-                    cleanup_require_dry_lease(lease)
                 retry = lease.get("retry_after_sec", 120)
                 if not dry_run_only:
                     CLEANUP_STATUS.update(last_lease_at=utc_now(), last_lease_tasks=len(lease["tasks"]))
@@ -18923,6 +18918,8 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                     task["_recovery_md5"] = lease.get("recovery_md5") is True  # local only, never sent
                     processed += 1
                     if task.get("approved_proof") is not None:
+                        if dry_run_only:
+                            raise CleanupResponseError("execution task in dry-only pipeline")
                         # Drain dry runs, then finish observation, unlink and
                         # acknowledged receipt inline. The next iteration leases
                         # immediately, without an executor/cycle/poll handoff.
@@ -18941,6 +18938,7 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                 break
             # An empty execution lease is only a snapshot: the runner can
             # enable a plan while the at-most-two dry runs are still hashing.
+            poll_execution = not dry_run_only and CLIENT_VERSION in CLEANUP_BULK_VERSIONS
             done, _ = concurrent.futures.wait(list(pending), timeout=CLEANUP_DRAIN_RETRY_SEC if poll_execution else None,
                                                return_when=concurrent.futures.FIRST_COMPLETED)
             if poll_execution:
@@ -19369,7 +19367,7 @@ def cleanup_process_group(cfg, inventory, stop_event, tasks, lane=None, owned=No
                         execution_elapsed_ms=round((time.monotonic() - started) * 1000),
                         unlink_attempted=bool(current and current.unlink_attempted),
                         media_unlinked=bool(current and current.media_unlinked), sidecar_unlinked=bool(current and current.sidecar_unlinked))
-                    if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION:
+                    if is_inventory_read_release(CLIENT_VERSION):
                         outcome["group_files"] = len(tasks)
                         stages = outcome["stage_timings"]
                         if permit_ms is not None:
@@ -19668,15 +19666,21 @@ def cleanup_day_finish(cfg, inventory, receipt, timings):
 
 
 def cleanup_day_replay(cfg, inventory):
-    """Resend durable receipts and preserve interrupted intents for reconciliation."""
-    unresolved = []
+    """Resend unacknowledged receipts; an interrupted pass is accounted from disk."""
     for unit_id, phase, body in cleanup_day_journal(inventory, None):
-        if phase != "receipt":
-            unresolved.append(unit_id)
-        else:
-            cleanup_day_finish(cfg, inventory, json.loads(body), {})
-    if unresolved:
-        raise CleanupResponseError("NAS day unit %d has no durable terminal receipt; reconcile before retry" % unresolved[0])
+        record = json.loads(body)
+        if phase == "intent":
+            try:
+                descriptor = cleanup_day_open(cfg.output_dir, record["relative_dir"])
+            except FileNotFoundError:
+                record = dict(record, files=[])  # Whole directory gone: nothing remains.
+                descriptor = None
+            try:
+                record = cleanup_day_receipt(descriptor, record)
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+        cleanup_day_finish(cfg, inventory, record, {})
 
 
 def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
@@ -19777,7 +19781,7 @@ def cleanup_day_cycle(cfg, inventory, stop_event):
     return True
 
 
-def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verification_only=False):
+def cleanup_loop(cfg, inventory, stop_event, verified_event=None):
     wait = 15
     v2_after = 0.0
     api = None
@@ -19788,11 +19792,9 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
         try:
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
-                if CLIENT_VERSION == FAST_COPY_CLIENT_VERSION:
+                if is_inventory_read_release(CLIENT_VERSION):
                     try:
-                        if verification_only:
-                            cleanup_day_replay(cfg, inventory)
-                        elif cleanup_day_cycle(cfg, inventory, stop_event):
+                        if cleanup_day_cycle(cfg, inventory, stop_event):
                             wait = 0
                             continue
                     except Exception as exc:
@@ -19804,18 +19806,14 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
                         if api is None:
                             api = CleanupBatchAPI(cfg)
                         try:
-                            if verification_only:
-                                cleanup_replay_receipts(cfg, inventory, api, budget=CLEANUP_REPLAY_BUDGET_SEC)
-                            retry = cleanup_batch_v2(cfg, inventory, stop_event, executor, api,
-                                                     verified_event=verified_event, preflight=preflight,
-                                                     dry_run_only=verification_only)
+                            retry = cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=verified_event, preflight=preflight)
                         except CleanupProtocolUnsupported as exc:
-                            if verification_only or CLIENT_VERSION in LOW_MEMORY_CLEANUP_VERSIONS:
+                            if CLIENT_VERSION in LOW_MEMORY_CLEANUP_VERSIONS:
                                 # The low-memory release is admitted only for the
                                 # bounded protocol-2 group path. Never fall back to
                                 # the wider protocol-1 loop; stay closed and retry
                                 # on the slow fallback cadence, not the error loop.
-                                log("ERROR", "this cleanup mode requires protocol 2: %s" % exc)
+                                log("ERROR", "low-memory cleanup requires protocol 2: %s" % exc)
                                 CLEANUP_STATUS.fail("protocol: %s" % exc)
                                 wait = restore_wait(CLEANUP_V2_FALLBACK_SEC)
                                 continue
@@ -21089,21 +21087,30 @@ def native_stitch_manifest_hash(clips):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def download_verified(url, out, expected_bytes, expected_sha, headers=None):
-    """Stream into the caller's exclusively created private descriptor."""
+def download_verified(url, temp_path, expected_bytes, expected_sha, headers=None):
     digest = hashlib.sha256()
     written = 0
     req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT, **(headers or {})})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as response:
-        remember_response_secrets(response)
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            digest.update(chunk)
-            written += len(chunk)
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as response, open(temp_path, "wb") as out:
+            remember_response_secrets(response)
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
     if written != expected_bytes or digest.hexdigest() != expected_sha:
+        temp_path.unlink()
         raise RuntimeError("download checksum mismatch")
 
 
@@ -23387,16 +23394,6 @@ def write_joined_stage(directory_fd, name, content):
     return current
 
 
-def write_private_joined_stage(directory_fd, name, content):
-    for _attempt in range(8):
-        stage = name + ".stage-" + os.urandom(16).hex()
-        try:
-            return stage, write_joined_stage(directory_fd, stage, content)
-        except FileExistsError:
-            continue
-    raise ExistingFileMismatch("could not allocate a private joined stage")
-
-
 def joined_sidecar_intent(cfg, directory_fd, name, content):
     artifact = json.loads(content)
     marker_path = joined_output_path(cfg, artifact).with_name(name).absolute()
@@ -23578,10 +23575,40 @@ def joined_quarantine_startup_status(cfg):
     return notice, utc_now(), status
 
 
+def append_joined_quarantine_ledger(cfg, record):
+    """Fsync intent before NAS mutations, and completion afterwards; never rewrite."""
+    path = cfg.state_dir / "joined-alias-quarantine.jsonl"
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(path), flags, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        current = os.fstat(descriptor)
+        if not stat_module.S_ISREG(current.st_mode) or current.st_nlink != 1:
+            raise ExistingFileMismatch("joined quarantine ledger is not exclusively owned")
+
+        def write_line(data):
+            # Never resume a short write: it is a torn record, and the next
+            # append must frame it off before any new intent can authorize a move.
+            if os.write(descriptor, data) != len(data):
+                raise OSError(errno.EIO, "short joined quarantine ledger write")
+            os.fsync(descriptor)
+
+        if current.st_size and os.pread(descriptor, 1, current.st_size - 1) != b"\n":
+            write_line(b"\n")
+            recovery = {"operation": "torn_tail_recovered", "recorded_at": utc_now()}
+            write_line((json.dumps(recovery, sort_keys=True) + "\n").encode("utf-8"))
+        data = (json.dumps(dict(record, recorded_at=utc_now()), sort_keys=True) + "\n").encode("utf-8")
+        write_line(data)
+    finally:
+        os.close(descriptor)
+    fsync_dir(cfg.state_dir)
+
+
 def report_joined_quarantine(runtime, message):
     # Keep the notice visible after successful joined/raw delivery clears errors.
     if runtime is None:
-        # Retain the live notice in stitch telemetry if no delivery Runtime.
+        # Local stitch publication shares the durable alias ledger. Its lane
+        # has no delivery Runtime; retain the live notice in stitch telemetry.
         STITCH_STATUS.fail(message[:1000])
     else:
         with runtime.lock:
@@ -23590,49 +23617,270 @@ def report_joined_quarantine(runtime, message):
     log("WARN", message)
 
 
-def require_unaliased_joined_entry(directory_fd, name):
-    """Existing aliases cannot authorize a move or canonical replacement."""
+def open_joined_quarantine(cfg, directory_fd):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(cfg.output_dir), flags)
+    device = os.fstat(directory_fd).st_dev
+    try:
+        if os.fstat(descriptor).st_dev != device:
+            raise ExistingFileMismatch("joined quarantine crosses filesystem")
+        for part in (".stoarama-quarantine", "aliases"):
+            try:
+                child = os.open(part, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                os.fsync(descriptor)
+                child = os.open(part, flags, dir_fd=descriptor)
+            if os.fstat(child).st_dev != device:
+                os.close(child)
+                raise ExistingFileMismatch("joined quarantine crosses filesystem")
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def joined_alias_is_canonical(name):
+    # All joined media/manifests and every transfer's partial/marker are protected.
+    return name.lower().endswith((".mp4", ".json")) or re.search(r"\.joined-[0-9]+\.part$", name) is not None
+
+
+def copy_joined_canonical(directory_fd, name, current, cfg, stop_event):
+    """Read the canonical bytes once; independently hash the fsynced private copy."""
+    volume = os.fstatvfs(directory_fd)
+    if volume.f_bavail * (volume.f_frsize or volume.f_bsize) < current.st_size + cfg.min_free_bytes:
+        raise ExistingFileMismatch("joined quarantine copy has insufficient NAS free space")
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    source = os.open(name, os.O_RDONLY | flags, dir_fd=directory_fd)
+    temporary = ".stoarama-copy-" + os.urandom(16).hex()
+    target = None
+    try:
+        if certification_identity(os.fstat(source)) != certification_identity(current):
+            raise ExistingFileMismatch("joined canonical changed before quarantine copy")
+        target = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=directory_fd)
+        if os.fstat(target).st_nlink != 1:
+            raise ExistingFileMismatch("joined quarantine copy is not private")
+        source_hash = hashlib.sha256()
+        copied = 0
+        while True:
+            if stop_event.is_set():
+                raise JoinedDownloadYield("joined quarantine copy stopped at a read boundary")
+            block = os.read(source, JOINED_RANGE_BYTES)
+            if not block:
+                break
+            source_hash.update(block)
+            copied += len(block)
+            offset = 0
+            while offset < len(block):
+                offset += os.write(target, block[offset:])
+        os.fsync(target)
+        os.lseek(target, 0, os.SEEK_SET)
+        copy_hash = hashlib.sha256()
+        while True:
+            block = os.read(target, JOINED_RANGE_BYTES)
+            if not block:
+                break
+            copy_hash.update(block)
+        fresh = os.fstat(target)
+        canonical_after = joined_entry_stat(directory_fd, name)
+        if (
+            copied != current.st_size or fresh.st_size != copied or fresh.st_nlink != 1
+            or source_hash.digest() != copy_hash.digest()
+            or certification_identity(os.fstat(source)) != certification_identity(current)
+            or canonical_after is None or certification_identity(canonical_after) != certification_identity(current)
+        ):
+            raise ExistingFileMismatch("joined quarantine copy size/hash or canonical identity changed")
+        os.fsync(directory_fd)
+        return temporary, fresh, source_hash.hexdigest()
+    finally:
+        os.close(source)
+        if target is not None:
+            os.close(target)
+        # Failed/interrupted private copies are preserved, never treated as aliases.
+
+
+def quarantine_joined_aliases(cfg, runtime, directory_fd, name, artifact, stop_event, hinted_stage=None, *, canonical_path=None):
+    """Move only non-canonical names, then detach the canonical inode by copying."""
     current = joined_entry_stat(directory_fd, name)
-    if current is None or current.st_nlink != 1:
-        raise ExistingFileMismatch("joined canonical ambiguity: missing or aliased entry; preserved: %s" % name)
-    return current
+    if current is None:
+        raise ExistingFileMismatch("joined canonical path is missing")
+    aliases = []
+    for entry in sorted(os.listdir(directory_fd)):
+        if entry == name:
+            continue
+        candidate = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+        if same_joined_inode(current, candidate) or entry == hinted_stage:
+            if joined_alias_is_canonical(entry) or not stat_module.S_ISREG(candidate.st_mode):
+                raise ExistingFileMismatch("joined canonical ambiguity: %s and %s" % (name, entry))
+            aliases.append((entry, candidate))
+    if current.st_nlink == 1 and not aliases:
+        return
+    quarantine_fd = open_joined_quarantine(cfg, directory_fd)
+    try:
+        quarantined_links = sum(
+            same_joined_inode(current, os.stat(entry, dir_fd=quarantine_fd, follow_symlinks=False))
+            for entry in os.listdir(quarantine_fd)
+        )
+        found_links = sum(same_joined_inode(current, candidate) for _, candidate in aliases)
+        if current.st_nlink != 1 + found_links + quarantined_links:
+            raise ExistingFileMismatch("joined unknown hardlink outside inspected directory; refusing quarantine")
+        # Complete every copy check before moving any source name.
+        copied = copy_joined_canonical(directory_fd, name, current, cfg, stop_event) if current.st_nlink > 1 else None
+        parent = (joined_output_path(cfg, artifact) if canonical_path is None else canonical_path).parent.absolute()
+        qroot = cfg.output_dir.absolute() / ".stoarama-quarantine" / "aliases"
+        reason = "extra joined hardlink or interrupted sidecar stage"
+        for entry, candidate in aliases:
+            destination = "%s-%d-%s-%s" % (
+                time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), artifact["id"], os.urandom(16).hex(), entry[-120:],
+            )
+            record = {
+                "operation": "alias_move", "artifact_id": artifact["id"], "old_path": str(parent / entry),
+                "new_path": str(qroot / destination), "device": candidate.st_dev, "inode": candidate.st_ino,
+                "size_bytes": candidate.st_size, "link_count": candidate.st_nlink, "reason": reason,
+            }
+            append_joined_quarantine_ledger(cfg, dict(record, state="intent"))
+            observed = joined_entry_stat(directory_fd, entry)
+            if observed is None or (
+                observed.st_mode, observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_nlink
+            ) != (candidate.st_mode, candidate.st_dev, candidate.st_ino, candidate.st_size, candidate.st_mtime_ns, candidate.st_nlink):
+                raise ExistingFileMismatch("joined alias changed before quarantine rename")
+            if joined_entry_stat(quarantine_fd, destination) is not None:
+                raise ExistingFileMismatch("joined quarantine destination already exists")
+            os.rename(entry, destination, src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
+            os.fsync(directory_fd)
+            os.fsync(quarantine_fd)
+            append_joined_quarantine_ledger(cfg, dict(record, state="complete"))
+            report_joined_quarantine(runtime, "joined quarantine artifact_id=%d old=%s new=%s inode=%d links=%d size=%d" % (
+                artifact["id"], record["old_path"], record["new_path"], candidate.st_ino, candidate.st_nlink, candidate.st_size))
+        if copied is not None:
+            temporary, fresh, digest = copied
+            observed = joined_entry_stat(directory_fd, name)
+            # Renaming an alias can change ctime. Bytes, inode, size and mtime
+            # must still match; link count must not change during the moves.
+            if observed is None or (
+                observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_nlink
+            ) != (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_nlink):
+                raise ExistingFileMismatch("joined canonical changed before copy replacement")
+            temp_stat = joined_entry_stat(directory_fd, temporary)
+            if temp_stat is None or certification_identity(temp_stat) != certification_identity(fresh) or temp_stat.st_nlink != 1:
+                raise ExistingFileMismatch("joined private copy changed before replacement")
+            record = {
+                "operation": "canonical_copy", "artifact_id": artifact["id"], "canonical_path": str(parent / name),
+                "temporary_path": str(parent / temporary), "device": current.st_dev, "old_inode": current.st_ino,
+                "new_inode": fresh.st_ino, "size_bytes": fresh.st_size, "sha256": digest, "reason": reason,
+            }
+            append_joined_quarantine_ledger(cfg, dict(record, state="intent"))
+            final_source = joined_entry_stat(directory_fd, name)
+            final_copy = joined_entry_stat(directory_fd, temporary)
+            if (
+                final_source is None or certification_identity(final_source) != certification_identity(observed)
+                or final_copy is None or certification_identity(final_copy) != certification_identity(fresh)
+                or final_copy.st_nlink != 1
+            ):
+                raise ExistingFileMismatch("joined canonical or private copy changed during ledger sync")
+            os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            os.fsync(directory_fd)
+            append_joined_quarantine_ledger(cfg, dict(record, state="complete"))
+            report_joined_quarantine(runtime, "joined quarantine detached artifact_id=%d path=%s old_inode=%d new_inode=%d size=%d sha256=%s" % (
+                artifact["id"], record["canonical_path"], current.st_ino, fresh.st_ino, fresh.st_size, digest))
+    except OSError as exc:
+        raise ExistingFileMismatch("joined quarantine failed: %s" % exc) from exc
+    finally:
+        os.close(quarantine_fd)
+
+
+def recover_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event, journal, identity, record, created_stage=None):
+    # The journal is only a path hint. Recorded device/inode never authorizes
+    # deletion or establishes provenance (inodes can be reused after a crash).
+    stage = record.get("stage_name") if isinstance(record, dict) else None
+    if (
+        not isinstance(stage, str) or not stage.startswith(name + ".stage-")
+        or re.fullmatch(r"[0-9a-f]{32}", stage[len(name + ".stage-"):]) is None
+        or any(record.get(key) != identity[key] for key in ("artifact_id", "marker_path"))
+    ):
+        raise ExistingFileMismatch("joined sidecar durable intent has an invalid path hint")
+    marker_stat = joined_entry_stat(directory_fd, name)
+    if marker_stat is None:
+        stage_stat = joined_entry_stat(directory_fd, stage)
+        if stage_stat is None or stage_stat.st_nlink != 1 or not verify_joined_sidecar(
+            cfg, runtime, directory_fd, stage, content, stop_event,
+        ):
+            raise ExistingFileMismatch("joined sidecar durable intent has no unambiguous complete stage")
+        # Link publication cannot overwrite a concurrently created canonical
+        # path. Its extra staging alias follows the same preservation path.
+        os.link(stage, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+        os.fsync(directory_fd)
+    if not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event):
+        raise ExistingFileMismatch("joined partial ownership marker conflicts")
+    if created_stage is None:
+        # Restart journals remain hints. Matching bytes/inodes cannot establish
+        # ownership after a crash; preserve recovered and foreign stages.
+        quarantine_joined_aliases(cfg, runtime, directory_fd, name, json.loads(content), stop_event, stage)
+    else:
+        # Only this invocation's O_EXCL-created stage can be removed. Normal
+        # publication used to quarantine this expected hardlink on every call.
+        parent = os.fstat(directory_fd)
+        current = joined_entry_stat(directory_fd, stage)
+        marker = joined_entry_stat(directory_fd, name)
+        if (parent.st_dev != identity["directory_device"] or parent.st_ino != identity["directory_inode"]
+                or current is None or marker is None or not same_joined_inode(current, marker)
+                or current.st_nlink != 2 or marker.st_nlink != 2
+                or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
+                != (created_stage.st_dev, created_stage.st_ino, created_stage.st_size, created_stage.st_mtime_ns)
+                or not verify_joined_sidecar(cfg, runtime, directory_fd, stage, content, stop_event)):
+            raise ExistingFileMismatch("fresh joined sidecar stage changed before removal")
+        latest = joined_entry_stat(directory_fd, stage)
+        canonical = joined_entry_stat(directory_fd, name)
+        if (latest is None or canonical is None or certification_identity(latest) != certification_identity(current)
+                or certification_identity(canonical) != certification_identity(marker)
+                or latest.st_nlink != 2 or canonical.st_nlink != 2):
+            raise ExistingFileMismatch("fresh joined sidecar namespace changed before removal")
+        os.unlink(stage, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+        canonical = joined_entry_stat(directory_fd, name)
+        if (canonical is None or not same_joined_inode(canonical, created_stage) or canonical.st_nlink != 1
+                or not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event)):
+            raise ExistingFileMismatch("joined sidecar changed after private stage removal")
+    os.fsync(directory_fd)
+    journal.unlink()
+    fsync_dir(journal.parent)
 
 
 def publish_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event):
     journal, identity = joined_sidecar_intent(cfg, directory_fd, name, content)
     try:
         try:
-            journal.lstat()
+            encoded = journal.read_bytes()
         except FileNotFoundError:
             pass
         else:
-            # A previous intent is a historical path hint, never ownership or
-            # permission to move a recovered stage or retire its receipt.
-            raise ExistingFileMismatch("joined sidecar durable intent unresolved; all paths preserved")
-        if joined_entry_stat(directory_fd, name) is not None:
-            observed = require_unaliased_joined_entry(directory_fd, name)
-            if (not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event)
-                    or certification_identity(observed) != certification_identity(require_unaliased_joined_entry(directory_fd, name))):
-                raise ExistingFileMismatch("joined partial ownership marker conflicts")
+            try:
+                record = json.loads(encoded)
+            except ValueError as exc:
+                raise ExistingFileMismatch("joined sidecar durable intent is invalid") from exc
+            recover_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event, journal, identity, record)
             return
-        stage, current = write_private_joined_stage(directory_fd, name, content)
-        if (certification_identity(current) != certification_identity(require_unaliased_joined_entry(directory_fd, stage))
-                or not verify_joined_sidecar(cfg, runtime, directory_fd, stage, content, stop_event)):
-            raise ExistingFileMismatch("fresh joined sidecar stage changed")
-        # No new recovery intent is needed: the stage moves to an absent
-        # canonical name atomically or remains intact on a collision.
-        try:
-            rename_joined_create_only(directory_fd, stage, name)
-        except FileExistsError:
-            observed = require_unaliased_joined_entry(directory_fd, name)
+        if joined_entry_stat(directory_fd, name) is not None:
+            if not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event):
+                raise ExistingFileMismatch("joined partial ownership marker conflicts")
+            quarantine_joined_aliases(cfg, runtime, directory_fd, name, json.loads(content), stop_event)
+            return
+        for _attempt in range(8):
+            stage = name + ".stage-" + os.urandom(16).hex()
+            try:
+                current = write_joined_stage(directory_fd, stage, content)
+                break
+            except FileExistsError:
+                continue
         else:
-            observed = require_unaliased_joined_entry(directory_fd, name)
-            if not same_joined_inode(observed, current):
-                raise ExistingFileMismatch("joined sidecar publication inode changed")
-        os.fsync(directory_fd)
-        if (not verify_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event)
-                or certification_identity(observed) != certification_identity(require_unaliased_joined_entry(directory_fd, name))):
-            raise ExistingFileMismatch("joined sidecar publication conflicts")
+            raise ExistingFileMismatch("could not allocate a private joined sidecar stage")
+        record = dict(identity, stage_name=stage,
+                      stage_path=str(Path(identity["marker_path"]).with_name(stage)),
+                      device=current.st_dev, inode=current.st_ino)
+        atomic_write(journal, json.dumps(record, sort_keys=True).encode("utf-8"))
+        recover_joined_sidecar(cfg, runtime, directory_fd, name, content, stop_event, journal, identity, record, created_stage=current)
     except (ExistingFileMismatch, OSError) as exc:
         message = "joined marker=%s artifact_id=%d: %s" % (identity["marker_path"], identity["artifact_id"], exc)
         report_joined_quarantine(runtime, message)
@@ -23648,12 +23896,12 @@ def ensure_owned_joined_partial(cfg, runtime, directory_fd, part_name, marker_na
     marker_stat = joined_entry_stat(directory_fd, marker_name)
     if marker_stat is None and part_stat is not None:
         raise ExistingFileMismatch("joined partial has no ownership marker")
-    # Refuse aliases rather than detaching canonical files before writes.
+    # Recover by preserving aliases and detaching canonical files before writes.
     publish_joined_sidecar(cfg, runtime, directory_fd, marker_name, sidecar, stop_event)
     marker_stat = joined_entry_stat(directory_fd, marker_name)
     if part_stat is not None and part_stat.st_nlink != 1:
         try:
-            require_unaliased_joined_entry(directory_fd, part_name)
+            quarantine_joined_aliases(cfg, runtime, directory_fd, part_name, json.loads(sidecar), stop_event)
         except (ExistingFileMismatch, OSError) as exc:
             report_joined_quarantine(runtime, "joined partial quarantine refused: %s" % exc)
             raise
@@ -25255,155 +25503,9 @@ def stitch_provenance(clip):
     }
 
 
-def open_raw_parent(root, relative, create=True):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(str(root), flags)
-    try:
-        device = os.fstat(parent).st_dev
-        for part in relative.parts[:-1]:
-            try:
-                child = os.open(part, flags, dir_fd=parent)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(part, 0o755, dir_fd=parent)
-                except FileExistsError:
-                    pass
-                os.fsync(parent)
-                child = os.open(part, flags, dir_fd=parent)
-            if os.fstat(child).st_dev != device:
-                os.close(child)
-                raise ExistingFileMismatch("raw output crosses filesystem boundary")
-            os.close(parent)
-            parent = child
-        return parent
-    except BaseException:
-        os.close(parent)
-        raise
-
-
-def verify_raw_entry(parent, name, expected_bytes, expected_sha):
-    try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    except FileNotFoundError:
-        return None
-    try:
-        before = os.fstat(descriptor)
-        if not stat_module.S_ISREG(before.st_mode) or before.st_size != expected_bytes:
-            raise ExistingFileMismatch("existing raw file conflicts; preserved: %s" % name)
-        digest = hashlib.sha256()
-        written = 0
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-            written += len(chunk)
-            if written > expected_bytes:
-                raise ExistingFileMismatch("existing raw file grew during verification: %s" % name)
-        after = os.fstat(descriptor)
-        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if (certification_identity(before) != certification_identity(after)
-                or certification_identity(after) != certification_identity(named)
-                or written != expected_bytes or digest.hexdigest() != expected_sha):
-            raise ExistingFileMismatch("existing raw file conflicts; preserved: %s" % name)
-        return after
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def raw_private_stage(parent, final, mode):
-    # Never reopen a previous attempt's name, even after an interrupted copy.
-    name = ".stoarama-raw.part-%d" % uuid.uuid4().int  # Existing inventory partial exclusion.
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
-    with os.fdopen(fd, "wb") as out:
-        try:
-            yield name, out
-        finally:
-            # Remove only the inode created by this call. An unexpected alias
-            # or replaced stage is not scratch that we can safely discard.
-            try:
-                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                named = None
-            if named is not None and same_joined_inode(named, os.fstat(fd)):
-                published = None
-                if named.st_nlink == 2:
-                    try:
-                        published = os.stat(final, dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                if named.st_nlink == 1 or same_joined_inode(named, published):
-                    os.unlink(name, dir_fd=parent)
-                    os.fsync(parent)
-
-
-def check_raw_stage(parent, stage, out):
-    info = os.fstat(out.fileno())
-    named = os.stat(stage, dir_fd=parent, follow_symlinks=False)
-    if info.st_nlink != 1 or certification_identity(info) != certification_identity(named):
-        raise ExistingFileMismatch("raw publication stage is not private")
-    return info
-
-
-def link_raw_private_stage(parent, stage, name, out):
-    if sys.platform.startswith("linux"):
-        # Publish the already verified descriptor on the NAS.
-        os.link("/proc/self/fd/%d" % out.fileno(), name, dst_dir_fd=parent, follow_symlinks=True)
-    else:
-        # Local Mac fixtures use the exclusively created stage name.
-        os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-
-
-def stitch_sidecar_payloads(clip):
-    provenance = stitch_provenance(clip)
-    payload = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    # PostgreSQL and the account feed spell the same UTC timestamps differently.
-    for field in ("clip_start_at", "clip_end_at"):
-        stamp = provenance[field]
-        if isinstance(stamp, str) and stamp.endswith("Z"):
-            provenance[field] = stamp[:-1] + "+00:00"
-        elif isinstance(stamp, str) and stamp.endswith("+00:00"):
-            provenance[field] = stamp[:-6] + "Z"
-    alternate = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    return payload, alternate
-
-
-def write_stitch_sidecar(clip_path, clip, *, parent_fd=None):
-    payload, alternate = stitch_sidecar_payloads(clip)
-    name = stitch_sidecar_path(clip_path).name
-    with ExitStack() as stack:
-        if parent_fd is None:
-            clip_path.parent.mkdir(parents=True, exist_ok=True)
-            parent_fd = os.open(str(clip_path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            stack.callback(os.close, parent_fd)
-
-        def check_existing():
-            actual, opened = stable_regular_file_bytes(name, max(len(payload), len(alternate)), parent_fd)
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if actual not in (payload, alternate) or certification_identity(opened) != certification_identity(current):
-                raise ExistingFileMismatch("raw sidecar conflicts; preserved: %s" % name)
-
-        try:
-            check_existing()
-        except FileNotFoundError:
-            pass
-        except ValueError as exc:
-            raise ExistingFileMismatch("raw sidecar conflicts; preserved: %s" % name) from exc
-        else:
-            return
-        with raw_private_stage(parent_fd, name, 0o600) as (stage, out):
-            out.write(payload)
-            out.flush()
-            os.fsync(out.fileno())
-            check_raw_stage(parent_fd, stage, out)
-            try:
-                link_raw_private_stage(parent_fd, stage, name, out)
-            except FileExistsError:
-                check_existing()
-            os.fsync(parent_fd)
+def write_stitch_sidecar(clip_path, clip):
+    payload = json.dumps(stitch_provenance(clip), sort_keys=True, separators=(",", ":"))
+    atomic_write(stitch_sidecar_path(clip_path), (payload + "\n").encode("utf-8"))
 
 
 @NAS_COPY_PATHS.delivery
@@ -25415,62 +25517,38 @@ def process_clip(cfg, clip, release=True, prepare_download=None):
     expected_sha = str(clip.get("sha256", "")).lower()
     if expected_bytes < 0 or len(expected_sha) != 64 or any(ch not in "0123456789abcdef" for ch in expected_sha):
         raise ValueError("clip %d has invalid integrity metadata" % clip_id)
-    relative = valid_relative_path(clip)
-    final_path = cfg.output_dir / relative
-    name = relative.name
+    final_path = cfg.output_dir / valid_relative_path(clip)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        exists = verified_file(final_path, expected_bytes, expected_sha)
+    except ExistingFileMismatch as exc:
+        quarantine = final_path.with_name(f".{final_path.name}.invalid-{clip_id}-{time.time_ns()}")
+        if quarantine.exists():
+            raise ExistingFileMismatch(quarantine) from exc
+        os.replace(str(final_path), str(quarantine))
+        fsync_dir(final_path.parent)
+        log("WARN", f"clip_id={clip_id} quarantined checksum-mismatched file={quarantine}")
+        exists = False
     retries = 0
     downloaded_bytes = 0
-    parent = open_raw_parent(cfg.output_dir, relative)
-    try:
-        verified = verify_raw_entry(parent, name, expected_bytes, expected_sha)
-        if verified is None:
-            def download():
-                presigned = prepare_download() if prepare_download else request_json(cfg, "GET", str(clip["download_path"]), base=cfg.origin)
-                url = str(presigned.get("url", ""))
-                if not url:
-                    raise RuntimeError("clip %d presign returned no URL" % clip_id)
-                with raw_private_stage(parent, name, 0o666) as (stage, out):
-                    download_verified(url, out, expected_bytes, expected_sha, presigned.get("headers"))
-                    out.flush()
-                    os.fsync(out.fileno())
-                    staged = check_raw_stage(parent, stage, out)
-                    if staged.st_size != expected_bytes:
-                        raise ExistingFileMismatch("raw stage size changed before publication")
-                    # Atomic create-only publication. A racing writer's canonical
-                    # bytes are either exact and usable, or a conflict to preserve.
-                    try:
-                        link_raw_private_stage(parent, stage, name, out)
-                    except FileExistsError:
-                        observed = verify_raw_entry(parent, name, expected_bytes, expected_sha)
-                        if observed is None:
-                            raise ExistingFileMismatch("raw publication collision disappeared: %s" % name)
-                    else:
-                        observed = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                        if not same_joined_inode(observed, staged):
-                            raise ExistingFileMismatch("raw publication inode changed: %s" % name)
-                    os.fsync(parent)
-                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                # Our own successful link/unlink changes ctime; the verified
-                # inode's bytes and mtime must remain unchanged.
-                if (not same_joined_inode(current, observed) or current.st_size != observed.st_size
-                        or current.st_mtime_ns != observed.st_mtime_ns):
-                    raise ExistingFileMismatch("raw published file changed: %s" % name)
-                return current
+    if not exists:
+        temp_path = final_path.with_name(final_path.name + ".part-%d" % clip_id)
 
-            verified, retries = retry_transient(download, clip_id, "download")
-            downloaded_bytes = expected_bytes
-        # Persist provenance durably before releasing the server-side row.
-        write_stitch_sidecar(final_path, clip, parent_fd=parent)
-        current_parent = open_raw_parent(cfg.output_dir, relative, create=False)
-        try:
-            if not same_joined_inode(os.fstat(parent), os.fstat(current_parent)):
-                raise ExistingFileMismatch("raw output directory changed: %s" % relative)
-            if certification_identity(os.stat(name, dir_fd=current_parent, follow_symlinks=False)) != certification_identity(verified):
-                raise ExistingFileMismatch("raw canonical changed before release: %s" % relative)
-        finally:
-            os.close(current_parent)
-    finally:
-        os.close(parent)
+        def download():
+            presigned = prepare_download() if prepare_download else request_json(cfg, "GET", str(clip["download_path"]), base=cfg.origin)
+            url = str(presigned.get("url", ""))
+            if not url:
+                raise RuntimeError("clip %d presign returned no URL" % clip_id)
+            download_verified(url, temp_path, expected_bytes, expected_sha, presigned.get("headers"))
+
+        _, retries = retry_transient(download, clip_id, "download")
+        os.replace(str(temp_path), str(final_path))
+        fsync_dir(final_path.parent)
+        downloaded_bytes = expected_bytes
+    # Persist stitch provenance durably before releasing the server-side row.
+    # If the process crashes after this write, replay safely verifies the MP4 and
+    # rewrites the same deterministic sidecar before retrying release.
+    write_stitch_sidecar(final_path, clip)
     if release and not cfg.dry_run:
         _, release_retries = retry_transient(
             lambda: release_clip(cfg, recording_id, clip_id), clip_id, "release"
@@ -49492,63 +49570,32 @@ class StitchDirectory:
 
     def publish(self, temporary, name):
         descriptor = self.fds[-1]
-        current = require_unaliased_joined_entry(descriptor, temporary)
-        expected = stitch_proof_digest(self.path / temporary, self.stop)
-        fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
+        current = joined_entry_stat(descriptor, temporary)
+        if current is None or current.st_nlink != 1:
+            raise StitchHold("stitch publication stage is not private")
+        fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.fds[-1])
         try:
             os.fsync(fd)
-            if (certification_identity(current) != certification_identity(os.fstat(fd))
-                    or certification_identity(current) != certification_identity(require_unaliased_joined_entry(descriptor, temporary))):
-                raise StitchHold("stitch publication stage changed")
-            stitch_check(self.stop)
-            # Never move a canonical path or its aliases. Even an exact
-            # duplicate scratch is preserved here; this method didn't
-            # create it and cannot establish ownership of its name.
-            observed = joined_entry_stat(descriptor, name)
-            if observed is None:
-                try:
-                    rename_joined_create_only(descriptor, temporary, name)
-                except FileExistsError:
-                    observed = require_unaliased_joined_entry(descriptor, name)
-                else:
-                    observed = require_unaliased_joined_entry(descriptor, name)
-                    if not same_joined_inode(observed, current):
-                        raise StitchHold("stitch publication inode changed")
-            elif observed.st_nlink != 1:
-                raise ExistingFileMismatch("stitch canonical has aliases; preserved: %s" % name)
-            os.fsync(descriptor)
-            _, verified, _ = hash_certification_file(self.root, self.relative + "/" + name, *expected)
-            if (certification_identity(verified) != certification_identity(observed)
-                    or verified.st_nlink != 1):
-                raise StitchHold("stitch published output changed")
         finally:
             os.close(fd)
+        expected = sha256_file(self.path / temporary)
+        # Move the tool's scratch name before linking, so even a crash cannot
+        # leave a future tool writing through an alias of a published output.
+        # The opaque stage is preserved by the common #454 quarantine path.
+        stage = name + ".stage-" + os.urandom(16).hex()
+        os.rename(temporary, stage, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+        os.fsync(descriptor)
+        try:
+            os.link(stage, name, src_dir_fd=descriptor, dst_dir_fd=descriptor, follow_symlinks=False)
+        except FileExistsError:
+            joined_entry_stat(descriptor, name)  # Refuse symlinks/special files.
+            if sha256_file(self.path / name) != expected:
+                raise StitchHold("published output collision")
+        os.fsync(descriptor)
+        quarantine_joined_aliases(self.cfg, None, descriptor, name, {"id": self.task_id}, self.stop,
+                                  hinted_stage=stage, canonical_path=self.root / self.relative / name)
+        hash_certification_file(self.root, self.relative + "/" + name, *expected)
         return self.path / name
-
-
-def rename_joined_create_only(descriptor, temporary, name):
-    """Atomic no-replace publication; no ordinary rename fallback."""
-    import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    args = (descriptor, os.fsencode(temporary), descriptor, os.fsencode(name))
-    if sys.platform.startswith("linux") and os.uname().machine in ("x86_64", "aarch64"):
-        # renameat2 syscall numbers on the NAS (amd64) and Durham (arm64).
-        syscall_number = {"x86_64": 316, "aarch64": 276}[os.uname().machine]
-        rename = libc.syscall
-        rename.argtypes = (ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        rename.restype = ctypes.c_long
-        result = rename(syscall_number, *args, 1)
-    elif sys.platform == "darwin":
-        # RENAME_EXCL for local Mac fixtures and Durham scratch.
-        rename = libc.renameatx_np
-        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        rename.restype = ctypes.c_int
-        result = rename(*args, 4)
-    else:
-        raise OSError(errno.ENOTSUP, "atomic joined publication requires a supported no-replace rename")
-    if result:
-        error = ctypes.get_errno()
-        raise OSError(error, "atomic joined publication refused", name)
 
 
 def stitch_packet_rows(file, stop):
@@ -50046,7 +50093,7 @@ def stitch_repair_annexb(nals, drop_vcl=0, upto=None):
     return b''.join(b'\x00\x00\x00\x01' + n for n in nals[:end]), len(vcl) - drop_vcl
 
 
-def stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop):
+def stitch_repair_local(clip, directory, stage_file, tools, deadline, stop):
     """Labeled partial recovery, always excluded from raw retirement/V85 joins."""
     if getattr(stop, "kind", None) is StitchRunKind.DURHAM_R2 or clip["size_bytes"] > 16 * 1024 * 1024:
         return None
@@ -50064,6 +50111,7 @@ def stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop
     fps = stitch_repair_fps(sps) if sps else None
     if fps is None or not 5 <= fps <= 120:
         return None
+    work = directory.path
     h264, temporary = work / "repair.h264", work / "repair.partial.mp4"
     choices = [(drop, None) for drop in (0, 1)] + ([(drop, gap_indices[0]) for drop in (0, 1)] if gap_indices else [])
     for drop, upto in choices:
@@ -50161,27 +50209,47 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
             root = stitch_v85r_bundle(cfg.state_dir, stop) if admitted is None else None
     stitch_check(stop)
     ffmpeg, ffprobe = tools["ffmpeg"], tools["ffprobe"]
-    # Deterministic output names support replay. Every invocation gets its
-    # own scratch names so an older attempt or unrelated alias stays intact.
+    # Deterministic owner directory allows an interrupted task to be rebuilt
+    # and byte-identical published runs to be adopted without overwriting.
     import contextlib
     with contextlib.ExitStack() as resources:
         stop.start()
         resources.callback(stop.close)
         directory_type = StitchProofDirectory if kind is StitchRunKind.PROOF else StitchDirectory
         directory = resources.enter_context(directory_type(cfg, plan["output_folder"], task["id"], stop))
+        work = directory.path
+        pending = []
+        descriptor = directory.fds[-1]
+        stage_prefix = ".stitch-%d-pending-" % task["id"]
+
+        def stage_file(temporary, name):
+            stage = stage_prefix + str(len(pending))
+            os.rename(temporary, stage, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+            pending.append((stage, name))
+
+        def clear_scratch():
+            names = ["concat.txt", "run.partial.mp4", "proof.partial.json", "output.json", "output.packets", "output.hidden", "output.frames", "repair.h264", "repair.partial.mp4", "repair.frames", "repair.proof.partial.json", "v85r-request.json", "v85r-decision.json"]
+            if kind is StitchRunKind.PROOF:
+                names = ["concat.txt", "run.partial.mp4", "proof.partial.json", "v85r-request.json"]
+            else:
+                names += ["source-%03d.%s" % (n, suffix) for n in range(len(clips)) for suffix in ("json", "packets", "hidden", "frames")]
+                # At most one run or repair per input, with one sidecar each.
+                names += [stage_prefix + str(n) for n in range(2 * len(clips))]
+            for name in set(names).intersection(os.listdir(descriptor)):
+                try:
+                    os.unlink(name, dir_fd=directory.fds[-1])
+                except FileNotFoundError:
+                    pass
+            os.fsync(directory.fds[-1])
+        resources.callback(clear_scratch)
         if kind is not StitchRunKind.PROOF:
+            # Reclaim abandoned private stages before checking the build's
+            # full reservation. An interrupted batch can use that headroom.
+            clear_scratch()
             if kind is StitchRunKind.DURHAM_R2:
                 stitch_resources(cfg, input_bytes, local_scratch=True)
             else:
                 stitch_resources(cfg, input_bytes)
-        work = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix=".stitch-work-", dir=directory.path)))
-        pending = []
-
-        def stage_file(temporary, name):
-            stage = work / ("pending-%d" % len(pending))
-            (work / temporary).rename(stage)
-            pending.append((str(stage.relative_to(directory.path)), name))
-
         held = set()
         if admitted is None:
             inputs = plan.get("feature_inputs", [])
@@ -50255,7 +50323,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 proof["inputs"].append(evidence)
             if kind is StitchRunKind.PROOF:
                 proof["media_seconds"] = float(cumulative)
-                directory.publish(str(output.relative_to(directory.path)), name)
+                directory.publish(output.name, name)
                 stitch_hash(cfg, relative, size, sha, stop)
                 STITCH_STATUS.add("outputs_verified")
             else:
@@ -50295,7 +50363,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 if kind is StitchRunKind.PROOF:
                     raise StitchHold("proof source is ineligible")
                 flush()
-                repaired = stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop)
+                repaired = stitch_repair_local(clip, directory, stage_file, tools, deadline, stop)
                 if repaired:
                     result["repairs"].append(repaired)
                 result["left_out"].append(clip["source_id"])
@@ -50308,7 +50376,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 if kind is StitchRunKind.PROOF or stop.is_set():
                     raise
                 flush()
-                repaired = stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop)
+                repaired = stitch_repair_local(clip, directory, stage_file, tools, deadline, stop)
                 if repaired:
                     result["repairs"].append(repaired)
                 result["left_out"].append(clip["source_id"])
@@ -50321,7 +50389,7 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
             run_clips.append(clip)
         flush()
         if kind is StitchRunKind.PROOF:
-            stitch_proof_complete(cfg, task, result, directory, work, stop)
+            stitch_proof_complete(cfg, task, result, work, stop)
         else:
             # A late task-data failure must leave no canonical media without
             # a result. Publish only after every source and repair is checked.
@@ -50491,6 +50559,7 @@ class StitchProofDirectory(StitchDirectory):
             raise
 
     def publish(self, temporary, name):
+        import ctypes
         stitch_check(self.stop)
         if not sys.platform.startswith("linux") or os.uname().machine != "x86_64":
             raise StitchHold("NAS proof publication requires Linux amd64 renameat2")
@@ -50504,10 +50573,15 @@ class StitchProofDirectory(StitchDirectory):
             os.fsync(fd)
         finally:
             os.close(fd)
+        rename = ctypes.CDLL(None, use_errno=True).syscall
+        rename.argtypes = (ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_long
         stitch_check(self.stop)
-        try:
-            rename_joined_create_only(descriptor, temporary, name)
-        except FileExistsError:
+        # renameat2 is syscall 316 on the required Linux amd64 target.
+        if rename(316, descriptor, os.fsencode(temporary), descriptor, os.fsencode(name), 1):
+            error = ctypes.get_errno()
+            if error != errno.EEXIST:
+                raise OSError(error, "atomic proof publication refused")
             target = joined_entry_stat(descriptor, name)
             if target is None or target.st_nlink != 1 or stitch_proof_digest(self.path/name, self.stop) != expected:
                 raise StitchHold("immutable proof publication conflict")
@@ -50528,7 +50602,7 @@ def stitch_proof_success(result):
         raise StitchHold("proof requires one real nominated two-input joined output")
 
 
-def stitch_proof_complete(cfg, task, result, directory, work, stop):
+def stitch_proof_complete(cfg, task, result, work, stop):
     if stop.is_set():
         raise StitchHold(stop.reason or "proof cancelled")
     stitch_proof_success(result)
@@ -50565,7 +50639,8 @@ def stitch_proof_complete(cfg, task, result, directory, work, stop):
     with stage.open("wb") as output:
         output.write(body); output.flush(); os.fsync(output.fileno())
     # Local registration is append-only and distinct from task1/catalogue admission.
-    directory.publish(str(stage.relative_to(directory.path)), "receipt.json.gz")
+    with StitchProofDirectory(cfg, task["plan"]["output_folder"], 1, stop) as directory:
+        directory.publish(stage.name, "receipt.json.gz")
 
 
 def stitch_proof_emit(cfg, task, body, boot):
@@ -52093,9 +52168,9 @@ def stitch_register(cfg, inventory, task_id, result):
         relative = Path(output["relative_path"])
         with StitchDirectory(cfg, str(relative.parent), task_id, threading.Event()) as directory:
             receipt = dict(recorded=True, task_id=task_id, plan_sha256=result["plan_sha256"], sha256=output["sha256"])
-            name = relative.name + ".registered.json"
-            temporary, _ = write_private_joined_stage(directory.fds[-1], name, cleanup_json_bytes(receipt))
-            directory.publish(temporary, name)
+            temporary = directory.path / "registration.partial.json"
+            temporary.write_bytes(cleanup_json_bytes(receipt))
+            directory.publish(temporary.name, relative.name + ".registered.json")
     ready = restore_api(cfg, "/account/connections/stitch/%d/ready" % task_id,
                         dict(lease_token=result["lease_token"], plan_sha256=result["plan_sha256"], outputs_ready=True))
     if ready.get("ready") is not True or ready.get("id") != task_id:
@@ -52546,35 +52621,6 @@ def update_loop(cfg, runtime, stop_event, inventory_stop_event, update_ready, jo
         stop_event.wait(UPDATE_INTERVAL_SEC)
 
 
-def installed_client_sha256(cfg):
-    """Read the promoted, stable installed source itself, not its manifest digest."""
-    if cfg.is_candidate:
-        return None
-    path = cfg.current_file
-    try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as source:
-            before = os.fstat(source.fileno())
-            if not stat_module.S_ISREG(before.st_mode) or not 0 < before.st_size <= 8 * 1024 * 1024:
-                return None
-            digest, size = hashlib.sha256(), 0
-            while True:
-                chunk = source.read(64 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > before.st_size:
-                    return None
-                digest.update(chunk)
-            if (size != before.st_size or file_identity(os.fstat(source.fileno())) != file_identity(before)
-                    or file_identity(path.lstat()) != file_identity(before) or cfg.is_candidate):
-                return None
-            return digest.hexdigest()
-    except OSError:
-        # Diagnostic only: an unavailable receipt must not interrupt heartbeat.
-        return None
-
-
 def executing_release_sha256(cfg):
     # CLIENT_VERSION is a literal in the code this interpreter compiled.
     # The immutable version-specific manifest binds that boot to its approved
@@ -52646,9 +52692,9 @@ def update_can_exec(update_ready, inventory_worker, stop_event=None, joined_work
 
 SPACE_AUDIT_SCHEMA = "nas-space-stat-v1-20261019"
 # One new metadata walk; prior owned checkpoints and artifacts remain intact.
-# The inventory-scratch release rolls this epoch exactly once in code, so the
-# already-installed audit starts a fresh all-/clips walk instead of re-reporting
-# the archived October scan. Older labels keep their frozen epoch and behavior.
+# The inventory-scratch release rolls this epoch exactly once in code so the
+# installed audit starts a fresh all-/clips walk instead of re-reporting the
+# archived October scan. Every older label keeps the frozen epoch.
 SPACE_AUDIT_EPOCH = ("folder-closure-20261201"
                      if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION
                      else "folder-closure-20261031")
@@ -53490,8 +53536,8 @@ def run(cfg):
         # Verify-only selected manifests are independent from the cursor feed and
         # never write media bytes.
         threading.Thread(target=selected_verify_loop, args=(cfg, stop_event), daemon=True).start()
-        if CLIENT_VERSION in FAST_COPY_READ_VERSIONS:
-            # Read-only stream-day inventories; the API leases them only to this release.
+        if CLIENT_VERSION in NAS_READ_VERSIONS:
+            # Read-only stream-day inventories; the API leases them only to these releases.
             threading.Thread(target=day_inventory_loop, args=(cfg, stop_event), daemon=True).start()
     copy_worker = None
     if not cfg.dry_run:
@@ -53499,10 +53545,8 @@ def run(cfg):
         copy_worker.start()
     cleanup_worker = None
     if not cfg.dry_run and CLIENT_VERSION not in NAS_NO_CLEANUP_WORKER_VERSIONS:
-        # The physical unlink path remains held while older capabilities and
-        # out-of-process writers lack independently enforced exclusion.
-        cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
-                                          kwargs={"verification_only": True}, daemon=True)
+        # The scratch release owns no deletion lane at all.
+        cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified), daemon=True)
         cleanup_worker.start()
     stitch_worker = None
     if not cfg.dry_run:
@@ -54081,7 +54125,7 @@ def copy_r2_manifest(cfg, filename, expected_sha, max_bytes):
                     return response
                 response = prepare()
                 clip = response["clip"]
-                # Reject existing conflicts before reserving space for process_clip.
+                # Reject existing conflicts before process_clip can quarantine one.
                 final = cfg.output_dir / valid_relative_path(clip)
                 for path in [final, *final.parents]:
                     if path == cfg.output_dir.parent:
@@ -54579,7 +54623,7 @@ class R2CopyControl:
                                "Content-Type": "application/json",
                                **({"X-Stoarama-Copy-Control": "inventory"} if operation is R2CopyControlOperation.INVENTORY else {})},
                    "body": base64.b64encode(json.dumps(body).encode()).decode() if body is not None else None}) + "\n").encode()
-        limit = 262144 if CLIENT_VERSION in FAST_COPY_READ_VERSIONS and operation is R2CopyControlOperation.INVENTORY else 32768
+        limit = 262144 if is_inventory_read_release(CLIENT_VERSION) and operation is R2CopyControlOperation.INVENTORY else 32768
         if len(message) > limit:
             raise R2CopyHold("copy HTTP input exceeds bound")
         started = time.monotonic()
@@ -54854,7 +54898,8 @@ def r2_copy_range(cfg, task, offset, length, guard, fd, digest):
 
 
 def r2_copy_sidecar(parent, name, clip, guard, *, sync_parent=True):
-    payload, alternate = stitch_sidecar_payloads(clip)
+    provenance = stitch_provenance(clip)
+    payload = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
     sidecar = name + ".stoarama.json"
     try:
         fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -54881,6 +54926,16 @@ def r2_copy_sidecar(parent, name, clip, guard, *, sync_parent=True):
             os.fsync(parent)
     else:
         try:
+            # The PostgreSQL and account-feed encodings spell the same UTC
+            # timestamps differently. Compare whole payloads and attest the
+            # bytes already on disk, including for legacy COPY sidecars.
+            for field in ("clip_start_at", "clip_end_at"):
+                stamp = provenance[field]
+                if isinstance(stamp, str) and stamp.endswith("Z"):
+                    provenance[field] = stamp[:-1] + "+00:00"
+                elif isinstance(stamp, str) and stamp.endswith("+00:00"):
+                    provenance[field] = stamp[:-6] + "Z"
+            alternate = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
             if not stat_module.S_ISREG(os.fstat(fd).st_mode):
                 raise R2CopyBlocked(R2CopyBlockReason.SIDECAR)
             actual = os.read(fd, max(len(payload), len(alternate)) + 1)
@@ -55385,7 +55440,7 @@ def r2_fast_copy_worker(cfg, runtime, inventory, stop):
 
 def r2_copy_loop(cfg, runtime, inventory, stop):
     # The caller owns this thread and waits for its lease and transport to drain.
-    if CLIENT_VERSION in FAST_COPY_READ_VERSIONS:
+    if CLIENT_VERSION in NAS_READ_VERSIONS:
         r2_fast_copy_worker(cfg, runtime, inventory, stop)
     else:
         r2_copy_worker(cfg, runtime, inventory, stop, 0)
