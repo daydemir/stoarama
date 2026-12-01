@@ -72,7 +72,8 @@ def pin_state():
         "SELECT p.generation,"
         " to_regprocedure('nas_keep20_publication_ready(text)') IS NOT NULL AS guard,"
         " (SELECT l.days_sha256 FROM nas_cleanup_best14_loads l"
-        "  WHERE l.generation=p.generation ORDER BY l.id DESC LIMIT 1) AS served_sha256")
+        "  WHERE l.generation=p.generation ORDER BY l.id DESC LIMIT 1) AS served_sha256"
+        " FROM gss_public_generation_pin p")
     require(len(rows)==1 and len(rows[0])==3,"unexpected pin state")
     generation,guard,served=rows[0]
     require(re.fullmatch("[a-f0-9]{32}",generation),"served pin is not a generation")

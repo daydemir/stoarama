@@ -81,6 +81,17 @@ class Cycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unrelated retained file"):pub.check_candidate(self.request())
 
 class Pin(unittest.TestCase):
+    def test_state_query_is_one_select_over_the_pin(self):
+        # A mocked sql_rows still passes with malformed SQL, so assert the text:
+        # one statement, and the pin row is what FROM reads.
+        seen=[]
+        with patch.object(pub,"sql_rows",lambda q:(seen.append(q) or [[pub.PARENT,"t",pub.LEDGER_SHA]])):
+            pub.pin_state()
+        query=" ".join(seen[0].split())
+        self.assertEqual(query.count(";"),0)
+        self.assertIn("FROM gss_public_generation_pin p",query)
+        self.assertIn("nas_cleanup_best14_loads",query)
+        self.assertIn("days_sha256",query)
     def test_guard_missing_refused(self):
         with patch.object(pub,"sql_rows",return_value=[[pub.PARENT,"f",pub.LEDGER_SHA]]), \
              self.assertRaisesRegex(ValueError,"guard is not installed"):
