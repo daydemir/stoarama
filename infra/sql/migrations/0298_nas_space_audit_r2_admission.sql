@@ -9,6 +9,13 @@ CREATE INDEX r2wb_nas_space_audits_put_expires_at ON nas_space_audits(put_expire
 CREATE FUNCTION r2_retirement_guard_space_audit() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE fenced_bucket text;
 BEGIN
+ -- A connection delete cascades here; a live stamp must outlive its signed URL.
+ IF TG_OP='DELETE' THEN
+  IF OLD.put_expires_at>clock_timestamp() THEN
+   RAISE EXCEPTION 'NAS space audit % has a live upload capability', OLD.audit_id;
+  END IF;
+  RETURN OLD;
+ END IF;
  IF NEW.put_expires_at IS NOT NULL
   AND (TG_OP='INSERT' OR NEW.put_expires_at>coalesce(OLD.put_expires_at,'-infinity')) THEN
   IF NEW.state<>'uploading' OR NEW.artifact_object_key<>
@@ -23,7 +30,7 @@ BEGIN
  END IF;
  RETURN NEW;
 END $$;
-CREATE TRIGGER r2_writer_space_audit BEFORE INSERT OR UPDATE ON nas_space_audits
+CREATE TRIGGER r2_writer_space_audit BEFORE INSERT OR UPDATE OR DELETE ON nas_space_audits
  FOR EACH ROW EXECUTE FUNCTION r2_retirement_guard_space_audit();
 
 -- 0213's body plus the audit PUT expiry.

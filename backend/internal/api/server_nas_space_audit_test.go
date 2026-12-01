@@ -234,6 +234,9 @@ INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(123,47
 	if drained() {
 		t.Fatal("delete gate ignored a live audit PUT capability")
 	}
+	if _, err := pool.Exec(ctx, `DELETE FROM connections WHERE id=$1`, cid); err == nil || !strings.Contains(err.Error(), "live upload capability") {
+		t.Fatalf("connection delete dropped a live audit capability: %v", err)
+	}
 	exec(`ALTER TABLE nas_space_audits DISABLE TRIGGER r2_writer_space_audit;
 		UPDATE nas_space_audits SET put_expires_at=now()-interval '1 hour';
 		ALTER TABLE nas_space_audits ENABLE TRIGGER r2_writer_space_audit`)
