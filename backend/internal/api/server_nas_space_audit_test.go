@@ -7,7 +7,7 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -105,20 +105,22 @@ func TestNASSpaceAuditRejectsOversizedBodyBeforeDatabase(t *testing.T) {
 	}
 }
 func TestNASSpaceAuditLifecycle(t *testing.T) {
-	pool, cleanup := testAccountClipsPool(t)
-	defer cleanup()
+	pool := dayTestPool(t)
 	ctx := context.Background()
-	migration, err := os.ReadFile("../../../infra/sql/migrations/0163_nas_space_audits.sql")
-	if err != nil {
-		t.Fatal(err)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err = pool.Exec(ctx, string(migration)); err != nil {
-		t.Fatal(err)
-	}
+	exec(`INSERT INTO accounts(id,email) VALUES(47,'space-audit@example.invalid');
+INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(123,47,'fixture-key','fixture-key')`)
 	var cid int64
-	if err = pool.QueryRow(ctx, `INSERT INTO connections(account_id,kind,api_key_id)VALUES(47,'nas_pull',123)RETURNING id`).Scan(&cid); err != nil {
+	if err := pool.QueryRow(ctx, `INSERT INTO connections(account_id,kind,api_key_id)VALUES(47,'nas_pull',123)RETURNING id`).Scan(&cid); err != nil {
 		t.Fatal(err)
 	}
+	// The whole lifecycle runs behind the shared R2 writer fence, as in production.
+	exec(`INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256) VALUES('stoarama',repeat('a',64))`)
 	sha := strings.Repeat("a", 64)
 	headSize := "123"
 	headSHA := sha
@@ -204,6 +206,51 @@ func TestNASSpaceAuditLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(resp.Upload.URL, fmt.Sprintf("nas-space-audits/%d/%s/%s.jsonl.gz", cid, req.AuditID, sha)) || resp.Upload.Headers["If-None-Match"] != "*" {
 		t.Fatal("wrong immutable upload capability")
+	}
+	signedURL, err := url.Parse(resp.Upload.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Upload.Headers["X-Amz-Meta-Sha256"] != sha || !strings.Contains(signedURL.Query().Get("X-Amz-SignedHeaders"), "x-amz-meta-sha256") || signedURL.Query().Get("X-Amz-Expires") != "1800" {
+		t.Fatalf("unsigned audit metadata or wrong expiry: %v %v", resp.Upload.Headers, signedURL.Query())
+	}
+	// The fenced capability is the row's stamp: the delete gate waits it out.
+	var stamped bool
+	if err := pool.QueryRow(ctx, `SELECT put_expires_at>clock_timestamp()+interval '31 minutes' FROM nas_space_audits WHERE connection_id=$1 AND audit_id=$2`, cid, req.AuditID).Scan(&stamped); err != nil || !stamped {
+		t.Fatalf("audit capability not stamped: %v", err)
+	}
+	exec(`ALTER TABLE r2_retirement_writer_fences DISABLE TRIGGER r2_writer_fence_transition;
+		UPDATE r2_retirement_writer_fences SET drain_not_before=now()-interval '1 day';
+		ALTER TABLE r2_retirement_writer_fences ENABLE TRIGGER r2_writer_fence_transition`)
+	// true: writes are fenced and drained, so retirement deletes may proceed.
+	drained := func() bool {
+		t.Helper()
+		var b bool
+		if err := pool.QueryRow(ctx, `SELECT r2_retirement_writes_blocked('stoarama',repeat('a',64))`).Scan(&b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if drained() {
+		t.Fatal("delete gate ignored a live audit PUT capability")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM connections WHERE id=$1`, cid); err == nil || !strings.Contains(err.Error(), "live upload capability") {
+		t.Fatalf("connection delete dropped a live audit capability: %v", err)
+	}
+	exec(`ALTER TABLE nas_space_audits DISABLE TRIGGER r2_writer_space_audit;
+		UPDATE nas_space_audits SET put_expires_at=now()-interval '1 hour';
+		ALTER TABLE nas_space_audits ENABLE TRIGGER r2_writer_space_audit`)
+	if !drained() {
+		t.Fatal("expired audit capability still blocks deletes")
+	}
+	// Only the exact frozen key of an uploading audit is admitted.
+	for _, forged := range []string{
+		`UPDATE nas_space_audits SET artifact_object_key='managed/x',put_expires_at=now()+interval '1 hour' WHERE audit_id=$1`,
+		`UPDATE nas_space_audits SET state='failed',put_expires_at=now()+interval '1 hour' WHERE audit_id=$1`,
+	} {
+		if _, err := pool.Exec(ctx, forged, req.AuditID); err == nil || !strings.Contains(err.Error(), "not an admitted upload") {
+			t.Fatalf("forged audit admission accepted: %v", err)
+		}
 	}
 	if heads != 0 {
 		t.Fatal("upload intent read R2")
