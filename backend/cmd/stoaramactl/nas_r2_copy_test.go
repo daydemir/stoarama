@@ -14,7 +14,7 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/api"
 )
 
-func TestNASR2CopyPlanIncludesBlockedCollatedAndPinnedBatches(t *testing.T) {
+func TestNASR2CopyPlanIncludesCollatedAndPinnedBatches(t *testing.T) {
 	policy, w, _ := api.Keep28Policy()
 	// The plan validates against the live authority, never the pinned selection.
 	authority := map[int64]api.Keep28Window{3: {StreamID: 3, Timezone: w[3].Timezone,
@@ -24,6 +24,8 @@ func TestNASR2CopyPlanIncludesBlockedCollatedAndPinnedBatches(t *testing.T) {
 	collated := item
 	collated.Kind = "collated"
 	collated.SourceID = 2
+	collated.ObjectKey = "joined/example/objects/" + collated.SHA256 + ".mp4"
+	collated.RelativePath = "folder/2/joined/2026-09-20/2_2026-09-20_hour_08_080000-080100.mp4"
 	header := map[string]any{"version": 2, "phase": "copy", "policy_sha256": policy, "items": 2, "bytes": 20, "connection_id": 13, "account_id": 47}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "copy.jsonl")
@@ -46,15 +48,15 @@ func TestNASR2CopyPlanIncludesBlockedCollatedAndPinnedBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Raw.Objects != 1 || sum.CollatedBlocked.Objects != 1 || sum.Raw.Bytes != 10 || sum.CollatedBlocked.Bytes != 10 {
+	if sum.Raw.Objects != 1 || sum.Collated.Objects != 1 || sum.Raw.Bytes != 10 || sum.Collated.Bytes != 10 {
 		t.Fatalf("totals %+v", sum)
 	}
 	_, items, err := readNASCopyBatch(filepath.Join(out, "raw-0000.jsonl"), sum.Batches["raw-0000.jsonl"], authority)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("batch %v %v", items, err)
 	}
-	if _, _, err = readNASCopyBatch(filepath.Join(out, "collated-blocked.jsonl"), sum.Batches["collated-blocked.jsonl"], authority); err == nil {
-		t.Fatal("blocked collated accepted")
+	if _, rows, err := readNASCopyBatch(filepath.Join(out, "collated-0000.jsonl"), sum.Batches["collated-0000.jsonl"], authority); err != nil || len(rows) != 1 || rows[0].Kind != api.NASR2CopyCollated {
+		t.Fatalf("collated batch: %v %v", rows, err)
 	}
 	if _, err = planNASR2Copy(path, filepath.Join(dir, "bad"), strings.Repeat("0", 64), authority); err == nil {
 		t.Fatal("unverified source accepted")

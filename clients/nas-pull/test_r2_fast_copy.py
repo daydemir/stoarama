@@ -77,6 +77,36 @@ class FastCopyTests(unittest.TestCase):
             return {"verified": [r["id"] for r in body["results"] if r.get("completion")]}
         return {"ok": True}
 
+    def test_delivery_copy_receipt_and_restart_without_raw_inventory(self):
+        task = self.task()
+        item = task["item"]
+        item.update(kind="collated", relative_path="joined/folder/2/joined/2026-09-20/2_2026-09-20_hour_08_080000-080100.mp4",
+                    object_key="joined/example/objects/" + item["sha256"] + ".mp4")
+        task["clip"].update(item)
+        with self.assertRaises(ValueError):
+            pull.valid_r2_copy_task(task)
+        self.patch("CLIENT_VERSION", pull.NAS_DELIVERY_COPY_VERSION)
+        with mock.patch.object(pull.urllib.request, "build_opener", return_value=SimpleNamespace(open=self.open)):
+            self.assertFalse(self.run_batch([task]))
+        self.assertEqual(self.path(task).read_bytes(), self.body)
+        self.assertFalse((self.path(task).parent / (self.path(task).name + ".stoarama.json")).exists())
+        self.assertEqual(len(self.calls), 1)
+        result = self.calls[0][1]["results"][0]
+        self.assertEqual(result["completion"], "downloaded")
+        self.assertEqual(result["delivery_receipt"]["identity"], pull.cleanup_identity(self.path(task).stat()))
+        self.assertEqual(result["delivery_receipt"]["relative_path"], item["relative_path"])
+        self.calls.clear()
+        task["token"] = "a" * 48
+        self.assertFalse(self.run_batch([task]))
+        result = self.calls[0][1]["results"][0]
+        self.assertEqual(result["completion"], "verified_in_place")
+        self.assertEqual(result["committed_bytes"], 0)
+        self.assertEqual(result["downloaded_bytes"], 0)
+        self.path(task).write_bytes(b"conflicting user's file")
+        self.calls.clear()
+        self.run_batch([task])
+        self.assertEqual(self.path(task).read_bytes(), b"conflicting user's file")
+
     def test_hash_and_size_mismatches_refuse(self):
         for n, field, incorrect in [(1, "sha256", "f" * 64), (2, "size_bytes", len(self.body) - 1)]:
             task = self.task(n)

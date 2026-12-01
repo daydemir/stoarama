@@ -66,7 +66,8 @@ FAST_COPY_CLIENT_VERSION = "r2-copy-v8-inventory"
 LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
-NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION))
+NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
+NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION, NAS_DELIVERY_COPY_VERSION))
 FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION}
 # The releases with the inventory line's cleanup behaviour. The live-window day
 # release is the same artifact line; the only difference is that its day refusal
@@ -52729,7 +52730,7 @@ def installed_digest_attestation(cfg):
         # The scratch release reports only bytes matching the executing
         # release's approved digest; receipt-only releases keep their prior
         # behavior and report the stable read as-is.
-        if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION and digest != executing_release_sha256(cfg):
+        if CLIENT_VERSION in (NAS_INVENTORY_SCRATCH_VERSION, NAS_DELIVERY_COPY_VERSION) and digest != executing_release_sha256(cfg):
             return None
         return digest
     except Exception:
@@ -52812,7 +52813,7 @@ SPACE_AUDIT_SCHEMA = "nas-space-stat-v1-20261019"
 # This label rolls the epoch once in code so the installed audit walks all of
 # /clips again instead of re-reporting October's scan.
 SPACE_AUDIT_EPOCH = ("folder-closure-20261201"
-                     if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION
+                     if CLIENT_VERSION in (NAS_INVENTORY_SCRATCH_VERSION, NAS_DELIVERY_COPY_VERSION)
                      else "folder-closure-20261031")
 SPACE_AUDIT_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SPACE_AUDIT_STATE_RESERVE = 256 * 1024 * 1024
@@ -54896,8 +54897,27 @@ def valid_r2_copy_task(task):
         raise ValueError("invalid copy token/policy")
     r2_copy_work_mode(task)
     item, clip = task["item"], task["clip"]
-    if item.get("kind") not in ("raw", "stitch_output"):
+    delivery = item.get("kind") in ("collated", "joined")
+    if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION == NAS_DELIVERY_COPY_VERSION):
         raise ValueError("unsupported copy custody kind")
+    if delivery:
+        if r2_copy_work_mode(task) is not R2CopyWorkMode.COPY:
+            raise ValueError("delivery copy cannot refresh raw custody")
+        relative = item["relative_path"]
+        if not relative.startswith("joined/"):
+            raise ValueError("unbound delivery copy output")
+        relative = relative.removeprefix("joined/")
+        if item["kind"] == "collated":
+            valid_collated_relative_path(relative)
+        else:
+            batch, sep, tail = relative.partition("/")
+            if not sep or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", batch):
+                raise ValueError("invalid legacy delivery batch")
+            valid_joined_relative_path(tail, ".mp4")
+            if not item["object_key"].startswith("joined/" + batch + "/objects/"):
+                raise ValueError("unbound legacy delivery key")
+        if not item["object_key"].startswith("joined/") or not item["object_key"].endswith("/objects/" + item["sha256"] + ".mp4"):
+            raise ValueError("unbound delivery copy key")
     if item["kind"] == "stitch_output" and (not re.fullmatch(
             r"[^/]+_V85r_keep28/[1-9][0-9]*/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-00-00Z/run-[0-9]{3}-[0-9a-f]{64}\.mp4",
             item["relative_path"]) or not item["relative_path"].endswith("-" + item["sha256"] + ".mp4")
@@ -54910,8 +54930,8 @@ def valid_r2_copy_task(task):
     if item["size_bytes"] > COLLATED_MAX_BYTES:
         raise ValueError("copy size cap")
     valid_sha256(item["sha256"], "copy")
-    relative = str(valid_relative_path({"relative_path": item["relative_path"], "clip_id": item["source_id"]}))
-    if relative != item["relative_path"] or any(p.startswith(".") for p in relative.split("/")):
+    relative = item["relative_path"] if delivery else str(valid_relative_path({"relative_path": item["relative_path"], "clip_id": item["source_id"]}))
+    if relative != item["relative_path"] or any(not p or p.startswith(".") or "\x00" in p for p in relative.split("/")):
         raise ValueError("noncanonical copy path")
     for field, source in (("clip_id", "source_id"), ("recording_id", "recording_id"), ("relative_path", "relative_path"),
                           ("size_bytes", "size_bytes"), ("sha256", "sha256")):
@@ -55353,7 +55373,7 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
                     runtime.capacity_reserved_bytes += needed
                 resources.callback(runtime.release_storage_reservation, needed)
                 info = r2_fast_copy_stream(task, fd, guard, timings)
-                if reread:
+                if reread or item["kind"] != "raw":
                     size, digest, info = cleanup_timed(timings, "reread_ms", r2_copy_hash, fd, guard)
                     if size != needed or digest.hexdigest() != item["sha256"]:
                         raise R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
@@ -55377,8 +55397,10 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
                 committed = item["size_bytes"]
                 with R2_COPY_TELEMETRY.lock:
                     R2_COPY_TELEMETRY.committed += committed
-            payload = cleanup_timed(timings, "sidecar_ms", r2_copy_sidecar,
-                                    parent, name, task["clip"], guard, sync_parent=False)
+            payload = None
+            if item["kind"] == "raw":
+                payload = cleanup_timed(timings, "sidecar_ms", r2_copy_sidecar,
+                                        parent, name, task["clip"], guard, sync_parent=False)
             guard.disk()
             cleanup_timed(timings, "directory_fsync_ms", os.fsync, parent)
             # Link/unlink can change ctime. Size, mtime and inode must remain
@@ -55395,7 +55417,8 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
 
 def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread):
     tasks = [valid_r2_copy_task(task) for task in response["tasks"]]
-    if (len(tasks) > 64 or any(task["item"]["kind"] != "raw" for task in tasks) or
+    supported = ("raw", "collated", "joined") if CLIENT_VERSION == NAS_DELIVERY_COPY_VERSION else ("raw",)
+    if (len(tasks) > 64 or any(task["item"]["kind"] not in supported for task in tasks) or
             len({task["id"] for task in tasks}) != len(tasks)):
         raise R2CopyHold("invalid copy batch")
     workers = response["workers"]
@@ -55448,9 +55471,13 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
                     _, current = confined_regular_file(cfg.output_dir, item["relative_path"])
                     if cleanup_identity(current) != cleanup_identity(info):
                         raise R2CopyBlocked(R2CopyBlockReason.PATH)
-                    inventory._upsert(task["clip"], "present", utc_now_precise(), info.st_mtime_ns,
-                                      file_identity=(info.st_ctime_ns, info.st_ino, info.st_dev),
-                                      sidecar_evidence=(item["relative_path"] + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
+                    if item["kind"] == "raw":
+                        inventory._upsert(task["clip"], "present", utc_now_precise(), info.st_mtime_ns,
+                                          file_identity=(info.st_ctime_ns, info.st_ino, info.st_dev),
+                                          sidecar_evidence=(item["relative_path"] + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
+                    else:
+                        result["delivery_receipt"] = dict(relative_path=item["relative_path"], sha256=item["sha256"],
+                            size_bytes=item["size_bytes"], identity=list(cleanup_identity(info)), fsynced=True)
                 except R2CopyBlocked as exc:
                     report_block(task, exc.reason)
                     continue
@@ -55472,14 +55499,15 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
             if completed:
                 try:
                     free = r2_copy_resources(cfg, runtime, needed=16 * R2_COPY_RANGE)
-                    ids = tuple(task["item"]["source_id"] for task in completed.values())
-                    rows = inventory._rows("clip_id IN (%s)" % ",".join("?" for _ in ids), ids, len(ids))
-                    cleanup_timed(stats, "inventory_ms", control.request_json,
-                                  R2CopyControlOperation.INVENTORY, "/account/connections/inventory",
-                                  body={"generation": "live", "dataset_schema": INVENTORY_DATASET_SCHEMA,
-                                        "root_exclusions": list(INVENTORY_ROOT_EXCLUSIONS), "complete": False,
-                                        "files": inventory._reports(rows)})
-                    inventory._mark_clean(rows)
+                    ids = tuple(task["item"]["source_id"] for task in completed.values() if task["item"]["kind"] == "raw")
+                    if ids:
+                        rows = inventory._rows("clip_id IN (%s)" % ",".join("?" for _ in ids), ids, len(ids))
+                        cleanup_timed(stats, "inventory_ms", control.request_json,
+                                      R2CopyControlOperation.INVENTORY, "/account/connections/inventory",
+                                      body={"generation": "live", "dataset_schema": INVENTORY_DATASET_SCHEMA,
+                                            "root_exclusions": list(INVENTORY_ROOT_EXCLUSIONS), "complete": False,
+                                            "files": inventory._reports(rows)})
+                        inventory._mark_clean(rows)
                 except Exception:
                     # The durable files can be verified in place under the next
                     # lease. Return their tokens even if inventory transport failed.

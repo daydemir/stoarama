@@ -106,12 +106,14 @@ const nasLiveWindowDayClientVersion = "r2-copy-v8-live-window-day"
 const nasInstalledReceiptClientVersion = "r2-copy-v8-inventory-receipt"
 const nasVerificationOnlyClientVersion = "r2-copy-v8-inventory-verify-only"
 
+const nasDeliveryFastCopyClientVersion = "r2-copy-v8-delivery-copy"
+
 func nasReceiptOnlyCopyVersion(version string) bool {
-	return version == nasInstalledReceiptClientVersion || version == nasVerificationOnlyClientVersion
+	return version == nasInstalledReceiptClientVersion || version == nasVerificationOnlyClientVersion || version == nasDeliveryFastCopyClientVersion
 }
 
 // Only these releases lease stream-day inventories.
-var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasInventoryScratchClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion}
+var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasInventoryScratchClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasDeliveryFastCopyClientVersion}
 
 // These releases receive day permits with a mode.
 var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}

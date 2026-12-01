@@ -519,3 +519,47 @@ func TestNASR2CopyQueueRetriesOnlyTheLockedItem(t *testing.T) {
 		t.Fatalf("queued=%d err=%v", count, err)
 	}
 }
+
+func TestNASR2CopyQueueRegisteredDelivery(t *testing.T) {
+	pool, queue, h, items := nasCopyQueueFixture(t, 1, true)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `ALTER TABLE recordings ADD COLUMN delivery text DEFAULT 'nas_pull';
+ CREATE TABLE recording_collation_hours(id bigint PRIMARY KEY,recording_id bigint,local_date date,delivery_hour int,generation int);
+ CREATE TABLE recording_collation_outputs(id bigint PRIMARY KEY,collation_hour_id bigint,nas_relative_path text,object_key text,sha256 text,size_bytes bigint,start_at timestamptz,end_at timestamptz,source_clip_ids bigint[],r2_verified_at timestamptz);
+ CREATE FUNCTION nas_delivery_allowed(bigint,text,bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
+ INSERT INTO recording_collation_hours VALUES(1,2,'2026-09-20',1,2);
+ ALTER TABLE r2_object_retirements ADD COLUMN bucket text, ADD COLUMN object_key text;`); err != nil {
+		t.Fatal(err)
+	}
+	item := items[0]
+	item.Kind = api.NASR2CopyCollated
+	item.ObjectKey = "joined/example/objects/" + item.SHA256 + ".mp4"
+	item.RelativePath = "joined/folder/2/joined/2026-09-20/2_2026-09-20_hour_08_080000-080100.mp4"
+	if _, err := pool.Exec(ctx, `INSERT INTO recording_collation_outputs VALUES($1,1,$2,$3,$4,$5,$6,$7,ARRAY[1],now())`, item.SourceID, strings.TrimPrefix(item.RelativePath, "joined/"), item.ObjectKey, item.SHA256, item.SizeBytes, item.StartAt, item.EndAt); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("d", 64)
+	altered := item
+	altered.RelativePath = strings.Replace(item.RelativePath, "folder", "other", 1)
+	if err := queueNASR2CopyItem(ctx, queue, h, digest, altered, true); err == nil {
+		t.Fatal("wrong path queued")
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO nas_cleanup_incident_roster(kind,source_id,bucket,object_key) VALUES('collated',$1,$2,$3)`, item.SourceID, item.Bucket, item.ObjectKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := queueNASR2CopyItem(ctx, queue, h, digest, item, true); err == nil {
+		t.Fatal("held source queued")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM nas_cleanup_incident_roster`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := queueNASR2CopyItem(ctx, queue, h, digest, item, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_r2_copy_items WHERE kind='collated' AND source_id=$1 AND state='pending'`, item.SourceID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("queue count=%d %v", n, err)
+	}
+}
