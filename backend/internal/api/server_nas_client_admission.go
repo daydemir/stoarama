@@ -141,7 +141,11 @@ func nasFastCopyLine(version string) bool {
 
 // Releases whose name+size recovery may stand as cleanup evidence. The
 // inventory-scratch label is deliberately absent: it can observe, never delete.
-var nasCleanupRecoveryNameSizeVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+// Releases whose name+size recovery may stand as cleanup evidence: exactly the
+// pre-existing copy-version evidence list, minus the inventory-scratch label.
+// It must keep every label that already qualified, including the live-window
+// day release; excluding scratch is the only intended change.
+var nasCleanupRecoveryNameSizeVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
 
 func nasCleanupRecoveryNameSizeLine(version string) bool {
 	return slices.Contains(nasCleanupRecoveryNameSizeVersions, version)

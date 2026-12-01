@@ -352,3 +352,27 @@ func TestInventoryScratchHasNoCleanupEvidenceOrExecution(t *testing.T) {
 		t.Fatal("scratch label lost read/copy/storage/inventory admission")
 	}
 }
+
+// The cleanup recovery-evidence list must be exactly the pre-change copy list
+// minus the inventory-scratch label. Every version that qualified before must
+// still qualify; only scratch is excluded.
+func TestCleanupRecoveryEvidenceMatrixKeepsPriorVersions(t *testing.T) {
+	prior := []string{
+		nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion,
+		nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion,
+		nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion,
+	}
+	for _, version := range prior {
+		if !nasCleanupRecoveryNameSizeLine(version) {
+			t.Fatalf("%q lost its cleanup recovery-evidence eligibility", version)
+		}
+	}
+	if nasCleanupRecoveryNameSizeLine(nasInventoryScratchClientVersion) {
+		t.Fatal("inventory-scratch must not supply cleanup recovery evidence")
+	}
+	// The subject list is the prior set with scratch removed, never more.
+	if len(nasCleanupRecoveryNameSizeVersions) != len(prior) {
+		t.Fatalf("evidence list has %d entries, expected exactly the %d prior versions",
+			len(nasCleanupRecoveryNameSizeVersions), len(prior))
+	}
+}

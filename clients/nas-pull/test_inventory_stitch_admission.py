@@ -118,13 +118,50 @@ class InventoryPathIndexTests(unittest.TestCase):
         self.assertRaises(OSError, os.fstat, opened["fd"])
         self.assertEqual(list(self.cfg.state_dir.glob("inventory-paths-*")), [])
 
-    def test_same_device_and_filesystem_but_replaced_mount_id_refuses_checkpoint(self):
-        # A bind mount replaced by another mount of the same filesystem keeps
-        # st_dev and fstype identical; only the mount id reveals the swap.
+    def test_overmount_at_same_path_refuses_before_commit(self):
+        """Model the old and new mount at one path.
+
+        The pinned descriptor still resolves the ORIGINAL mount, so the
+        descriptor-only check passes; the configured path now resolves the NEW
+        mount. Writes must not be committed against the old mount, so the
+        checkpoint refuses before commit.
+        """
         device, filesystem = Path(self.cfg.state_dir).stat().st_dev, pull.InventoryScratchFilesystem.EXT4
-        with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=[
-                pull.InventoryScratchBacking(device, filesystem, "56"),
-                pull.InventoryScratchBacking(device, filesystem, "57")]), \
+        old = pull.InventoryScratchBacking(device, filesystem, "56")
+        new = pull.InventoryScratchBacking(device, filesystem, "57")
+        # fd check (pinned) always sees the old mount; path check sees old then new.
+        fd_side = [old, old]
+        path_side = [old, new]          # enter, then checkpoint
+        committed = []
+        with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=fd_side), \
+                mock.patch.object(pull, "inventory_scratch_backing", side_effect=path_side), \
+                self.open_state("56"), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
+            with pull.InventoryPathIndex(self.cfg) as index:
+                class CountingDB:
+                    def __init__(self, db):
+                        self.db = db
+
+                    def __getattr__(self, name):
+                        return getattr(self.db, name)
+
+                    def commit(self):
+                        committed.append(True)
+                        self.db.commit()
+
+                index.db = CountingDB(index.db)
+                index.add("a")
+                with self.assertRaisesRegex(pull.InventoryProgressError, "resolves to a different mount"):
+                    index.checkpoint()
+        self.assertEqual(committed, [], "checkpoint committed after an overmount")
+
+    def test_replaced_mount_id_on_the_pinned_descriptor_refuses_checkpoint(self):
+        device, filesystem = Path(self.cfg.state_dir).stat().st_dev, pull.InventoryScratchFilesystem.EXT4
+        old = pull.InventoryScratchBacking(device, filesystem, "56")
+        new = pull.InventoryScratchBacking(device, filesystem, "57")
+        # enter: fd=old then path=old; checkpoint: fd=new (refused before path).
+        with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=[old, new]), \
+                mock.patch.object(pull, "inventory_scratch_backing", side_effect=[old]), \
                 self.open_state("56"), \
                 mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
             with pull.InventoryPathIndex(self.cfg) as index:
