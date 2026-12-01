@@ -161,28 +161,10 @@ func (s *Server) handleAccountConnectionSpaceAudit(w http.ResponseWriter, r *htt
 		util.WriteJSON(w, 200, response)
 		return
 	}
-	if req.State == "uploading" {
-		if s.r2 == nil {
-			util.WriteError(w, 503, "audit artifact storage unavailable")
-			return
-		}
-		if old.SizeBytes == 0 {
-			old.SizeBytes = req.ArtifactSizeBytes
-			old.SHA256 = req.ArtifactSHA256
-			old.ObjectKey = fmt.Sprintf("nas-space-audits/%d/%s/%s.jsonl.gz", connectionID, req.AuditID, old.SHA256)
-		}
-		signed, err := s.r2.PresignPutCreateOnlyMetadataRequest(ctx, old.ObjectKey, "application/gzip", old.SizeBytes, old.SHA256, 30*time.Minute)
-		if err != nil {
-			util.WriteError(w, 503, "sign audit upload failed")
-			return
-		}
-		headers := map[string]string{}
-		for name, values := range signed.Headers {
-			if http.CanonicalHeaderKey(name) != "Host" && len(values) > 0 {
-				headers[http.CanonicalHeaderKey(name)] = strings.Join(values, ",")
-			}
-		}
-		response["upload"] = map[string]any{"url": signed.URL, "method": signed.Method, "headers": headers, "size_bytes": old.SizeBytes}
+	if req.State == "uploading" && old.SizeBytes == 0 {
+		old.SizeBytes = req.ArtifactSizeBytes
+		old.SHA256 = req.ArtifactSHA256
+		old.ObjectKey = fmt.Sprintf("nas-space-audits/%d/%s/%s.jsonl.gz", connectionID, req.AuditID, old.SHA256)
 	}
 	if req.State == "complete" {
 		if s.r2 == nil {
@@ -200,7 +182,12 @@ func (s *Server) handleAccountConnectionSpaceAudit(w http.ResponseWriter, r *htt
 		}
 		response["verification_evidence"] = nasSpaceAuditHeadEvidence
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO nas_space_audits(connection_id,audit_id,state,client_version,summary,artifact_object_key,artifact_size_bytes,artifact_sha256,completed_at) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,CASE WHEN $3='complete' THEN now() END) ON CONFLICT(connection_id,audit_id) DO UPDATE SET state=EXCLUDED.state,client_version=EXCLUDED.client_version,summary=EXCLUDED.summary,artifact_object_key=EXCLUDED.artifact_object_key,artifact_size_bytes=EXCLUDED.artifact_size_bytes,artifact_sha256=EXCLUDED.artifact_sha256,updated_at=now(),completed_at=EXCLUDED.completed_at`, connectionID, req.AuditID, req.State, req.ClientVersion, string(req.Summary), old.ObjectKey, old.SizeBytes, old.SHA256)
+	_, err = tx.Exec(ctx, `INSERT INTO nas_space_audits(connection_id,audit_id,state,client_version,summary,artifact_object_key,artifact_size_bytes,artifact_sha256,completed_at) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,CASE WHEN $3='complete' THEN now() END) ON CONFLICT(connection_id,audit_id) DO UPDATE SET state=EXCLUDED.state,client_version=EXCLUDED.client_version,summary=CASE
+        WHEN EXCLUDED.state='failed' AND nas_space_audits.state='uploading'
+          THEN EXCLUDED.summary || jsonb_build_object('frozen_scan_summary',nas_space_audits.summary)
+        WHEN EXCLUDED.state='failed' AND nas_space_audits.artifact_size_bytes>0 AND nas_space_audits.summary ? 'frozen_scan_summary'
+          THEN EXCLUDED.summary || jsonb_build_object('frozen_scan_summary',nas_space_audits.summary->'frozen_scan_summary')
+        ELSE EXCLUDED.summary END,artifact_object_key=EXCLUDED.artifact_object_key,artifact_size_bytes=EXCLUDED.artifact_size_bytes,artifact_sha256=EXCLUDED.artifact_sha256,updated_at=now(),completed_at=EXCLUDED.completed_at`, connectionID, req.AuditID, req.State, req.ClientVersion, string(req.Summary), old.ObjectKey, old.SizeBytes, old.SHA256)
 	if err != nil {
 		util.WriteError(w, 500, "store space audit failed")
 		return
@@ -208,6 +195,26 @@ func (s *Server) handleAccountConnectionSpaceAudit(w http.ResponseWriter, r *htt
 	if tx.Commit(ctx) != nil {
 		util.WriteError(w, 500, "commit space audit failed")
 		return
+	}
+	// Freeze the local artifact declaration before requesting a transfer capability.
+	// Writer admission may refuse for the lifetime of a fence. Completion still requires HEAD.
+	if req.State == "uploading" {
+		if s.r2 == nil {
+			util.WriteError(w, 503, "audit artifact storage unavailable")
+			return
+		}
+		signed, err := s.r2.PresignPutCreateOnlyMetadataRequest(ctx, old.ObjectKey, "application/gzip", old.SizeBytes, old.SHA256, 30*time.Minute)
+		if err != nil {
+			util.WriteError(w, 503, "sign audit upload failed")
+			return
+		}
+		headers := map[string]string{}
+		for name, values := range signed.Headers {
+			if http.CanonicalHeaderKey(name) != "Host" && len(values) > 0 {
+				headers[http.CanonicalHeaderKey(name)] = strings.Join(values, ",")
+			}
+		}
+		response["upload"] = map[string]any{"url": signed.URL, "method": signed.Method, "headers": headers, "size_bytes": old.SizeBytes}
 	}
 	util.WriteJSON(w, 200, response)
 }
