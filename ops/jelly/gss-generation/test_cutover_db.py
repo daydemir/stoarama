@@ -148,13 +148,10 @@ class CutoverRouteTests(unittest.TestCase):
         self.run_ctl('cutover', '--from', SEED, '--to', PARENT)
         self.store = Store()
         self.home = tempfile.mkdtemp()
-        env = mock.patch.dict(os.environ, {'DATABASE_URL': self.scoped})
-        env.start()
-        self.addCleanup(env.stop)
         # Never touch the production env files: every SQL read is the scratch
         # schema, and every object read is in memory.
         patcher = mock.patch.multiple(gss, s3=self.store.s3, pg=self.scoped_pg, r2env=self.no_env,
-                                      B='fake-bucket', H=self.home)
+                                      database_url=lambda: self.scoped, B='fake-bucket', H=self.home)
         patcher.start()
         self.addCleanup(patcher.stop)
 
