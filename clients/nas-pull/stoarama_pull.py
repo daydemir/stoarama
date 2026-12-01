@@ -69,9 +69,8 @@ NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
 NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION, NAS_DELIVERY_COPY_VERSION))
 FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION}
-# The releases with the inventory line's cleanup behaviour. The live-window day
-# release is the same artifact line; the only difference is that its day refusal
-# reads the permit's live keep window instead of the embedded pin.
+# Both releases support the inventory line's day protocol. The exact live-window
+# release also polls day permits while its per-file worker stays verification-only.
 FAST_COPY_VERSIONS = frozenset((FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
 # The inventory-scratch release is the inventory line with one client defect
@@ -19789,13 +19788,21 @@ def cleanup_day_finish(cfg, inventory, receipt, timings):
     cleanup_timed(timings, "receipt_ledger_ms", cleanup_ledger_append, cfg, dict(
         {k: v for k, v in receipt.items() if k != "permit_token"}, event="day_receipt", timings=dict(timings), at=utc_now_precise()))
     try:
-        cleanup_timed(timings, "receipt_post_ms", cleanup_api_retry, cfg, CLEANUP_DAY_RECEIPT_PATH, receipt)
+        ack = cleanup_timed(timings, "receipt_post_ms", cleanup_api_retry, cfg, CLEANUP_DAY_RECEIPT_PATH, receipt)
+        if CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and (
+                not isinstance(ack, dict) or type(ack.get("unit_id")) is not int
+                or ack["unit_id"] != receipt["unit_id"]
+                or ack.get("state") not in ("deleted", "client_refused", "retired", "pending")):
+            raise CleanupResponseError("day receipt acknowledgement does not identify this unit")
     except urllib.error.HTTPError as exc:
         if exc.code in (408, 429) or exc.code >= 500:
             raise
-        # A definite rejection is evidence for the operator, never retried.
         cleanup_ledger_append(cfg, dict(unit_id=receipt["unit_id"], attempt=receipt["attempt"], http_status=exc.code,
                                         event="day_receipt_rejected", at=utc_now_precise()))
+        if CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION:
+            # Retain the permit, counts and original client label for reconciliation.
+            cleanup_day_journal(inventory, receipt["unit_id"], "rejected", receipt)
+            raise CleanupResponseError("day receipt rejected; reconcile before retry") from exc
     cleanup_timed(timings, "receipt_clear_ms", cleanup_day_journal, inventory, receipt["unit_id"])
     CLEANUP_STATUS.add("day_" + receipt["outcome"])
     log("INFO", "NAS day unit %d attempt %d %s: %d media files, %d bytes, %d remaining; ms %s" % (
@@ -19807,6 +19814,8 @@ def cleanup_day_replay(cfg, inventory):
     """Resend durable receipts and preserve interrupted intents for reconciliation."""
     unresolved = []
     for unit_id, phase, body in cleanup_day_journal(inventory, None):
+        if phase == "rejected":
+            raise CleanupResponseError("NAS day unit %d has an unacknowledged rejected receipt; reconcile before retry" % unit_id)
         if phase != "receipt":
             unresolved.append(unit_id)
         else:
@@ -19924,13 +19933,16 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
         try:
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
+                day_completed = False
                 if CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
                         if verification_only and CLIENT_VERSION != LIVE_WINDOW_DAY_CLIENT_VERSION:
                             cleanup_day_replay(cfg, inventory)
                         elif cleanup_day_cycle(cfg, inventory, stop_event):
-                            wait = 0
-                            continue
+                            if not verification_only:
+                                wait = 0
+                                continue
+                            day_completed = True
                     except Exception as exc:
                         log("WARN", "NAS day cleanup deferred: %s" % exc)
                         CLEANUP_STATUS.fail("day: %s: %s" % (type(exc).__name__, exc))
@@ -19942,6 +19954,9 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
                         try:
                             if verification_only:
                                 cleanup_replay_receipts(cfg, inventory, api, budget=CLEANUP_REPLAY_BUDGET_SEC)
+                                if day_completed:
+                                    wait = 0
+                                    continue
                             retry = cleanup_batch_v2(cfg, inventory, stop_event, executor, api,
                                                      verified_event=verified_event, preflight=preflight,
                                                      dry_run_only=verification_only)

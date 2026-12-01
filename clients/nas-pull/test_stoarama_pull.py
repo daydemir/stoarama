@@ -2068,7 +2068,7 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             def thread(target, args=(), kwargs=None, **_):
                 if target is pull.cleanup_loop:
                     stop = mock.Mock()
-                    stop.wait.side_effect = [False, True]
+                    stop.wait.side_effect = [False, False, False, False, True]
                     target(cfg, args[1], stop, **kwargs)
                     raise WorkerTestComplete()
                 return mock.Mock()
@@ -2079,12 +2079,17 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
                 cleanup_replay_receipts=mock.DEFAULT, cleanup_day_cycle=mock.DEFAULT,
                 cleanup_batch_v2=mock.DEFAULT, cleanup_batch=mock.DEFAULT,
             ) as workers, mock.patch.object(pull.threading, "Thread", thread), mock.patch.object(pull.signal, "signal"):
-                workers["cleanup_day_cycle"].return_value = False
+                progress = mock.Mock()
+                for name in ("cleanup_day_cycle", "cleanup_replay_receipts"):
+                    progress.attach_mock(workers[name], name)
+                workers["cleanup_day_cycle"].side_effect = [True, True, True, False]
                 workers["cleanup_batch_v2"].side_effect = pull.CleanupProtocolUnsupported("fixture")
                 with self.assertRaises(WorkerTestComplete):
                     pull.run(cfg)
-                workers["cleanup_day_cycle"].assert_called_once()
-                workers["cleanup_replay_receipts"].assert_called_once()
+                self.assertEqual([entry[0] for entry in progress.mock_calls],
+                                 ["cleanup_day_cycle", "cleanup_replay_receipts"] * 4)
+                for call in workers["cleanup_replay_receipts"].call_args_list:
+                    self.assertEqual(call.kwargs["budget"], pull.CLEANUP_REPLAY_BUDGET_SEC)
                 self.assertIs(workers["cleanup_batch_v2"].call_args.kwargs["dry_run_only"], True)
                 workers["cleanup_batch"].assert_not_called()
 

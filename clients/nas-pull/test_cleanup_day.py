@@ -82,6 +82,38 @@ class DayCleanupTests(unittest.TestCase):
     def ledger(self):
         return [json.loads(line) for line in (self.cfg.state_dir / pull.CLEANUP_LEDGER_NAME).read_text().splitlines()]
 
+    def test_upgrade_preserves_prior_day_receipt_on_conflict(self):
+        prior = dict(unit_id=7, attempt=1, permit_token="c" * 64,
+                     client_version="r2-copy-v8-inventory", media_files=2, media_bytes=7,
+                     sidecar_files=0, sidecar_bytes=0, remaining_files=0, refusal="", outcome="deleted")
+        pull.cleanup_day_journal(self.inventory, 7, "receipt", prior)
+        expected = pull.cleanup_day_journal(self.inventory, None)[0][2]
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.LIVE_WINDOW_DAY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry", side_effect=pull.urllib.error.HTTPError(
+                    "fixture", 409, "client mismatch", {}, None)) as request:
+            for _ in range(2):
+                with self.assertRaises(pull.CleanupResponseError):
+                    pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                [(unit, phase, payload)] = pull.cleanup_day_journal(self.inventory, None)
+                self.assertEqual((unit, phase, payload), (7, "rejected", expected))
+            request.assert_called_once_with(self.cfg, pull.CLEANUP_DAY_RECEIPT_PATH, prior)
+
+    def test_live_window_day_waits_for_identified_receipt_acknowledgement(self):
+        prior = dict(unit_id=7, attempt=1, permit_token="c" * 64,
+                     client_version=pull.LIVE_WINDOW_DAY_CLIENT_VERSION, media_files=2, media_bytes=7,
+                     sidecar_files=0, sidecar_bytes=0, remaining_files=0, refusal="", outcome="deleted")
+        pull.cleanup_day_journal(self.inventory, 7, "receipt", prior)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.LIVE_WINDOW_DAY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry", side_effect=[{"unit_id": 8, "state": "deleted"},
+                    {"unit_id": 7, "state": "deleted"}, {"unit": None}]) as request:
+            with self.assertRaises(pull.CleanupResponseError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            self.assertEqual(len(pull.cleanup_day_journal(self.inventory, None)), 1)
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+            self.assertEqual([entry.args[1] for entry in request.call_args_list],
+                             [pull.CLEANUP_DAY_RECEIPT_PATH] * 2 + [pull.CLEANUP_DAY_PERMIT_PATH])
+
     def test_live_window_client_requires_both_permit_bounds(self):
         start, end, _ = self.pins["windows"][3]
         bounds = {"keep_start_at": start.isoformat(), "keep_end_at": end.isoformat()}
