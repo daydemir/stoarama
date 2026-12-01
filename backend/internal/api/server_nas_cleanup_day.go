@@ -158,7 +158,11 @@ func cleanupDayMonth(name string) time.Month {
 // The NAS client and the preparer implement the same rule.
 func cleanupDayFileDate(dir, name string, loc *time.Location) (time.Time, bool) {
 	if m := cleanupDayPlazaDir.FindStringSubmatch(dir); m != nil {
-		f := cleanupDayPlazaFile.FindStringSubmatch(name)
+		file := cleanupDayPlazaFile
+		if cleanupDayCollatedDir.MatchString(dir) {
+			file = cleanupDayCollatedFile
+		}
+		f := file.FindStringSubmatch(name)
 		if f == nil || f[2] != m[1] || f[4] != m[3] {
 			return time.Time{}, false
 		}
@@ -287,7 +291,7 @@ func cleanupDayStatic(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayU
 	if !validCleanupPath(u.RelativeDir) || (!cleanupDayPlazaDir.MatchString(u.RelativeDir) && !cleanupDayFlatDir.MatchString(u.RelativeDir)) {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("directory is not a dated raw NAS layout")
 	}
-	if stream, ok := folders[cleanupFolderKey(u.RelativeDir)]; !ok || stream != u.StreamID {
+	if stream, ok := folders[cleanupDayFolderOf(u.RelativeDir)]; !ok || stream != u.StreamID {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("reviewed folder map does not assign this directory to the stream")
 	}
 	// The window is the live ledger's, never an embedded pin: a stream the
@@ -366,7 +370,7 @@ const (
 // keep-everything pin is the stream's identity from the authority row, so the
 // mode always agrees with the window the same row names.
 func cleanupDayModeOf(w cleanupKeepWindow, u nasCleanupDayUnit) nasCleanupDayMode {
-	if !w.KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) {
+	if !w.KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) && !cleanupDayCollatedDir.MatchString(u.RelativeDir) {
 		return nasCleanupDayDir
 	}
 	return nasCleanupDayNames
@@ -554,6 +558,9 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	}
 	if held {
 		return nil, errors.New("keep20 epoch inactive or delivery path hold in directory")
+	}
+	if cleanupDayCollatedDir.MatchString(u.RelativeDir) {
+		return cleanupDayCollatedCheck(ctx, q, u, w, day, loc, store)
 	}
 	rows, err := q.Query(ctx, cleanupDayUnitSQL, u.RelativeDir, cleanupDayDirPattern.Replace(u.RelativeDir)+"/%")
 	if err != nil {
