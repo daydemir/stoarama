@@ -45,7 +45,7 @@ class ProofHTTPTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.cfg = SimpleNamespace(state_dir=Path(self.temp.name),inventory_file=Path(self.temp.name)/"inventory.sqlite3",
             api_base="https://synthetic.invalid",api_key="SYNTHETIC_TOKEN",stitch_proof_enabled=True)
-        self.backing = mock.patch.object(pull,"inventory_scratch_backing",return_value=(0,pull.InventoryScratchFilesystem.EXT4))
+        self.backing = mock.patch.object(pull,"inventory_scratch_backing",return_value=pull.InventoryScratchBacking(0,pull.InventoryScratchFilesystem.EXT4,"56"))
         self.backing.start();self.addCleanup(self.backing.stop)
 
     def stop(self, seconds=30):

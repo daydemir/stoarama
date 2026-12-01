@@ -59,10 +59,20 @@ KEEP20_CLEANUP_CLIENT_VERSION = "r2-copy-v8-keep20-cleanup"
 # leases NAS-only stitched-output restores, and leases read-only stream-day
 # inventories.
 FAST_COPY_CLIENT_VERSION = "r2-copy-v8-inventory"
+# The inventory-scratch release is the installed inventory line with one defect
+# fixed: the inventory scratch mount is identified by its Linux mount id from
+# the open state directory, not by a device-number match that btrfs subvolumes
+# fail. It is a distinct immutable label so the installed release's admission,
+# artifact and behavior stay byte-for-byte unchanged. It keeps the inventory
+# release's read, raw-copy, stream-day inventory and space-audit lanes, and it
+# is never admitted for cleanup execution, so it can delete nothing.
+NAS_INVENTORY_SCRATCH_VERSION = "r2-copy-v8-inventory-scratch"
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION))
-FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION}
+# Releases that must not start the physical cleanup worker at all.
+NAS_NO_CLEANUP_WORKER_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {NAS_INVENTORY_SCRATCH_VERSION}
+FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, NAS_INVENTORY_SCRATCH_VERSION}
 LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION))
 CLEANUP_CERTIFIED_STITCH_REASON = "durham_stitch_certified"
 CLEANUP_CERTIFIED_STITCH_RECOVERY = "nas_stitch_certified"
@@ -82,6 +92,10 @@ DEFAULT_MIN_FREE_BYTES = 1_250_000_000_000
 CAPACITY_RESUME_HYSTERESIS_BYTES = 100_000_000_000
 UPDATE_INTERVAL_SEC = 600
 INVENTORY_SCAN_INTERVAL_SEC = 24 * 60 * 60
+# A failed full scan is retried soon instead of a full day later. A successful
+# pass keeps the 24h cadence. A scan that only stopped because the process is
+# shutting down is not a failure and must not shorten the next cadence.
+INVENTORY_SCAN_RETRY_SEC = 15 * 60
 INVENTORY_SYNC_BATCH = 200
 INVENTORY_SHUTDOWN_TIMEOUT_SEC = HTTP_TIMEOUT_SEC + 5
 INVENTORY_DATASET_SCHEMA = "raw-dataset-v2"
@@ -935,30 +949,108 @@ class InventoryScratchFilesystem(Enum):
     XFS = "xfs"
 
 
-def inventory_scratch_backing(root):
-    """Require positive disk backing, not a FILE pragma on an unknown /tmp."""
-    root = Path(root).resolve(strict=True)
-    device = root.stat().st_dev
-    device_name = "%d:%d" % (os.major(device), os.minor(device))
-    matches = []
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        fields, filesystem = line.split(" - ", 1)
-        row = fields.split()
-        if len(row) < 5 or not filesystem.split():
+INVENTORY_MOUNTINFO_MAX_BYTES = 1024 * 1024
+
+
+class InventoryScratchBacking(NamedTuple):
+    """Immutable identity of the scratch mount, stable across one scan pass.
+
+    device and filesystem alone cannot detect a bind mount replaced by another
+    mount of the same filesystem: both keep the same st_dev and fstype while the
+    directory beneath now belongs to a different mount. mount_id is the Linux
+    mount id from the open descriptor, so the pair is compared on all three.
+    """
+    device: int
+    filesystem: "InventoryScratchFilesystem"
+    mount_id: str
+
+
+def inventory_scratch_mount_diagnostics(root, mount_id=None, device=None, row=None):
+    """Bounded, non-secret mount facts for a refused scratch directory."""
+    return dict(path=str(root), mount_id=mount_id,
+                st_dev="%d:%d" % (os.major(device), os.minor(device)) if device is not None else None,
+                mount_point=None if row is None else row[1], filesystem=None if row is None else row[2])
+
+
+def inventory_mount_rows():
+    """(mount_id, mount_point, fstype) from /proc/self/mountinfo, bounded."""
+    with open("/proc/self/mountinfo", "rb") as metadata:
+        raw = metadata.read(INVENTORY_MOUNTINFO_MAX_BYTES + 1)
+    if len(raw) > INVENTORY_MOUNTINFO_MAX_BYTES:
+        raise InventoryProgressError("inventory scratch mount metadata exceeds its bound")
+    rows = []
+    for line in raw.decode("utf-8", "surrogateescape").splitlines():
+        fields, separator, filesystem = line.partition(" - ")
+        if not separator:
             raise InventoryProgressError("inventory scratch mount metadata invalid")
-        mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), row[4])
-        if row[2] == device_name and (root == Path(mount) or Path(mount) in root.parents):
-            matches.append((len(Path(mount).parts), filesystem.split()[0]))
-    if not matches:
-        raise InventoryProgressError("inventory scratch backing is unknown")
+        head, tail = fields.split(), filesystem.split()
+        if len(head) < 6 or not tail:
+            raise InventoryProgressError("inventory scratch mount metadata invalid")
+        mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), head[4])
+        rows.append((head[0], mount, tail[0]))
+    return rows
+
+
+def open_directory_identity(path):
+    """(fd, st_dev, Linux mount id) for a directory, from its own open descriptor."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(path), flags)
     try:
-        filesystem = InventoryScratchFilesystem(max(matches)[1])
-    except ValueError:
-        raise InventoryProgressError("inventory scratch requires disk-backed storage") from None
-    storage = os.statvfs(root)
-    if storage.f_bavail * storage.f_frsize < 1024**3:
-        raise InventoryProgressError("inventory scratch reserve reached")
-    return device, filesystem
+        device = os.fstat(descriptor).st_dev
+        mount_id = None
+        if sys.platform.startswith("linux"):
+            with open("/proc/self/fdinfo/%d" % descriptor, encoding="ascii") as metadata:
+                mount_id = next((row.split()[1] for row in metadata.read(65536).splitlines()
+                                 if row.startswith("mnt_id:")), None)
+        if mount_id is None:
+            raise InventoryProgressError("inventory scratch mount identity is unavailable")
+        return descriptor, device, mount_id
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def inventory_scratch_backing(root):
+    """Require positive disk backing, not a FILE pragma on an unknown /tmp.
+
+    The state volume is identified by the Linux mount id that belongs to the
+    directory's own open descriptor (/proc/self/fdinfo), then resolved to its
+    mountinfo row. Matching mountinfo by st_dev major:minor is not sufficient:
+    a btrfs subvolume reports a device number no mountinfo row carries, so a
+    correct disk-backed directory was previously refused as unknown and every
+    full inventory scan died before its first row.
+    """
+    root = Path(root).resolve(strict=True)
+    descriptor, device, mount_id = open_directory_identity(root)
+    try:
+        rows = inventory_mount_rows()
+        matches = [row for row in rows if row[0] == mount_id]
+        if not matches:
+            raise InventoryProgressError("inventory scratch mount id is absent from mountinfo: %s" %
+                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id, device),
+                                                    sort_keys=True))
+        mount_id_, mount, name = max(matches, key=lambda row: len(Path(row[1]).parts))
+        if not (root == Path(mount) or Path(mount) in root.parents):
+            raise InventoryProgressError("inventory scratch mount does not contain its directory: %s" %
+                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id_, device,
+                                                                                        (mount_id_, mount, name)),
+                                                    sort_keys=True))
+        try:
+            filesystem = InventoryScratchFilesystem(name)
+        except ValueError:
+            raise InventoryProgressError("inventory scratch requires disk-backed storage: %s" %
+                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id_, device,
+                                                                                        (mount_id_, mount, name)),
+                                                    sort_keys=True)) from None
+        storage = os.fstatvfs(descriptor)
+        if storage.f_bavail * (storage.f_frsize or storage.f_bsize) < 1024**3:
+            raise InventoryProgressError("inventory scratch reserve reached: %s" %
+                                         json.dumps(inventory_scratch_mount_diagnostics(root, mount_id_, device,
+                                                                                        (mount_id_, mount, name)),
+                                                    sort_keys=True))
+        return InventoryScratchBacking(device, filesystem, mount_id_)
+    finally:
+        os.close(descriptor)
 
 
 class InventoryPathIndex:
@@ -970,8 +1062,9 @@ class InventoryPathIndex:
     def __enter__(self):
         self.backing = inventory_scratch_backing(self.root)
         storage = os.statvfs(self.root)
-        log("INFO", "inventory path index qualified filesystem=%s device=%d free_bytes=%d" %
-            (self.backing[1].value, self.backing[0], storage.f_bavail * storage.f_frsize))
+        log("INFO", "inventory path index qualified filesystem=%s device=%d mount_id=%s free_bytes=%d" %
+            (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
+             storage.f_bavail * storage.f_frsize))
         self.resources = ExitStack()
         try:
             directory = self.resources.enter_context(tempfile.TemporaryDirectory(prefix="inventory-paths-", dir=self.root))
@@ -985,8 +1078,14 @@ class InventoryPathIndex:
             raise
 
     def checkpoint(self):
-        if inventory_scratch_backing(self.root) != self.backing:
-            raise InventoryProgressError("inventory scratch backing changed")
+        current = inventory_scratch_backing(self.root)
+        if current != self.backing:
+            # A bind mount replaced by another mount of the same filesystem keeps
+            # both device and fstype; only mount_id exposes that swap.
+            raise InventoryProgressError(
+                "inventory scratch backing changed from filesystem=%s device=%d mount_id=%s to filesystem=%s device=%d mount_id=%s" %
+                (self.backing.filesystem.value, self.backing.device, self.backing.mount_id,
+                 current.filesystem.value, current.device, current.mount_id))
         self.db.commit()
         self.pending = 0
 
@@ -1896,7 +1995,14 @@ def inventory_loop(cfg, inventory, stop_event):
                     return
                 inventory.full_scan(cfg, stop_event)
         except Exception as exc:
-            log("WARN", "inventory scan/sync failed: %s" % exc)
+            # Do NOT retry a scan that stopped only because the process is
+            # shutting down: that is not a failure, and shortening the cadence
+            # around every restart would defeat the 24h success interval.
+            if not stop_event.is_set():
+                log("WARN", "inventory scan/sync failed: %s; retrying in %ds" % (exc, INVENTORY_SCAN_RETRY_SEC))
+                stop_event.wait(INVENTORY_SCAN_RETRY_SEC)
+                continue
+            return
         stop_event.wait(cfg.inventory_scan_interval_sec)
 
 
@@ -51149,8 +51255,8 @@ class StitchEvidenceDirectory(StitchDirectory):
     def __enter__(self):
         backing = inventory_scratch_backing(self.cfg.state_dir)
         storage = os.statvfs(self.cfg.state_dir)
-        log("INFO","proof evidence storage qualified filesystem=%s device=%d free_bytes=%d" %
-            (backing[1].value,backing[0],storage.f_bavail*storage.f_frsize))
+        log("INFO","proof evidence storage qualified filesystem=%s device=%d mount_id=%s free_bytes=%d" %
+            (backing.filesystem.value,backing.device,backing.mount_id,storage.f_bavail*storage.f_frsize))
         super().__enter__()
         self.initializing = self.created
         try:
@@ -52540,7 +52646,12 @@ def update_can_exec(update_ready, inventory_worker, stop_event=None, joined_work
 
 SPACE_AUDIT_SCHEMA = "nas-space-stat-v1-20261019"
 # One new metadata walk; prior owned checkpoints and artifacts remain intact.
-SPACE_AUDIT_EPOCH = "folder-closure-20261031"
+# The inventory-scratch release rolls this epoch exactly once in code, so the
+# already-installed audit starts a fresh all-/clips walk instead of re-reporting
+# the archived October scan. Older labels keep their frozen epoch and behavior.
+SPACE_AUDIT_EPOCH = ("folder-closure-20261201"
+                     if CLIENT_VERSION == NAS_INVENTORY_SCRATCH_VERSION
+                     else "folder-closure-20261031")
 SPACE_AUDIT_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SPACE_AUDIT_STATE_RESERVE = 256 * 1024 * 1024
 SPACE_AUDIT_SQLITE_APPLICATION_ID = 0x53534131
@@ -53387,7 +53498,7 @@ def run(cfg):
         copy_worker = threading.Thread(target=r2_copy_loop, args=(cfg, runtime, inventory, inventory_stop_event), daemon=True, name="nas-r2-copy")
         copy_worker.start()
     cleanup_worker = None
-    if not cfg.dry_run and CLIENT_VERSION not in NAS_RECEIPT_ONLY_VERSIONS:
+    if not cfg.dry_run and CLIENT_VERSION not in NAS_NO_CLEANUP_WORKER_VERSIONS:
         # The physical unlink path remains held while older capabilities and
         # out-of-process writers lack independently enforced exclusion.
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),

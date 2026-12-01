@@ -80,6 +80,15 @@ const nasOutputRestoreClientVersion = "r2-copy-v8-output-restore"
 // capability is exactly output-restore's.
 const nasDayInventoryClientVersion = "r2-copy-v8-inventory"
 
+// The inventory-scratch release fixes one client-only defect in the inventory
+// line: its full-scan scratch mount is identified by the open descriptor's
+// Linux mount id instead of a device-number match that btrfs subvolumes fail.
+// It is a separate immutable label so the installed release's admission and
+// artifact stay unchanged. It keeps the inventory line's metadata, read and
+// raw-copy eligibility and is deliberately absent from every cleanup-execution
+// list below, so it can never be granted a deletion permit.
+const nasInventoryScratchClientVersion = "r2-copy-v8-inventory-scratch"
+
 // Receipt-only releases keep read/copy eligibility.
 const nasInstalledReceiptClientVersion = "r2-copy-v8-inventory-receipt"
 const nasVerificationOnlyClientVersion = "r2-copy-v8-inventory-verify-only"
@@ -89,7 +98,7 @@ func nasReceiptOnlyCopyVersion(version string) bool {
 }
 
 // Only these releases lease stream-day inventories.
-var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion}
+var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasInventoryScratchClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion}
 
 // These releases receive day permits with a mode.
 var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
@@ -97,7 +106,7 @@ var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCle
 // Only these releases receive Keep Everything day permits (names mode).
 var nasCleanupDayKEVersions = []string{nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
 
-var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
+var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
 
 // Only these releases receive day-directory permits.
 var nasCleanupDayVersions = []string{nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion}
@@ -114,7 +123,7 @@ func nasR2FastCopyLine(version string) bool {
 // These releases have raw-copy authority only.
 func nasLowMemoryRawCopyOnly(version string) bool {
 	switch version {
-	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
+	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
 		return true
 	default:
 		return nasReceiptOnlyCopyVersion(version)
@@ -127,7 +136,7 @@ func nasCopySupportsVersion(version string) bool {
 	switch version {
 	case nasCleanupCertifiedStitchVersion, NASR2CopyPagedClientVersion, nasCleanupR2CopyDiagnosticsClientVersion, nasCleanupR2CopyProgressClientVersion, nasCleanupR2CopyClientVersion, "v85r-nas-proof-v1", nasCleanupProofClientVersion,
 		nasCleanupR2CopyControlClientVersion, nasCleanupItemTruthClientVersion, nasCleanupFreshPermitClientVersion,
-		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
+		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion:
 		return true
 	default:
 		return nasReceiptOnlyCopyVersion(version)
