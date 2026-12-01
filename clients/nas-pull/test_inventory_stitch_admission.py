@@ -20,6 +20,10 @@ def test_backing(root):
     return pull.InventoryScratchBacking(Path(root).stat().st_dev, pull.InventoryScratchFilesystem.EXT4, "56")
 
 
+def _raise_oserror():
+    raise OSError("synthetic cleanup failure")
+
+
 def test_backing_fd(root, descriptor, device, mount_id):
     return pull.InventoryScratchBacking(device, pull.InventoryScratchFilesystem.EXT4, mount_id)
 
@@ -109,6 +113,7 @@ class InventoryPathIndexTests(unittest.TestCase):
             return descriptor, os.fstat(descriptor).st_dev, "56"
 
         with mock.patch.object(pull, "open_directory_identity", side_effect=record), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=lambda root, backing: backing), \
                 mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
             with pull.InventoryPathIndex(self.cfg) as index:
                 os.fstat(opened["fd"])  # still open mid-pass
@@ -131,10 +136,13 @@ class InventoryPathIndexTests(unittest.TestCase):
         new = pull.InventoryScratchBacking(device, filesystem, "57")
         # fd check (pinned) always sees the old mount; path check sees old then new.
         fd_side = [old, old]
-        path_side = [old, new]          # enter, then checkpoint
+        state = {"seen": 0}
+        def path_side(root, backing):
+            state["seen"] += 1
+            return old if state["seen"] == 1 else new
         committed = []
         with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=fd_side), \
-                mock.patch.object(pull, "inventory_scratch_backing", side_effect=path_side), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=path_side), \
                 self.open_state("56"), \
                 mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
             with pull.InventoryPathIndex(self.cfg) as index:
@@ -150,29 +158,72 @@ class InventoryPathIndexTests(unittest.TestCase):
                         self.db.commit()
 
                 index.db = CountingDB(index.db)
-                index.add("a")
-                with self.assertRaisesRegex(pull.InventoryProgressError, "resolves to a different mount"):
-                    index.checkpoint()
+                # The configured path is re-verified before a write, so the
+                # overmount is refused there, before any commit.
+                with self.assertRaisesRegex(pull.InventoryProgressError, "different mount"):
+                    index.add("a")
         self.assertEqual(committed, [], "checkpoint committed after an overmount")
 
     def test_replaced_mount_id_on_the_pinned_descriptor_refuses_checkpoint(self):
         device, filesystem = Path(self.cfg.state_dir).stat().st_dev, pull.InventoryScratchFilesystem.EXT4
         old = pull.InventoryScratchBacking(device, filesystem, "56")
         new = pull.InventoryScratchBacking(device, filesystem, "57")
-        # enter: fd=old then path=old; checkpoint: fd=new (refused before path).
+        # enter: fd=old, path=old; add: require_path_mount fd=new -> refused.
         with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=[old, new]), \
-                mock.patch.object(pull, "inventory_scratch_backing", side_effect=[old]), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=lambda root, backing: backing), \
                 self.open_state("56"), \
                 mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
             with pull.InventoryPathIndex(self.cfg) as index:
-                index.add("a")
+                # The pinned descriptor itself now reports a different mount.
                 with self.assertRaisesRegex(pull.InventoryProgressError, "backing changed"):
                     index.checkpoint()
+
+    def test_descriptor_is_closed_even_when_a_cleanup_callback_raises(self):
+        """The pinned fd is owned by the stack before later cleanups, so an
+        injected cleanup OSError still closes it (ExitStack runs all callbacks)."""
+        held = {}
+        real_open = pull.open_directory_identity
+
+        def record(root):
+            fd, device, mount_id = real_open(root)
+            held["fd"] = fd
+            return fd, device, mount_id
+
+        backing = test_backing(self.cfg.state_dir)
+        with mock.patch.object(pull, "open_directory_identity", side_effect=record), \
+                mock.patch.object(pull, "inventory_scratch_backing_fd", return_value=backing), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=lambda root, b: b), \
+                mock.patch.object(pull, "inventory_scratch_backing", return_value=backing):
+            with self.assertRaises(OSError):
+                with pull.InventoryPathIndex(self.cfg) as index:
+                    # A later cleanup callback fails: the descriptor callback must
+                    # still run because ExitStack executes every callback.
+                    index.resources.callback(_raise_oserror)
+        self.assertRaises(OSError, os.fstat, held["fd"])
+
+    def test_overmount_is_refused_before_a_write(self):
+        """The configured path is verified before every write, not just at checkpoint."""
+        device, filesystem = Path(self.cfg.state_dir).stat().st_dev, pull.InventoryScratchFilesystem.EXT4
+        old = pull.InventoryScratchBacking(device, filesystem, "56")
+        new = pull.InventoryScratchBacking(device, filesystem, "57")
+        state = {"seen": 0}
+        def path_side(root, backing):
+            state["seen"] += 1
+            return old if state["seen"] == 1 else new
+        with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=[old, old]), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=path_side), \
+                self.open_state("56"), \
+                mock.patch.object(pull, "inventory_mount_rows", return_value=self.rows("56", "ext4")):
+            with pull.InventoryPathIndex(self.cfg) as index:
+                with self.assertRaisesRegex(pull.InventoryProgressError, "before a write"):
+                    index.add("a")
+                self.assertEqual(index.db.execute("SELECT count(*) FROM paths").fetchone()[0], 0)
 
     def test_index_matches_set_for_duplicates_unicode_and_uncommitted_tail(self):
         paths = ["a.mp4", "a.mp4", "A.mp4", "Česká/clip.mp4", "long/" + "x"*400,
             "surrogate/\udcff.mp4", "surrogate/\ud800.mp4", "nul/\0.mp4"] * 47
         with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=test_backing_fd), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=lambda root, backing: backing), \
                 mock.patch.object(pull, "open_directory_identity", side_effect=lambda r: (os.open(str(r), os.O_RDONLY), Path(r).stat().st_dev, "56")):
             with pull.InventoryPathIndex(self.cfg) as index:
                 expected = set()
@@ -209,6 +260,7 @@ class InventoryPathIndexTests(unittest.TestCase):
                     if operation == "commit": proxy.commit.side_effect = sqlite3.OperationalError("synthetic commit failure")
                     return proxy
                 with mock.patch.object(pull, "inventory_scratch_backing_fd", side_effect=test_backing_fd), \
+                mock.patch.object(pull, "inventory_scratch_path_now", side_effect=lambda root, backing: backing), \
                 mock.patch.object(pull, "open_directory_identity", side_effect=lambda r: (os.open(str(r), os.O_RDONLY), Path(r).stat().st_dev, "56")), \
                         mock.patch.object(pull.sqlite3, "connect", side_effect=connect), \
                         mock.patch.object(pull, "request_json", side_effect=lambda *a, **k: pages.append(k["body"]) or {}):
@@ -227,6 +279,7 @@ class InventoryPathIndexTests(unittest.TestCase):
         inventory = pull.Inventory(self.cfg)
         self.addCleanup(inventory.close)
         with mock.patch.object(pull,"inventory_scratch_backing_fd",side_effect=test_backing_fd), \
+                mock.patch.object(pull,"inventory_scratch_path_now",side_effect=lambda root, backing: backing), \
                 mock.patch.object(pull,"open_directory_identity",side_effect=lambda r: (os.open(str(r), os.O_RDONLY), Path(r).stat().st_dev, "56")), \
                 mock.patch.object(pull,"sha256_file_throttled_stable",side_effect=OSError("synthetic I/O")), \
                 mock.patch.object(pull,"request_json",return_value={}):

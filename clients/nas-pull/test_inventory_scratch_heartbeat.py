@@ -134,3 +134,59 @@ class StampedHeartbeatIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeartbeatFailSoftTests(StampedHeartbeatIntegrationTests):
+    """A digest attestation problem must never cost the heartbeat.
+
+    Empty cache plus an unreachable or malformed manifest on a stable boot sends
+    exactly one ORDINARY heartbeat with no digest field; authentication and the
+    rest of the payload are untouched.
+    """
+
+    def send_with_manifest(self, manifest_behavior):
+        cfg = self.cfg()
+        cfg.update_manifest_url = "https://stoarama.test/nas/download/latest.json"
+        # Empty cache: no executing_release_sha256 is pre-populated.
+        runtime = self.module.Runtime(cfg)
+        runtime.host_facts = self.module.HostFacts(cfg.state_dir)
+        runtime.stable_marked = True
+        runtime.release_candidate_at_start = False
+        calls = []
+
+        def transport(_cfg, payload, _challenge):
+            calls.append(payload)
+            return {"ok": True}
+
+        with mock.patch.object(self.module, "installed_client_sha256", return_value=self.digest), \
+                mock.patch.object(self.module, "request_json", side_effect=manifest_behavior), \
+                mock.patch.object(self.module, "heartbeat_request_json", side_effect=transport):
+            self.module.send_heartbeat(cfg, runtime, None)
+        self.assertEqual(len(calls), 1, "heartbeat must still be sent exactly once")
+        return calls[0]
+
+    def test_unreachable_manifest_sends_ordinary_heartbeat(self):
+        payload = self.send_with_manifest(OSError("manifest unreachable"))
+        self.assertNotIn("artifact_sha256", payload["host"]["release"])
+        self.assertEqual(payload["client_version"], SCRATCH)
+
+    def test_malformed_manifest_sends_ordinary_heartbeat(self):
+        payload = self.send_with_manifest(lambda *a, **k: {"version": 1, "artifact": None})
+        self.assertNotIn("artifact_sha256", payload["host"]["release"])
+
+    def test_wrong_manifest_identity_sends_ordinary_heartbeat(self):
+        payload = self.send_with_manifest(lambda *a, **k: {
+            "version": "some-other-release", "artifact": "x.py", "sha256": "c" * 64})
+        self.assertNotIn("artifact_sha256", payload["host"]["release"])
+
+    def test_authentication_failure_still_propagates(self):
+        import urllib.error
+        cfg = self.cfg()
+        runtime = self.module.Runtime(cfg)
+        runtime.host_facts = self.module.HostFacts(cfg.state_dir)
+        runtime.stable_marked = True
+        with mock.patch.object(self.module, "installed_client_sha256", return_value=self.digest), \
+                mock.patch.object(self.module, "heartbeat_request_json",
+                                  side_effect=urllib.error.HTTPError("u", 401, "unauthorized", {}, None)):
+            with self.assertRaises(urllib.error.HTTPError):
+                self.module.send_heartbeat(cfg, runtime, None)
