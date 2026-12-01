@@ -50,16 +50,17 @@ type nasCopyStat struct {
 	Bytes   int64 `json:"bytes"`
 }
 type nasCopySummary struct {
-	SourceSHA256    string                           `json:"source_sha256"`
-	PolicySHA256    string                           `json:"policy_sha256"`
-	Raw             nasCopyStat                      `json:"raw"`
-	CollatedBlocked nasCopyStat                      `json:"collated_blocked"`
-	Streams         map[int64]map[string]nasCopyStat `json:"streams"`
-	Batches         map[string]string                `json:"batches_sha256"`
+	SourceSHA256 string                           `json:"source_sha256"`
+	PolicySHA256 string                           `json:"policy_sha256"`
+	Raw          nasCopyStat                      `json:"raw"`
+	Collated     nasCopyStat                      `json:"collated"`
+	Joined       nasCopyStat                      `json:"joined"`
+	Streams      map[int64]map[string]nasCopyStat `json:"streams"`
+	Batches      map[string]string                `json:"batches_sha256"`
 }
 
 // Input is the immutable retirement copy classification, not an executable
-// retirement plan. Both kinds are accounted for; only raw batches can queue.
+// retirement plan. Every admitted kind is batched independently.
 //
 // windows is the live keep window authority (0290): the served generation's
 // Best-14 days plus three local days on each end. A classified `copy_to_nas` row
@@ -128,10 +129,9 @@ func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Wind
 	seen := map[string]bool{}
 	paths := map[string]string{}
 	var count, bytes int64
-	batches := [][]api.NASR2CopyItem{}
-	batch := []api.NASR2CopyItem{}
-	var batchBytes int64
-	collated := []api.NASR2CopyItem{}
+	batches := map[api.NASR2CopyKind][][]api.NASR2CopyItem{}
+	batch := map[api.NASR2CopyKind][]api.NASR2CopyItem{}
+	batchBytes := map[api.NASR2CopyKind]int64{}
 	for scanner.Scan() {
 		var i api.NASR2CopyItem
 		var reason struct {
@@ -140,11 +140,16 @@ func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Wind
 		if json.Unmarshal(scanner.Bytes(), &i) != nil || json.Unmarshal(scanner.Bytes(), &reason) != nil || reason.Reason != "copy_to_nas" {
 			return sum, errors.New("invalid copy classification row")
 		}
+		// The retirement classifier writes the catalogue-relative collated path.
+		// The existing collated client writes that contract beneath joined/.
+		if i.Kind == api.NASR2CopyCollated && api.ValidCollatedNASPath(i.RelativePath) {
+			i.RelativePath = "joined/" + i.RelativePath
+		}
 		if err = api.ValidateNASR2CopyItemWithWindows(i, windows); err != nil {
 			return sum, err
 		}
 		key := fmt.Sprintf("%s/%d", i.Kind, i.SourceID)
-		path := string(i.Kind) + "/" + i.RelativePath
+		path := i.RelativePath
 		if seen[key] || paths[path] != "" {
 			return sum, errors.New("duplicate copy source or destination; reconcile before planning")
 		}
@@ -159,21 +164,26 @@ func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Wind
 		st.Objects++
 		st.Bytes += i.SizeBytes
 		sum.Streams[i.StreamID][string(i.Kind)] = st
-		if i.Kind == "collated" {
-			sum.CollatedBlocked.Objects++
-			sum.CollatedBlocked.Bytes += i.SizeBytes
-			collated = append(collated, i)
-			continue
+		switch i.Kind {
+		case api.NASR2CopyRaw:
+			sum.Raw.Objects++
+			sum.Raw.Bytes += i.SizeBytes
+		case api.NASR2CopyCollated:
+			sum.Collated.Objects++
+			sum.Collated.Bytes += i.SizeBytes
+		case api.NASR2CopyJoined:
+			sum.Joined.Objects++
+			sum.Joined.Bytes += i.SizeBytes
+		default:
+			return sum, errors.New("unsupported copy kind")
 		}
-		sum.Raw.Objects++
-		sum.Raw.Bytes += i.SizeBytes
-		if len(batch) >= 5000 || batchBytes+i.SizeBytes > nasCopyBatchBytes {
-			batches = append(batches, batch)
-			batch = nil
-			batchBytes = 0
+		if len(batch[i.Kind]) >= 5000 || batchBytes[i.Kind]+i.SizeBytes > nasCopyBatchBytes {
+			batches[i.Kind] = append(batches[i.Kind], batch[i.Kind])
+			batch[i.Kind] = nil
+			batchBytes[i.Kind] = 0
 		}
-		batch = append(batch, i)
-		batchBytes += i.SizeBytes
+		batch[i.Kind] = append(batch[i.Kind], i)
+		batchBytes[i.Kind] += i.SizeBytes
 	}
 	if err = scanner.Err(); err != nil {
 		return sum, err
@@ -181,8 +191,10 @@ func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Wind
 	if count != envelope.Header.Items || bytes != envelope.Header.Bytes {
 		return sum, errors.New("source classification totals differ")
 	}
-	if len(batch) > 0 {
-		batches = append(batches, batch)
+	for kind, items := range batch {
+		if len(items) > 0 {
+			batches[kind] = append(batches[kind], items)
+		}
 	}
 	if err = os.Mkdir(out, 0700); err != nil {
 		return sum, err
@@ -219,13 +231,12 @@ func planNASR2Copy(input, out, expected string, windows map[int64]api.Keep28Wind
 		sum.Batches[name] = hex.EncodeToString(hash.Sum(nil))
 		return nil
 	}
-	for n, items := range batches {
-		if err = write(fmt.Sprintf("raw-%04d.jsonl", n), items); err != nil {
-			return sum, err
+	for _, kind := range []api.NASR2CopyKind{api.NASR2CopyCollated, api.NASR2CopyJoined, api.NASR2CopyRaw} {
+		for n, items := range batches[kind] {
+			if err = write(fmt.Sprintf("%s-%04d.jsonl", kind, n), items); err != nil {
+				return sum, err
+			}
 		}
-	}
-	if err = write("collated-blocked.jsonl", collated); err != nil {
-		return sum, err
 	}
 	data, err := json.MarshalIndent(sum, "", "  ")
 	if err != nil {
@@ -268,7 +279,7 @@ func readNASCopyBatch(filename, expected string, windows map[int64]api.Keep28Win
 		return h, nil, errors.New("invalid manifest totals or policy")
 	}
 	items := []api.NASR2CopyItem{}
-	seen := map[int64]bool{}
+	seen := map[string]bool{}
 	paths := map[string]bool{}
 	var n int64
 	for scanner.Scan() {
@@ -279,10 +290,11 @@ func readNASCopyBatch(filename, expected string, windows map[int64]api.Keep28Win
 		if err = api.ValidateNASR2CopyItemWithWindows(i, windows); err != nil {
 			return h, nil, err
 		}
-		if i.Kind != "raw" || seen[i.SourceID] || paths[i.RelativePath] || len(items) >= 5000 {
+		key := fmt.Sprintf("%s/%d", i.Kind, i.SourceID)
+		if (i.Kind != api.NASR2CopyRaw && i.Kind != api.NASR2CopyCollated && i.Kind != api.NASR2CopyJoined) || seen[key] || paths[i.RelativePath] || len(items) >= 5000 {
 			return h, nil, errors.New("blocked kind or duplicate manifest item")
 		}
-		seen[i.SourceID] = true
+		seen[key] = true
 		paths[i.RelativePath] = true
 		items = append(items, i)
 		n += i.SizeBytes
@@ -349,6 +361,13 @@ func queueNASR2CopyItem(ctx context.Context, pool nasCopyDB, h nasCopyHeader, ma
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
+	if i.Kind != api.NASR2CopyRaw && apply {
+		// Serialize two reviewed batches claiming the same delivery destination.
+		// Raw paths are disjoint from the joined root.
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,7343226011201))`, i.RelativePath); err != nil {
+			return err
+		}
+	}
 	if _, err = api.LoadNASR2CopySource(ctx, tx, i); err != nil {
 		var read *api.NASR2CopySourceReadError
 		if errors.As(err, &read) {
@@ -418,7 +437,7 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	sha := fs.String("sha256", "", "required exact input file SHA256")
 	out := fs.String("out", "", "new output directory")
 	jsonOutput := fs.Bool("json", false, "machine-readable status")
-	apply := fs.Bool("apply", false, "queue validated raw work; default read-only")
+	apply := fs.Bool("apply", false, "queue validated copy work; default read-only")
 	maintenanceReason := fs.String("maintenance-reason", "", "activate-keep20 only: release the matching maintenance fence during activation")
 	_ = fs.Parse(args[1:])
 	if fs.NArg() != 0 {
@@ -500,6 +519,11 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	h, items, err := readNASCopyBatch(*input, *sha, windows)
 	if err != nil {
 		log.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Kind != api.NASR2CopyRaw && (cfg.R2Bucket == "" || item.Bucket != cfg.R2Bucket) {
+			log.Fatal("delivery copy requires the configured R2 bucket")
+		}
 	}
 	if err = queueNASR2Copy(ctx, pool, h, *sha, items, *apply); err != nil {
 		pool.Close() // log.Fatal skips defers; also finish pgx's connection cleanup.

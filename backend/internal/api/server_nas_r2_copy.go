@@ -122,11 +122,11 @@ type NASR2CopyKind string
 const (
 	NASR2CopyRaw          NASR2CopyKind = "raw"
 	NASR2CopyCollated     NASR2CopyKind = "collated"
+	NASR2CopyJoined       NASR2CopyKind = "joined"
 	NASR2CopyStitchOutput NASR2CopyKind = "stitch_output"
 )
 
-// NASR2CopyItem is transport-independent so collated custody can be added later.
-// This release admits raw only; planning preserves collated entries as blocked.
+// NASR2CopyItem records the exact source and destination identity.
 type NASR2CopyItem struct {
 	Kind         NASR2CopyKind `json:"kind"`
 	SourceID     int64         `json:"source_id"`
@@ -161,9 +161,9 @@ func ValidateNASR2CopyItemInAuthority(ctx context.Context, q interface {
 // stream it does not name) refuses every item: unknown keeps.
 func ValidateNASR2CopyItemWithWindows(i NASR2CopyItem, windows map[int64]Keep28Window) error {
 	w, ok := windows[i.StreamID]
-	if !ok || (i.Kind != NASR2CopyRaw && i.Kind != NASR2CopyCollated && i.Kind != NASR2CopyStitchOutput) || i.SourceID <= 0 || i.RecordingID <= 0 ||
+	if !ok || (i.Kind != NASR2CopyRaw && !nasR2DeliveryCopyKind(i.Kind) && i.Kind != NASR2CopyStitchOutput) || i.SourceID <= 0 || i.RecordingID <= 0 ||
 		i.SizeBytes <= 0 || i.SizeBytes > NASR2CopyMaxFile || len(i.SHA256) != 64 || !lowerHex(i.SHA256) ||
-		!validNASRelativePath(i.RelativePath) || (i.Kind != NASR2CopyStitchOutput && nasInventoryExcludedPath(i.RelativePath)) ||
+		!validNASRelativePath(i.RelativePath) || (i.Kind == NASR2CopyRaw && nasInventoryExcludedPath(i.RelativePath)) ||
 		strings.ContainsRune(i.RelativePath, 0) || strings.HasPrefix(i.RelativePath, ".") ||
 		i.StartAt.IsZero() || !i.EndAt.After(i.StartAt) || !i.StartAt.Before(w.End) || !i.EndAt.After(w.Start) {
 		return errors.New("invalid copy identity or object outside the live keep window; no item may be silently omitted")
@@ -175,6 +175,9 @@ func ValidateNASR2CopyItemWithWindows(i NASR2CopyItem, windows map[int64]Keep28W
 	}
 	if i.Kind == NASR2CopyRaw && (!strings.HasPrefix(i.ObjectKey, "managed/") || i.Bucket == "") {
 		return errors.New("invalid raw copy key")
+	}
+	if nasR2DeliveryCopyKind(i.Kind) && !validNASR2DeliveryCopy(i) {
+		return errors.New("invalid registered delivery copy identity")
 	}
 	if i.Kind == NASR2CopyStitchOutput && (i.Bucket == "" || !strings.HasPrefix(i.ObjectKey, "stitch-staging/") ||
 		!durhamStitchOutputPath(path.Dir(i.RelativePath), i.RelativePath, i.SHA256)) {
@@ -205,8 +208,12 @@ func LoadNASR2CopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) (json.
 		return json.Marshal(map[string]any{"clip_id": i.SourceID, "recording_id": i.RecordingID,
 			"relative_path": i.RelativePath, "sha256": i.SHA256, "size_bytes": i.SizeBytes})
 	}
-	if i.Kind != NASR2CopyRaw {
-		return nil, fmt.Errorf("%w: %s", errNASR2CopySourceIdentity, "collated custody requires follow-up support")
+	if nasR2DeliveryCopyKind(i.Kind) {
+		windows, err := Keep20AuthorityWindows(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		return loadNASR2DeliveryCopySource(ctx, tx, i, windows[i.StreamID].Timezone)
 	}
 	source, err := loadNASRedownloadSource(ctx, tx.QueryRow, i.SourceID, 47)
 	if err != nil {
