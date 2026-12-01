@@ -1777,3 +1777,51 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 	}
 	exec(`DELETE FROM nas_cleanup_gss_source_holds WHERE clip_id=1`)
 }
+
+func TestNASCleanupDayWindowMismatchDoesNotSpend(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	const day = "2026-08-17"
+	clip(1, day, "103000", 100, dayAt(day, "103000"), dayAt(day, "103100"))
+	unit := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate(day)), LocalDate: day, StreamID: 3, Files: 1, Bytes: 100}
+	daySeedInventories(t, ctx, pool, exec, unit)
+	dayGSSRoster(t, exec, 1)
+	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('1',64),14,1,generation FROM gss_public_generation_pin`)
+	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-20'+n FROM generate_series(0,13) n`)
+	window, found, err := cleanupDayAuthorityWindow(ctx, pool, 3)
+	pinned, pinnedOK := cleanupEmbeddedWindow(3, window.Timezone)
+	if err != nil || !found || !pinnedOK || (window.start.Equal(pinned.start) && window.end.Equal(pinned.end)) {
+		t.Fatalf("fixture needs a live window different from its frozen pin: %v", err)
+	}
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true}}
+	sha := cleanupDayDigest([]nasCleanupDayUnit{unit})
+	w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "window-spend-repro", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": sha, "files": 1, "bytes": 100, "units": []nasCleanupDayUnit{unit}})
+	var plan struct{ ID int64 }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &plan) != nil {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	w = dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(plan.ID), map[string]any{"plan_sha256": sha, "mode": "enabled",
+		"reason": "fixture", "approval_hours": 1})
+	if w.Code != 200 {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	version := nasDayInventoryClientVersion
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, version)
+	w = cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": version}, "fixture-boot "+version)
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"unit":null}` {
+		t.Fatalf("expected no permit: %d %s", w.Code, w.Body)
+	}
+	var refusal string
+	var spentUnits, spentBytes int64
+	if err := pool.QueryRow(ctx, `SELECT u.refusal,b.spent_units,b.spent_bytes
+ FROM nas_cleanup_day_units u CROSS JOIN nas_cleanup_day_pilot_bounds b WHERE u.plan_id=$1 AND b.singleton`, plan.ID).
+		Scan(&refusal, &spentUnits, &spentBytes); err != nil {
+		t.Fatal(err)
+	}
+	if refusal != nasCleanupDayClientWindowBlock || spentUnits != 0 || spentBytes != 0 {
+		t.Fatalf("refused with %q, but spent units=%d bytes=%d (want 0,0)", refusal, spentUnits, spentBytes)
+	}
+}

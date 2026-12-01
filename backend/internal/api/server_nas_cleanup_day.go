@@ -1409,12 +1409,6 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			}
 			continue
 		}
-		// The global pilot budget: a unit counts at its full bytes from its first
-		// permit on, so a resume adds nothing and nothing is ever refunded.
-		if err = cleanupDaySpendPilot(ctx, tx, unitID, unit.Bytes); err != nil {
-			util.WriteError(w, 409, err.Error())
-			return
-		}
 		secret := make([]byte, 32)
 		if _, err = rand.Read(secret); err != nil {
 			util.WriteError(w, 500, "day cleanup permit unavailable")
@@ -1439,6 +1433,12 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			}
 		} else {
 			permit.KeepStartAt, permit.KeepEndAt = permitWindow.start, permitWindow.end
+		}
+		// The global pilot budget: a unit counts at its full bytes from its first
+		// permit on, so a resume adds nothing and nothing is ever refunded.
+		if err = cleanupDaySpendPilot(ctx, tx, unitID, unit.Bytes); err != nil {
+			util.WriteError(w, 409, err.Error())
+			return
 		}
 		if permit.Mode == nasCleanupDayNames {
 			permit.Entries = entries
