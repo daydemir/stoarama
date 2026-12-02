@@ -2359,7 +2359,7 @@ class DayLoopTests(unittest.TestCase):
     def test_a_running_keep_everything_plan_is_monitored_on_its_own_lane(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
-            plan = dict(units=[dict(stream_id=78)], ke_day_deletion_enabled=True, day_deletion_enabled=False,
+            plan = dict(units=[dict(stream_id=78, state='pending', attempt=0, receipts=[], permit_live=False)], ke_day_deletion_enabled=True, day_deletion_enabled=False,
                         deleted_media_files=0, deleted_media_bytes=0)
             job.day_plan = lambda pid: plan
             job.day_finish = lambda p: (_ for _ in ()).throw(AssertionError('finished a running KE plan'))
@@ -2471,6 +2471,19 @@ class DayLoopTests(unittest.TestCase):
                             refused(77)
                         self.assertNotIn('day-plans/77/close', job.events)
                         self.assertNotIn(sid, job.status.get(r.DAY_EXCLUSIONS) or {})
+
+    def test_a_plan_with_nothing_permitted_for_the_stall_time_is_closed(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            clock = iter(range(0, 100000, 600))
+            with patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                r.Runner.day_monitor(job, 77)
+            self.assertIn('day-plans/77/close', job.events)
+            self.assertEqual(job.day['mode'], 'retired')
+            sid = job.day['units'][0]['stream_id']
+            self.assertIn(sid, job.day_stalled)
+            self.assertIsNone(job.status['current_day_plan'])
 
     def test_an_absent_refusal_beside_a_partial_unit_stops(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):

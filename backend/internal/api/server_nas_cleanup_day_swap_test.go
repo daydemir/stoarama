@@ -620,3 +620,86 @@ func TestNASCleanupDaySwapKENamesBeforeR2(t *testing.T) {
 		t.Fatalf("a missing name behind an unanswered R2: %v", err)
 	}
 }
+
+// A resumed swap (attempt 1, expired permit) whose permit-time
+// re-check finds a real mismatch halts the swap lane only; the next permit
+// request still reaches and permits a later non-swap directory-day unit.
+func TestNASCleanupDaySwapResumedHaltLeavesLaterUnitPermittable(t *testing.T) {
+	pool, exec, clip := dayFixture(t)
+	ctx := context.Background()
+	at := dayAt(swapDay, "100000")
+	for i, hhmmss := range []string{"100000", "100100"} {
+		clip(int64(i+1), swapDay, hhmmss, int64(100*(i+1)), at.Add(time.Duration(i)*time.Minute), at.Add(time.Duration(i+1)*time.Minute))
+	}
+	daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	d := dayDate(swapDay)
+	swap := dayNamed(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), LocalDate: swapDay, StreamID: 3},
+		dayMedia(d, "100000", 100), dayMedia(d, "100100", 200))
+	for i, hh := range []string{"103000", "113000"} {
+		a := dayAt("2026-09-12", hh)
+		clip(int64(11+i), "2026-09-12", hh, int64(100*(i+1)), a, a.Add(time.Minute))
+	}
+	day12 := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12", StreamID: 3, Files: 2, Bytes: 300}
+	daySeedInventories(t, ctx, pool, exec, day12)
+	dayGSSRoster(t, exec, 1)
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}}
+	units := []nasCleanupDayUnit{swap, day12}
+	sha := cleanupDayDigest(units)
+	if w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "kday-mixed", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": sha, "files": 4, "bytes": 600, "units": units}); w.Code != 200 {
+		t.Fatalf("admission: %d %s", w.Code, w.Body)
+	}
+	var planID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM nas_cleanup_day_plans WHERE label='kday-mixed'`).Scan(&planID); err != nil {
+		t.Fatal(err)
+	}
+	if w := dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(planID), map[string]any{"plan_sha256": sha, "mode": "enabled",
+		"reason": "fixture", "approval_hours": 1}); w.Code != 200 {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	permit := func() *httptest.ResponseRecorder {
+		t.Helper()
+		exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasSwapDayClientVersion)
+		return cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasSwapDayClientVersion}, "fixture-boot "+nasSwapDayClientVersion)
+	}
+	unitOf := func(w *httptest.ResponseRecorder) nasCleanupDayPermit {
+		t.Helper()
+		var out struct {
+			Unit *nasCleanupDayPermit `json:"unit"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Unit == nil {
+			t.Fatalf("expected a permit: %d %s", w.Code, w.Body)
+		}
+		return *out.Unit
+	}
+	first := unitOf(permit())
+	if first.LocalDate != swapDay || len(first.Covers) == 0 {
+		t.Fatalf("first permit is not the swap: %+v", first)
+	}
+	// Its permit expires with no receipt: the swap is resumable (attempt 1).
+	exec(`UPDATE nas_cleanup_day_units SET permit_expires_at=now()-interval '1 minute' WHERE id=$1`, first.UnitID)
+	// A real mismatch appears: clip 1's second stitched copy is off the NAS.
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
+	daySwapDeliveryContributor(exec, 7)
+	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
+	if w := permit(); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRecheckBlock) {
+		t.Fatalf("resumed swap mismatch: %d %s", w.Code, w.Body)
+	}
+	var st string
+	var attempt int
+	if err := pool.QueryRow(ctx, `SELECT state,attempt FROM nas_cleanup_day_units WHERE id=$1`, first.UnitID).Scan(&st, &attempt); err != nil || st != "refused" || attempt != 1 {
+		t.Fatalf("resumed swap after mismatch: %s %d %v", st, attempt, err)
+	}
+	var lane int64
+	if err := pool.QueryRow(ctx, nasCleanupDayHaltSQL, 13).Scan(&lane); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("a resumed swap mismatch halted the day lane: %d %v", lane, err)
+	}
+	second := unitOf(permit())
+	if second.LocalDate != "2026-09-12" || len(second.Covers) != 0 || second.Attempt != 1 {
+		t.Fatalf("the later non-swap unit was not permitted: %+v", second)
+	}
+	var halted *int64
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_swap_halted(13)`).Scan(&halted); err != nil || halted == nil || *halted != first.UnitID {
+		t.Fatalf("swap halt lost: %v %v", halted, err)
+	}
+}

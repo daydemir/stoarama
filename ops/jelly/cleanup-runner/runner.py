@@ -74,6 +74,11 @@ TRIAL_MAX_UNITS = 5
 TRIAL_MAX_BYTES = 10 * 10**9
 DAY_PLAN_DIR = re.compile(r'k(?:day|swap)-([0-9]{8}-[0-9]{6})-s([0-9]+)')
 SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried after this; stitched copies land continuously.
+# A running day plan with no live permit and no unit change for this long holds
+# units the server will not permit now (a halted swap lane, a swap whose re-check
+# keeps retrying, a lane check): it is closed, its never-permitted units are
+# replanned, and its stream sits out picks for SWAP_RECHECK_SEC.
+DAY_STALL_SEC = 1800
 AWS = Path.home() / 'aws-cli' / 'aws'
 RESTORE_SAMPLE = 20
 # Bound the entire sample, not just reads which produce output.
@@ -2110,7 +2115,9 @@ class Runner:
         # a stream whose swap pass found none within SWAP_RECHECK_SEC, then walks
         # every lane as before.
         idle = self.__dict__.setdefault('swap_idle', {})
+        stalled = self.__dict__.setdefault('day_stalled', {})
         now = time.monotonic()
+        streams = {sid for sid in streams if now - stalled.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC}
         waiting = self.swap_waiting()
         passes = [(sid, True) for sid in sorted(streams)
                   if sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
@@ -2206,6 +2213,7 @@ class Runner:
         self.stopping = True
 
     def day_monitor(self, pid):
+        seen, since = None, time.monotonic()
         while True:
             require(not self.status.get('shutdown_or_recovery_failed') and not self.status.get('recovery_error'),
                     'live ownership failure requires shutdown')
@@ -2213,6 +2221,13 @@ class Runner:
             # A plan is one lane's; it runs while that lane's own switch stays on.
             lane = 'ke_day_deletion_enabled' if p['units'][0]['stream_id'] in self.keep_everything else 'day_deletion_enabled'
             if day_state(p, utcnow()) != 'running' or p.get(lane) is not True:
+                self.day_finish(p)
+                return
+            progress = [(u['state'], u['attempt'], len(u.get('receipts') or [])) for u in p['units']]
+            if progress != seen or any(u['permit_live'] for u in p['units']):
+                seen, since = progress, time.monotonic()
+            elif time.monotonic() - since >= DAY_STALL_SEC:
+                self.__dict__.setdefault('day_stalled', {})[p['units'][0]['stream_id']] = time.monotonic()
                 self.day_finish(p)
                 return
             active = self.active()
