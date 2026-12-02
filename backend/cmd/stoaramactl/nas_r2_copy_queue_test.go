@@ -31,7 +31,7 @@ CREATE TABLE recording_clips(id bigint PRIMARY KEY,recording_id bigint,bucket te
 CREATE INDEX nas_delivery_raw_writer_path ON recording_clips(display_path) WHERE display_path<>'';
 CREATE TABLE nas_cleanup_source_holds(clip_id bigint,plan_id bigint);
 CREATE TABLE nas_cleanup_plans(id bigint PRIMARY KEY,mode text,manifest jsonb NOT NULL DEFAULT '[]',account_id bigint DEFAULT 47,connection_id bigint DEFAULT 13,label text DEFAULT 'fixture');
-CREATE TABLE nas_cleanup_items(plan_id bigint,delete_ever_issued boolean,id bigserial,ordinal integer DEFAULT 1);
+CREATE TABLE nas_cleanup_items(plan_id bigint,delete_ever_issued boolean,id bigserial,ordinal integer DEFAULT 1,state text DEFAULT 'pending');
 CREATE TABLE r2_retirement_reservations(kind text,source_id bigint,bucket text,object_key text,size_bytes bigint,sha256 text,manifest_sha256 text,retirement_class text);
 CREATE TABLE r2_object_retirements(kind text,source_id bigint);
 INSERT INTO connections VALUES(13);`)
