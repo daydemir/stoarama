@@ -65,9 +65,12 @@ const (
 	nasCleanupDayHaltBlock       = "day cleanup halted at the first mismatch; reconcile the unit before any successor"
 	// nasCleanupDayLaneLockSQL serializes day permits with day receipts per connection.
 	nasCleanupDayLaneLockSQL = `SELECT pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), $1::int)`
-	// nasCleanupDayHaltSQL names the first unit that halts the connection's day lane.
+	// nasCleanupDayHaltSQL names the first unit that halts the connection's day
+	// lane. A swap refused by its permit-time re-check halts the swap lane only
+	// (nas_cleanup_day_swap_halts, 0306), even when it was resumed.
 	nasCleanupDayHaltSQL = `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
  WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
+  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id)
  ORDER BY u.plan_id,u.ordinal LIMIT 1`
 	nasCleanupDayPilotBlock = "day cleanup pilot bound is exhausted"
 	// nasCleanupDayInventoryBlock: a directory-mode permit deletes every dated
@@ -102,9 +105,6 @@ const (
 	// the data. The unit is refused and recorded in nas_cleanup_day_swap_halts
 	// (0306), which halts the swap lane, and only it, until an audited lift.
 	nasCleanupDaySwapRecheckBlock = "keep-20 swap failed its permit-time re-check; the swap lane halts"
-	// nasCleanupDaySwapHaltedBlock: the swap lane is halted (an unlifted
-	// nas_cleanup_day_swap_halts row); every swap unit refuses.
-	nasCleanupDaySwapHaltedBlock = "keep-20 swap lane is halted at the first mismatch; lift it with stoaramactl nas-day-swap-halt"
 	// nasCleanupDaySwapRetryBlock: the swap's permit-time re-check could not
 	// complete (a database, network or R2 read failed). Nothing is permitted or
 	// recorded; the unit stays pending and retries.
@@ -1522,10 +1522,13 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		util.WriteError(w, 500, "day cleanup lane lock unavailable")
 		return
 	}
-	// Swap units whose re-check did not complete in this request: skipped, so
-	// the units behind them (collated, KE, other swaps) still get their turn.
+	// Swap units this request skips: every swap while the swap lane is halted,
+	// and every swap after one whose re-check did not complete (swapRetry). A
+	// skipped unit stays as it is and costs no check, so the units behind it
+	// (collated, KE) still get their turn; at most 25 units are checked.
 	deferred := []int64{}
-	for range 25 {
+	swapRetry := false
+	for checks := 25; checks > 0; {
 		// Checked before every unit, so a resumed unit this loop just refused
 		// halts the lane in the same request (its refusal is committed).
 		var halted int64
@@ -1606,27 +1609,24 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			util.WriteError(w, 409, nasCleanupDaySwapClientBlock)
 			return
 		}
-		// While the swap lane is halted, every swap unit refuses; other units
-		// go on.
-		if cleanupDaySwap(permitWindow, unit) {
+		// While the swap lane is halted (until an audited lift, stoaramactl
+		// nas-day-swap-halt), no swap unit is permitted; other units go on.
+		swapUnit := cleanupDaySwap(permitWindow, unit)
+		if swapUnit {
 			var halt *int64
 			if err = tx.QueryRow(ctx, `SELECT nas_cleanup_day_swap_halted($1)`, cid).Scan(&halt); err != nil {
 				util.WriteError(w, 500, "day cleanup swap halt check unavailable")
 				return
 			}
-			if halt != nil {
-				if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`,
-					unitID, fmt.Sprintf("%s: unit %d", nasCleanupDaySwapHaltedBlock, *halt)); err != nil {
-					util.WriteError(w, 500, "day cleanup refusal failed")
-					return
-				}
+			if halt != nil || swapRetry {
+				deferred = append(deferred, unitID)
 				continue
 			}
 		}
+		checks--
 		// A swap's re-check runs under a savepoint: one that could not complete
 		// is not a mismatch, so everything it wrote rolls back, nothing is
 		// permitted or recorded, and the unit stays pending for the next request.
-		swapUnit := cleanupDaySwap(permitWindow, unit)
 		if swapUnit {
 			if _, err = tx.Exec(ctx, `SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
 				util.WriteError(w, 500, "day cleanup swap check unavailable")
@@ -1641,7 +1641,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 				util.WriteError(w, 500, "day cleanup swap check unavailable")
 				return
 			}
-			deferred = append(deferred, unitID)
+			deferred, swapRetry = append(deferred, unitID), true
 			continue
 		}
 		if err != nil && swapUnit {
@@ -1764,7 +1764,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		util.WriteError(w, 500, "day cleanup refusal failed")
 		return
 	}
-	if len(deferred) > 0 {
+	if swapRetry {
 		util.WriteError(w, 503, fmt.Sprintf("%s: units %s", nasCleanupDaySwapRetryBlock, nasCleanupClipIDs(deferred)))
 		return
 	}

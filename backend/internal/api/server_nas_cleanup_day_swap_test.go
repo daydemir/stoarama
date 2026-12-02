@@ -309,7 +309,7 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	}
 	// A re-check that cannot complete (here the cover read errors) is no
 	// mismatch: nothing permitted or recorded, the unit retries, and the units
-	// behind it still get their turn (here one with no live window, refused).
+	// behind it still get their turn (here one with no live window, whose own lane check answers 409).
 	away := func() *httptest.ResponseRecorder {
 		t.Helper()
 		exec(`ALTER FUNCTION nas_cleanup_day_swap_covers(bigint[]) RENAME TO nas_cleanup_day_swap_covers_away`)
@@ -330,7 +330,9 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 || halted() != nil {
 		t.Fatalf("an incomplete re-check changed the unit or halted: %s %d %d", st, attempt, spent)
 	}
-	// The first mismatch refuses the unit and halts the swap lane (0306).
+	// The first mismatch refuses the unit and halts the swap lane (0306), even
+	// for a resumed unit (attempt 1), which would otherwise halt every day lane.
+	exec(`UPDATE nas_cleanup_day_units SET state='permitted',attempt=1,permit_token_sha256=repeat('a',64),permit_expires_at=now()-interval '1 minute' WHERE stream_id<100000`)
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
 	daySwapDeliveryContributor(exec, 7)
 	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
@@ -343,7 +345,7 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 		!strings.HasPrefix(refusal, nasCleanupDaySwapRecheckBlock) || !strings.Contains(refusal, "catalogued clip is held") {
 		t.Fatalf("no swap halt recorded: %q %v", refusal, err)
 	}
-	if st, attempt, spent := state(); st != "refused" || attempt != 0 || spent != 0 {
+	if st, attempt, spent := state(); st != "refused" || attempt != 1 || spent != 0 {
 		t.Fatalf("a refused swap: %s %d %d", st, attempt, spent)
 	}
 	// Only the swap lane halts: the day lane's own halt reads nothing.
@@ -362,8 +364,9 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	}
 }
 
-// While the swap lane is halted every swap unit, in any plan, refuses; an
-// audited lift (0306 nas_cleanup_day_swap_halt_lifts) reopens it.
+// While the swap lane is halted no swap unit, in any plan, is permitted; it
+// stays pending until an audited lift (0306 nas_cleanup_day_swap_halt_lifts)
+// reopens the lane.
 func TestNASCleanupDaySwapHaltRefusesSwapsUntilLifted(t *testing.T) {
 	for _, lifted := range []bool{false, true} {
 		pool, exec, _, _, permit, state := daySwapEnabled(t)
@@ -383,7 +386,7 @@ func TestNASCleanupDaySwapHaltRefusesSwapsUntilLifted(t *testing.T) {
  WHERE p.label='kday-swap'`).Scan(&refusal); err != nil {
 			t.Fatal(err)
 		}
-		if lifted && (st != "permitted" || attempt != 1) || !lifted && (st != "refused" || !strings.HasPrefix(refusal, nasCleanupDaySwapHaltedBlock)) {
+		if lifted && (st != "permitted" || attempt != 1) || !lifted && (st != "pending" || attempt != 0 || refusal != "") {
 			t.Fatalf("lifted=%v: %s %d %q", lifted, st, attempt, refusal)
 		}
 	}

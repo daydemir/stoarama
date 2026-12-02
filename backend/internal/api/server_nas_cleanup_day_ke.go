@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -92,7 +93,7 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
  FROM unnest($1::bigint[]) c(clip) CROSS JOIN LATERAL nas_cleanup_ke_survivor_cover(c.clip) s
  ORDER BY c.clip,s.object_key`, clips)
 	if err != nil {
-		return nil, errors.New("Keep Everything survivor check unavailable")
+		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 	}
 	defer rows.Close()
 	out := map[int64][]cleanupDayKEOutput{}
@@ -100,12 +101,12 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 		var clip int64
 		var o cleanupDayKEOutput
 		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256); err != nil {
-			return nil, errors.New("Keep Everything survivor check unavailable")
+			return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 		}
 		out[clip] = append(out[clip], o)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errors.New("Keep Everything survivor check unavailable")
+		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 	}
 	return out, nil
 }
@@ -242,7 +243,7 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
  expected_size,expected_etag,head_status,head_size,head_etag,verdict)
  SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[])
   x(p,o,k,c,s,e,st,hs,he,v)`, planID, unitID, phases, outputs, keys, clips, sizes, etags, statuses, headSizes, headETags, outcomes); err != nil {
-		return errors.New("Keep Everything day receipt failed")
+		return fmt.Errorf("Keep Everything day receipt failed: %w", err)
 	}
 	return nil
 }
