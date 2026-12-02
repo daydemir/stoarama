@@ -39,3 +39,43 @@ This is source support only. The new release has to be built and explicitly
 approved via the existing immutable-release process before delivery work can
 lease. No production copy, migration, retirement or activation is performed
 by the source change.
+
+## Served copy (`r2-copy-v8-served-copy`)
+
+Goal (Deniz, 2026-12-02): "i want the NAS to be done asap so we can switch
+the website over". Every file the live GSS delivery page serves must be on
+the NAS by name and size. Some served files have no usable catalogue route:
+experimental stitching repairs, `clock-prestitch-*` batches, and
+`nightly-collation-v2` outputs that a cleanup plan once deleted (a permanent
+`nas_cleanup_file_reserved` reservation). These are copied as kind `served`.
+
+- Source of truth: the served registry. `delivery_keep_holds` gives the
+  object key, ETag, size, SHA-256 and served path. It is restricted to keys
+  that `nas_cleanup_gss_source_outputs` lists for a generation from
+  `nas_copy_served_generations()`: the pinned live generation, plus its
+  rollback. One `nas_r2_served_copy_sources` row gives each served key a
+  stable source ID. The row is identity only: every admission, lease and
+  result re-reads the registry.
+- Target: `joined/<batch>/<served path>`. `<batch>` is the second component
+  of the R2 key: `joined/<batch>/objects/<sha>.mp4`, or
+  `experimental/<lane>/…` ending in `<sha>.mp4` or `<sha>/<name>.mp4`. It
+  must match `[a-z0-9][a-z0-9-]{0,62}`. None of these batches collide with
+  a legacy joined batch, and raw and day-lane trees never write under
+  `joined/<batch>/`. Server (`NASR2ServedCopyPath`) and client
+  (`served_copy_batch`) apply the same rule.
+- Queue: run `stoaramactl nas-r2-copy queue-served` (dry run), then
+  `--apply`. The dry run already allocates the identity-only source rows,
+  so it validates exactly the items `--apply` queues. It queues live served keys that have no catalogue route
+  (neither a `recording_joined_artifacts` row nor an unreserved collation
+  output) and no served queue row yet. Each item passes ordinary manifest
+  admission. Rerunning it after a new generation publishes queues only what
+  that generation added. Files over the 2 GiB fast-copy cap are counted and
+  skipped.
+- Lease order for the served release: served, then collated, then joined,
+  then raw. Older releases never lease `served`.
+- `deferred` state: `nas_copy_defer(ids)` parks unleased pending copy rows
+  the NAS does not need yet, such as raw for an hour whose stitched cover is
+  physically verified ("we dont need both", Deniz, Nov 26).
+  `nas_copy_reopen(ids)` returns them to pending. A deferred row is still
+  `state<>'verified'`, so its R2 veto holds. Deferring never deletes a row,
+  a file or an R2 object.

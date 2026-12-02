@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	NASR2CopyFloor      int64 = 2_000_000_000_000
+	NASR2CopyFloor      int64 = 1_000_000_000_000
 	NASR2CopyWorkers          = 4
 	NASR2CopyRangeBytes int64 = 16 << 20
 	NASR2CopyMaxFile    int64 = 64 << 30
@@ -120,9 +120,12 @@ func nasR2CopyReadyError(w http.ResponseWriter, err error) {
 type NASR2CopyKind string
 
 const (
-	NASR2CopyRaw          NASR2CopyKind = "raw"
-	NASR2CopyCollated     NASR2CopyKind = "collated"
-	NASR2CopyJoined       NASR2CopyKind = "joined"
+	NASR2CopyRaw      NASR2CopyKind = "raw"
+	NASR2CopyCollated NASR2CopyKind = "collated"
+	NASR2CopyJoined   NASR2CopyKind = "joined"
+	// A file the live GSS delivery serves that has no usable catalogue route to
+	// the NAS (server_nas_r2_served_copy.go).
+	NASR2CopyServed       NASR2CopyKind = "served"
 	NASR2CopyStitchOutput NASR2CopyKind = "stitch_output"
 )
 
