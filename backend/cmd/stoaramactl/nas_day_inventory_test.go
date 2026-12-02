@@ -225,3 +225,66 @@ INSERT INTO r2_retirement_reservations(kind,source_id,bucket,object_key,size_byt
 		}
 	}
 }
+
+// A completed unit's raw listing contradicts present rows of its day: a dry
+// run lists them, apply marks exactly those missing and records each with the
+// unit; a row updated after the scan began, a listed file, a clip of another
+// day and an incomplete unit's day all stay present.
+func TestNASDayInventoryReconcileMissing(t *testing.T) {
+	ctx := context.Background()
+	pool := joinedPurgeTestPool(t, "nas_day_inventory_reconcile")
+	if err := db.MigrateUp(ctx, pool, joinedPurgeMigrationsDir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+INSERT INTO accounts(id,email) VALUES(47,'nas-inventory@example.invalid');
+INSERT INTO account_api_keys(id,account_id,key_prefix,secret_hash) VALUES(47,47,'fixture-key','fixture-key');
+INSERT INTO connections(id,account_id,kind,api_key_id) VALUES(13,47,'nas_pull',47);
+INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
+ VALUES(17216,'test','17216','brzeg','brzeg','https://storage.example.test','off','Europe/Warsaw','hls','video_manifest','video_live','continuous_video',30);
+INSERT INTO storage_destinations(id,account_id,name,endpoint,region,bucket,access_key_id,secret_access_key_enc,managed)
+ VALUES(1,47,'test','https://storage.example.test','auto','stoarama','fixture',decode('00','hex'),true);
+INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
+ VALUES(335,47,1,'brzeg','https://storage.example.test','* * * * *','Europe/Warsaw','paused',17216,now());
+INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,fire_at,clip_start_at,clip_end_at,display_path)
+ SELECT 900+i,335,1,'https://storage.example.test','stoarama','managed/acct-47/c'||i||'.mp4',10,'etag',repeat(i::text,64),
+  t,t,t+interval '2 minutes','03_Brzeg/September/'||to_char(t AT TIME ZONE 'Europe/Warsaw','DD')||'/c'||i||'.mp4'
+ FROM generate_series(1,5) i, LATERAL (SELECT CASE WHEN i<5 THEN '2026-09-25T08:00:00+02:00'::timestamptz ELSE '2026-09-26T08:00:00+02:00'::timestamptz END+i*interval '2 minutes' t) x;
+INSERT INTO nas_inventory_files(connection_id,clip_id,recording_id,relative_path,size_bytes,sha256,state,client_updated_at)
+ SELECT 13,c.id,335,c.display_path,10,c.sha256,'present',CASE WHEN c.id=903 THEN '2026-12-02T12:00:00Z'::timestamptz ELSE '2026-11-26T00:00:00Z' END
+ FROM recording_clips c;
+INSERT INTO nas_restore_day_scope(recording_id,local_date,reason) VALUES(335,'2026-09-25','t'),(335,'2026-09-26','t');
+INSERT INTO nas_day_inventory_units(connection_id,label,recording_id,local_date,state,scan_started_at)
+ VALUES(13,'swap',335,'2026-09-25','completed','2026-12-02T10:00:00Z'),(13,'swap',335,'2026-09-26','pending',NULL);
+-- c1 is listed; c2, c3 and c4 are not; c3 was updated after the scan began.
+INSERT INTO nas_day_inventory_files(unit_id,relative_path,kind,size_bytes,mtime_ns,sha256)
+ SELECT id,'03_Brzeg/September/25/c1.mp4','raw',10,1,repeat('1',64) FROM nas_day_inventory_units WHERE local_date='2026-09-25';
+INSERT INTO nas_day_inventory_files(unit_id,relative_path,kind,size_bytes,mtime_ns,sha256)
+ SELECT id,'joined/03_Brzeg/September/25/c2.mp4','joined',10,1,repeat('2',64) FROM nas_day_inventory_units WHERE local_date='2026-09-25'`); err != nil {
+		t.Fatal(err)
+	}
+	present := func() string {
+		var ids string
+		if err := pool.QueryRow(ctx, `SELECT string_agg(clip_id::text,',' ORDER BY clip_id) FROM nas_inventory_files WHERE state='present'`).Scan(&ids); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	dry, err := reconcileNASDayInventoryMissing(ctx, pool, "swap", "", false)
+	if err != nil || len(dry) != 2 || dry[0].ClipID != 902 || dry[1].ClipID != 904 || present() != "901,902,903,904,905" {
+		t.Fatalf("dry run %+v err=%v present=%s", dry, err, present())
+	}
+	applied, err := reconcileNASDayInventoryMissing(ctx, pool, "swap", "plan 115 unit 1219 partial", true)
+	if err != nil || len(applied) != 2 || present() != "901,903,905" {
+		t.Fatalf("apply %+v err=%v present=%s", applied, err, present())
+	}
+	var recorded string
+	if err := pool.QueryRow(ctx, `SELECT string_agg(r.clip_id::text||':'||(r.day_inventory_unit_id=u.id)::text||':'||r.reason,',' ORDER BY r.clip_id)
+ FROM nas_inventory_day_reconciliations r JOIN nas_day_inventory_units u ON u.local_date='2026-09-25'`).Scan(&recorded); err != nil ||
+		recorded != "902:true:plan 115 unit 1219 partial,904:true:plan 115 unit 1219 partial" {
+		t.Fatalf("recorded %q err=%v", recorded, err)
+	}
+	if again, err := reconcileNASDayInventoryMissing(ctx, pool, "swap", "again", true); err != nil || len(again) != 0 {
+		t.Fatalf("second apply %+v err=%v", again, err)
+	}
+}

@@ -2149,13 +2149,59 @@ class DayVerifyTests(unittest.TestCase):
     def test_day_state(self):
         plan, _ = day_fixture(self.d(2026, 10, 8))
         plan.update(mode='enabled', approved_until=(NOW + timedelta(hours=1)).isoformat())
-        self.assertEqual(r.day_state(plan, NOW), 'running')
-        self.assertEqual(r.day_state(plan, NOW + timedelta(hours=2)), 'expired')
+        self.assertEqual(r.day_state(plan, NOW, frozenset()), 'running')
+        self.assertEqual(r.day_state(plan, NOW + timedelta(hours=2), frozenset()), 'expired')
         plan['units'][0]['state'] = 'deleted'
-        self.assertEqual(r.day_state(plan, NOW), 'done')
+        self.assertEqual(r.day_state(plan, NOW, frozenset()), 'done')
         plan['units'][0]['state'] = 'client_refused'
-        self.assertEqual(r.day_state(plan, NOW), 'anomaly')
+        self.assertEqual(r.day_state(plan, NOW, frozenset()), 'anomaly')
 
+
+    def test_an_operator_reconciled_partial_closes_and_nothing_else_does(self):
+        partial = dict(state='pending', attempt=1, refusal='', receipts=[
+            dict(attempt=1, outcome='partial', media_files=1, media_bytes=5, sidecar_files=1, sidecar_bytes=1,
+                 remaining_files=2, refusal='', client_version='v')])
+        refused = dict(partial, state='client_refused', refusal='x', receipts=[dict(partial['receipts'][0], outcome='refused', refusal='x')])
+        for unit, entry_plan, closes in ((partial, 77, True), (dict(partial, state='retired'), 77, True),
+                                         (partial, 78, False),          # reconciled for another plan
+                                         (dict(partial, state='permitted'), 77, False),
+                                         (dict(partial, receipts=[]), 77, False),
+                                         (refused, 77, False)):
+            with self.subTest(state=unit['state'], plan=entry_plan, receipts=len(unit['receipts'])), tempfile.TemporaryDirectory() as root, \
+                    patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+                job = FakeDayRunner(root)
+                job.alert = lambda subject: job.events.append('alert')
+                job.day.update(mode='enabled', approved_until=(NOW - timedelta(hours=1)).isoformat())
+                job.day['units'][0].update(unit)
+                job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'], **{r.DAY_RECONCILED: {
+                    str(job.day['units'][0]['unit_id']): dict(unit_id=job.day['units'][0]['unit_id'], plan_id=entry_plan,
+                                                              reason='inventory matched', operator='op', at='2026-12-02T20:00:00Z')}})
+                if closes:
+                    r.Runner.day_finish(job, job.day_plan(77))
+                    self.assertIsNone(job.status['current_day_plan'])
+                    self.assertEqual(job.day['mode'], 'retired')
+                else:
+                    with self.assertRaises(r.Halt):
+                        r.Runner.day_finish(job, job.day_plan(77))
+                    self.assertNotIn('day-plans/77/close', job.events)
+
+    def test_reconciled_units_must_be_well_formed_ownership_state(self):
+        good = {'5': dict(unit_id=5, plan_id=77, reason='r', operator='op', at='t')}
+        for bad in ({'5': dict(good['5'], unit_id=6)}, {'5': dict(good['5'], reason=' ')}, {'5': dict(good['5'], plan_id='77')},
+                    {'x': good['5']}, {'5': dict(good['5'], operator=None)}):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as root:
+                (Path(root) / 'status.json').write_text(json.dumps({'current_plan': None, 'last_error': None, r.DAY_RECONCILED: bad}))
+                job = r.Runner(Path('.'), Path(root))
+                with self.assertRaisesRegex(r.Halt, 'ownership unreadable'):
+                    job.initialize()
+                job.lock.close()
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'status.json').write_text(json.dumps({'current_plan': None, 'last_error': None, r.DAY_RECONCILED: good}))
+            job = r.Runner(Path('.'), Path(root))
+            job.initialize()
+            self.assertEqual(r.Runner.day_reconciled(job, 77), frozenset({5}))
+            self.assertEqual(r.Runner.day_reconciled(job, 78), frozenset())
+            job.lock.close()
 
 class FakeDayRunner(FakeRunner):
     def __init__(self, root, dry_run=False):
@@ -2597,14 +2643,14 @@ class DayLoopTests(unittest.TestCase):
             partial = dict(job.day['units'][0], state='pending', attempt=1, refusal='', receipts=[
                 dict(attempt=1, outcome='partial', media_files=1, media_bytes=5, sidecar_files=0, sidecar_bytes=0,
                      remaining_files=1, refusal='', client_version='v')])
-            self.assertEqual(r.day_state(dict(job.day, units=[absent]), NOW), 'absent')
-            self.assertEqual(r.day_state(dict(job.day, units=[absent, partial]), NOW), 'anomaly')
-            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='deleted')]), NOW), 'absent')
-            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='permitted')]), NOW), 'anomaly')
-            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, attempt=0, receipts=[])]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent]), NOW, frozenset()), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, partial]), NOW, frozenset()), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='deleted')]), NOW, frozenset()), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='permitted')]), NOW, frozenset()), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, attempt=0, receipts=[])]), NOW, frozenset()), 'absent')
             swap = dict(partial, state='refused', receipts=[], refusal=r.DAY_SWAP_HALT_REFUSAL + 'catalogued clip is held')
-            self.assertEqual(r.day_state(dict(job.day, units=[absent, swap]), NOW), 'absent')
-            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(swap, refusal='a resumed re-check failed')]), NOW), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, swap]), NOW, frozenset()), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(swap, refusal='a resumed re-check failed')]), NOW, frozenset()), 'anomaly')
 
     def test_a_restart_after_an_absent_close_keeps_the_exclusion(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
