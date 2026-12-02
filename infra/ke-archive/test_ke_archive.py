@@ -984,7 +984,7 @@ class CloudControllerTests(unittest.TestCase):
                 ke_archive.process_cloud('h', unit, 'rev', None)
         with mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0: dict(fingerprint={}, instrument=None)):
             with self.assertRaises(SystemExit):
-                ke_archive.identify_worker('h')
+                ke_archive.identify_worker('h', 'rev')
 
     def test_the_worker_refuses_before_fetching_when_it_is_no_registered_instrument(self):
         with mock.patch.object(worker, 'loaded', lambda: (CJ, None)), \
@@ -995,16 +995,30 @@ class CloudControllerTests(unittest.TestCase):
         self.assertEqual(e.exception.code, worker.UNREGISTERED)
 
     def test_a_changed_e5win_is_an_unregistered_instrument_never_a_crash(self):
-        other = Path(tempfile.mkdtemp()) / 'e5win'
-        other.write_bytes(b'not the measured producer')
+        d = Path(tempfile.mkdtemp())
+        (d / 'e5win').write_bytes(b'the registered producer')
+        (d / 'other').write_bytes(b'one byte off the producer')
+        here = instruments.fingerprint(CJ.FFMPEG, CJ.FFPROBE, d / 'e5win', e5.__file__)  # this machine, registered
+        registry = {DROPLET: dict(instruments.REGISTRY[DROPLET], fingerprint=here)}
         unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
         out = io.StringIO()
-        with mock.patch.object(worker, 'E5WIN', other), mock.patch.object(worker, 'fetch_all', side_effect=AssertionError('fetched')), \
-                mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(dict(unit=unit, sources={})))), mock.patch.object(sys, 'stdout', out):
-            worker.main(['build'])
+        with mock.patch.dict(instruments.REGISTRY, registry, clear=True):
+            with mock.patch.object(worker, 'E5WIN', d / 'e5win'):
+                self.assertEqual(worker.cmd_identify({})['instrument'], DROPLET.value)
+            with mock.patch.object(worker, 'E5WIN', d / 'other'):
+                self.assertIsNone(worker.cmd_identify({})['instrument'])
+                with mock.patch.object(worker, 'fetch_all', side_effect=AssertionError('fetched')), \
+                        mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(dict(unit=unit, sources={})))), \
+                        mock.patch.object(sys, 'stdout', out):
+                    worker.main(['build'])
         self.assertEqual(json.loads(out.getvalue()), dict(failure=worker.UNREGISTERED, clip_id=None))
-        with mock.patch.object(worker, 'E5WIN', other):
-            self.assertIsNone(worker.cmd_identify({})['instrument'])
+
+    def test_a_worker_on_another_revision_is_refused_at_run_start(self):
+        reply = dict(fingerprint={}, instrument=DROPLET.value, revision='old')
+        with mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0: reply):
+            with self.assertRaises(SystemExit):
+                ke_archive.identify_worker('h', 'rev')
+            self.assertEqual(ke_archive.identify_worker('h', 'old'), DROPLET.value)
 
     def test_a_worker_on_another_revision_halts_before_any_receipt(self):
         unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
@@ -1094,7 +1108,7 @@ class CloudControllerTests(unittest.TestCase):
                 mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', lambda: []), \
                 mock.patch.object(ke_archive, 'HALT', d / 'HALT'), mock.patch.object(ke_archive, 'PREWARM_S', 0), \
                 mock.patch.object(ke_archive, 'prewarm', prewarm), \
-                mock.patch.object(ke_archive, 'identify_worker', lambda h: DROPLET.value), \
+                mock.patch.object(ke_archive, 'identify_worker', lambda h, release: DROPLET.value), \
                 mock.patch.object(ke_archive, 'plan', lambda r: units), mock.patch.object(ke_archive, 'process_cloud', process_cloud):
             return ke_archive.cmd_run(a), done
 

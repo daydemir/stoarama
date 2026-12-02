@@ -68,9 +68,10 @@ proof is not staged, and its members stay raw (receipt status `partial`).
 `pins.py` holds the SHA-256 of every shipped file that runs: continuity_join
 and its imports, the V85r runner, the vetoes and the policy tree. These are
 exactly the hashes that measured E5 (`false-join-e5-20261130`) and built the
-staged 349/428/431 units. `e5win` is pinned the same way. Its source is
-`e5win.go`, built in the v85r producer module at `52b630da`. A different byte
-stops the run before any import.
+staged 349/428/431 units. `e5win` (source `e5win.go`, built in the v85r
+producer module at `52b630da`) is pinned by the instrument registry with the
+other tools: a different byte is refused as `unregistered_instrument` at unit
+start, which halts the run.
 
 ## Safety
 

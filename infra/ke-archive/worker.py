@@ -223,9 +223,10 @@ def cmd_identify(req: dict) -> dict:
     cj, _ = pins.load()
     fp = instruments.fingerprint(cj.FFMPEG, cj.FFPROBE, E5WIN, e5.__file__)
     try:
-        return dict(fingerprint=fp, instrument=instruments.identify(fp).value)
+        inst = instruments.identify(fp).value
     except instruments.Unregistered:
-        return dict(fingerprint=fp, instrument=None)
+        inst = None
+    return dict(fingerprint=fp, instrument=inst, revision=(pins.ROOT / 'REVISION').read_text().strip())
 
 
 def put(cap: dict, path: str, headers: dict | None = None) -> int:

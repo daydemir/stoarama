@@ -728,7 +728,7 @@ def cmd_run(a) -> int:
     if a.worker:
         # Each --worker is one unit slot: a droplet listed N times runs N units at once.
         for h in dict.fromkeys(a.worker):
-            print(f'{h}: {identify_worker(h)}', flush=True)  # every unit start checks again
+            print(f'{h}: {identify_worker(h, release)}', flush=True)  # every unit start checks again
         try:
             for h in dict.fromkeys(a.worker) if not dry else ():
                 prove_guards(h, create_fixed=False)
@@ -827,11 +827,13 @@ def registered(tools: dict) -> instruments.Instrument:
     return inst
 
 
-def identify_worker(host: str) -> str:
-    """The registered instrument `host` is; any other machine is refused before a unit starts."""
+def identify_worker(host: str, release: str) -> str:
+    """The registered instrument `host` is; any other machine, or one on another revision, is refused before a unit starts."""
     r = worker_call(host, 'identify', {})
     if not r.get('instrument'):
         raise SystemExit(f'{host} is no registered E5 instrument: {r}')
+    if r['revision'] != release:
+        raise SystemExit(f'{host} runs revision {r["revision"]}, the controller {release}')
     return r['instrument']
 
 
