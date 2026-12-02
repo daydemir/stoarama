@@ -89,10 +89,24 @@ CREATE FUNCTION nas_cleanup_day_swap_gss_waivable(clip bigint) RETURNS boolean L
      AND NOT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips sc WHERE sc.clip_id=clip) END) IS NOT TRUE))
 $$;
 
+-- The clip's unreleased delivery source hold (0189) is one a swap may waive:
+-- none, or the objects that actually cause it (0289's
+-- delivery_nas_source_hold_clip_objects: the clip's own held raw key, a held
+-- output naming it, an output the dependency ledger records) exist and every
+-- one is a collated output naming the clip. A hold with no attributable
+-- contributor, or one caused by the raw object itself, refuses.
+CREATE FUNCTION nas_cleanup_day_swap_delivery_waivable(clip bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT NOT EXISTS(SELECT 1 FROM delivery_nas_source_holds h WHERE h.clip_id=clip AND NOT delivery_nas_source_hold_released(clip))
+  OR (EXISTS(SELECT 1 FROM delivery_nas_source_hold_clip_objects(clip))
+   AND NOT EXISTS(SELECT 1 FROM delivery_nas_source_hold_clip_objects(clip) k WHERE NOT EXISTS(
+    SELECT 1 FROM recording_collation_outputs o WHERE o.object_key=k.object_key AND o.source_clip_ids @> ARRAY[clip])))
+$$;
+
 -- A keep-20 swap's raw-clip hold. Keep Everything: unchanged (the KE predicate;
 -- the server adds its live R2 survivor proof). Otherwise every 0289 refusal
 -- stays except two, each waived only while every stitched copy of the clip stays
--- on the NAS: an unreleased delivery source hold, and a GSS hold
+-- on the NAS: an unreleased delivery source hold
+-- nas_cleanup_day_swap_delivery_waivable allows, and a GSS hold
 -- nas_cleanup_day_swap_gss_waivable allows. Incident holds and a raw clip that
 -- is itself delivered (path, content or object key:
 -- nas_cleanup_day_delivery_held) always refuse. The server reads this and the
@@ -104,5 +118,6 @@ CREATE FUNCTION nas_cleanup_day_swap_clip_held(clip bigint, keep_everything bool
   OR nas_cleanup_day_delivery_held(clip)
   OR ((EXISTS(SELECT 1 FROM delivery_nas_source_holds h WHERE h.clip_id=clip AND NOT delivery_nas_source_hold_released(clip))
     OR EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip)))
-   AND (nas_cleanup_day_swap_sources_on_nas(clip) AND nas_cleanup_day_swap_gss_waivable(clip)) IS NOT TRUE) END
+   AND (nas_cleanup_day_swap_sources_on_nas(clip) AND nas_cleanup_day_swap_delivery_waivable(clip)
+    AND nas_cleanup_day_swap_gss_waivable(clip)) IS NOT TRUE) END
 $$;

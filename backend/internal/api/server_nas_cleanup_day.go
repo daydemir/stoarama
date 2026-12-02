@@ -93,6 +93,10 @@ const (
 	// permit's covers on the NAS before any unlink. The unit is left unchanged.
 	nasCleanupDaySwapClientBlock = "keep-20 swap unit needs the swap-day NAS client release"
 	nasCleanupDaySwapWindowBlock = "keep-20 swap coverage and the permit window disagree; retry"
+	// nasCleanupDaySwapRecheckBlock: a swap failed its permit-time re-check.
+	// The lane stops at that unit (it stays pending, first in order), so no
+	// later unit is permitted past the first mismatch.
+	nasCleanupDaySwapRecheckBlock = "keep-20 swap failed its permit-time re-check; the day lane stops at this unit"
 )
 
 type nasCleanupDayOutcome string
@@ -1538,6 +1542,10 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
 		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
+		if err != nil && cleanupDaySwap(permitWindow, unit) {
+			util.WriteError(w, 409, fmt.Sprintf("%s: unit %d: %v", nasCleanupDaySwapRecheckBlock, unitID, err))
+			return
+		}
 		if err != nil {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")

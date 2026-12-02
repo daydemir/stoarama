@@ -56,6 +56,15 @@ func daySwapOutput(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, si
 	return "joined/" + rel
 }
 
+// daySwapDeliveryContributor records output's object as a held delivery key,
+// so it is a contributor (0289) of each source hold on the clips it names.
+func daySwapDeliveryContributor(exec func(string, ...any), output int64) {
+	exec(fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role=replica;
+INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,relative_path)
+ SELECT 'fixture',object_key,'etag',size_bytes,'live_file','' FROM recording_collation_outputs WHERE id=%d;
+COMMIT`, output))
+}
+
 // daySwapFixture: clips 1 and 2 of swapDay are covered by acked output 7;
 // clip 3 has only output 8, which the NAS never acknowledged.
 func daySwapFixture(t *testing.T) (*pgxpool.Pool, func(string, ...any), nasCleanupDayUnit, string, string) {
@@ -137,6 +146,10 @@ COMMIT`, covered))
 	// A delivery source hold leaves with the swap only while every stitched
 	// copy of the clip stays on the NAS (0306); an incident hold never does.
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), "held") {
+		t.Fatalf("a delivery source hold with no attributable contributor was waived: %v", err)
+	}
+	daySwapDeliveryContributor(exec, 7)
 	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err != nil {
 		t.Fatalf("a source-held clip whose stitched copies are on the NAS did not swap: %v", err)
 	}
@@ -242,14 +255,18 @@ func TestNASCleanupDaySwapPermit(t *testing.T) {
 func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	pool, exec, _, _, permit, state := daySwapEnabled(t)
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
+	daySwapDeliveryContributor(exec, 7)
 	daySwapOutput(t, context.Background(), pool, 9, 90, false, 1)
-	permit(nasSwapDayClientVersion)
-	var refusal string
-	if err := pool.QueryRow(context.Background(), `SELECT refusal FROM nas_cleanup_day_units`).Scan(&refusal); err != nil {
-		t.Fatal(err)
-	}
-	if st, attempt, spent := state(); st != "refused" || attempt != 0 || spent != 0 || refusal != "catalogued clip is held" {
-		t.Fatalf("a swap whose stitched copy left the NAS after enable: %s %d %d %q", st, attempt, spent, refusal)
+	// The lane stops at the unit: it stays first in order, so every later
+	// permit meets the same refusal until the copy is back.
+	for range 2 {
+		if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRecheckBlock) ||
+			!strings.Contains(w.Body.String(), "catalogued clip is held") {
+			t.Fatalf("a swap whose stitched copy left the NAS after enable: %d %s", w.Code, w.Body)
+		}
+		if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 {
+			t.Fatalf("a refused swap changed the unit: %s %d %d", st, attempt, spent)
+		}
 	}
 }
 
@@ -377,16 +394,32 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	// A delivery source hold is decided the same way.
 	replica(`DELETE FROM nas_cleanup_gss_source_holds`)
 	replica(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1),(3)`)
+	if !held(1, false) {
+		t.Fatal("a delivery source hold with no attributable contributor was waived")
+	}
+	daySwapDeliveryContributor(exec, 7)
+	daySwapDeliveryContributor(exec, 8)
 	if held(1, false) || !held(3, false) {
 		t.Fatal("delivery source hold: waived only while every stitched copy is on the NAS")
 	}
+	// A contributor that is the raw clip's own object refuses (it is itself
+	// delivered, nas_cleanup_day_delivery_held, and no collated copy).
+	replica(`UPDATE recording_clips SET bucket='fixture',object_key='raw/1-own' WHERE id=1`)
+	replica(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,relative_path) VALUES('fixture','raw/1-own','etag',1,'live_file','')`)
+	if !held(1, false) {
+		t.Fatal("a delivery source hold caused by the raw object itself was waived")
+	}
+	replica(`DELETE FROM delivery_keep_holds WHERE object_key='raw/1-own'`)
+	if held(1, false) {
+		t.Fatal("fixture: clip 1 should be waived again")
+	}
 	// A source hold on a clip no stitched output names stays.
 	replica(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(2)`)
-	exec(`UPDATE recording_collation_outputs SET source_clip_ids=ARRAY[1]::bigint[] WHERE id=7`)
+	replica(`UPDATE recording_collation_outputs SET source_clip_ids=ARRAY[1]::bigint[] WHERE id=7`)
 	if !held(2, false) {
 		t.Fatal("a source hold on a clip no stitched output names was waived")
 	}
-	exec(`UPDATE recording_collation_outputs SET source_clip_ids=ARRAY[1,2]::bigint[] WHERE id=7`)
+	replica(`UPDATE recording_collation_outputs SET source_clip_ids=ARRAY[1,2]::bigint[] WHERE id=7`)
 	// Incidents and a raw clip that is itself delivered always hold.
 	replica(`CREATE OR REPLACE VIEW nas_cleanup_incident_roster AS SELECT * FROM (VALUES ('raw'::text,1::bigint,''::text,''::text,ARRAY[1]::bigint[])) v(kind,source_id,bucket,object_key,raw_source_ids)`)
 	if !held(1, false) {
