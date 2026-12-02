@@ -77,9 +77,9 @@ SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried af
 # A running day plan with no unfinished permitted unit and no change for this
 # long holds units the server will not permit now (a halted swap lane, a swap
 # whose re-check keeps retrying, a lane check): it is closed, its never-permitted
-# units are replanned, its stream sits out picks and swaps pause (swap passes,
-# and swaps in the other passes), both for SWAP_RECHECK_SEC and both saved across
-# restarts, so the other streams and the collated and KE lanes get the next picks.
+# units are replanned, and that stream's swaps pause for SWAP_RECHECK_SEC (saved
+# across restarts): its swap pass is skipped and its full walk plans no swaps, so
+# its collated and KE units still run.
 DAY_STALL_SEC = 1800
 # The server's refusal of a swap at its permit-time re-check (0306): it halts the
 # swap lane only, durably, whatever happens to its plan.
@@ -2123,30 +2123,28 @@ class Runner:
         streams = set(self.windows) - self.keep_everything
         if ke:
             streams |= self.keep_everything & self.best14_loaded
-        # Keep-20 swaps run ahead of the collated and KE lanes (owner, Dec 2): every
-        # pick first tries the swaps alone of each stream that may have one, skipping
-        # a stream whose swap pass found none within SWAP_RECHECK_SEC, then walks
-        # every lane as before.
+        # Streams go round robin from the one after the last stream admitted (saved
+        # across restarts), so every stream gets its turn whatever stalls. Within a
+        # stream its keep-20 swaps run ahead of its collated and KE lanes (owner,
+        # Dec 2): its swaps alone first, unless its swap pass found none within
+        # SWAP_RECHECK_SEC or its swaps are paused after a stall, then every lane.
         idle = self.__dict__.setdefault('swap_idle', {})
         now = time.monotonic()
-        paused = time.time() - (self.status.get('swap_paused_at') or 0) < SWAP_RECHECK_SEC
         stalled = self.status.get('day_stalled') or {}
-        streams = {sid for sid in streams if time.time() - stalled.get(str(sid), 0) >= SWAP_RECHECK_SEC}
+        paused = {sid for sid in streams if time.time() - stalled.get(str(sid), 0) < SWAP_RECHECK_SEC}
         waiting = self.swap_waiting()
-        # Round robin from the stream after the last one admitted (saved across
-        # restarts): however many streams stall, every stream gets its turn.
         last = self.status.get('day_last_stream') or 0
         order = sorted(streams, key=lambda sid: (sid <= last, sid))
-        passes = [(sid, True) for sid in order
-                  if not paused and sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
-        for sid, swap in passes + [(sid, False) for sid in order]:
+        passes = [(sid, swap) for sid in order for swap in (True, False)
+                  if not swap or sid not in paused and sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
+        for sid, swap in passes:
             if self.stopped():
                 return None
             if not self.stream_ready(sid, DAY_EXCLUSIONS):
                 continue
             prefix = ('kswap-' if swap else 'kday-') + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
-            flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else ['--no-swaps'] if paused else [])
+            flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else ['--no-swaps'] if sid in paused else [])
             if not self.prepare_stream(sid, ['--day-plans', *flags, '--max-plans', '1', '--max-units', str(units),
                                              '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
@@ -2246,9 +2244,9 @@ class Runner:
             if progress != seen or any(day_unfinished(u) for u in p['units']):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
-                # Saved, so a restart keeps both.
+                # Saved, so a restart keeps the stream's swap pause.
                 stalled = dict(self.status.get('day_stalled') or {}, **{str(p['units'][0]['stream_id']): time.time()})
-                self.save(self.status.get('phase', 'day_running'), swap_paused_at=time.time(), day_stalled=stalled)
+                self.save(self.status.get('phase', 'day_running'), day_stalled=stalled)
                 self.day_finish(p)
                 return
             active = self.active()

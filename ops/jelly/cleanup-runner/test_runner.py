@@ -2286,8 +2286,8 @@ class DayLoopTests(unittest.TestCase):
             self.assertEqual(reads, [('GET', 'day-pilot')])
 
     def test_day_pick_runs_keep20_swaps_ahead_of_every_other_lane(self):
-        # Owner (Dec 2): swaps go first. Each stream gets a swap-only pass, then
-        # the full walk; a stream whose swap pass found none is skipped for an hour.
+        # Owner (Dec 2): swaps go first. Streams go round robin; each gets a swap-only
+        # pass, then its full walk; a stream whose swap pass found none skips it for an hour.
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
             job.windows = {3: job.windows[3], 5: job.windows[3]}
@@ -2300,7 +2300,7 @@ class DayLoopTests(unittest.TestCase):
                 return True
             with patch.object(job, 'prepare_stream', side_effect=prepare), patch.object(r.time, 'monotonic', return_value=10**6):
                 self.assertEqual(r.Runner.day_pick(job), 9)
-                self.assertEqual(calls, [(3, True, 'kswap'), (5, True, 'kswap')])
+                self.assertEqual(calls, [(3, True, 'kswap'), (3, False, 'kday'), (5, True, 'kswap')])
                 calls.clear()
                 job.windows = {3: job.windows[3]}
                 self.assertIsNone(r.Runner.day_pick(job))
@@ -2481,7 +2481,6 @@ class DayLoopTests(unittest.TestCase):
                 r.Runner.day_monitor(job, 77)
             self.assertIn('day-plans/77/close', job.events)
             self.assertEqual(job.day['mode'], 'retired')
-            self.assertGreater(job.status['swap_paused_at'], 0)
             self.assertGreater(job.status['day_stalled'][str(job.day['units'][0]['stream_id'])], 0)
             self.assertIsNone(job.status['current_day_plan'])
 
@@ -2528,48 +2527,30 @@ class DayLoopTests(unittest.TestCase):
                             r.Runner.day_finish(job, job.day_plan(77))
                         self.assertNotIn('day-plans/77/close', job.events)
 
-    def test_paused_swaps_leave_the_full_walk_without_swaps(self):
+    def test_day_picks_go_round_robin_with_swaps_first_and_stalled_swaps_paused(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
             calls = []
             job.day_trial_bound = lambda: 1
             job.trial_bound_override = lambda: (1, 1)
-            job.swap_waiting = lambda: set(job.windows)
-            job.prepare_stream = lambda sid, args, exclusions: calls.append(args) or False
-            job.status['swap_paused_at'] = r.time.time()
+            job.windows = dict.fromkeys([3, 5, 9], 'UTC')
+            job.swap_waiting = lambda: {3, 5, 9}
+            job.prepare_stream = lambda sid, args, exclusions: calls.append((sid, '--swap-only' in args, '--no-swaps' in args)) or False
+            job.status['day_last_stream'] = 3
             r.Runner.day_pick(job)
-            self.assertTrue(calls)
-            self.assertTrue(all('--no-swaps' in a and '--swap-only' not in a for a in calls))
+            # After stream 3: 5, 9, then 3; each stream's swaps alone first, then every lane.
+            self.assertEqual(calls, [(5, True, False), (5, False, False), (9, True, False), (9, False, False),
+                                     (3, True, False), (3, False, False)])
+            # A stall pauses only that stream's swaps: no swap pass, and its full walk plans no swaps.
             calls.clear()
-            job.status['swap_paused_at'] = r.time.time() - r.SWAP_RECHECK_SEC
+            job.status['day_stalled'] = {'9': r.time.time()}
             r.Runner.day_pick(job)
-            self.assertTrue(any('--swap-only' in a for a in calls))
-            self.assertFalse(any('--no-swaps' in a for a in calls))
-            # Round robin: the walk starts after the last stream admitted.
-            walk = []
-            job.swap_waiting = lambda: set()
-            job.prepare_stream = lambda sid, args, exclusions: walk.append(sid) or False
-            windows, job.windows = job.windows, dict.fromkeys([3, 5, 9], 'UTC')
-            ids = [3, 5, 9]
-            job.status['day_last_stream'] = ids[0]
-            r.Runner.day_pick(job)
-            self.assertEqual(walk, ids[1:] + ids[:1])
-            job.status['day_last_stream'] = 5
-            walk.clear()
-            r.Runner.day_pick(job)
-            self.assertEqual(walk, [9, 3, 5])
-            job.windows = windows
-            job.swap_waiting = lambda: set(job.windows)
-            # A stalled stream sits out picks for SWAP_RECHECK_SEC; the others go on.
+            self.assertEqual(calls, [(5, True, False), (5, False, False), (9, False, True), (3, True, False), (3, False, False)])
             calls.clear()
-            streams = []
-            job.prepare_stream = lambda sid, args, exclusions: streams.append(sid) or False
-            job.status['day_stalled'] = {str(sid): r.time.time() for sid in job.windows}
+            job.status['day_stalled'] = {'9': r.time.time() - r.SWAP_RECHECK_SEC}
+            job.status['day_last_stream'] = 999  # a stream that left the windows: the walk wraps
             r.Runner.day_pick(job)
-            self.assertEqual(streams, [])
-            job.status['day_stalled'] = {str(sid): r.time.time() - r.SWAP_RECHECK_SEC for sid in job.windows}
-            r.Runner.day_pick(job)
-            self.assertTrue(streams)
+            self.assertEqual([c[0] for c in calls], [3, 3, 5, 5, 9, 9])
 
     def test_an_absent_refusal_beside_a_partial_unit_stops(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
