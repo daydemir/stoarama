@@ -495,7 +495,7 @@ def day_state(plan, now):
         # unit ever permitted either finished deleting or was refused only for an
         # absent directory or name (nothing to delete). A partial, in-flight or
         # otherwise refused unit beside it keeps the anomaly.
-        return 'absent' if all(day_absent(u) if u['state'] == 'client_refused' else u['attempt'] == 0 or u['state'] == 'deleted'
+        return 'absent' if all(day_absent(u) if u['state'] == 'client_refused' else not day_unfinished(u)
                                for u in units) else 'anomaly'
     if plan['mode'] == 'retired' or all(u['state'] in DAY_TERMINAL for u in units):
         return 'done'
@@ -2128,7 +2128,7 @@ class Runner:
         # every lane as before.
         idle = self.__dict__.setdefault('swap_idle', {})
         now = time.monotonic()
-        paused = now - self.__dict__.get('swap_paused_at', -SWAP_RECHECK_SEC) < SWAP_RECHECK_SEC
+        paused = time.time() - (self.status.get('swap_paused_at') or 0) < SWAP_RECHECK_SEC
         waiting = self.swap_waiting()
         passes = [(sid, True) for sid in sorted(streams)
                   if not paused and sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
@@ -2238,7 +2238,8 @@ class Runner:
             if progress != seen or any(day_unfinished(u) for u in p['units']):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
-                self.swap_paused_at = time.monotonic()
+                # Saved, so a restart keeps the pause.
+                self.save(self.status.get('phase', 'day_running'), swap_paused_at=time.time())
                 self.day_finish(p)
                 return
             active = self.active()

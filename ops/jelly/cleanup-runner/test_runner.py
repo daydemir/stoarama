@@ -2481,7 +2481,7 @@ class DayLoopTests(unittest.TestCase):
                 r.Runner.day_monitor(job, 77)
             self.assertIn('day-plans/77/close', job.events)
             self.assertEqual(job.day['mode'], 'retired')
-            self.assertTrue(hasattr(job, 'swap_paused_at'))
+            self.assertGreater(job.status['swap_paused_at'], 0)
             self.assertIsNone(job.status['current_day_plan'])
 
     def test_a_stalled_plan_with_a_permitted_unit_is_never_closed_by_the_stall(self):
@@ -2535,12 +2535,12 @@ class DayLoopTests(unittest.TestCase):
             job.trial_bound_override = lambda: (1, 1)
             job.swap_waiting = lambda: set(job.windows)
             job.prepare_stream = lambda sid, args, exclusions: calls.append(args) or False
-            job.swap_paused_at = r.time.monotonic()
+            job.status['swap_paused_at'] = r.time.time()
             r.Runner.day_pick(job)
             self.assertTrue(calls)
             self.assertTrue(all('--no-swaps' in a and '--swap-only' not in a for a in calls))
             calls.clear()
-            job.swap_paused_at = r.time.monotonic() - r.SWAP_RECHECK_SEC
+            job.status['swap_paused_at'] = r.time.time() - r.SWAP_RECHECK_SEC
             r.Runner.day_pick(job)
             self.assertTrue(any('--swap-only' in a for a in calls))
             self.assertFalse(any('--no-swaps' in a for a in calls))
@@ -2559,6 +2559,9 @@ class DayLoopTests(unittest.TestCase):
             self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='deleted')]), NOW), 'absent')
             self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='permitted')]), NOW), 'anomaly')
             self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, attempt=0, receipts=[])]), NOW), 'absent')
+            swap = dict(partial, state='refused', receipts=[], refusal=r.DAY_SWAP_HALT_REFUSAL + 'catalogued clip is held')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, swap]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(swap, refusal='a resumed re-check failed')]), NOW), 'anomaly')
 
     def test_a_restart_after_an_absent_close_keeps_the_exclusion(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
