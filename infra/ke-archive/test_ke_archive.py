@@ -992,9 +992,15 @@ class CloudControllerTests(unittest.TestCase):
         with self.assertRaises(ke_archive.Halt):
             self.built_with(dict(TOOLS, ffmpeg_sha256='other'), ke_archive.instrument(TOOLS))
 
-    def run_units(self, fails):
+    def run_units(self, fails, warmed=None, prewarm=None):
         units = [dict(unit_id=f'u{i}', recording_id=418, input_bytes=1, candidate_seams=1, clips=[clip(i, i)]) for i in range(6)]
         done = []
+        warmed = [] if warmed is None else warmed
+
+        def record(batch):
+            warmed.append([u['unit_id'] for u in batch])
+            return 0
+        prewarm = prewarm or record
 
         def process_cloud(host, unit, release, dry, parity):
             if unit['unit_id'] in fails:
@@ -1005,9 +1011,44 @@ class CloudControllerTests(unittest.TestCase):
         a = argparse.Namespace(worker=['h'], build_only=True, recordings=(418,), order=ke_archive.Order.GIVEN, units=6)
         with mock.patch.object(ke_archive, 'exclusive', lambda: None), mock.patch.object(ke_archive, 'DRY', d), \
                 mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', lambda: []), \
-                mock.patch.object(ke_archive, 'HALT', d / 'HALT'), \
+                mock.patch.object(ke_archive, 'HALT', d / 'HALT'), mock.patch.object(ke_archive, 'PREWARM_S', 0), \
+                mock.patch.object(ke_archive, 'prewarm', prewarm), \
                 mock.patch.object(ke_archive, 'plan', lambda r: units), mock.patch.object(ke_archive, 'process_cloud', process_cloud):
             return ke_archive.cmd_run(a), done
+
+    def test_units_are_warmed_two_waves_ahead_and_never_after_their_dispatch(self):
+        warmed = []
+        self.assertEqual(self.run_units(set(), warmed), (0, ['u0', 'u1', 'u2', 'u3', 'u4', 'u5']))
+        self.assertEqual(warmed[0], ['u0', 'u1'])  # one slot: the first two units, a minute before the first dispatch
+        later = sum(warmed[1:], [])  # each dispatch queues i + 2, skipped once that unit has started
+        self.assertEqual(len(later), len(set(later)))
+        self.assertTrue(set(later) <= {'u2', 'u3', 'u4', 'u5'})
+
+    def test_a_failed_warm_up_never_stops_the_run_and_never_prints_a_url(self):
+        printed = io.StringIO()
+
+        def down(batch):
+            raise ke_archive.Transient('presign: https://r2/x?X-Amz-Signature=abc')
+        with mock.patch('sys.stdout', printed):
+            self.assertEqual(self.run_units(set(), prewarm=down), (0, ['u0', 'u1', 'u2', 'u3', 'u4', 'u5']))
+        self.assertIn('prewarm: Transient', printed.getvalue())
+        self.assertNotIn('Signature=abc', printed.getvalue())
+
+    def test_a_warm_read_is_one_byte_and_a_miss_is_only_counted(self):
+        sent = []
+
+        def send(cap, body=None, headers=None, timeout=300):
+            sent.append(dict(headers, timeout=timeout))
+            if cap['url'] == 'down':
+                raise OSError('reset')
+            return mock.Mock(status=206 if cap['url'] == 'ok' else 404, read=lambda: b'x')
+        caps = [dict(url=u, headers={'If-Match': 'e'}) for u in ('ok', 'down', 'gone')]
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: caps[:len(reqs)]), \
+                mock.patch.object(ke_archive.worker, 'send', send):
+            missed = ke_archive.prewarm([dict(clips=[clip(i, i) for i in range(3)])])
+        self.assertEqual(missed, 2)
+        self.assertEqual(sorted(h['Range'] for h in sent), ['bytes=0-0'] * 3)
+        self.assertTrue(all(h['If-Match'] == 'e' and h['timeout'] == ke_archive.PREWARM_TIMEOUT_S for h in sent))
 
     def test_one_transient_unit_never_blocks_the_rest_but_an_outage_stops_the_run(self):
         self.assertEqual(self.run_units({'u1'}), (75, ['u0', 'u2', 'u3', 'u4', 'u5']))

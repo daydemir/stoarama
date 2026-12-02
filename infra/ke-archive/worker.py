@@ -84,10 +84,10 @@ def file_identity(path) -> dict:
     return dict(size_bytes=os.path.getsize(path), sha256=sha.hexdigest(), md5=md5.hexdigest())
 
 
-def send(cap: dict, body=None, headers: dict | None = None) -> http.client.HTTPResponse:
+def send(cap: dict, body=None, headers: dict | None = None, timeout: int = 300) -> http.client.HTTPResponse:
     """One request on a capability: exactly its method, URL and signed headers (or `headers` to probe)."""
     u = urllib.parse.urlsplit(cap['url'])
-    conn = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)(u.netloc, timeout=300)
+    conn = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)(u.netloc, timeout=timeout)
     conn.request(cap['method'], f'{u.path}?{u.query}', body=body, headers=cap['headers'] if headers is None else headers)
     return conn.getresponse()
 
