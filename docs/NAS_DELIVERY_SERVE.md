@@ -166,8 +166,8 @@ whose sha256 differs; it keeps that partial for inspection.
 >    small relay server in your AWS account, and sends files over it as researchers download them.
 >    MIT needs no firewall change and no open inbound port.
 > 2. **AWS, about $25/month, in an account that is not on the AWS Free Tier plan:**
->    - one t4g.micro EC2 instance in us-east-1 with an Elastic IP. We send a setup script that
->      installs the relay (frp 0.71.1) and a one-time key;
+>    - one t4g.micro EC2 instance in us-east-1 with an Elastic IP. Run our setup script on it
+>      (`sudo bash setup-relay.sh`). It installs the relay (frp 0.71.1) and creates its key;
 >    - one CloudFront distribution on the **Pro flat-rate plan ($15/month, 50 TB, no overage
 >      charges)**, pointing at that instance, GET/HEAD only;
 >    - optionally a hostname such as `gss-files.<your domain>` for the download links, and an S3
@@ -179,6 +179,16 @@ whose sha256 differs; it keeps that partial for inspection.
 > 7.9 TB. The flat-rate plan is what keeps the bill fixed.
 
 ## Relay settings (SCL's EC2)
+
+`infra/nas-delivery-relay/setup-relay.sh` sets up the relay. Run it once as root on the instance:
+- It downloads the pinned frps for the instance's architecture and checks the archive's sha256.
+- It creates the config below with a fresh 44-character key, and a hardened systemd unit. The unit
+  uses `DynamicUser`, so frps never runs as root, and passes the config in as a systemd credential.
+- It starts the service and prints the key once, for SCL to send us through a secure channel.
+
+It only creates things. A rerun keeps what exists, prints no new key, and refuses a file that
+differs instead of replacing it. CI runs it under a scratch root against the real release, and
+`frps verify` checks the config it writes.
 
 frps 0.71.1 (`frp_0.71.1_linux_arm64.tar.gz`, sha256
 `8edf590b0c396fa42f9c147121a76af83cfc2002b08f5aef0ea1008c43482019`) with `/etc/frp/frps.toml`:
@@ -214,8 +224,12 @@ python3 backend/scripts/gss/nas_page.py --registry registry.json.gz \
   --files-base https://<cloudfront host> --out gss-nas-page --failures gate-failures.tsv
 ```
 
-Tests: `clients/nas-pull/test_delivery_serve.py`, `backend/scripts/gss/test_nas_page.py` (builds a
-page against the real NAS server and runs its downloader), and Go `TestNASDeliveryServe*`.
+Tests:
+- `clients/nas-pull/test_delivery_serve.py`;
+- `backend/scripts/gss/test_nas_page.py`, which builds a page against the real NAS server and runs
+  its downloader;
+- `infra/nas-delivery-relay/test_setup_relay.py`;
+- Go `TestNASDeliveryServe*`.
 
 ## Rollout (after SCL)
 
