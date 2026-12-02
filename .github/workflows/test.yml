@@ -119,6 +119,10 @@ jobs:
         env:
           STOARAMA_FRPC_LIVE_TEST: "1"
         run: python -m unittest test_delivery_serve -v
+      - name: Test the NAS delivery relay setup script, including frps accepting its config
+        env:
+          STOARAMA_FRPC_LIVE_TEST: "1"
+        run: python -m unittest discover -s infra/nas-delivery-relay -p 'test_*.py' -v
       - name: Test cleanup truth and bounded accounting on Python 3.9
         run: python -m unittest discover -s clients/nas-pull -p 'test_cleanup*.py' -q
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
