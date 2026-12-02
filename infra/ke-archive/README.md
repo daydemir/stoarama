@@ -31,8 +31,11 @@ file per local hour comes out, and real gaps stay separate files.
    approved at 0.067476%) with PLAN.md 337's split. A nominated seam joins on
    `continuous`, `jump` or `low_motion` with equal media. Overlap, unknown
    verdicts and errors stay split, and so does any seam the shipped collation
-   itself would split (`shipped_hold`: packet replay, previous clip cut short,
-   content span off the catalog span, unknown frame duration, unplayable). On the
+   itself would split (`shipped_hold`, ported from `backend/internal/collation`
+   with every boundary refusing within 2 µs: packet replay, codec signature,
+   previous clip cut short, content span off the catalog span, unknown frame
+   duration, unplayable; and any clip whose key or SHA-256 repeats in the hour).
+   Seams that cross a capture attempt also split. On the
    measurement's 461 labelled seams (`testdata/e5-measured-labelled.tsv`), that is
    exactly the measured joins less the 23 overlap ones. Every proof records the
    rule's source SHA-256 and the approved 0.067476%, and a worker whose `e5.py`

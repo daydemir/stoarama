@@ -172,23 +172,30 @@ class ForcedSplitTests(unittest.TestCase):
         self.assertEqual(e5.forced_split(clip(0, 0, job=0), clip(1, 60_000_000, job=0)), 'capture_identity_missing')
 
 
-def vpk(cid, seconds=60, fps=30):
+SIG = (('video', 'h264', 'High', 40, 1920, 1080, 'yuv420p', None, None, None, None),)
+
+
+def pkts(cid, seconds=60, fps=30):
     """Shipped-probe video packets of a clean clip: a keyframe every second, payloads unique to `cid`."""
     return [(Fraction(1, fps), f'{cid}-{k}', k % fps == 0) for k in range(seconds * fps)]
 
 
+def vpk(cid, seconds=60, fps=30, signature=SIG):
+    return e5.Probe(signature, pkts(cid, seconds, fps))
+
+
 class ShippedHoldTests(unittest.TestCase):
     def hold(self, prev=None, nxt=None, pp=None, np_=None):
-        return e5.shipped_hold(prev or clip(0, 0), nxt or clip(1, 60_000_000), vpk(100) if pp is None else pp,
-                               vpk(101) if np_ is None else np_)
+        return e5.shipped_hold(prev or clip(0, 0), nxt or clip(1, 60_000_000),
+                               e5.Probe(SIG, pkts(100) if pp is None else pp), e5.Probe(SIG, pkts(101) if np_ is None else np_))
 
     def test_a_clean_seam_passes(self):
         self.assertIsNone(self.hold())
-        self.assertIsNone(self.hold(prev=dict(clip(0, 0, end=50_000_000), nominal_s=0.0), pp=vpk(100, 50)))  # nominal unknown
+        self.assertIsNone(self.hold(prev=dict(clip(0, 0, end=50_000_000), nominal_s=0.0), pp=pkts(100, 50)))  # nominal unknown
 
     def test_replay_as_probe_go_detects_it(self):
-        a = vpk(100)
-        b = vpk(101)
+        a = pkts(100)
+        b = pkts(101)
         self.assertEqual(self.hold(pp=a, np_=[a[60]] + b[1:]), 'packet_replay')  # B's first packet repeats A
         self.assertEqual(self.hold(pp=a, np_=b[:10] + [a[30]] + b[11:]), 'packet_replay')  # a repeated keyframe
         self.assertEqual(self.hold(pp=a, np_=b[:10] + a[31:34] + b[13:]), 'packet_replay')  # 3 in a row
@@ -196,16 +203,34 @@ class ShippedHoldTests(unittest.TestCase):
         self.assertIsNone(self.hold(pp=a, np_=b[:600] + a[31:34] + b[603:]))  # past the 600-packet scan
 
     def test_the_metadata_gate_after_identity(self):
-        self.assertEqual(self.hold(prev=clip(0, 0, end=57_000_000), pp=vpk(100, 57)), 'prev_clip_cut_short')
-        self.assertIsNone(self.hold(prev=clip(0, 0, end=58_000_000), pp=vpk(100, 58)))  # within the 2 s slack
-        self.assertEqual(self.hold(pp=vpk(100, 59)), 'content_span_mismatch')
-        self.assertIsNone(self.hold(pp=vpk(100)[:-1]))  # a frame short is inside the 2-frame slack
-        self.assertEqual(self.hold(pp=vpk(100)[:-3]), 'content_span_mismatch')
+        self.assertEqual(self.hold(prev=clip(0, 0, end=57_000_000), pp=pkts(100, 57)), 'prev_clip_cut_short')
+        ms = [(Fraction(1, 1000), f'x{k}', k == 0) for k in range(58_001)]  # 58.001 s: 1 ms past nominal - 2
+        self.assertIsNone(self.hold(prev=clip(0, 0, end=58_001_000), pp=ms))
+        self.assertEqual(self.hold(pp=pkts(100, 59)), 'content_span_mismatch')
+        self.assertIsNone(self.hold(pp=pkts(100)[:-1]))  # a frame short is inside the 2-frame slack
+        self.assertEqual(self.hold(pp=pkts(100)[:-3]), 'content_span_mismatch')
         self.assertEqual(self.hold(pp=[(Fraction(3), 'a', True), (Fraction(3), 'b', False)]), 'unknown_frame_duration')
+
+    def test_boundaries_refuse_where_go_rounding_could_split(self):
+        # The reviewer's case: time base 1/12800, frame 0.04, content 55.0003125 s, span 54.920312 s.
+        # Go rounds content to 55.000313 and splits on 0.080001 > 0.08; exactly 0.0800005 must split too.
+        prev = clip(0, 0, end=54_920_312)
+        tb = [(Fraction(512, 12800), f'p{k}', k == 0) for k in range(1375)] + [(Fraction(4, 12800), 'tail', False)]
+        self.assertEqual(sum(d for d, _, _ in tb), Fraction('55.0003125'))
+        self.assertEqual(e5.shipped_hold(dict(prev, nominal_s=0.0), clip(1, 54_920_312), e5.Probe(SIG, tb),
+                                         e5.Probe(SIG, pkts(101, fps=25))), 'content_span_mismatch')
+        self.assertEqual(self.hold(prev=clip(0, 0, end=58_000_000), pp=pkts(100, 58)), 'prev_clip_cut_short')  # == nominal - 2
+
+    def test_codec_signature_as_probe_go_builds_it(self):
+        audio = ('audio', 'pcm_mulaw', None, None, None, None, None, '8000', 1, None, None)
+        a = e5.Probe(SIG + (audio,), pkts(100))
+        b = e5.Probe(SIG + (audio[:9] + ('mono', None),), pkts(101))
+        self.assertEqual(e5.shipped_hold(clip(0, 0), clip(1, 60_000_000), a, b), 'codec_params_differ')
+        self.assertIsNone(e5.shipped_hold(clip(0, 0), clip(1, 60_000_000), a, e5.Probe(a.signature, pkts(101))))
 
     def test_unplayable_media_never_joins(self):
         self.assertEqual(self.hold(pp=None or []), 'unplayable')
-        self.assertEqual(self.hold(np_=[(d, h, False) for d, h, _ in vpk(101)]), 'unplayable')  # no leading keyframe
+        self.assertEqual(self.hold(np_=[(d, h, False) for d, h, _ in pkts(101)]), 'unplayable')  # no leading keyframe
 
 
 class VideoPacketsTests(unittest.TestCase):
@@ -223,7 +248,18 @@ class VideoPacketsTests(unittest.TestCase):
 
     def test_exact_durations_and_keys_of_the_video_stream(self):
         got = self.probe([self.pk(0, True), dict(self.pk(0), stream_index=1, duration=1024), self.pk(1)])
-        self.assertEqual(got, [(Fraction(3003, 90000), 'SHA256:0', True), (Fraction(3003, 90000), 'SHA256:1', False)])
+        self.assertEqual(got.packets, [(Fraction(3003, 90000), 'SHA256:0', True), (Fraction(3003, 90000), 'SHA256:1', False)])
+
+    def test_signature_is_probe_go_s_with_h264_extradata_left_to_media_key(self):
+        streams = [dict(index=0, codec_type='video', codec_name='h264', time_base='1/90000', extradata_hash='SHA256:e'),
+                   dict(index=1, codec_type='audio', codec_name='aac', time_base='1/48000', profile='LC',
+                        channel_layout='mono', extradata_hash='SHA256:a'),
+                   dict(index=2, codec_type='audio', codec_name='aac', time_base='1/48000')]  # not tracked
+        sig = self.probe([self.pk(0, True)], streams=streams).signature
+        self.assertEqual(len(sig), 2)
+        self.assertIsNone(sig[0][e5.SIGNATURE_FIELDS.index('extradata_hash')])
+        self.assertEqual(sig[1][e5.SIGNATURE_FIELDS.index('channel_layout')], 'mono')
+        self.assertEqual(sig[1][e5.SIGNATURE_FIELDS.index('extradata_hash')], 'SHA256:a')
 
     def test_what_probe_go_calls_unplayable_raises(self):
         for packets, stderr, streams in (
@@ -299,6 +335,13 @@ class DecideTests(unittest.TestCase):
                 mock.patch.object(e5, 'video_packets', probe):
             seams = e5.decide(CJ, FakeClassifier(lambda c: True), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
         self.assertEqual([(s['refused_by'], s['join']) for s in seams], [('unplayable', False)] * 2)
+
+    def test_no_seam_touches_a_clip_whose_bytes_or_key_repeat_in_the_hour(self):
+        clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_000)]
+        clips[3] = dict(clips[3], sha256=clips[0]['sha256'])  # a re-upload of the hour's first clip
+        seams, calls = self.run_decide(clips, dict.fromkeys((100, 101, 102), 'continuous'), nominate=lambda cid: True)
+        self.assertEqual([s['refused_by'] for s in seams], ['duplicate_clip', None, 'duplicate_clip'])
+        self.assertEqual(calls, [(101, 102)])
 
     def test_missing_window_splits(self):
         clips = [clip(0, 0), clip(1, 60_000_000)]
@@ -776,18 +819,6 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(worker.Failure) as e:
             worker.fetch(good, dict(clip, sha256='0' * 64), str(self.work / 'other.mp4'))
         self.assertEqual(e.exception.code, 'source_identity')
-
-    def test_a_trickling_fetch_is_restarted_then_refused_as_transient(self):
-        body = b'x' * 3000
-        FakeR2.store['raw/s.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
-        clip = dict(clip_id=7, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
-        cap = self.cap(op='source', key='raw/s.mp4', etag=hashlib.md5(body).hexdigest())
-        with mock.patch.object(worker, 'SLOW_WINDOW_S', -1), mock.patch.object(worker, 'MIN_RATE', 1e12):
-            with self.assertRaises(worker.Failure) as e:
-                worker.fetch(cap, clip, str(self.work / 'slow.mp4'))
-        self.assertEqual(e.exception.code, 'source_slow')
-        worker.fetch(cap, clip, str(self.work / 'slow.mp4'))  # a normal rate: accepted, file replaced
-        self.assertEqual((self.work / 'slow.mp4').read_bytes(), body)
 
     def reply(self, cmd, req):
         out = io.StringIO()

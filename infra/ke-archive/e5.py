@@ -34,8 +34,10 @@ import os
 import shutil
 import subprocess
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+from typing import NamedTuple
 
 # Ruling (b), 2026-12-02: the measured rule minus PLAN 337's overlap/unknown split. On the
 # measurement's labelled set (testdata/e5-measured-labelled.tsv) this joins exactly the
@@ -45,6 +47,12 @@ JOIN_VERDICTS = frozenset({'continuous', 'jump', 'low_motion'})
 REPLAY_SCAN_PACKETS = 600
 SHORT_CLIP_SLACK_S = 2
 SPAN_FRAME_SLACK = 2
+# probe.go rounds FrameSeconds and ContentSeconds to 6 places and Go's float span can differ by an ulp;
+# every boundary below refuses within this margin, so no seam Go splits can pass here.
+ROUNDING_MARGIN = Fraction(2, 10**6)
+# probe.go's codec signature fields per stream. H.264 extradata is compared parsed (media_key), not hashed.
+SIGNATURE_FIELDS = ('codec_type', 'codec_name', 'profile', 'level', 'width', 'height', 'pix_fmt', 'sample_rate',
+                    'channels', 'channel_layout', 'extradata_hash')
 
 
 def forced_split(prev: dict, nxt: dict) -> str | None:
@@ -63,22 +71,30 @@ def forced_split(prev: dict, nxt: dict) -> str | None:
     return None
 
 
-def video_packets(cj, path) -> list:
-    """[(exact duration in seconds, payload hash, key)] of the first video stream in demux order, read by
-    probe.go ProbeFile's rules: any ffprobe error output, no video stream, a non-positive time base, or a
-    packet of the first video or audio stream without pts, dts, duration or hash is unplayable (ValueError)."""
+class Probe(NamedTuple):
+    signature: tuple  # probe.go's codec signature parts of the first video and audio stream, in stream order
+    packets: list  # [(exact duration in seconds, payload hash, key)] of the first video stream, demux order
+
+
+def video_packets(cj, path) -> Probe:
+    """One clip read by probe.go ProbeFile's rules: any ffprobe error output, no video stream, a non-positive
+    time base, or a packet of the first video or audio stream without pts, dts, duration or hash is
+    unplayable (ValueError)."""
     p = subprocess.run([cj.FFPROBE, '-v', 'error', '-show_data_hash', 'sha256', '-show_entries',
-                        'stream=index,codec_type,time_base:packet=stream_index,pts,dts,duration,flags,data_hash',
+                        'stream=index,time_base,' + ','.join(SIGNATURE_FIELDS) +
+                        ':packet=stream_index,pts,dts,duration,flags,data_hash',
                         '-of', 'json', path], capture_output=True, text=True, timeout=1800)
     if p.returncode or p.stderr.strip():
         raise ValueError('probe_reported_errors')
     doc = json.loads(p.stdout)
-    first, base = {}, {}
+    first, base, signature = {}, {}, []
     for s in doc.get('streams', []):
         if s.get('codec_type') in ('video', 'audio') and s['codec_type'] not in first:
             first[s['codec_type']], base[s['index']] = s['index'], Fraction(s['time_base'])
             if base[s['index']] <= 0:
                 raise ValueError('invalid_time_base')
+            h264 = s['codec_type'] == 'video' and s.get('codec_name') == 'h264'
+            signature.append(tuple(None if h264 and f == 'extradata_hash' else s.get(f) for f in SIGNATURE_FIELDS))
     if 'video' not in first:
         raise ValueError('no_video_stream')
     out = []
@@ -89,7 +105,7 @@ def video_packets(cj, path) -> list:
             raise ValueError('packet_timing_missing')
         if k['stream_index'] == first['video']:
             out.append((int(k['duration']) * base[k['stream_index']], k['data_hash'], 'K' in k.get('flags', '')))
-    return out
+    return Probe(tuple(signature), out)
 
 
 def replay_overlap(a: list, b: list) -> bool:
@@ -105,21 +121,27 @@ def replay_overlap(a: list, b: list) -> bool:
     return False
 
 
-def shipped_hold(prev: dict, nxt: dict, pp: list | None, np_: list | None) -> str | None:
+def span(c: dict) -> Fraction:
+    return Fraction(c['end_us'] - c['start_us'], 10**6)
+
+
+def shipped_hold(prev: dict, nxt: dict, a: Probe | None, b: Probe | None) -> str | None:
     """The shipped collation's split reasons forced_split cannot see (hour.go ReplayOverlap, seam.go
-    MetadataGate after the identity checks), in its order; None when the shipped gate passes the seam."""
-    if not (pp and np_ and len(pp) > 1 < len(np_) and pp[0][2] and np_[0][2]):
+    MetadataGate after the identity checks), in its order; None when the shipped gate passes the seam.
+    Comparisons are exact and refuse within ROUNDING_MARGIN of each boundary."""
+    if not (a and b and len(a.packets) > 1 < len(b.packets) and a.packets[0][2] and b.packets[0][2]):
         return 'unplayable'
-    if replay_overlap(pp, np_):
+    if replay_overlap(a.packets, b.packets):
         return 'packet_replay'
-    if prev['nominal_s'] > 0 and (prev['end_us'] - prev['start_us']) / 1e6 < prev['nominal_s'] - SHORT_CLIP_SLACK_S:
+    if a.signature != b.signature:
+        return 'codec_params_differ'
+    if prev['nominal_s'] > 0 and span(prev) < Fraction(prev['nominal_s']) - SHORT_CLIP_SLACK_S + ROUNDING_MARGIN:
         return 'prev_clip_cut_short'
-    # probe.go rounds FrameSeconds (the median packet duration) and ContentSeconds (the exact sum) to 6 places.
-    frame = max(round(float(sorted(d for d, _, _ in pk)[len(pk) // 2]), 6) for pk in (pp, np_))
-    if not 0 < frame <= 2:
+    frame = max(sorted(d for d, _, _ in p.packets)[len(p.packets) // 2] for p in (a, b))
+    if not ROUNDING_MARGIN < frame < 2 - ROUNDING_MARGIN:
         return 'unknown_frame_duration'
-    for c, pk in ((prev, pp), (nxt, np_)):
-        if abs(round(float(sum(d for d, _, _ in pk)), 6) - (c['end_us'] - c['start_us']) / 1e6) > SPAN_FRAME_SLACK * frame:
+    for c, p in ((prev, a), (nxt, b)):
+        if abs(sum(d for d, _, _ in p.packets) - span(c)) > SPAN_FRAME_SLACK * frame - ROUNDING_MARGIN:
             return 'content_span_mismatch'
     return None
 
@@ -207,8 +229,11 @@ class Classifier:
 
 def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers: int = os.cpu_count()) -> list:
     """One decision per adjacent pair of `clips` (a planned unit, in catalog order)."""
-    seams = [dict(idx=i, prev_clip_id=a['clip_id'], next_clip_id=b['clip_id'],
-                  db_gap_us=b['start_us'] - a['end_us'], forced=forced_split(a, b))
+    # hour.go drops a clip whose object key or SHA-256 repeats one in its hour; here no seam touches either copy.
+    seen = Counter(x for c in clips for x in (('key', c['object_key']), ('sha', c['sha256'])))
+    dup = {c['clip_id'] for c in clips if seen['key', c['object_key']] > 1 or seen['sha', c['sha256']] > 1}
+    seams = [dict(idx=i, prev_clip_id=a['clip_id'], next_clip_id=b['clip_id'], db_gap_us=b['start_us'] - a['end_us'],
+                  forced='duplicate_clip' if {a['clip_id'], b['clip_id']} & dup else forced_split(a, b))
              for i, (a, b) in enumerate(zip(clips, clips[1:]))]
     live = [s for s in seams if not s['forced']]
     by_id = {c['clip_id']: c for c in clips}

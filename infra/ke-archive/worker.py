@@ -44,12 +44,6 @@ STATE = Path.home() / 'ke-archive'
 WORK = STATE / 'work'
 E5WIN = STATE / 'bin/e5win'
 FETCH_WORKERS = 8
-# A trickling GET (seen: ~17 kB/s for minutes) is dropped and restarted. The floor is per
-# SLOW_WINDOW_S window, not since the start, and far below a fair share of the droplet's link
-# (~45 MB/s over FETCH_WORKERS streams), so contention alone never trips it.
-MIN_RATE = 256 << 10  # bytes/s
-SLOW_WINDOW_S = 30
-FETCH_TRIES = 3
 CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
@@ -104,13 +98,11 @@ def status_of(cap: dict, body=None, headers: dict | None = None) -> int:
         raise Failure('network') from None
 
 
-class Slow(Exception):
-    """One GET fell below MIN_RATE: its connection is dropped and the fetch starts again."""
-
-
-def fetch_once(cap: dict, clip: dict, path: str) -> None:
+def fetch(cap: dict, clip: dict, path: str) -> None:
+    """Exact source bytes, accepted only at the catalog size and SHA-256. A cold R2 object can serve
+    at ~0.2 MB/s until one full read completes; aborting it keeps it cold, so a slow GET is never cut.
+    A stalled one fails on the 300 s socket timeout as source_network (transient)."""
     h, n = hashlib.sha256(), 0
-    mark, mark_n = time.monotonic(), 0
     try:
         r = send(cap)
         if r.status in (404, 412):
@@ -122,28 +114,10 @@ def fetch_once(cap: dict, clip: dict, path: str) -> None:
                 f.write(b)
                 h.update(b)
                 n += len(b)
-                now = time.monotonic()
-                if now - mark >= SLOW_WINDOW_S:
-                    if n - mark_n < MIN_RATE * (now - mark):
-                        r.close()
-                        raise Slow()
-                    mark, mark_n = now, n
     except (OSError, http.client.HTTPException):
         raise Failure('source_network', clip['clip_id']) from None
     if (n, h.hexdigest()) != (clip['size_bytes'], clip['sha256']):
         raise Failure('source_identity', clip['clip_id'])
-
-
-def fetch(cap: dict, clip: dict, path: str) -> None:
-    """Exact source bytes, accepted only at the catalog size and SHA-256. A GET that trickles below
-    MIN_RATE over a SLOW_WINDOW_S window (one slow R2 connection stalls a whole unit) is dropped and
-    started again, FETCH_TRIES times."""
-    for _ in range(FETCH_TRIES):
-        try:
-            return fetch_once(cap, clip, path)
-        except Slow:
-            continue
-    raise Failure('source_slow', clip['clip_id'])
 
 
 def fetch_all(sources: dict, clips: list, work: Path) -> dict:
