@@ -7,8 +7,9 @@
 
 Scope is PLAN.md 337 only: the 15 KE recordings without a usable clock profile,
 where the shipped E5 classifier is the join authority (archive-only; ruling (b):
-the measured rule, pooled per-join upper 0.067476%, under PLAN 337's split) and
-every disputed, unknown or overlap seam stays split. Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
+the measured rule, pooled per-join upper 0.067476%). PLAN 337, verbatim: "Every
+disputed, unknown, overlap or jump-disagreement seam stays split; the exception
+never widens a join." Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
 
 Safety: the database is read through Jelly's read-only sqlro.py. R2 is reached
 only through r2.py on Jelly (create-only under joined/ke-no-clock-e5-20261130/,
@@ -236,7 +237,7 @@ def plan_recording(rec: dict, clips: list, outputs: list, members: set, decided:
     return units
 
 
-CLIPS_SQL = """SELECT c.id, c.recording_id, c.recording_job_id, c.capture_sequence,
+CLIPS_SQL = """SELECT c.id, c.recording_id, c.recording_job_id, c.capture_sequence, coalesce(c.capture_attempt_id::text, '') AS attempt,
  encode(sha256(convert_to(c.capture_lease_token::text,'UTF8')),'hex') AS lease,
  c.object_key, c.etag, c.size_bytes, c.sha256, c.audio_present, coalesce(r.clip_duration_sec, 0)::float8 AS nominal_s,
  (extract(epoch from c.clip_start_at)*1000000)::bigint AS start_us,
@@ -258,7 +259,7 @@ def clip_row(r: dict) -> dict:
     def opt_int(v):
         return int(v) if v else None
     return dict(clip_id=int(r['id']), recording_id=int(r['recording_id']), recording_job_id=opt_int(r['recording_job_id']),
-                capture_sequence=opt_int(r['capture_sequence']), lease=r['lease'], object_key=r['object_key'],
+                capture_sequence=opt_int(r['capture_sequence']), attempt=r['attempt'], lease=r['lease'], object_key=r['object_key'],
                 etag=r['etag'].strip('"'), size_bytes=int(r['size_bytes']), sha256=r['sha256'],
                 audio_present=r['audio_present'] == 't', nominal_s=float(r['nominal_s']), start_us=int(r['start_us']), end_us=int(r['end_us']),
                 unpurged=r['unpurged'] == 't', retired=r['retired'] == 't')

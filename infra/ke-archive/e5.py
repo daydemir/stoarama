@@ -10,7 +10,7 @@ The join rule is the measured one (false-join-e5-20261130/scripts/runcls.py:84:
 join = the classifier's nomination, pooled per-join upper 0.067476%) with PLAN.md
 337's split applied: an `overlap` or unknown verdict never joins. A seam joins only
 when every test passes: the metadata gate (catalog adjacent, zero DB gap, one
-capture job and lease, consecutive capture sequence), an E5 nomination, a verdict
+capture job, attempt and lease, consecutive capture sequence), an E5 nomination, a verdict
 in JOIN_VERDICTS, equal media parameters, and none of the shipped collation's own
 split reasons (`shipped_hold`). Everything here can only refuse a seam the
 measured rule joined; nothing joins a seam it did not.
@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 
 # Ruling (b), 2026-12-02: the measured rule minus PLAN 337's overlap/unknown split. On the
 # measurement's labelled set (testdata/e5-measured-labelled.tsv) this joins exactly the
@@ -55,19 +56,40 @@ def forced_split(prev: dict, nxt: dict) -> str | None:
     for c in (prev, nxt):
         if not (c['recording_job_id'] and c['recording_job_id'] > 0 and c['lease'] and c['capture_sequence'] is not None):
             return 'capture_identity_missing'
-    if (prev['recording_job_id'], prev['lease']) != (nxt['recording_job_id'], nxt['lease']):
-        return 'capture_identity_changed'
+    if (prev['recording_job_id'], prev['attempt'], prev['lease']) != (nxt['recording_job_id'], nxt['attempt'], nxt['lease']):
+        return 'capture_identity_changed'  # seam.go: different job, capture attempt (or its presence) or lease
     if nxt['capture_sequence'] != prev['capture_sequence'] + 1:
         return 'capture_sequence_gap'
     return None
 
 
 def video_packets(cj, path) -> list:
-    """[(duration_s, sha256, key)] of the first video stream in demux order: the shipped Probe's view."""
-    p = subprocess.run([cj.FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_data_hash', 'sha256',
-                        '-show_entries', 'packet=duration_time,data_hash,flags', '-of', 'json', path],
-                       capture_output=True, text=True, timeout=1800, check=True)
-    return [(float(k['duration_time']), k['data_hash'], 'K' in k['flags']) for k in json.loads(p.stdout).get('packets', [])]
+    """[(exact duration in seconds, payload hash, key)] of the first video stream in demux order, read by
+    probe.go ProbeFile's rules: any ffprobe error output, no video stream, a non-positive time base, or a
+    packet of the first video or audio stream without pts, dts, duration or hash is unplayable (ValueError)."""
+    p = subprocess.run([cj.FFPROBE, '-v', 'error', '-show_data_hash', 'sha256', '-show_entries',
+                        'stream=index,codec_type,time_base:packet=stream_index,pts,dts,duration,flags,data_hash',
+                        '-of', 'json', path], capture_output=True, text=True, timeout=1800)
+    if p.returncode or p.stderr.strip():
+        raise ValueError('probe_reported_errors')
+    doc = json.loads(p.stdout)
+    first, base = {}, {}
+    for s in doc.get('streams', []):
+        if s.get('codec_type') in ('video', 'audio') and s['codec_type'] not in first:
+            first[s['codec_type']], base[s['index']] = s['index'], Fraction(s['time_base'])
+            if base[s['index']] <= 0:
+                raise ValueError('invalid_time_base')
+    if 'video' not in first:
+        raise ValueError('no_video_stream')
+    out = []
+    for k in doc.get('packets', []):
+        if k['stream_index'] not in base:
+            continue
+        if any(k.get(f) is None for f in ('pts', 'dts', 'duration')) or not k.get('data_hash'):
+            raise ValueError('packet_timing_missing')
+        if k['stream_index'] == first['video']:
+            out.append((int(k['duration']) * base[k['stream_index']], k['data_hash'], 'K' in k.get('flags', '')))
+    return out
 
 
 def replay_overlap(a: list, b: list) -> bool:
@@ -92,11 +114,12 @@ def shipped_hold(prev: dict, nxt: dict, pp: list | None, np_: list | None) -> st
         return 'packet_replay'
     if prev['nominal_s'] > 0 and (prev['end_us'] - prev['start_us']) / 1e6 < prev['nominal_s'] - SHORT_CLIP_SLACK_S:
         return 'prev_clip_cut_short'
-    frame = max(sorted(d for d, _, _ in pk)[len(pk) // 2] for pk in (pp, np_))
+    # probe.go rounds FrameSeconds (the median packet duration) and ContentSeconds (the exact sum) to 6 places.
+    frame = max(round(float(sorted(d for d, _, _ in pk)[len(pk) // 2]), 6) for pk in (pp, np_))
     if not 0 < frame <= 2:
         return 'unknown_frame_duration'
     for c, pk in ((prev, pp), (nxt, np_)):
-        if abs(sum(d for d, _, _ in pk) - (c['end_us'] - c['start_us']) / 1e6) > SPAN_FRAME_SLACK * frame:
+        if abs(round(float(sum(d for d, _, _ in pk)), 6) - (c['end_us'] - c['start_us']) / 1e6) > SPAN_FRAME_SLACK * frame:
             return 'content_span_mismatch'
     return None
 

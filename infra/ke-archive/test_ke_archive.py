@@ -5,6 +5,7 @@ import http.server
 import io
 import itertools
 import json
+from fractions import Fraction
 import os
 import subprocess
 import sys
@@ -148,9 +149,9 @@ def _nominated(seam):
         self.assertNotEqual(e5.media_key(VIDEO, ('aac', '48000'), k), e5.media_key(VIDEO, ('aac', '44100'), k))
 
 
-def clip(i, start, end=None, job=7, lease='l', seq=None, index=None):
+def clip(i, start, end=None, job=7, lease='l', seq=None, index=None, attempt=''):
     return dict(clip_id=100 + i, catalog_index=i if index is None else index, start_us=start, end_us=end or start + 60_000_000,
-                recording_job_id=job, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
+                recording_job_id=job, attempt=attempt, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
                 sha256='%064x' % i, size_bytes=1000 + i, audio_present=False, object_key=f'k/{i}', etag='%032x' % i,
                 nominal_s=60.0, start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
 
@@ -163,6 +164,9 @@ class ForcedSplitTests(unittest.TestCase):
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_001)), 'db_gap_nonzero')
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, lease='m')), 'capture_identity_changed')
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, job=8)), 'capture_identity_changed')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, attempt='u1')), 'capture_identity_changed')  # a restart
+        self.assertEqual(e5.forced_split(clip(0, 0, attempt='u1'), clip(1, 60_000_000, attempt='u2')), 'capture_identity_changed')
+        self.assertIsNone(e5.forced_split(clip(0, 0, attempt='u1'), clip(1, 60_000_000, attempt='u1')))
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, seq=5)), 'capture_sequence_gap')
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, lease='')), 'capture_identity_missing')
         self.assertEqual(e5.forced_split(clip(0, 0, job=0), clip(1, 60_000_000, job=0)), 'capture_identity_missing')
@@ -170,7 +174,7 @@ class ForcedSplitTests(unittest.TestCase):
 
 def vpk(cid, seconds=60, fps=30):
     """Shipped-probe video packets of a clean clip: a keyframe every second, payloads unique to `cid`."""
-    return [(1 / fps, f'{cid}-{k}', k % fps == 0) for k in range(seconds * fps)]
+    return [(Fraction(1, fps), f'{cid}-{k}', k % fps == 0) for k in range(seconds * fps)]
 
 
 class ShippedHoldTests(unittest.TestCase):
@@ -197,11 +201,41 @@ class ShippedHoldTests(unittest.TestCase):
         self.assertEqual(self.hold(pp=vpk(100, 59)), 'content_span_mismatch')
         self.assertIsNone(self.hold(pp=vpk(100)[:-1]))  # a frame short is inside the 2-frame slack
         self.assertEqual(self.hold(pp=vpk(100)[:-3]), 'content_span_mismatch')
-        self.assertEqual(self.hold(pp=[(3.0, 'a', True), (3.0, 'b', False)]), 'unknown_frame_duration')
+        self.assertEqual(self.hold(pp=[(Fraction(3), 'a', True), (Fraction(3), 'b', False)]), 'unknown_frame_duration')
 
     def test_unplayable_media_never_joins(self):
         self.assertEqual(self.hold(pp=None or []), 'unplayable')
         self.assertEqual(self.hold(np_=[(d, h, False) for d, h, _ in vpk(101)]), 'unplayable')  # no leading keyframe
+
+
+class VideoPacketsTests(unittest.TestCase):
+    """video_packets reads a clip the way probe.go ProbeFile does, on ffprobe's JSON."""
+    STREAMS = [dict(index=0, codec_type='video', time_base='1/90000'), dict(index=1, codec_type='audio', time_base='1/48000')]
+
+    def probe(self, packets, stderr='', streams=None):
+        out = json.dumps(dict(streams=self.STREAMS if streams is None else streams, packets=packets))
+        with mock.patch.object(e5.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 0, out, stderr)):
+            return e5.video_packets(CJ, 'x.mp4')
+
+    def pk(self, i, key=False, **over):
+        return dict(dict(stream_index=0, pts=3003 * i, dts=3003 * i, duration=3003, flags='K_' if key else '__',
+                         data_hash=f'SHA256:{i}'), **over)
+
+    def test_exact_durations_and_keys_of_the_video_stream(self):
+        got = self.probe([self.pk(0, True), dict(self.pk(0), stream_index=1, duration=1024), self.pk(1)])
+        self.assertEqual(got, [(Fraction(3003, 90000), 'SHA256:0', True), (Fraction(3003, 90000), 'SHA256:1', False)])
+
+    def test_what_probe_go_calls_unplayable_raises(self):
+        for packets, stderr, streams in (
+                ([self.pk(0, True)], 'moov atom not found', None),  # any error output
+                ([self.pk(0, True), dict(self.pk(1), pts=None)], '', None),
+                ([self.pk(0, True), {k: v for k, v in self.pk(1).items() if k != 'dts'}], '', None),
+                ([self.pk(0, True), dict(self.pk(1), stream_index=1, duration=None)], '', None),  # audio timing too
+                ([self.pk(0, True), dict(self.pk(1), data_hash='')], '', None),
+                ([self.pk(0, True)], '', [dict(index=1, codec_type='audio', time_base='1/48000')]),
+                ([self.pk(0, True)], '', [dict(index=0, codec_type='video', time_base='0/1')])):
+            with self.assertRaises(ValueError):
+                self.probe(packets, stderr, streams)
 
 
 class FakeClassifier:
@@ -252,6 +286,19 @@ class DecideTests(unittest.TestCase):
         seams, _ = self.run_decide(clips, {100: 'continuous', 101: 'continuous'}, nominate=lambda cid: cid != 101,
                                    profiles={101: ('other',)})
         self.assertEqual([s['refused_by'] for s in seams], ['media_mismatch', 'no_nomination'])
+
+    def test_a_clip_the_shipped_probe_rejects_splits_both_its_seams(self):
+        clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000)]
+
+        def probe(cj, p):
+            if p == 101:
+                raise ValueError('probe_reported_errors')
+            return vpk(p)
+        with mock.patch.object(e5, 'window', lambda *a: dict(match=dict(verdict='continuous'))), \
+                mock.patch.object(e5, 'media_profile', lambda cj, p: ('same',)), \
+                mock.patch.object(e5, 'video_packets', probe):
+            seams = e5.decide(CJ, FakeClassifier(lambda c: True), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
+        self.assertEqual([(s['refused_by'], s['join']) for s in seams], [('unplayable', False)] * 2)
 
     def test_missing_window_splits(self):
         clips = [clip(0, 0), clip(1, 60_000_000)]
@@ -332,7 +379,7 @@ class StillEligibleTests(unittest.TestCase):
             if 'recording_collation_outputs' in q:
                 return [dict(recording_id='349', start_us=str(s), end_us=str(e), ids=ids) for s, e, ids in outputs]
             return [dict(id=str(c['clip_id']), recording_id=str(c['recording_id']), recording_job_id=str(c['recording_job_id']),
-                         capture_sequence=str(c['capture_sequence']), lease=c['lease'], object_key=c['object_key'],
+                         capture_sequence=str(c['capture_sequence']), attempt=c['attempt'], lease=c['lease'], object_key=c['object_key'],
                          etag='"' + c['etag'] + '"', size_bytes=str(c['size_bytes']), sha256=c['sha256'],
                          audio_present='t' if c['audio_present'] else 'f', nominal_s=str(c['nominal_s']), start_us=str(c['start_us']),
                          end_us=str(c['end_us']), unpurged='t', retired='f') for c in clips]
