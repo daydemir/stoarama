@@ -2492,6 +2492,16 @@ class DayLoopTests(unittest.TestCase):
                 r.Runner.day_monitor(job, 77)
             self.assertGreater(job.status['day_stalled'][str(job.day['units'][0]['stream_id'])], 0)
             self.assertIsNone(job.status['current_day_plan'])
+        # A plan whose stream left the keep windows (a restart reloaded them) still closes, pausing nothing.
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.windows = {}
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            clock = iter(range(0, 100000, 600))
+            with patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                r.Runner.day_monitor(job, 77)
+            self.assertEqual(job.day['mode'], 'retired')
+            self.assertNotIn('day_stalled', job.status)
 
     def test_a_stalled_plan_with_a_permitted_unit_is_never_closed_by_the_stall(self):
         for unit in (dict(state='pending', attempt=1), dict(state='permitted', attempt=1), dict(state='refused', attempt=1)):
@@ -2544,7 +2554,15 @@ class DayLoopTests(unittest.TestCase):
             job.trial_bound_override = lambda: (1, 1)
             job.windows = dict.fromkeys([3, 5, 9], 'UTC')
             job.swap_waiting = lambda: {3, 5, 9}
-            job.prepare_stream = lambda sid, args, exclusions: calls.append((sid, '--swap-only' in args, '--no-swaps' in args)) or False
+            def prepare(sid, args, exclusions):
+                # Each walk runs and admits nothing.
+                calls.append((sid, '--swap-only' in args, '--no-swaps' in args))
+                out = r.Path(args[args.index('--out') + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / 'summary.json').write_text('{"receipts": []}')
+                job.swap_idle = {}
+                return True
+            job.prepare_stream = prepare
             job.status['day_last_stream'] = 3
             r.Runner.day_pick(job)
             # After stream 3: 5, 9, then 3; each stream's swaps alone first, then every lane.
@@ -2556,6 +2574,15 @@ class DayLoopTests(unittest.TestCase):
             r.Runner.day_pick(job)
             self.assertEqual(calls, [(5, True, False), (5, False, False), (9, False, True), (3, True, False), (3, False, False)])
             self.assertEqual(job.status['day_stalled'], {})
+            # A walk that never ran (an admission 409 excludes the stream) keeps the pause.
+            calls.clear()
+            job.status['day_stalled'] = {'9': r.time.time()}
+            job.prepare_stream = lambda sid, args, exclusions: calls.append((sid, '--swap-only' in args, '--no-swaps' in args)) or False
+            r.Runner.day_pick(job)
+            self.assertIn((9, False, True), calls)
+            self.assertIn('9', job.status['day_stalled'])
+            job.prepare_stream = prepare
+            del job.status['day_stalled']
             calls.clear()
             job.status['day_last_stream'] = 999  # a stream that left the windows: the walk wraps
             r.Runner.day_pick(job)

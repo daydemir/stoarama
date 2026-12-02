@@ -2145,15 +2145,15 @@ class Runner:
             prefix = ('kswap-' if swap else 'kday-') + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
             flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else ['--no-swaps'] if sid in paused else [])
-            if not swap and sid in paused:
-                # The stream's other lanes get this walk; its swaps resume after it.
-                stalled = {k: v for k, v in stalled.items() if k != str(sid)}
-                self.save(self.status.get('phase', 'day_dry_run'), day_stalled=stalled)
             if not self.prepare_stream(sid, ['--day-plans', *flags, '--max-plans', '1', '--max-units', str(units),
                                              '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
                                      DAY_EXCLUSIONS):
                 continue
+            if not swap and sid in paused:
+                # This walk gave the stream's other lanes their turn; its swaps resume.
+                stalled = {k: v for k, v in stalled.items() if k != str(sid)}
+                self.save(self.status.get('phase', 'day_dry_run'), day_stalled=stalled)
             receipts = json.loads((out / 'summary.json').read_text())['receipts']
             if receipts:
                 require(len(receipts) == 1, 'preparer admitted more than one day plan')
@@ -2249,8 +2249,9 @@ class Runner:
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
                 # Only a swap left open pauses the stream's swaps (saved, so a restart
-                # keeps it); a stalled collated or KE plan leaves its swaps running.
-                if any(u['state'] != 'deleted' and self.day_swap(u) for u in p['units']):
+                # keeps it); a stalled collated or KE plan leaves its swaps running. A
+                # stream gone from the keep windows is never picked, so it needs no pause.
+                if any(u['state'] != 'deleted' and u['stream_id'] in self.windows and self.day_swap(u) for u in p['units']):
                     stalled = dict(self.status.get('day_stalled') or {}, **{str(p['units'][0]['stream_id']): time.time()})
                     self.save(self.status.get('phase', 'day_running'), day_stalled=stalled)
                 self.day_finish(p)
