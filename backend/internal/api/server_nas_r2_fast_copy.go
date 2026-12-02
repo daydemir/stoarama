@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -74,6 +75,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	// is kept only as the item's recorded identity, never as the window.
 	windows, err := Keep20AuthorityWindows(ctx, s.pool)
 	if err != nil {
+		log.Printf("nas fast copy: copy window authority unavailable: %v", err)
 		util.WriteError(w, 503, "copy window authority unavailable")
 		return
 	}
@@ -96,6 +98,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control `+sourceJoin+`
  WHERE `+eligible+` ORDER BY `+priority+`(q.work_mode=control.last_mode),CASE WHEN q.work_mode='verify_existing' THEN q.updated_at END,q.id LIMIT $3`, cid, verify, limit)
 	if err != nil {
+		log.Printf("nas fast copy: copy queue unavailable: %v", err)
 		util.WriteError(w, 503, "copy queue unavailable")
 		return
 	}
@@ -110,6 +113,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		return c, err
 	})
 	if err != nil {
+		log.Printf("nas fast copy: copy queue unavailable: %v", err)
 		util.WriteError(w, 503, "copy queue unavailable")
 		return
 	}
@@ -165,6 +169,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	capabilityErr := group.Wait()
 	tx, err := BeginNASR2CopyTx(ctx, s.pool)
 	if err != nil {
+		log.Printf("nas fast copy: copy database unavailable: %v", err)
 		util.WriteError(w, 503, "copy database unavailable")
 		return
 	}
@@ -186,6 +191,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if _, err = tx.Exec(ctx, nasR2FastCopyRelease+`connection_id=$1 AND kind IN ('raw','collated','joined') AND state IN ('leased','refresh_leased')`, cid); err != nil {
+		log.Printf("nas fast copy: copy lease supersede failed: %v", err)
 		util.WriteError(w, 503, "copy lease supersede failed")
 		return
 	}
@@ -224,6 +230,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 			tasks = append(tasks, c.nasR2FastCopyTask)
 		}
 		if err != nil {
+			log.Printf("nas fast copy: copy batch grant failed: %v", err)
 			util.WriteError(w, 503, "copy batch grant failed")
 			return
 		}
@@ -233,10 +240,12 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		_, err = tx.Exec(ctx, `UPDATE r2_keep28_refresh_control SET last_mode=$1 WHERE singleton`, tasks[len(tasks)-1].WorkMode)
 	}
 	if err != nil || tx.Commit(ctx) != nil {
+		log.Printf("nas fast copy: copy batch commit failed: %v", err)
 		util.WriteError(w, 503, "copy batch commit failed")
 		return
 	}
 	if len(tasks) == 0 && capabilityErr != nil {
+		log.Printf("nas fast copy lease: connection %d: no task granted of %d candidates: %v", cid, len(candidates), capabilityErr)
 		util.WriteError(w, 503, "copy R2 capability unavailable; retryable")
 		return
 	}
@@ -288,6 +297,7 @@ func (s *Server) handleNASR2FastCopyResults(w http.ResponseWriter, r *http.Reque
 	ctx := r.Context()
 	tx, err := BeginNASR2CopyTx(ctx, s.pool)
 	if err != nil {
+		log.Printf("nas fast copy: copy database unavailable: %v", err)
 		util.WriteError(w, 503, "copy database unavailable")
 		return
 	}
