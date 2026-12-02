@@ -55,6 +55,9 @@ type Config struct {
 	NASStitchProofActivationID       string
 	NASStitchEnabled                 bool
 	NASStitchDeletionEnabled         bool
+	NASDeliveryServeMode             NASDeliveryServeMode
+	NASDeliveryRelayAddr             string
+	NASDeliveryRelayToken            string
 	StorageCredKey                   string
 	AppBaseURL                       string
 	MagicLinkTTL                     time.Duration
@@ -380,6 +383,10 @@ func Load() (Config, error) {
 	}
 	var err error
 	cfg.SharedRecordingsProxyCIDRs, err = prefixesEnv("MIT_SCL_RECORDINGS_TRUSTED_PROXY_CIDRS")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.NASDeliveryServeMode, cfg.NASDeliveryRelayAddr, cfg.NASDeliveryRelayToken, err = nasDeliveryServeEnv()
 	if err != nil {
 		return Config{}, err
 	}
@@ -1072,6 +1079,41 @@ func strEnv(key, def string) string {
 		return def
 	}
 	return v
+}
+
+// NASDeliveryServeMode is the one switch for serving GSS delivery from the NAS
+// (docs/NAS_DELIVERY_SERVE.md): off serves nothing, check makes the NAS report
+// which served files it holds, serve also runs its read-only server and tunnel.
+type NASDeliveryServeMode string
+
+const (
+	NASDeliveryServeOff   NASDeliveryServeMode = "off"
+	NASDeliveryServeCheck NASDeliveryServeMode = "check"
+	NASDeliveryServeServe NASDeliveryServeMode = "serve"
+)
+
+var nasDeliveryRelayAddr = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:[1-9][0-9]{0,4}$`)
+
+// nasDeliveryServeEnv reads NAS_DELIVERY_SERVE_MODE (default off). Serve
+// requires the relay address (host:port) and its token; a bad value fails startup.
+func nasDeliveryServeEnv() (NASDeliveryServeMode, string, string, error) {
+	mode := NASDeliveryServeMode(strEnv("NAS_DELIVERY_SERVE_MODE", string(NASDeliveryServeOff)))
+	switch mode {
+	case NASDeliveryServeOff, NASDeliveryServeCheck:
+		return mode, "", "", nil
+	case NASDeliveryServeServe:
+	default:
+		return "", "", "", fmt.Errorf("NAS_DELIVERY_SERVE_MODE must be off, check or serve")
+	}
+	addr := strings.TrimSpace(os.Getenv("NAS_DELIVERY_RELAY_ADDR"))
+	token := strings.TrimSpace(os.Getenv("NAS_DELIVERY_RELAY_TOKEN"))
+	if !nasDeliveryRelayAddr.MatchString(addr) {
+		return "", "", "", fmt.Errorf("NAS_DELIVERY_RELAY_ADDR must be host:port when serving")
+	}
+	if len(token) < 16 || len(token) > 256 || strings.IndexFunc(token, func(r rune) bool { return r < '!' || r > '~' || r == '"' || r == '\\' }) >= 0 {
+		return "", "", "", fmt.Errorf("NAS_DELIVERY_RELAY_TOKEN must be 16-256 printable characters when serving")
+	}
+	return mode, addr, token, nil
 }
 
 func boolEnv(key string, def bool) bool {
