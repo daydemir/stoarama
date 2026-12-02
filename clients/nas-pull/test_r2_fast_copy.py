@@ -144,6 +144,29 @@ class FastCopyTests(unittest.TestCase):
             self.assertFalse(self.path(task).exists())
             self.assertEqual(self.runtime.capacity_reserved_bytes, 0)
 
+    def test_admission_resamples_when_a_reservation_is_released_meanwhile(self):
+        # The NAS is sampled outside runtime.lock (a stalled mount must not block the
+        # heartbeat). A copy that releases its reservation between that sample and the
+        # lock would be counted twice, so the stale sample is discarded and re-read.
+        floor = pull.R2_COPY_FLOOR + pull.R2_COPY_SPACE_GUARD + len(self.body)
+        self.runtime.capacity_reserved_bytes = 1_000_000
+        samples = []
+        def sample(cfg):
+            self.assertFalse(self.runtime.lock.locked())
+            samples.append(1)
+            if len(samples) == 1:
+                # Stale: taken while the other copy still held its bytes, then it releases.
+                self.runtime.release_storage_reservation(1_000_000)
+                return {"available": True, "free_bytes": floor + 1_000_000}
+            return {"available": True, "free_bytes": floor - 1}
+        self.patch("storage_status", side_effect=sample)
+        with mock.patch.object(pull.urllib.request, "build_opener", return_value=SimpleNamespace(open=self.open)):
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy free-space reserve"):
+                self.local(self.task())
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(self.runtime.capacity_reserved_bytes, 0)
+        self.assertFalse(self.path(self.task()).exists())
+
     def test_publish_refuses_a_racing_final(self):
         task = self.task()
         def raced(request, timeout):

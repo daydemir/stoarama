@@ -57,6 +57,7 @@ class CollatedDownloadTests(unittest.TestCase):
         self.runtime = pull.Runtime.__new__(pull.Runtime)
         self.runtime.lock = threading.Lock()
         self.runtime.capacity_reserved_bytes = 0
+        self.runtime.storage_releases = 0
         self.runtime.capacity_blocked = False
         self.runtime.collated_after_id = 0
         self.runtime.collated_next_poll = 0.0
@@ -103,7 +104,7 @@ class CollatedDownloadTests(unittest.TestCase):
             return pull.drain_collated(self.cfg, self.runtime, threading.Event())
 
     def handoff_floor(self):
-        return max(pull.R2_COPY_FLOOR, self.cfg.min_free_bytes) + pull.R2_COPY_SPACE_GUARD
+        return pull.R2_COPY_FLOOR + pull.R2_COPY_SPACE_GUARD
 
     def handoff_threshold(self):
         return self.cfg.min_free_bytes + pull.JOINED_RAW_HEADROOM_BYTES

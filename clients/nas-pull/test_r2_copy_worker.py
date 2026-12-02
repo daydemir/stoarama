@@ -21,7 +21,7 @@ class R2CopyWorkerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = support.NASPullTests().config(Path(self.tmp.name))
-        self.runtime = SimpleNamespace(lock=threading.Lock(), capacity_reserved_bytes=0)
+        self.runtime = SimpleNamespace(lock=threading.Lock(), capacity_reserved_bytes=0, storage_releases=0)
         self.runtime.release_storage_reservation = lambda n: setattr(self.runtime, "capacity_reserved_bytes", self.runtime.capacity_reserved_bytes - n)
         self.inventory = pull.Inventory(self.cfg)
         self.addCleanup(self.inventory.close)
@@ -189,6 +189,25 @@ class R2CopyWorkerTests(unittest.TestCase):
             self.assertGreater(pull.r2_copy_resources(self.cfg, self.runtime), pull.R2_COPY_FLOOR)
             memory.return_value = (2 << 30, pull.R2_COPY_MIN_MEMORY - 1)
             with self.assertRaisesRegex(pull.R2CopyHold, "copy memory headroom"):
+                pull.r2_copy_resources(self.cfg, self.runtime)
+
+    def test_copy_floor_is_r2_copy_floor_not_the_capture_reserve(self):
+        # Mooney, 2026-12-02: the 1.25 TB raw-capture reserve no longer gates R2 copies.
+        self.cfg.min_free_bytes = pull.R2_COPY_FLOOR + 250_000_000_000
+        free = pull.R2_COPY_FLOOR + 100_000_000_000
+        with mock.patch.object(pull, "r2_copy_resources", self.real_copy_resources), \
+                mock.patch.object(pull, "_read_text", return_value=""), \
+                mock.patch.object(pull, "meminfo_bytes", return_value=(2 << 30, 2 << 30)), \
+                mock.patch.object(pull, "cgroup_memory_limit", return_value=None), \
+                mock.patch.object(pull.os.path, "ismount", return_value=True), \
+                mock.patch.object(pull, "storage_status", return_value={"available": True, "free_bytes": free}):
+            self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
+            # The NAS is sampled outside runtime.lock, which the heartbeat shares.
+            pull.storage_status.side_effect = lambda cfg: (self.assertFalse(self.runtime.lock.locked()), {"available": True, "free_bytes": free})[1]
+            self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
+            pull.storage_status.side_effect = None
+            pull.storage_status.return_value = {"available": True, "free_bytes": pull.R2_COPY_FLOOR}
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy free-space floor"):
                 pull.r2_copy_resources(self.cfg, self.runtime)
 
     def test_unthrottled_hash_keeps_the_exact_digest(self):
