@@ -530,16 +530,28 @@ sys.path.insert(0, "../../scripts/nas-cleanup")
 import prepare_keep28_plans as k
 w = k.load_policy(k.POLICY_PATH)[3]
 if sys.argv[1] == "sql":
-    k.query = lambda sql, psql: print(sql)
+    k.query = lambda sql, psql: print(sql, end="\0") or {}
     k.day_stream_rows(w, "psql")
 else:
-    print(json.dumps(k.day_units(w, k.load_folders(), json.load(sys.stdin))[0]))`
-	sql, err := osexec.Command(python, "-B", "-c", script, "sql").Output()
+    results = json.load(sys.stdin)
+    k.query = lambda sql, psql: results.pop(0)
+    print(json.dumps(k.day_units(w, k.load_folders(), k.day_stream_rows(w, "psql"))[0]))`
+	// day_stream_rows reads its facts in more than one statement (#736): each
+	// runs here in order, and the preparer reads their results back in order.
+	statements, err := osexec.Command(python, "-B", "-c", script, "sql").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var facts []byte
-	if err := pool.QueryRow(ctx, string(sql)).Scan(&facts); err != nil {
+	var results []json.RawMessage
+	for _, sql := range strings.Split(strings.TrimSuffix(string(statements), "\x00"), "\x00") {
+		var result []byte
+		if err := pool.QueryRow(ctx, sql).Scan(&result); err != nil {
+			t.Fatal(err)
+		}
+		results = append(results, result)
+	}
+	facts, err := json.Marshal(results)
+	if err != nil {
 		t.Fatal(err)
 	}
 	prepare := osexec.Command(python, "-B", "-c", script, "units")

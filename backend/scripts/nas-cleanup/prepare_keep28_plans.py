@@ -422,7 +422,7 @@ def day_digest(units):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def day_stream_rows(w, psql):
+def day_stream_rows(w, psql, swap_only=False):
     """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
     when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
     outputs only a live R2 HEAD can release); the NAS-present clips near the live keep window whose
@@ -431,21 +431,27 @@ def day_stream_rows(w, psql):
     a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's live
     keep window from the served ledger authority (0290: first-3 .. last+3 inclusive); and whether a
     completed KE survivor load (0286) exists. The pilot's balance is the server's (day_pilot_balance), not
-    a per-stream count here."""
+    a per-stream count here.
+
+    swap_only reads only what a keep-20 swap needs: the per-clip hold reads run only for clips near the window
+    (any other clip reads as held, so it is never named), and no collated output is read."""
     sid, ke = int(w['stream_id']), 'true' if w['keep_everything'] else 'false'
-    return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
-  nas_cleanup_day_clip_held_base(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
+    held = 'nas_cleanup_day_clip_held_base(c.id,' + ke + ')'
+    gss = 'EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))'
+    if swap_only:
+        window = 'nas_cleanup_day_window(' + str(sid) + ')'
+        near = ("c.clip_start_at<(SELECT end_at FROM " + window + ")+interval '3 days'"
+                " AND c.clip_end_at>(SELECT start_at FROM " + window + ")-interval '3 days'")
+        held = 'CASE WHEN ' + near + ' THEN ' + held + ' ELSE true END'
+        gss = 'CASE WHEN ' + near + ' THEN ' + gss + ' ELSE false END'
+    facts = query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
+  """ + held + """,coalesce(f.size_bytes,-1),c.id,
   (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
-  EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)))),'[]')
+  """ + gss + """)),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
- 'swap_covered',(SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id
-  FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
-  JOIN recording_clips c ON c.recording_id=r.id
-  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
-  WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v),
- 'collated',(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
+ 'collated',""" + ("'[]'::json" if swap_only else """(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
   (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids))),o.size_bytes,o.id,
@@ -458,7 +464,7 @@ def day_stream_rows(w, psql):
    WHERE p.id IN (SELECT DISTINCT plan_id FROM nas_cleanup_items WHERE state IN ('delete_issued','deleted','unverified'))
     AND i.state IN ('delete_issued','deleted','unverified') AND e.v->>'kind'='collated'))),'[]')
   FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id JOIN recordings r ON r.id=h.recording_id
-  WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """),
+  WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """)""") + """,
  'claimed',(SELECT coalesce(json_agg(json_build_array(u.relative_dir,u.local_date::text,u.state,u.names,u.updated_at)),'[]') FROM nas_cleanup_day_units u
   WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
@@ -471,6 +477,14 @@ def day_stream_rows(w, psql):
  'window',(SELECT json_build_object('timezone',timezone,'start_at',start_at,'end_at',end_at,'keep_everything',keep_everything)
    FROM nas_cleanup_day_window(""" + str(sid) + """)),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
+    # Coverage is its own statement, so each read has the whole statement timeout: on the largest streams
+    # the two together outran it (stream 12725, Dec 2).
+    facts['swap_covered'] = query("""SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id
+  FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
+  JOIN recording_clips c ON c.recording_id=r.id
+  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v""", psql)
+    return facts
 
 
 def day_gss_held(api, clips):
@@ -562,7 +576,7 @@ def day_outside_best14(date, best14):
     return date.isoformat() not in set(best14 or ())
 
 
-def day_units(w, folders, facts, gss_held=None, ke_held=None):
+def day_units(w, folders, facts, gss_held=None, ke_held=None, swap_only=False):
     """Admissible units of one stream, the server's rule applied to the same catalogue: directory-days
     outside keep 20 (with the guard band) and outside the stream's actual Best-14 ledger days, with no held
     clip. A non-Keep-Everything plaza day directory is a directory-mode unit (the permit covers the day); a
@@ -583,7 +597,9 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
     A raw day inside or adjacent to keep 20 is a swap (owner, Dec 1: keep-20 on the NAS should be stitched,
     "we dont need both"): a names-mode unit naming only the NAS-present, unheld clips whose stitched copy
     verifiably stays on the NAS; every other clip of the day stays. A day with nothing coverable is skipped.
-    (units, excluded); excluded also counts the swap days' NAS-present, unheld clips no stitched copy covers."""
+    (units, excluded); excluded also counts the swap days' NAS-present, unheld clips no stitched copy covers.
+
+    Swaps come first (owner, Dec 2: run them ahead of the collated and KE lanes); swap_only returns only them."""
     sid, ke = w['stream_id'], w['keep_everything']
     excluded = {'files': 0, 'bytes': 0, 'uncovered_files': 0, 'uncovered_bytes': 0}
     if not facts['keep_gss_loaded']:
@@ -646,6 +662,8 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         excluded['uncovered_bytes'] += sum(c[3] for c in present) - sum(c[3] for c in named)
         if named:
             swaps.append(((directory, date), named))
+    if swap_only:
+        return day_named_units(swaps, sid, ke, zone, start, end), excluded
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
                         or not any(c[3] >= 0 for c in clips) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
@@ -672,8 +690,13 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
                  if not (directory in collated_refused or directory in held_dirs or (directory, date.isoformat()) in claimed
                          or not any(o[3] >= 0 for o in outs) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
                          or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in outs))]
+    return day_named_units(swaps + eligible, sid, ke, zone, start, end), excluded
+
+
+def day_named_units(days, sid, ke, zone, start, end):
+    """The units of ((directory, date), clips) days: each day's NAS-present media, named where the unit is names mode."""
     units = []
-    for (directory, date), clips in eligible + swaps:
+    for (directory, date), clips in days:
         present = sorted((c for c in clips if c[3] >= 0), key=lambda c: c[5])
         if not present:
             continue
@@ -684,7 +707,7 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         if ke or not day_outside(zone, start, end, date) or DAY_FLAT_DIR.fullmatch(directory) or DAY_COLLATED_DIR.fullmatch(directory):
             unit['names'] = [{'name': c[5], 'size_bytes': c[3]} for c in present]
         units.append(unit)
-    return units, excluded
+    return units
 
 
 def redundancy_counts(excluded):
@@ -804,17 +827,18 @@ def day_main(a, policy):
         ke = bool(policy[sid]['keep_everything'])
         if ke and not a.ke_day:
             continue
-        facts = day_stream_rows(policy[sid], a.psql)
+        facts = day_stream_rows(policy[sid], a.psql, a.swap_only)
         # A live or rollback GSS source is held by SQL; the server's own live R2 HEAD proof is the only
         # authority that releases it, so the preparer asks before it plans. A pre-filter failure holds.
-        gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7]])
+        gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7] and not c[3]])
         # A Keep Everything clip's survivor is the stitched output its lineage
         # names; the server alone proves it live, so the preparer asks read-only
         # too. No proof at all holds every clip.
         ke_held = set()
         if ke:
-            ke_held = day_ke_held(a.api, [c[5] for c in facts.get('clips') or () if c[4] >= 0])
-        part, missing = day_units(policy[sid], folders, facts, gss_held, ke_held if ke else None)
+            # A held clip stays whatever the proof says, so only unheld ones are asked about.
+            ke_held = day_ke_held(a.api, [c[5] for c in facts.get('clips') or () if c[4] >= 0 and not c[3]])
+        part, missing = day_units(policy[sid], folders, facts, gss_held, ke_held if ke else None, a.swap_only)
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
         print(json.dumps({'phase': 'listed_stream_days', 'stream_id': sid, 'keep_everything': ke, 'units': len(part),
@@ -977,10 +1001,13 @@ def main():
     ap.add_argument('--scope-cache', help='content-addressed cache of pinned reviewed-scope objects (re-verified on every read)')
     ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans')
     ap.add_argument('--ke-day', action='store_true', help="--day-plans: also prepare Keep Everything day units (NAS_CLEANUP_DAY_KE_ENABLED), each needing a live stitched survivor")
+    ap.add_argument('--swap-only', action='store_true', help='--day-plans: prepare only keep-20 swap units (they run ahead of the other lanes)')
     ap.add_argument('--max-units', type=int, default=5, help='--day-plans: cumulative trial bound; units already claimed by live or deleted day plans count too (1..1000)')
     a = ap.parse_args()
     if a.max_bytes is None:
         a.max_bytes = 10e9 if a.day_plans else MAX_PLAN_BYTES
+    if a.swap_only and not a.day_plans:
+        raise SystemExit('--swap-only needs --day-plans')
     if a.summary_only and (a.submit or len(a.stream) != 1):
         raise SystemExit('--summary-only requires exactly one stream and no --submit')
     if not 1 <= a.max_items <= MAX_PLAN_ITEMS or not 0 < a.max_bytes <= MAX_PLAN_BYTES or a.max_plans < 0 or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}', a.label_prefix):

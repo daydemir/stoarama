@@ -444,7 +444,7 @@ func cleanupDayModeOf(w cleanupKeepWindow, u nasCleanupDayUnit) nasCleanupDayMod
 // swap is the one names unit of a non-Keep-Everything plaza day, and only the
 // swap-day release is ever permitted one, so its receipts name that release.
 func cleanupDayModeOfStream(stream int64, u nasCleanupDayStatusUnit) nasCleanupDayMode {
-	swap := len(u.Names) > 0 && slices.ContainsFunc(u.Receipts, func(rc nasCleanupDayReceipt) bool { return rc.ClientVersion == nasSwapDayClientVersion })
+	swap := len(u.Names) > 0 && slices.ContainsFunc(u.Receipts, func(rc nasCleanupDayReceipt) bool { return slices.Contains(nasSwapDayVersions, rc.ClientVersion) })
 	if !swap && !cleanupEmbeddedPolicyWindow(stream).KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) && !cleanupDayCollatedDir.MatchString(u.RelativeDir) {
 		return nasCleanupDayDir
 	}
@@ -1515,7 +1515,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// Only the swap-day release checks a swap's covers before it unlinks,
 		// so no other release is ever permitted one; like a release mismatch,
 		// the unit stays as it is for that release.
-		if cleanupDaySwap(permitWindow, unit) && req.ClientVersion != nasSwapDayClientVersion {
+		if cleanupDaySwap(permitWindow, unit) && !slices.Contains(nasSwapDayVersions, req.ClientVersion) {
 			util.WriteError(w, 409, nasCleanupDaySwapClientBlock)
 			return
 		}
@@ -1533,7 +1533,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// they must agree with the window this permit carries: if the window
 		// moved between the two reads, nothing is permitted now (the unit stays
 		// as it is), so no release ever gets in-window raw without covers.
-		if swap := len(covers) > 0; swap != cleanupDaySwap(permitWindow, unit) || (swap && req.ClientVersion != nasSwapDayClientVersion) {
+		if swap := len(covers) > 0; swap != cleanupDaySwap(permitWindow, unit) || (swap && !slices.Contains(nasSwapDayVersions, req.ClientVersion)) {
 			util.WriteError(w, 409, nasCleanupDaySwapWindowBlock)
 			return
 		}
