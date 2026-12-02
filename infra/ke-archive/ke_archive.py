@@ -69,6 +69,7 @@ DROPLET_KEY = str(Path.home() / '.ssh/ke-stitch-20261202')
 DROPLET_TOOLS = '/opt/collate/bin'  # the pinned FFmpeg N-126239 that cloud-init installs and verifies
 DROPLET_WORKER = (f'cd ~ && exec env PATH={DROPLET_TOOLS}:/usr/bin:/bin FFMPEG_BIN={DROPLET_TOOLS}/ffmpeg '
                   f'FFPROBE_BIN={DROPLET_TOOLS}/ffprobe python3 -I ke-archive/release/infra/ke-archive/worker.py ')
+TRANSIENT_LIMIT = 3  # one slow or unreachable unit never blocks the rest; three in a run is an outage
 UNITS_PER_DROPLET = 3  # cold R2 fetches take minutes; three units keep the cores busy while one fetches
 SOURCE_TTL_S = 3600  # fetches start within minutes of minting
 PUT_TTL_S = 3600
@@ -729,14 +730,18 @@ def cmd_run(a) -> int:
         if not unit['candidate_seams']:
             raw_receipt(unit, release)  # nothing to transfer
     stop = threading.Event()
+    transients = []
 
     def one(unit):
         if stop.is_set():
             return
         try:
             path = run_unit(unit)
-        except Transient as e:
-            stop.set()
+        except Transient as e:  # this unit only: no receipt, retried next cycle; an outage stops the run
+            with STATE_LOCK:
+                transients.append(unit['unit_id'])
+                if len(transients) >= TRANSIENT_LIMIT:
+                    stop.set()
             print(f'{unit["unit_id"]}: transient: {e}', flush=True)
             return
         except Halt as e:
@@ -749,7 +754,7 @@ def cmd_run(a) -> int:
                   f'{len(r["singletons"])} raw singletons, {r["seconds"]}', flush=True)
     with ThreadPoolExecutor(slots) as pool:
         list(pool.map(one, joinable))
-    return 2 if HALT.exists() else 75 if stop.is_set() else 0
+    return 2 if HALT.exists() else 75 if transients or stop.is_set() else 0
 
 
 INSTRUMENT = ('platform', 'ffmpeg_sha256', 'ffprobe_sha256', 'e5win_sha256', 'revision')

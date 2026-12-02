@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import io
 import itertools
+import argparse
 import json
 from fractions import Fraction
 import os
@@ -989,6 +990,28 @@ class CloudControllerTests(unittest.TestCase):
         self.assertTrue(self.built_with(TOOLS, ke_archive.instrument(TOOLS)))
         with self.assertRaises(ke_archive.Halt):
             self.built_with(dict(TOOLS, ffmpeg_sha256='other'), ke_archive.instrument(TOOLS))
+
+    def run_units(self, fails):
+        units = [dict(unit_id=f'u{i}', recording_id=418, input_bytes=1, candidate_seams=1, clips=[clip(i, i)]) for i in range(6)]
+        done = []
+
+        def process_cloud(host, unit, release, dry, parity):
+            if unit['unit_id'] in fails:
+                raise ke_archive.Transient('slow')
+            done.append(unit['unit_id'])
+        d = Path(tempfile.mkdtemp())
+        (d / 'REVISION').write_text('rev\n')
+        a = argparse.Namespace(worker=['h'], build_only=True, recordings=(418,), order=ke_archive.Order.GIVEN, units=6)
+        with mock.patch.object(ke_archive, 'exclusive', lambda: None), mock.patch.object(ke_archive, 'DRY', d), \
+                mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', lambda: []), \
+                mock.patch.object(ke_archive, 'HALT', d / 'HALT'), mock.patch.object(ke_archive, 'UNITS_PER_DROPLET', 1), \
+                mock.patch.object(ke_archive, 'plan', lambda r: units), mock.patch.object(ke_archive, 'process_cloud', process_cloud):
+            return ke_archive.cmd_run(a), done
+
+    def test_one_transient_unit_never_blocks_the_rest_but_an_outage_stops_the_run(self):
+        self.assertEqual(self.run_units({'u1'}), (75, ['u0', 'u2', 'u3', 'u4', 'u5']))
+        self.assertEqual(self.run_units({'u0', 'u1', 'u2', 'u3', 'u4', 'u5'}), (75, []))
+        self.assertEqual(self.run_units(set()), (0, ['u0', 'u1', 'u2', 'u3', 'u4', 'u5']))
 
     def test_a_build_only_refusal_is_never_indexed(self):
         unit = dict(unit_id='u', recording_id=418, candidate_seams=1, input_bytes=1, clips=[clip(0, 0)])
