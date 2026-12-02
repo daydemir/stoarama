@@ -44,6 +44,9 @@ STATE = Path.home() / 'ke-archive'
 WORK = STATE / 'work'
 E5WIN = STATE / 'bin/e5win'
 FETCH_WORKERS = 8
+MIN_RATE = 1 << 20  # bytes/s; R2 in-region normally serves ~10x this per connection
+SLOW_AFTER_S = 20
+FETCH_TRIES = 3
 CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
@@ -98,24 +101,42 @@ def status_of(cap: dict, body=None, headers: dict | None = None) -> int:
         raise Failure('network') from None
 
 
-def fetch(cap: dict, clip: dict, path: str) -> None:
-    """Exact source bytes, accepted only at the catalog size and SHA-256."""
-    h, n = hashlib.sha256(), 0
+class Slow(Exception):
+    """One GET fell below MIN_RATE: its connection is dropped and the fetch starts again."""
+
+
+def fetch_once(cap: dict, clip: dict, path: str) -> None:
+    h, n, started = hashlib.sha256(), 0, time.monotonic()
     try:
         r = send(cap)
         if r.status in (404, 412):
             raise Failure('source_gone', clip['clip_id'])
         if r.status != 200:
             raise Failure(f'source_http_{r.status}', clip['clip_id'])
-        with open(path, 'xb') as f:
+        with open(path, 'wb') as f:
             for b in iter(lambda: r.read(CHUNK), b''):
                 f.write(b)
                 h.update(b)
                 n += len(b)
+                elapsed = time.monotonic() - started
+                if elapsed > SLOW_AFTER_S and n / elapsed < MIN_RATE:
+                    r.close()
+                    raise Slow()
     except (OSError, http.client.HTTPException):
         raise Failure('source_network', clip['clip_id']) from None
     if (n, h.hexdigest()) != (clip['size_bytes'], clip['sha256']):
         raise Failure('source_identity', clip['clip_id'])
+
+
+def fetch(cap: dict, clip: dict, path: str) -> None:
+    """Exact source bytes, accepted only at the catalog size and SHA-256. A GET that trickles below
+    MIN_RATE (one slow R2 connection stalls a whole unit) is dropped and started again, FETCH_TRIES times."""
+    for _ in range(FETCH_TRIES):
+        try:
+            return fetch_once(cap, clip, path)
+        except Slow:
+            continue
+    raise Failure('source_slow', clip['clip_id'])
 
 
 def fetch_all(sources: dict, clips: list, work: Path) -> dict:

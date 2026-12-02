@@ -681,6 +681,18 @@ class WorkerTests(unittest.TestCase):
             worker.fetch(good, dict(clip, sha256='0' * 64), str(self.work / 'other.mp4'))
         self.assertEqual(e.exception.code, 'source_identity')
 
+    def test_a_trickling_fetch_is_restarted_then_refused_as_transient(self):
+        body = b'x' * 3000
+        FakeR2.store['raw/s.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
+        clip = dict(clip_id=7, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        cap = self.cap(op='source', key='raw/s.mp4', etag=hashlib.md5(body).hexdigest())
+        with mock.patch.object(worker, 'SLOW_AFTER_S', -1), mock.patch.object(worker, 'MIN_RATE', 1e12):
+            with self.assertRaises(worker.Failure) as e:
+                worker.fetch(cap, clip, str(self.work / 'slow.mp4'))
+        self.assertEqual(e.exception.code, 'source_slow')
+        worker.fetch(cap, clip, str(self.work / 'slow.mp4'))  # a normal rate: accepted, file replaced
+        self.assertEqual((self.work / 'slow.mp4').read_bytes(), body)
+
     def reply(self, cmd, req):
         out = io.StringIO()
         with mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(req))), mock.patch.object(sys, 'stdout', out):
