@@ -43,7 +43,8 @@ import proof  # noqa: E402
 STATE = Path.home() / 'ke-archive'
 WORK = STATE / 'work'
 E5WIN = STATE / 'bin/e5win'
-FETCH_WORKERS = 8
+FETCH_WORKERS = 32  # a cold object streams at ~40 kB/s, so a unit's clips all fetch at once
+FETCH_ATTEMPTS = 20  # R2 drops a cold read mid-body; each attempt resumes where the last stopped
 CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
@@ -98,25 +99,45 @@ def status_of(cap: dict, body=None, headers: dict | None = None) -> int:
         raise Failure('network') from None
 
 
-def fetch(cap: dict, clip: dict, path: str) -> None:
-    """Exact source bytes, accepted only at the catalog size and SHA-256. A cold R2 object can serve
-    at ~0.2 MB/s until one full read completes; aborting it keeps it cold, so a slow GET is never cut.
-    A stalled one fails on the 300 s socket timeout as source_network (transient)."""
-    h, n = hashlib.sha256(), 0
+def chunks(r):
+    """The body until EOF or until the connection drops; a short body is the caller's to resume."""
     try:
-        r = send(cap)
-        if r.status in (404, 412):
-            raise Failure('source_gone', clip['clip_id'])
-        if r.status != 200:
-            raise Failure(f'source_http_{r.status}', clip['clip_id'])
-        with open(path, 'wb') as f:
-            for b in iter(lambda: r.read(CHUNK), b''):
+        yield from iter(lambda: r.read(CHUNK), b'')
+    except (OSError, http.client.HTTPException):
+        return
+
+
+def fetch(cap: dict, clip: dict, path: str) -> None:
+    """Exact source bytes, accepted only at the catalog size and SHA-256 of everything received.
+
+    A cold R2 object streams at ~40 kB/s and R2 may close the connection mid-body (clip 722630:
+    17.8 of 23.4 MB after 428 s, 20.4 MB after 109 s, then whole in 0.9 s), which http.client
+    returns as a short body. Each attempt resumes with a Range from the byte reached, under the
+    capability's If-Match, so the object cannot change between pieces. A body still short after
+    FETCH_ATTEMPTS is source_network (transient); only the full length with another SHA-256 is
+    source_identity."""
+    h, n, size = hashlib.sha256(), 0, clip['size_bytes']
+    with open(path, 'wb') as f:
+        for _ in range(FETCH_ATTEMPTS):
+            try:
+                r = send(cap, headers=dict(cap['headers'], Range=f'bytes={n}-') if n else None)
+            except (OSError, http.client.HTTPException):
+                continue
+            if r.status in (404, 412):
+                raise Failure('source_gone', clip['clip_id'])
+            if r.status != (206 if n else 200) or (n and not r.getheader('Content-Range', '').startswith(f'bytes {n}-')):
+                raise Failure(f'source_http_{r.status}', clip['clip_id'])
+            for b in chunks(r):
+                if n + len(b) > size:
+                    raise Failure('source_identity', clip['clip_id'])
                 f.write(b)
                 h.update(b)
                 n += len(b)
-    except (OSError, http.client.HTTPException):
-        raise Failure('source_network', clip['clip_id']) from None
-    if (n, h.hexdigest()) != (clip['size_bytes'], clip['sha256']):
+            if n == size:
+                break
+    if n != size:
+        raise Failure('source_network', clip['clip_id'])
+    if h.hexdigest() != clip['sha256']:
         raise Failure('source_identity', clip['clip_id'])
 
 

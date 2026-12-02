@@ -34,7 +34,6 @@ import os
 import shutil
 import subprocess
 import threading
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from typing import NamedTuple
@@ -89,10 +88,14 @@ def video_packets(cj, path) -> Probe:
     doc = json.loads(p.stdout)
     first, base, signature = {}, {}, []
     for s in doc.get('streams', []):
+        try:  # probe.go: every stream, tracked or not, needs a positive time base
+            tb = Fraction(s.get('time_base') or '')
+        except (ValueError, ZeroDivisionError):
+            raise ValueError('invalid_time_base') from None
+        if tb <= 0:
+            raise ValueError('invalid_time_base')
         if s.get('codec_type') in ('video', 'audio') and s['codec_type'] not in first:
-            first[s['codec_type']], base[s['index']] = s['index'], Fraction(s['time_base'])
-            if base[s['index']] <= 0:
-                raise ValueError('invalid_time_base')
+            first[s['codec_type']], base[s['index']] = s['index'], tb
             h264 = s['codec_type'] == 'video' and s.get('codec_name') == 'h264'
             signature.append(tuple(None if h264 and f == 'extradata_hash' else s.get(f) for f in SIGNATURE_FIELDS))
     if 'video' not in first:
@@ -229,11 +232,9 @@ class Classifier:
 
 def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers: int = os.cpu_count()) -> list:
     """One decision per adjacent pair of `clips` (a planned unit, in catalog order)."""
-    # hour.go drops a clip whose object key or SHA-256 repeats one in its hour; here no seam touches either copy.
-    seen = Counter(x for c in clips for x in (('key', c['object_key']), ('sha', c['sha256'])))
-    dup = {c['clip_id'] for c in clips if seen['key', c['object_key']] > 1 or seen['sha', c['sha256']] > 1}
+    # The planner marks every copy of a key or SHA-256 repeated in the recording (hour.go's duplicate rule).
     seams = [dict(idx=i, prev_clip_id=a['clip_id'], next_clip_id=b['clip_id'], db_gap_us=b['start_us'] - a['end_us'],
-                  forced='duplicate_clip' if {a['clip_id'], b['clip_id']} & dup else forced_split(a, b))
+                  forced='duplicate_clip' if a['duplicate'] or b['duplicate'] else forced_split(a, b))
              for i, (a, b) in enumerate(zip(clips, clips[1:]))]
     live = [s for s in seams if not s['forced']]
     by_id = {c['clip_id']: c for c in clips}

@@ -158,7 +158,7 @@ def clip(i, start, end=None, job=7, lease='l', seq=None, index=None, attempt='')
     return dict(clip_id=100 + i, catalog_index=i if index is None else index, start_us=start, end_us=end or start + 60_000_000,
                 recording_job_id=job, attempt=attempt, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
                 sha256='%064x' % i, size_bytes=1000 + i, audio_present=False, object_key=f'k/{i}', etag='%032x' % i,
-                nominal_s=60.0, start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
+                nominal_s=60.0, duplicate=False, start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
 
 
 class ForcedSplitTests(unittest.TestCase):
@@ -274,7 +274,9 @@ class VideoPacketsTests(unittest.TestCase):
                 ([self.pk(0, True), dict(self.pk(1), stream_index=1, duration=None)], '', None),  # audio timing too
                 ([self.pk(0, True), dict(self.pk(1), data_hash='')], '', None),
                 ([self.pk(0, True)], '', [dict(index=1, codec_type='audio', time_base='1/48000')]),
-                ([self.pk(0, True)], '', [dict(index=0, codec_type='video', time_base='0/1')])):
+                ([self.pk(0, True)], '', [dict(index=0, codec_type='video', time_base='0/1')]),
+                ([self.pk(0, True)], '', self.STREAMS + [dict(index=2, codec_type='data', time_base='0/0')]),
+                ([self.pk(0, True)], '', self.STREAMS + [dict(index=2, codec_type='data')])):
             with self.assertRaises(ValueError):
                 self.probe(packets, stderr, streams)
 
@@ -343,7 +345,7 @@ class DecideTests(unittest.TestCase):
 
     def test_no_seam_touches_a_clip_whose_bytes_or_key_repeat_in_the_hour(self):
         clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_000)]
-        clips[3] = dict(clips[3], sha256=clips[0]['sha256'])  # a re-upload of the hour's first clip
+        clips[0], clips[3] = dict(clips[0], duplicate=True), dict(clips[3], duplicate=True)  # as the planner marks them
         seams, calls = self.run_decide(clips, dict.fromkeys((100, 101, 102), 'continuous'), nominate=lambda cid: True)
         self.assertEqual([s['refused_by'] for s in seams], ['duplicate_clip', None, 'duplicate_clip'])
         self.assertEqual(calls, [(101, 102)])
@@ -368,7 +370,7 @@ class PlanTests(unittest.TestCase):
         rows = []
         for i in range(n):
             c = clip(i, self.T0 + i * 60_000_000)
-            for k in ('catalog_index', 'recording_id', 'start_utc', 'end_utc'):
+            for k in ('catalog_index', 'recording_id', 'start_utc', 'end_utc', 'duplicate'):
                 del c[k]
             rows.append(dict(c, unpurged=True, retired=False))
         return rows
@@ -387,6 +389,15 @@ class PlanTests(unittest.TestCase):
         units = ke_archive.plan_recording(self.REC, self.rows(6), [], set(), set(), self.LATER)
         self.assertEqual([len(u['clips']) for u in units], [2, 4])
         self.assertEqual([u['candidate_seams'] for u in units], [1, 3])
+
+    def test_every_copy_of_a_key_or_sha_repeated_anywhere_in_the_recording_is_marked(self):
+        rows = self.rows(6)
+        rows[0]['retired'] = True  # not admissible, yet its bytes still mark the copy
+        rows[4]['sha256'] = rows[0]['sha256']
+        rows[2]['object_key'] = rows[5]['object_key']
+        units = ke_archive.plan_recording(self.REC, rows, [], set(), set(), self.LATER)
+        marked = {c['clip_id']: c['duplicate'] for u in units for c in u['clips']}
+        self.assertEqual(marked, {101: False, 102: True, 103: False, 104: True, 105: True})
 
     def test_an_hour_is_planned_only_after_it_closes_and_its_grace_passes(self):
         rows = self.rows(6)  # 11:58 .. 12:03 Tokyo; the 11 o'clock hour ends at T0 + 2 min
@@ -581,6 +592,7 @@ class ProofTests(unittest.TestCase):
 class FakeR2(http.server.BaseHTTPRequestHandler):
     store = {}
     puts = []
+    ranges = []
 
     def log_message(self, *a):
         pass
@@ -625,11 +637,19 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
             self.send_response(404 if not obj else 412)
             self.end_headers()
             return
-        self.send_response(200)
+        rng = self.headers.get('range')
+        start = int(rng.removeprefix('bytes=').rstrip('-')) if rng else 0
+        body = obj['body'][start:]
+        self.send_response(206 if rng else 200)
         self.send_header('ETag', obj['headers']['ETag'])
-        self.send_header('Content-Length', str(len(obj['body'])))
+        if rng:
+            self.send_header('Content-Range', f'bytes {start}-{len(obj["body"]) - 1}/{len(obj["body"])}')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(obj['body'])
+        cuts = obj.setdefault('cuts', [])  # a cold R2 read: the connection drops after this many bytes
+        self.ranges.append(rng)
+        self.wfile.write(body[:cuts.pop(0)] if cuts else body)
+        self.close_connection = True
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers['content-length']))
@@ -811,6 +831,33 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual((first['created'], again['created']), (True, False))
         self.assertEqual(len(FakeR2.store), 1)
 
+    def test_a_dropped_cold_read_resumes_from_the_byte_it_reached(self):
+        body = bytes(range(256)) * 40
+        etag = hashlib.md5(body).hexdigest()
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        FakeR2.store['raw/cold.mp4'] = dict(body=body, headers={'ETag': f'"{etag}"'}, cuts=[4000, 3000])
+        FakeR2.ranges.clear()
+        worker.fetch(self.cap(op='source', key='raw/cold.mp4', etag=etag), clip, str(self.work / 'cold.mp4'))
+        self.assertEqual((self.work / 'cold.mp4').read_bytes(), body)
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=4000-', 'bytes=7000-'])
+
+    def test_a_read_that_never_completes_is_transient_and_wrong_bytes_are_identity(self):
+        body = b'y' * 5000
+        etag = hashlib.md5(body).hexdigest()
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        cap = self.cap(op='source', key='raw/never.mp4', etag=etag)
+        FakeR2.store['raw/never.mp4'] = dict(body=body, headers={'ETag': f'"{etag}"'}, cuts=[100] * 5)
+        with mock.patch.object(worker, 'FETCH_ATTEMPTS', 3), self.assertRaises(worker.Failure) as e:
+            worker.fetch(cap, clip, str(self.work / 'never.mp4'))
+        self.assertEqual(e.exception.code, 'source_network')  # 300 bytes in 3 attempts: never a refusal
+        FakeR2.store['raw/never.mp4']['cuts'] = [100]
+        with self.assertRaises(worker.Failure) as e:
+            worker.fetch(cap, dict(clip, sha256='0' * 64), str(self.work / 'never.mp4'))
+        self.assertEqual(e.exception.code, 'source_identity')
+        with self.assertRaises(worker.Failure) as e:  # more bytes than the catalog size
+            worker.fetch(cap, dict(clip, size_bytes=4000), str(self.work / 'never.mp4'))
+        self.assertEqual(e.exception.code, 'source_identity')
+
     def test_fetch_accepts_only_the_catalog_identity(self):
         body = b'clip bytes'
         FakeR2.store['raw/c.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
@@ -916,6 +963,17 @@ class CloudControllerTests(unittest.TestCase):
         self.assertTrue(self.built_with(TOOLS, ke_archive.instrument(TOOLS)))
         with self.assertRaises(ke_archive.Halt):
             self.built_with(dict(TOOLS, ffmpeg_sha256='other'), ke_archive.instrument(TOOLS))
+
+    def test_a_build_only_refusal_is_never_indexed(self):
+        unit = dict(unit_id='u', recording_id=418, candidate_seams=1, input_bytes=1, clips=[clip(0, 0)])
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(ke_archive, 'RECEIPTS', d / 'receipts'), mock.patch.object(ke_archive, 'INDEX', d / 'index.jsonl'), \
+                mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0:
+                                  dict(failure='source_identity', clip_id=100) if cmd == 'build' else {}):
+            path = ke_archive.process_cloud('h', unit, 'rev', d / 'dry', None)
+        self.assertEqual(path, d / 'dry' / '418' / 'u.json')
+        self.assertFalse((d / 'index.jsonl').exists() or (d / 'receipts').exists())
 
     def test_a_worker_deciding_with_another_rule_than_the_proofs_name_halts(self):
         for parity in (ke_archive.instrument(TOOLS), None):  # build-only too

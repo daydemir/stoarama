@@ -37,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -68,7 +69,7 @@ DROPLET_KEY = str(Path.home() / '.ssh/ke-stitch-20261202')
 DROPLET_TOOLS = '/opt/collate/bin'  # the pinned FFmpeg N-126239 that cloud-init installs and verifies
 DROPLET_WORKER = (f'cd ~ && exec env PATH={DROPLET_TOOLS}:/usr/bin:/bin FFMPEG_BIN={DROPLET_TOOLS}/ffmpeg '
                   f'FFPROBE_BIN={DROPLET_TOOLS}/ffprobe python3 -I ke-archive/release/infra/ke-archive/worker.py ')
-UNITS_PER_DROPLET = 2
+UNITS_PER_DROPLET = 3  # cold R2 fetches take minutes; three units keep the cores busy while one fetches
 SOURCE_TTL_S = 3600  # fetches start within minutes of minting
 PUT_TTL_S = 3600
 HALT = STATE / 'HALT'
@@ -228,11 +229,15 @@ def plan_recording(rec: dict, clips: list, outputs: list, members: set, decided:
     those the metadata gate forbids.
     """
     overlaps = covered_in_time(outputs)
+    # hour.go excludes a clip whose object key or SHA-256 repeats an earlier one in its hour. Here every
+    # copy of a key or SHA-256 repeated anywhere in the recording's catalog is marked, admissible or not.
+    seen = Counter(x for c in clips for x in (('key', c['object_key']), ('sha', c['sha256'])))
     hours = {}
     for i, c in enumerate(clips):
         if (admissible(c, overlaps, members, decided)
                 and hour_end_us(c['start_us'], rec['timezone']) + HOUR_GRACE_US <= now_us):
-            c = dict(c, catalog_index=i, recording_id=rec['id'], start_utc=utc(c['start_us']), end_utc=utc(c['end_us']))
+            c = dict(c, catalog_index=i, recording_id=rec['id'], start_utc=utc(c['start_us']), end_utc=utc(c['end_us']),
+                     duplicate=seen['key', c['object_key']] > 1 or seen['sha', c['sha256']] > 1)
             hours.setdefault(local_hour(c['start_us'], rec['timezone']), []).append(c)
     units = []
     for hour, cs in hours.items():
@@ -411,9 +416,9 @@ def raw_receipt(unit: dict, release: str) -> Path:
                                     staged_bytes=0, seconds=0, release=release))
 
 
-def refused_receipt(unit: dict, reason: str, release: str, started: float) -> Path:
+def refused_receipt(unit: dict, reason: str, release: str, started: float, dry: Path | None = None) -> Path:
     return write_receipt(unit, dict(status='refused', reason=reason, seams=[], parts=[], singletons=[],
-                                    staged_bytes=0, seconds=round(time.time() - started), release=release))
+                                    staged_bytes=0, seconds=round(time.time() - started), release=release), dry)
 
 
 def journal(row: dict) -> None:
@@ -617,7 +622,7 @@ def process_cloud(host: str, unit: dict, release: str, dry: Path | None, parity_
     try:
         r = worker_call(host, 'build', dict(unit=unit, sources={str(c['clip_id']): cap for c, cap in zip(unit['clips'], caps)}))
         if r.get('failure') in worker.SOURCE_REFUSALS:
-            result = refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started)
+            result = refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started, dry)
         elif 'failure' in r:
             raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} clip {r.get("clip_id")} {r.get("detail", "")}')
         else:
