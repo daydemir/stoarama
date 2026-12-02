@@ -4,7 +4,9 @@ import hashlib
 import http.server
 import io
 import itertools
+import argparse
 import json
+from fractions import Fraction
 import os
 import subprocess
 import sys
@@ -20,6 +22,9 @@ import ke_archive  # noqa: E402
 import pins  # noqa: E402
 import proof  # noqa: E402
 import r2  # noqa: E402
+import worker  # noqa: E402
+import base64  # noqa: E402
+import urllib.parse  # noqa: E402
 
 CJ, RUNNER = pins.load()
 
@@ -42,19 +47,89 @@ class PinTests(unittest.TestCase):
 
 
 class ScreenTests(unittest.TestCase):
-    def test_join_only_on_nominated_continuous_matching_media(self):
-        verdicts = ('continuous', 'overlap', 'jump', 'low_motion', None, 'something_new')
-        for nominated, verdict, media in itertools.product((True, False), verdicts, (True, False)):
-            joined = e5.screen(nominated, verdict, media) is None
-            self.assertEqual(joined, nominated and verdict == 'continuous' and media, (nominated, verdict, media))
+    VERDICTS = ('continuous', 'overlap', 'jump', 'low_motion', None, 'something_new')
 
-    def test_media_comparison_never_widens_a_seam_e5_did_not_nominate_continuous(self):
-        """Whatever the media comparison says, only a nominated `continuous` seam can join."""
-        for nominated, verdict in itertools.product((True, False), ('overlap', 'jump', 'low_motion', None, 'x')):
-            for media in (True, False):
-                self.assertIsNotNone(e5.screen(nominated, verdict, media))
-        self.assertIsNotNone(e5.screen(False, 'continuous', True))
+    def test_joins_every_nominated_verdict_but_overlap_and_unknown(self):
+        for nominated, verdict, media in itertools.product((True, False), self.VERDICTS, (True, False)):
+            joined = e5.screen(nominated, verdict, media) is None
+            self.assertEqual(joined, nominated and verdict in ('continuous', 'jump', 'low_motion') and media,
+                             (nominated, verdict, media))
+
+    def test_media_comparison_never_widens_a_seam_e5_did_not_nominate(self):
+        """The media comparison can only refuse: no nomination, overlap or an unknown verdict never joins."""
+        for media in (True, False):
+            for verdict in self.VERDICTS:
+                self.assertIsNotNone(e5.screen(False, verdict, media))
+            for verdict in ('overlap', None, 'x'):
+                self.assertIsNotNone(e5.screen(True, verdict, media))
         self.assertEqual(e5.screen(True, 'continuous', False), 'media_mismatch')
+
+
+def labelled():
+    """The measurement's labelled decisions: (set, seam, verdict, measured join = nomination)."""
+    rows = [line.split('\t') for line in (Path(__file__).parent / 'testdata/e5-measured-labelled.tsv').read_text().splitlines()
+            if not line.startswith('#')]
+    return [(k, seam, verdict, join == 'True') for k, seam, verdict, join in rows]
+
+
+def cp_upper(k, n):
+    """One-sided Clopper-Pearson 95% upper bound, by bisection on the binomial CDF."""
+    from math import comb
+    lo, hi = 0.0, 1.0
+    for _ in range(200):
+        m = (lo + hi) / 2
+        lo, hi = (m, hi) if sum(comb(n, i) * m ** i * (1 - m) ** (n - i) for i in range(k + 1)) > 0.05 else (lo, m)
+    return hi
+
+
+def cp_lower(k, n):
+    return 1 - cp_upper(n - k, n)
+
+
+class MeasuredRuleTests(unittest.TestCase):
+    """Ruling (b): the measured E5 rule, with PLAN.md 337's overlap/unknown split, on the measurement's own labelled set."""
+
+    def test_the_labelled_set_is_the_measured_one(self):
+        rows = labelled()
+        skips = [r for r in rows if r[0] in ('real', 'synth')]
+        controls = [r for r in rows if r[0] == 'ctrl']
+        self.assertEqual((len(skips), sum(r[3] for r in skips), len(controls), sum(r[3] for r in controls)), (414, 102, 47, 46))
+
+    def test_pipeline_joins_exactly_the_measured_joins_except_overlap(self):
+        joined = {seam for _, seam, verdict, _ in labelled() if e5.screen(_nominated(seam), verdict, True) is None}
+        measured = {seam for _, seam, verdict, join in labelled() if join}
+        overlap = {seam for _, seam, verdict, join in labelled() if join and verdict == 'overlap'}
+        self.assertEqual(joined, measured - overlap)
+        self.assertEqual(len(overlap), 23)
+
+    def test_nothing_outside_the_measured_joins_is_joined_whatever_the_media(self):
+        for _, seam, verdict, join in labelled():
+            for media in (True, False):
+                if e5.screen(join, verdict, media) is None:
+                    self.assertTrue(join, seam)
+
+    def test_bounds_recorded_in_every_proof_reproduce_from_the_labelled_set(self):
+        prevalence_upper = 0.00214764
+        rows = labelled()
+        sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
+
+        def bound(joined, expected_counts):
+            sj, cj = (sum(map(joined, x)) for x in (sk, ct))
+            self.assertEqual((sj, len(sk), cj, len(ct)), expected_counts)
+            return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
+        authority = ke_archive.JOIN_AUTHORITY
+        self.assertEqual(bound(lambda r: e5.screen(r[3], r[2], True) is None, (88, 414, 37, 47)),
+                         authority['rule_bound']['per_join_upper_pct'])
+        self.assertEqual(bound(lambda r: r[3], (102, 414, 46, 47)), authority['approved_bound']['per_join_upper_pct'])
+        self.assertEqual(authority['rule_source_sha256'], pins.sha256_file(e5.__file__))
+
+
+TOOLS = dict(dict.fromkeys(ke_archive.INSTRUMENT, 'x'), e5_sha256=ke_archive.JOIN_AUTHORITY['rule_source_sha256'])
+
+
+def _nominated(seam):
+    return {s: j for _, s, _, j in labelled()}[seam]
+
 
     def test_trailing_zero_avcc_is_the_same_decoder_configuration(self):
         long, short = avcc(SPS, PPS, b'\x00'), avcc(SPS, PPS)
@@ -73,11 +148,11 @@ class ScreenTests(unittest.TestCase):
         self.assertNotEqual(e5.media_key(VIDEO, ('aac', '48000'), k), e5.media_key(VIDEO, ('aac', '44100'), k))
 
 
-def clip(i, start, end=None, job=7, lease='l', seq=None, index=None):
+def clip(i, start, end=None, job=7, lease='l', seq=None, index=None, attempt=''):
     return dict(clip_id=100 + i, catalog_index=i if index is None else index, start_us=start, end_us=end or start + 60_000_000,
-                recording_job_id=job, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
+                recording_job_id=job, attempt=attempt, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
                 sha256='%064x' % i, size_bytes=1000 + i, audio_present=False, object_key=f'k/{i}', etag='%032x' % i,
-                start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
+                nominal_s=60.0, duplicate=False, start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
 
 
 class ForcedSplitTests(unittest.TestCase):
@@ -88,9 +163,116 @@ class ForcedSplitTests(unittest.TestCase):
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_001)), 'db_gap_nonzero')
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, lease='m')), 'capture_identity_changed')
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, job=8)), 'capture_identity_changed')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, attempt='u1')), 'capture_identity_changed')  # a restart
+        self.assertEqual(e5.forced_split(clip(0, 0, attempt='u1'), clip(1, 60_000_000, attempt='u2')), 'capture_identity_changed')
+        self.assertIsNone(e5.forced_split(clip(0, 0, attempt='u1'), clip(1, 60_000_000, attempt='u1')))
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, seq=5)), 'capture_sequence_gap')
         self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, lease='')), 'capture_identity_missing')
         self.assertEqual(e5.forced_split(clip(0, 0, job=0), clip(1, 60_000_000, job=0)), 'capture_identity_missing')
+
+
+SIG = (('video', 'h264', 'High', 40, 1920, 1080, 'yuv420p', None, None, None, None),)
+
+
+def pkts(cid, seconds=60, fps=30):
+    """Shipped-probe video packets of a clean clip: a keyframe every second, payloads unique to `cid`."""
+    return [(Fraction(1, fps), f'{cid}-{k}', k % fps == 0) for k in range(seconds * fps)]
+
+
+def vpk(cid, seconds=60, fps=30, signature=SIG):
+    return e5.Probe(signature, pkts(cid, seconds, fps))
+
+
+class ShippedHoldTests(unittest.TestCase):
+    def hold(self, prev=None, nxt=None, pp=None, np_=None):
+        return e5.shipped_hold(prev or clip(0, 0), nxt or clip(1, 60_000_000),
+                               e5.Probe(SIG, pkts(100) if pp is None else pp), e5.Probe(SIG, pkts(101) if np_ is None else np_))
+
+    def test_a_clean_seam_passes(self):
+        self.assertIsNone(self.hold())
+        self.assertIsNone(self.hold(prev=dict(clip(0, 0, end=50_000_000), nominal_s=0.0), pp=pkts(100, 50)))  # nominal unknown
+
+    def test_replay_as_probe_go_detects_it(self):
+        a = pkts(100)
+        b = pkts(101)
+        self.assertEqual(self.hold(pp=a, np_=[a[60]] + b[1:]), 'packet_replay')  # B's first packet repeats A
+        self.assertEqual(self.hold(pp=a, np_=b[:10] + [a[30]] + b[11:]), 'packet_replay')  # a repeated keyframe
+        self.assertEqual(self.hold(pp=a, np_=b[:10] + a[31:34] + b[13:]), 'packet_replay')  # 3 in a row
+        self.assertIsNone(self.hold(pp=a, np_=b[:10] + a[31:33] + b[12:]))  # 2 static P-frames can repeat
+        self.assertIsNone(self.hold(pp=a, np_=b[:600] + a[31:34] + b[603:]))  # past the 600-packet scan
+
+    def test_the_metadata_gate_after_identity(self):
+        self.assertEqual(self.hold(prev=clip(0, 0, end=57_000_000), pp=pkts(100, 57)), 'prev_clip_cut_short')
+        ms = [(Fraction(1, 1000), f'x{k}', k == 0) for k in range(58_001)]  # 58.001 s: 1 ms past nominal - 2
+        self.assertIsNone(self.hold(prev=clip(0, 0, end=58_001_000), pp=ms))
+        self.assertEqual(self.hold(pp=pkts(100, 59)), 'content_span_mismatch')
+        self.assertIsNone(self.hold(pp=pkts(100)[:-1]))  # a frame short is inside the 2-frame slack
+        self.assertEqual(self.hold(pp=pkts(100)[:-3]), 'content_span_mismatch')
+        self.assertEqual(self.hold(pp=[(Fraction(3), 'a', True), (Fraction(3), 'b', False)]), 'unknown_frame_duration')
+
+    def test_boundaries_refuse_where_go_rounding_could_split(self):
+        # The reviewer's case: time base 1/12800, frame 0.04, content 55.0003125 s, span 54.920312 s.
+        # Go rounds content to 55.000313 and splits on 0.080001 > 0.08; exactly 0.0800005 must split too.
+        prev = clip(0, 0, end=54_920_312)
+        tb = [(Fraction(512, 12800), f'p{k}', k == 0) for k in range(1375)] + [(Fraction(4, 12800), 'tail', False)]
+        self.assertEqual(sum(d for d, _, _ in tb), Fraction('55.0003125'))
+        self.assertEqual(e5.shipped_hold(dict(prev, nominal_s=0.0), clip(1, 54_920_312), e5.Probe(SIG, tb),
+                                         e5.Probe(SIG, pkts(101, fps=25))), 'content_span_mismatch')
+        self.assertEqual(self.hold(prev=clip(0, 0, end=58_000_000), pp=pkts(100, 58)), 'prev_clip_cut_short')  # == nominal - 2
+
+    def test_codec_signature_as_probe_go_builds_it(self):
+        audio = ('audio', 'pcm_mulaw', None, None, None, None, None, '8000', 1, None, None)
+        a = e5.Probe(SIG + (audio,), pkts(100))
+        b = e5.Probe(SIG + (audio[:9] + ('mono', None),), pkts(101))
+        self.assertEqual(e5.shipped_hold(clip(0, 0), clip(1, 60_000_000), a, b), 'codec_params_differ')
+        self.assertIsNone(e5.shipped_hold(clip(0, 0), clip(1, 60_000_000), a, e5.Probe(a.signature, pkts(101))))
+
+    def test_unplayable_media_never_joins(self):
+        self.assertEqual(self.hold(pp=None or []), 'unplayable')
+        self.assertEqual(self.hold(np_=[(d, h, False) for d, h, _ in pkts(101)]), 'unplayable')  # no leading keyframe
+
+
+class VideoPacketsTests(unittest.TestCase):
+    """video_packets reads a clip the way probe.go ProbeFile does, on ffprobe's JSON."""
+    STREAMS = [dict(index=0, codec_type='video', time_base='1/90000'), dict(index=1, codec_type='audio', time_base='1/48000')]
+
+    def probe(self, packets, stderr='', streams=None):
+        out = json.dumps(dict(streams=self.STREAMS if streams is None else streams, packets=packets))
+        with mock.patch.object(e5.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 0, out, stderr)):
+            return e5.video_packets(CJ, 'x.mp4')
+
+    def pk(self, i, key=False, **over):
+        return dict(dict(stream_index=0, pts=3003 * i, dts=3003 * i, duration=3003, flags='K_' if key else '__',
+                         data_hash=f'SHA256:{i}'), **over)
+
+    def test_exact_durations_and_keys_of_the_video_stream(self):
+        got = self.probe([self.pk(0, True), dict(self.pk(0), stream_index=1, duration=1024), self.pk(1)])
+        self.assertEqual(got.packets, [(Fraction(3003, 90000), 'SHA256:0', True), (Fraction(3003, 90000), 'SHA256:1', False)])
+
+    def test_signature_is_probe_go_s_with_h264_extradata_left_to_media_key(self):
+        streams = [dict(index=0, codec_type='video', codec_name='h264', time_base='1/90000', extradata_hash='SHA256:e'),
+                   dict(index=1, codec_type='audio', codec_name='aac', time_base='1/48000', profile='LC',
+                        channel_layout='mono', extradata_hash='SHA256:a'),
+                   dict(index=2, codec_type='audio', codec_name='aac', time_base='1/48000')]  # not tracked
+        sig = self.probe([self.pk(0, True)], streams=streams).signature
+        self.assertEqual(len(sig), 2)
+        self.assertIsNone(sig[0][e5.SIGNATURE_FIELDS.index('extradata_hash')])
+        self.assertEqual(sig[1][e5.SIGNATURE_FIELDS.index('channel_layout')], 'mono')
+        self.assertEqual(sig[1][e5.SIGNATURE_FIELDS.index('extradata_hash')], 'SHA256:a')
+
+    def test_what_probe_go_calls_unplayable_raises(self):
+        for packets, stderr, streams in (
+                ([self.pk(0, True)], 'moov atom not found', None),  # any error output
+                ([self.pk(0, True), dict(self.pk(1), pts=None)], '', None),
+                ([self.pk(0, True), {k: v for k, v in self.pk(1).items() if k != 'dts'}], '', None),
+                ([self.pk(0, True), dict(self.pk(1), stream_index=1, duration=None)], '', None),  # audio timing too
+                ([self.pk(0, True), dict(self.pk(1), data_hash='')], '', None),
+                ([self.pk(0, True)], '', [dict(index=1, codec_type='audio', time_base='1/48000')]),
+                ([self.pk(0, True)], '', [dict(index=0, codec_type='video', time_base='0/1')]),
+                ([self.pk(0, True)], '', self.STREAMS + [dict(index=2, codec_type='data', time_base='0/0')]),
+                ([self.pk(0, True)], '', self.STREAMS + [dict(index=2, codec_type='data')])):
+            with self.assertRaises(ValueError):
+                self.probe(packets, stderr, streams)
 
 
 class FakeClassifier:
@@ -102,27 +284,39 @@ class FakeClassifier:
 
 
 class DecideTests(unittest.TestCase):
-    def run_decide(self, clips, verdicts, nominate, profiles=None):
+    def run_decide(self, clips, verdicts, nominate, profiles=None, packets=None):
         calls = []
+        packets = packets or {}
 
         def window(cj, e5win, p, n):
             calls.append((p, n))
             return dict(match=dict(verdict=verdicts[p]))
         profiles = profiles or {}
         with mock.patch.object(e5, 'window', window), \
-                mock.patch.object(e5, 'media_profile', lambda cj, p: profiles.get(p, ('same',))):
+                mock.patch.object(e5, 'media_profile', lambda cj, p: profiles.get(p, ('same',))), \
+                mock.patch.object(e5, 'video_packets', lambda cj, p: packets.get(p) or vpk(p)):
             seams = e5.decide(CJ, FakeClassifier(nominate), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
         return seams, calls
 
-    def test_only_metadata_clean_seams_reach_e5_and_only_continuous_nominations_join(self):
+    def test_a_seam_the_shipped_collation_disputes_never_joins_whatever_e5_says(self):
+        short = [clip(0, 0, end=50_000_000), clip(1, 50_000_000)]
+        seams, _ = self.run_decide(short, {100: 'continuous'}, nominate=lambda cid: True, packets={100: vpk(100, 50)})
+        self.assertEqual((seams[0]['refused_by'], seams[0]['join'], seams[0]['nominal_join']), ('prev_clip_cut_short', False, True))
+        replay = [clip(0, 0), clip(1, 60_000_000)]
+        seams, _ = self.run_decide(replay, {100: 'jump'}, nominate=lambda cid: True, packets={101: vpk(100)})
+        self.assertEqual((seams[0]['refused_by'], seams[0]['join']), ('packet_replay', False))
+        seams, _ = self.run_decide(replay, {100: 'jump'}, nominate=lambda cid: True)
+        self.assertEqual((seams[0]['refused_by'], seams[0]['join']), (None, True))
+
+    def test_only_metadata_clean_seams_reach_e5_and_overlap_or_unknown_never_join(self):
         clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_005), clip(4, 240_000_005),
-                 clip(5, 300_000_005)]
-        verdicts = {100: 'continuous', 101: 'jump', 103: 'continuous', 104: 'overlap'}
+                 clip(5, 300_000_005), clip(6, 360_000_005)]
+        verdicts = {100: 'continuous', 101: 'jump', 103: 'continuous', 104: 'overlap', 105: 'mystery'}
         seams, calls = self.run_decide(clips, verdicts, nominate=lambda cid: True)
         self.assertEqual([s['refused_by'] for s in seams],
-                         [None, 'jump_disagreement', 'db_gap_nonzero', None, 'overlap_never_widened'])
+                         [None, None, 'db_gap_nonzero', None, 'overlap_never_widened', 'unknown_verdict:mystery'])
         self.assertNotIn((102, 103), calls)  # a forced split is never measured
-        self.assertEqual(e5.groups([c['clip_id'] for c in clips], seams), [[100, 101], [102], [103, 104], [105]])
+        self.assertEqual(e5.groups([c['clip_id'] for c in clips], seams), [[100, 101, 102], [103, 104], [105], [106]])
 
     def test_media_mismatch_and_missing_nomination_split(self):
         clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000)]
@@ -130,9 +324,30 @@ class DecideTests(unittest.TestCase):
                                    profiles={101: ('other',)})
         self.assertEqual([s['refused_by'] for s in seams], ['media_mismatch', 'no_nomination'])
 
+    def test_a_clip_the_shipped_probe_rejects_splits_both_its_seams(self):
+        clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000)]
+
+        def probe(cj, p):
+            if p == 101:
+                raise ValueError('probe_reported_errors')
+            return vpk(p)
+        with mock.patch.object(e5, 'window', lambda *a: dict(match=dict(verdict='continuous'))), \
+                mock.patch.object(e5, 'media_profile', lambda cj, p: ('same',)), \
+                mock.patch.object(e5, 'video_packets', probe):
+            seams = e5.decide(CJ, FakeClassifier(lambda c: True), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
+        self.assertEqual([(s['refused_by'], s['join']) for s in seams], [('unplayable', False)] * 2)
+
+    def test_no_seam_touches_a_clip_whose_bytes_or_key_repeat_in_the_hour(self):
+        clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_000)]
+        clips[0], clips[3] = dict(clips[0], duplicate=True), dict(clips[3], duplicate=True)  # as the planner marks them
+        seams, calls = self.run_decide(clips, dict.fromkeys((100, 101, 102), 'continuous'), nominate=lambda cid: True)
+        self.assertEqual([s['refused_by'] for s in seams], ['duplicate_clip', None, 'duplicate_clip'])
+        self.assertEqual(calls, [(101, 102)])
+
     def test_missing_window_splits(self):
         clips = [clip(0, 0), clip(1, 60_000_000)]
         with mock.patch.object(e5, 'window', lambda *a: dict(decode_error='x')), \
+                mock.patch.object(e5, 'video_packets', lambda cj, p: vpk(p)), \
                 mock.patch.object(e5, 'media_profile', lambda cj, p: ('same',)):
             seams = e5.decide(CJ, FakeClassifier(lambda c: True), 'e5win', clips, {100: 'a', 101: 'b'})
         self.assertEqual(seams[0]['refused_by'], 'window_unavailable')
@@ -149,7 +364,7 @@ class PlanTests(unittest.TestCase):
         rows = []
         for i in range(n):
             c = clip(i, self.T0 + i * 60_000_000)
-            for k in ('catalog_index', 'recording_id', 'start_utc', 'end_utc'):
+            for k in ('catalog_index', 'recording_id', 'start_utc', 'end_utc', 'duplicate'):
                 del c[k]
             rows.append(dict(c, unpurged=True, retired=False))
         return rows
@@ -169,6 +384,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([len(u['clips']) for u in units], [2, 4])
         self.assertEqual([u['candidate_seams'] for u in units], [1, 3])
 
+    def test_every_copy_of_a_key_or_sha_repeated_anywhere_in_the_recording_is_marked(self):
+        rows = self.rows(6)
+        rows[0]['retired'] = True  # not admissible, yet its bytes still mark the copy
+        rows[4]['sha256'] = rows[0]['sha256']
+        rows[2]['object_key'] = rows[5]['object_key']
+        units = ke_archive.plan_recording(self.REC, rows, [], set(), set(), self.LATER)
+        marked = {c['clip_id']: c['duplicate'] for u in units for c in u['clips']}
+        self.assertEqual(marked, {101: False, 102: True, 103: False, 104: True, 105: True})
+
     def test_an_hour_is_planned_only_after_it_closes_and_its_grace_passes(self):
         rows = self.rows(6)  # 11:58 .. 12:03 Tokyo; the 11 o'clock hour ends at T0 + 2 min
         closes_11 = self.T0 + 2 * 60_000_000 + ke_archive.HOUR_GRACE_US
@@ -185,6 +409,21 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(f(200, 300))
 
 
+class OrderTests(unittest.TestCase):
+    def test_subset_and_largest_first(self):
+        def u(rid, start, size, cand=1):
+            return dict(recording_id=rid, input_bytes=size, candidate_seams=cand, clips=[dict(start_us=start)])
+        units = [u(349, 2, 10), u(349, 1, 10), u(428, 5, 50), u(431, 0, 5), u(428, 9, 999, cand=0)]
+        got = ke_archive.ordered(units, (349, 428), ke_archive.Order.LARGEST)
+        self.assertEqual([(x['recording_id'], x['clips'][0]['start_us']) for x in got], [(428, 5), (428, 9), (349, 1), (349, 2)])
+        got = ke_archive.ordered(units, (349, 428), ke_archive.Order.GIVEN)
+        self.assertEqual([x['recording_id'] for x in got], [349, 349, 428, 428])
+        self.assertEqual(ke_archive.recording_list('428,349'), (428, 349))
+        for bad in ('999', '349,349'):
+            with self.assertRaises(Exception):
+                ke_archive.recording_list(bad)
+
+
 class StillEligibleTests(unittest.TestCase):
     """The pre-stage re-check applies the plan's own exclusions to live rows."""
 
@@ -192,10 +431,10 @@ class StillEligibleTests(unittest.TestCase):
         def sql(q):
             if 'recording_collation_outputs' in q:
                 return [dict(recording_id='349', start_us=str(s), end_us=str(e), ids=ids) for s, e, ids in outputs]
-            return [dict(id=str(c['clip_id']), recording_job_id=str(c['recording_job_id']),
-                         capture_sequence=str(c['capture_sequence']), lease=c['lease'], object_key=c['object_key'],
+            return [dict(id=str(c['clip_id']), recording_id=str(c['recording_id']), recording_job_id=str(c['recording_job_id']),
+                         capture_sequence=str(c['capture_sequence']), attempt=c['attempt'], lease=c['lease'], object_key=c['object_key'],
                          etag='"' + c['etag'] + '"', size_bytes=str(c['size_bytes']), sha256=c['sha256'],
-                         audio_present='t' if c['audio_present'] else 'f', start_us=str(c['start_us']),
+                         audio_present='t' if c['audio_present'] else 'f', nominal_s=str(c['nominal_s']), start_us=str(c['start_us']),
                          end_us=str(c['end_us']), unpurged='t', retired='f') for c in clips]
         return sql
 
@@ -276,6 +515,7 @@ class ProcessTests(unittest.TestCase):
         with mock.patch.object(ke_archive, 'fetch', lambda c, p: Path(p).write_bytes(b'x')), \
                 mock.patch.object(e5, 'decide', split_all), \
                 mock.patch.object(ke_archive, 'still_eligible', lambda u: True), \
+                mock.patch.object(worker, 'tools', lambda cj: {}), \
                 mock.patch.object(ke_archive, 'stage', side_effect=AssertionError('uploaded a single clip')):
             path = ke_archive.process(CJ, None, unit, 'rev')
         r = json.loads(path.read_text())
@@ -312,27 +552,22 @@ class ProofTests(unittest.TestCase):
         decodes = []
 
         def counting(cmd, *a, **k):
-            if cmd[0] == CJ.FFMPEG and ('null' in cmd or 'framemd5' in cmd):
+            if cmd[0] == CJ.FFMPEG and '-i' in cmd and 'concat' not in cmd:
                 decodes.append(cmd)
             return real(cmd, *a, **k)
         with mock.patch.object(subprocess, 'run', counting):
-            v = proof.verify(CJ, out, self.members(self.clips), framemd5=False)
+            v = proof.verify(CJ, out, self.members(self.clips))
         self.assertTrue(v['ok'], v['problems'])
         self.assertEqual(len(decodes), 1)
         self.assertTrue(v['payload_chain_matches'] and v['timing_matches'] and v['full_decode_ok'])
 
-    def test_sampled_framemd5_matches(self):
-        out = self.build(self.clips[:2], 'two.mp4')
-        v = proof.verify(CJ, out, self.members(self.clips[:2]), framemd5=True)
-        self.assertTrue(v['ok'] and v['framemd5_matches'], v['problems'])
-
     def test_a_dropped_member_or_reordered_members_fail_the_payload_chain(self):
         dropped = self.build([self.clips[0], self.clips[2]], 'dropped.mp4')
-        v = proof.verify(CJ, dropped, self.members(self.clips), framemd5=False)
+        v = proof.verify(CJ, dropped, self.members(self.clips))
         self.assertFalse(v['ok'])
         self.assertFalse(v['payload_chain_matches'])
         swapped = self.build([self.clips[1], self.clips[0]], 'swapped.mp4')
-        v = proof.verify(CJ, swapped, self.members(self.clips[:2]), framemd5=False)
+        v = proof.verify(CJ, swapped, self.members(self.clips[:2]))
         self.assertFalse(v['payload_chain_matches'])
 
     def test_a_shifted_member_fails_timing(self):
@@ -351,14 +586,32 @@ class ProofTests(unittest.TestCase):
 class FakeR2(http.server.BaseHTTPRequestHandler):
     store = {}
     puts = []
+    ranges = []
 
     def log_message(self, *a):
         pass
 
     def key(self):
-        return self.path.split('?')[0][len('/stoarama/'):]
+        return urllib.parse.unquote(self.path.split('?')[0][len('/stoarama/'):])
+
+    def authorized(self) -> bool:
+        """Header auth (the relay) or a SigV4 query signature over exactly the headers it names."""
+        path, _, qs = self.path.partition('?')
+        q = dict(urllib.parse.parse_qsl(qs, keep_blank_values=True))
+        if 'X-Amz-Signature' not in q:
+            return self.headers['authorization'].startswith('AWS4-HMAC-SHA256 Credential=AK/')
+        sig = q.pop('X-Amz-Signature')
+        signed = {k: (self.headers.get(k) or '').strip() for k in q['X-Amz-SignedHeaders'].split(';')}
+        _, want = r2.signature(self.command, path, q, signed, r2.UNSIGNED, 'SK', 'auto', q['X-Amz-Date'])
+        return want == sig
+
+    def refuse(self, status):
+        self.send_response(status)
+        self.end_headers()
 
     def do_HEAD(self):
+        if not self.authorized():
+            return self.refuse(403)
         obj = self.store.get(self.key())
         if not obj:
             self.send_response(404)
@@ -371,27 +624,38 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if not self.authorized():
+            return self.refuse(403)
         obj = self.store.get(self.key())
         if not obj or self.headers.get('if-match', obj['headers']['ETag']) != obj['headers']['ETag']:
             self.send_response(404 if not obj else 412)
             self.end_headers()
             return
-        self.send_response(200)
+        rng = self.headers.get('range')
+        start = int(rng.removeprefix('bytes=').rstrip('-')) if rng else 0
+        body = obj['body'][start:]
+        self.send_response(206 if rng else 200)
         self.send_header('ETag', obj['headers']['ETag'])
-        self.send_header('Content-Length', str(len(obj['body'])))
+        if rng:
+            self.send_header('Content-Range', f'bytes {start}-{len(obj["body"]) - 1}/{len(obj["body"])}')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(obj['body'])
+        cuts = obj.setdefault('cuts', [])  # a cold R2 read: the connection drops after this many bytes
+        self.ranges.append(rng)
+        self.wfile.write(body[:cuts.pop(0)] if cuts else body)
+        self.close_connection = True
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers['content-length']))
         if len(body) != int(self.headers['content-length']):
             return  # the client abandoned the body: nothing is stored
         self.puts.append(dict(self.headers))
-        assert self.headers['authorization'].startswith('AWS4-HMAC-SHA256 Credential=AK/')
+        if not self.authorized():
+            return self.refuse(403)
         if self.key() in self.store and self.headers.get('if-none-match') == '*':
-            self.send_response(412)
-            self.end_headers()
-            return
+            return self.refuse(412)
+        if base64.b64encode(hashlib.sha256(body).digest()).decode() != self.headers['x-amz-checksum-sha256']:
+            return self.refuse(400)
         self.store[self.key()] = dict(body=body, headers={
             'ETag': '"%s"' % hashlib.md5(body).hexdigest(),
             'x-amz-checksum-sha256': self.headers['x-amz-checksum-sha256'],
@@ -473,6 +737,339 @@ class R2Tests(unittest.TestCase):
         for name in ('r2.py', 'ke_archive.py'):
             self.assertNotIn('DELETE', (Path(__file__).parent / name).read_text())
 
+
+
+class PresignTests(unittest.TestCase):
+    def test_aws_sigv4_presigned_reference_vector(self):
+        q = r2.presign('GET', 'examplebucket.s3.amazonaws.com', '/test.txt', {}, 'AKIAIOSFODNN7EXAMPLE',
+                       'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'us-east-1',
+                       datetime.datetime(2013, 5, 24, tzinfo=datetime.timezone.utc), 86400)
+        self.assertTrue(q.endswith('X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404'), q)
+
+    def test_capabilities_refuse_what_this_pipeline_may_not_do(self):
+        c = r2.Client('http://127.0.0.1:9', 'AK', 'SK')
+        sha = 'a' * 64
+        ok = dict(op='create', key=f'{r2.PREFIX}objects/{sha}.mp4', size=10, sha256=sha, content_type='video/mp4')
+        self.assertEqual(r2.capability(c, ok, 600)['headers']['if-none-match'], '*')
+        for bad in (dict(ok, key=f'joined/other/objects/{sha}.mp4'), dict(ok, key=f'{r2.PREFIX}objects/{"b" * 64}.mp4'),
+                    dict(ok, size=r2.MAX_PUT + 1), dict(ok, size=0), dict(op='readback', key='raw/clip.mp4', etag='e'),
+                    dict(op='delete', key=ok['key'])):
+            with self.assertRaises(SystemExit, msg=bad):
+                r2.capability(c, bad, 600)
+        with self.assertRaises(SystemExit):
+            r2.capability(c, ok, r2.MAX_PRESIGN_S + 1)
+
+
+class WorkerTests(unittest.TestCase):
+    """The credential-less worker against a fake R2 that checks query signatures and body checksums."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeR2)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.client = r2.Client(f'http://127.0.0.1:{cls.server.server_port}', 'AK', 'SK')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        FakeR2.store.clear()
+        FakeR2.puts.clear()
+        self.work = Path(tempfile.mkdtemp())
+        for name, path in (('WORK', self.work), ('LOCKS', self.work / 'locks')):
+            p = mock.patch.object(worker, name, path)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def cap(self, **r):
+        return r2.capability(self.client, r, 600)
+
+    def part(self, body):
+        (self.work / 'u').mkdir(exist_ok=True)
+        (self.work / 'u' / 'part-1.mp4').write_bytes(body)
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        key = f'{r2.PREFIX}objects/{sha}.mp4'
+        return key, sha, md5, dict(file='part-1.mp4', size_bytes=len(body), sha256=sha,
+                                   create=self.cap(op='create', key=key, size=len(body), sha256=sha, content_type='video/mp4'),
+                                   readback=self.cap(op='readback', key=key, etag=md5))
+
+    def guard_req(self, fresh, fixed, fixed_key, create_fixed):
+        fresh_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(fresh).hexdigest()}.bin'
+        md5 = hashlib.md5(fixed).hexdigest()
+        create = lambda b, k: self.cap(op='create', key=k, size=64, sha256=hashlib.sha256(b).hexdigest(),
+                                       content_type='application/octet-stream')
+        return fresh_key, dict(fresh_hex=fresh.hex(), fresh_create=create(fresh, fresh_key), fixed_hex=fixed.hex(),
+                               fixed_create=create(fixed, fixed_key), create_fixed=create_fixed,
+                               fixed_stale=self.cap(op='readback', key=fixed_key, etag='0' * 32),
+                               fixed_readback=self.cap(op='readback', key=fixed_key, etag=md5))
+
+    def test_guard_proof_touches_only_64_byte_probes_and_stores_one_object_ever(self):
+        fixed = os.urandom(64)
+        fixed_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(fixed).hexdigest()}.bin'
+        fresh_key, req = self.guard_req(os.urandom(64), fixed, fixed_key, True)
+        g = worker.cmd_guard(req)
+        self.assertEqual(g['guards'], dict(probe_wrong_bytes=400, missing_if_none_match=403, create_fixed=200,
+                                           second_put=412, stale_if_match=412))
+        self.assertEqual(g['readback']['sha256'], hashlib.sha256(fixed).hexdigest())
+        for _ in range(2):  # every later run: the same refusals, nothing new stored
+            fresh_key, req = self.guard_req(os.urandom(64), fixed, fixed_key, False)
+            self.assertEqual(worker.cmd_guard(req)['guards'], dict(probe_wrong_bytes=400, missing_if_none_match=403,
+                                                                  second_put=412, stale_if_match=412))
+        self.assertEqual(set(FakeR2.store), {fixed_key})
+        self.assertTrue(all(len(b) == 64 for b in (o['body'] for o in FakeR2.store.values())))
+
+    def test_a_second_stage_of_the_same_bytes_is_refused_by_r2_and_still_verified(self):
+        key, sha, md5, part = self.part(b'part bytes')
+        first = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
+        again = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
+        self.assertEqual((first['created'], again['created']), (True, False))
+        self.assertEqual(len(FakeR2.store), 1)
+
+    def test_a_dropped_cold_read_resumes_from_the_byte_it_reached(self):
+        body = bytes(range(256)) * 40
+        etag = hashlib.md5(body).hexdigest()
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        FakeR2.store['raw/cold.mp4'] = dict(body=body, headers={'ETag': f'"{etag}"'}, cuts=[4000, 3000])
+        FakeR2.ranges.clear()
+        worker.fetch(self.cap(op='source', key='raw/cold.mp4', etag=etag), clip, str(self.work / 'cold.mp4'))
+        self.assertEqual((self.work / 'cold.mp4').read_bytes(), body)
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=4000-', 'bytes=7000-'])
+
+    def test_a_read_that_never_completes_is_transient_and_wrong_bytes_are_identity(self):
+        body = b'y' * 5000
+        etag = hashlib.md5(body).hexdigest()
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        cap = self.cap(op='source', key='raw/never.mp4', etag=etag)
+        FakeR2.store['raw/never.mp4'] = dict(body=body, headers={'ETag': f'"{etag}"'}, cuts=[100] * 5)
+        with mock.patch.object(worker, 'FETCH_ATTEMPTS', 3), self.assertRaises(worker.Failure) as e:
+            worker.fetch(cap, clip, str(self.work / 'never.mp4'))
+        self.assertEqual(e.exception.code, 'source_network')  # 300 bytes in 3 attempts: never a refusal
+        FakeR2.store['raw/never.mp4']['cuts'] = [100]
+        with self.assertRaises(worker.Failure) as e:
+            worker.fetch(cap, dict(clip, sha256='0' * 64), str(self.work / 'never.mp4'))
+        self.assertEqual(e.exception.code, 'source_identity')
+        with self.assertRaises(worker.Failure) as e:  # more bytes than the catalog size
+            worker.fetch(cap, dict(clip, size_bytes=4000), str(self.work / 'never.mp4'))
+        self.assertEqual(e.exception.code, 'source_identity')
+
+    def test_a_range_answered_whole_or_from_another_byte_is_refused_not_appended(self):
+        body = b'z' * 3000
+        etag = hashlib.md5(body).hexdigest()
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        cap = self.cap(op='source', key='raw/r.mp4', etag=etag)
+        real = worker.send
+        for status, crange in ((200, None), (206, 'bytes 0-2999/3000')):
+            def send(cap, body=None, headers=None, status=status, crange=crange):
+                r = real(cap, body, headers)
+                if headers:  # the resumed request: answer it whole, or from byte 0
+                    r.status, r.getheader = status, lambda name, default=None: crange or default
+                return r
+            FakeR2.store['raw/r.mp4'] = dict(body=body, headers={'ETag': f'"{etag}"'}, cuts=[1000])
+            with mock.patch.object(worker, 'send', send), self.assertRaises(worker.Failure) as e:
+                worker.fetch(cap, clip, str(self.work / 'r.mp4'))
+            self.assertEqual(e.exception.code, f'source_http_{status}')
+
+    def test_the_home_path_retries_a_dropped_read_and_refuses_only_wrong_bytes(self):
+        body = b'w' * 3000
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest(), object_key='k', etag='e')
+        for sent, exc in ((body[:1000], ke_archive.Transient), (b'v' * 3000, ke_archive.Refused)):
+            cmd = [sys.executable, '-c', f'import sys; sys.stdout.buffer.write({sent!r})']
+            with mock.patch.object(ke_archive, 'r2_cmd', lambda *a: cmd), self.assertRaises(exc):
+                ke_archive.fetch(clip, str(self.work / f'home-{exc.__name__}.mp4'))
+
+    def test_a_unit_runs_in_one_worker_process_at_a_time(self):
+        held = worker.unit_lock('u')
+        out = json.loads(self.reply('clean', dict(unit_id='u')))
+        self.assertEqual(out['failure'], 'unit_busy')  # e.g. clean while a dead call's build still runs
+        self.assertEqual(json.loads(self.reply('clean', dict(unit_id='v'))), dict(cleaned='v'))  # other units run
+        held.close()
+        self.assertEqual(json.loads(self.reply('clean', dict(unit_id='u'))), dict(cleaned='u'))
+
+    def test_fetch_accepts_only_the_catalog_identity(self):
+        body = b'clip bytes'
+        FakeR2.store['raw/c.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        good = self.cap(op='source', key='raw/c.mp4', etag=hashlib.md5(body).hexdigest())
+        worker.fetch(good, clip, str(self.work / 'ok.mp4'))
+        self.assertEqual((self.work / 'ok.mp4').read_bytes(), body)
+        with self.assertRaises(worker.Failure) as e:
+            worker.fetch(self.cap(op='source', key='raw/c.mp4', etag='f' * 32), clip, str(self.work / 'stale.mp4'))
+        self.assertEqual(e.exception.code, 'source_gone')
+        with self.assertRaises(worker.Failure) as e:
+            worker.fetch(good, dict(clip, sha256='0' * 64), str(self.work / 'other.mp4'))
+        self.assertEqual(e.exception.code, 'source_identity')
+
+    def reply(self, cmd, req):
+        out = io.StringIO()
+        with mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(req))), mock.patch.object(sys, 'stdout', out):
+            worker.main([cmd])
+        return out.getvalue()
+
+    def test_no_reply_ever_carries_a_url_or_signature(self):
+        cap = self.cap(op='source', key='raw/c.mp4', etag='e')
+        dead = dict(cap, url=cap['url'].replace(str(self.server.server_port), '9'))
+        unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
+        with mock.patch.object(worker, 'loaded', lambda: (CJ, None)):
+            text = self.reply('build', dict(unit=unit, sources={'1': dead}))
+        self.assertEqual(json.loads(text), dict(failure='source_network', clip_id=1))
+
+        def leaky(req):
+            raise RuntimeError('GET ' + req['sources']['1']['url'] + ' failed')
+        with mock.patch.dict(worker.COMMANDS, build=leaky):
+            crash = self.reply('build', dict(unit=unit, sources={'1': cap}))
+        self.assertEqual(json.loads(crash)['failure'], 'crash')
+        self.assertIn('<presigned>', crash)
+        with mock.patch.dict(worker.COMMANDS, build=lambda req: dict(echo=req['sources']['1']['url'])):
+            echo = self.reply('build', dict(unit=unit, sources={'1': cap}))
+        self.assertEqual(json.loads(echo), dict(failure='url_leak'))
+        for t in (text, crash, echo):
+            self.assertNotIn('X-Amz-Signature', t)
+            self.assertNotIn(urllib.parse.urlsplit(cap['url']).query, t)
+
+
+class CloudControllerTests(unittest.TestCase):
+    def test_parity_fails_only_on_a_seam_the_mac_would_not_join(self):
+        mac = [dict(prev_clip_id=1, next_clip_id=2, verdict='jump', nominal_join=True, frame_match=dict(score=0.5)),
+               dict(prev_clip_id=2, next_clip_id=3, verdict='continuous', nominal_join=True, frame_match=dict(score=0.9)),
+               dict(prev_clip_id=3, next_clip_id=4, verdict='continuous', nominal_join=False, frame_match=dict(score=0.7))]
+        cloud = [dict(mac[0], verdict='continuous', frame_match=dict(score=0.51)), dict(mac[1], verdict='overlap'), dict(mac[2])]
+        r = ke_archive.compare(mac, cloud)  # pooled rule: jump joins, overlap does not
+        self.assertEqual((r['to_join'], r['to_split'], r['verdict_differs'], r['metrics_differ']), (0, 1, 2, 1))
+        r = ke_archive.compare([dict(mac[0], verdict='overlap')], cloud[:1])
+        self.assertEqual((r['to_join'], r['to_split']), (1, 0))
+
+    def test_a_guard_that_r2_did_not_enforce_halts(self):
+        d = Path(tempfile.mkdtemp())
+        probe = os.urandom(64)
+        sha, md5 = hashlib.sha256(probe).hexdigest(), hashlib.md5(probe).hexdigest()
+        fixed_head = dict(size_bytes=64, etag=md5, metadata_sha256=sha, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode())
+        (d / 'guard-probe.json').write_text(json.dumps(dict(hex=probe.hex(), key='k', md5=md5)))
+        good = dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=412, stale_if_match=412)
+        reply = lambda guards: (lambda *a, **k: dict(guards=guards, readback=dict(size_bytes=64, sha256=sha, etag=md5)))
+        with mock.patch.object(ke_archive, 'GUARD_PROBE', d / 'guard-probe.json'), \
+                mock.patch.object(ke_archive, 'GUARD_LOG', d / 'log.jsonl'), \
+                mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'jelly_head', lambda k: fixed_head if k == 'k' else None):
+            with mock.patch.object(ke_archive, 'worker_call', reply(good)):
+                self.assertTrue(ke_archive.prove_guards('h', create_fixed=False)['ok'])
+            with mock.patch.object(ke_archive, 'worker_call', reply(dict(good, second_put=200))):
+                with self.assertRaises(ke_archive.Halt):
+                    ke_archive.prove_guards('h', create_fixed=False)
+            with self.assertRaises(SystemExit):  # the fixed probe is created once, never again
+                ke_archive.prove_guards('h', create_fixed=True)
+        self.assertEqual([json.loads(x)['ok'] for x in (d / 'log.jsonl').read_text().splitlines()], [True, False])
+
+    def test_a_failed_cleanup_never_masks_a_halt(self):
+        calls = []
+
+        def call(host, cmd, req, timeout=0):
+            calls.append(cmd)
+            if cmd == 'build':
+                return dict(seams=[], groups=[], parts=[], tools=TOOLS, seconds={})
+            raise ke_archive.Transient('clean failed')
+        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', call), \
+                mock.patch.object(ke_archive, 'finish', mock.Mock(side_effect=ke_archive.Halt('guard'))):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.process_cloud('h', unit, 'rev', None, ke_archive.instrument(TOOLS))
+        self.assertEqual(calls, ['build', 'clean'])
+
+    def built_with(self, tools, parity):
+        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
+        finish = mock.Mock(return_value=None)
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'finish', finish), \
+                mock.patch.object(ke_archive, 'worker_call',
+                                  lambda h, cmd, req, timeout=0: dict(seams=[], groups=[], parts=[], seconds={},
+                                                                      tools=tools) if cmd == 'build' else {}):
+            ke_archive.process_cloud('h', unit, 'rev', None, parity)
+        return finish.called
+
+    def test_a_worker_whose_instrument_differs_from_parity_halts(self):
+        self.assertTrue(self.built_with(TOOLS, ke_archive.instrument(TOOLS)))
+        with self.assertRaises(ke_archive.Halt):
+            self.built_with(dict(TOOLS, ffmpeg_sha256='other'), ke_archive.instrument(TOOLS))
+
+    def run_units(self, fails):
+        units = [dict(unit_id=f'u{i}', recording_id=418, input_bytes=1, candidate_seams=1, clips=[clip(i, i)]) for i in range(6)]
+        done = []
+
+        def process_cloud(host, unit, release, dry, parity):
+            if unit['unit_id'] in fails:
+                raise ke_archive.Transient('slow')
+            done.append(unit['unit_id'])
+        d = Path(tempfile.mkdtemp())
+        (d / 'REVISION').write_text('rev\n')
+        a = argparse.Namespace(worker=['h'], build_only=True, recordings=(418,), order=ke_archive.Order.GIVEN, units=6)
+        with mock.patch.object(ke_archive, 'exclusive', lambda: None), mock.patch.object(ke_archive, 'DRY', d), \
+                mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', lambda: []), \
+                mock.patch.object(ke_archive, 'HALT', d / 'HALT'), \
+                mock.patch.object(ke_archive, 'plan', lambda r: units), mock.patch.object(ke_archive, 'process_cloud', process_cloud):
+            return ke_archive.cmd_run(a), done
+
+    def test_one_transient_unit_never_blocks_the_rest_but_an_outage_stops_the_run(self):
+        self.assertEqual(self.run_units({'u1'}), (75, ['u0', 'u2', 'u3', 'u4', 'u5']))
+        self.assertEqual(self.run_units({'u0', 'u1', 'u2', 'u3', 'u4', 'u5'}), (75, []))
+        self.assertEqual(self.run_units(set()), (0, ['u0', 'u1', 'u2', 'u3', 'u4', 'u5']))
+
+    def test_a_build_only_refusal_is_never_indexed(self):
+        unit = dict(unit_id='u', recording_id=418, candidate_seams=1, input_bytes=1, clips=[clip(0, 0)])
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(ke_archive, 'RECEIPTS', d / 'receipts'), mock.patch.object(ke_archive, 'INDEX', d / 'index.jsonl'), \
+                mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0:
+                                  dict(failure='source_identity', clip_id=100) if cmd == 'build' else {}):
+            path = ke_archive.process_cloud('h', unit, 'rev', d / 'dry', None)
+        self.assertEqual(path, d / 'dry' / '418' / 'u.json')
+        self.assertFalse((d / 'index.jsonl').exists() or (d / 'receipts').exists())
+
+    def test_a_worker_deciding_with_another_rule_than_the_proofs_name_halts(self):
+        for parity in (ke_archive.instrument(TOOLS), None):  # build-only too
+            with self.assertRaises(ke_archive.Halt):
+                self.built_with(dict(TOOLS, e5_sha256='0' * 64), parity)
+
+    def test_a_stored_identity_that_differs_halts(self):
+        body = b'part'
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        staged = dict(sha256=sha, created=True, readback=dict(size_bytes=4, sha256=sha, etag=md5))
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(staged=[staged])), \
+                mock.patch.object(ke_archive, 'jelly_head', lambda k: dict(size_bytes=4, etag='x', checksum_sha256='y', metadata_sha256=sha)):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.stage_remote('h', dict(unit_id='u'), dict(file='p', size_bytes=4, sha256=sha, md5=md5),
+                                        f'{r2.PREFIX}objects/{sha}.mp4')
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(failure='readback_mismatch')):
+            with self.assertRaises(ke_archive.Halt):  # a contradiction is never retried as a hiccup
+                ke_archive.stage_remote('h', dict(unit_id='u'), dict(file='p', size_bytes=4, sha256=sha, md5=md5),
+                                        f'{r2.PREFIX}objects/{sha}.mp4')
+
+    def test_the_journal_names_an_object_before_its_upload_starts(self):
+        unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,
+                    clips=[clip(0, 0), clip(1, 60_000_000)])
+        part = dict(members=[100, 101], verify=dict(ok=True), size_bytes=10, sha256='a' * 64, md5='b' * 32)
+        d = Path(tempfile.mkdtemp())
+
+        def dies(p, key):
+            self.assertEqual(json.loads((d / 'o.jsonl').read_text())['state'], 'putting')
+            raise ke_archive.Transient('network')
+        with mock.patch.object(ke_archive, 'OBJECTS', d / 'o.jsonl'), mock.patch.object(ke_archive, 'HALT', d / 'HALT'), \
+                mock.patch.object(ke_archive, 'still_eligible', lambda u: True):
+            with self.assertRaises(ke_archive.Transient):
+                ke_archive.finish(unit, [], [[100, 101]], [part], dies, 'rev', {}, {})
+
+    def test_a_part_over_one_put_is_refused_and_its_clips_stay_raw(self):
+        unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,
+                    clips=[clip(0, 0), clip(1, 60_000_000)])
+        big = dict(members=[100, 101], verify=dict(ok=True), size_bytes=r2.MAX_PUT + 1, sha256='a' * 64, md5='b' * 32)
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(ke_archive, 'RECEIPTS', d), mock.patch.object(ke_archive, 'INDEX', d / 'i.jsonl'), \
+                mock.patch.object(ke_archive, 'still_eligible', lambda u: True):
+            path = ke_archive.finish(unit, [], [[100, 101]], [big], mock.Mock(side_effect=AssertionError('staged')), 'rev', {}, {})
+        r = json.loads(path.read_text())
+        self.assertEqual((r['status'], r['parts'][0]['refused_by'], r['staged_bytes']), ('partial', 'over_single_put_limit', 0))
 
 if __name__ == '__main__':
     unittest.main()

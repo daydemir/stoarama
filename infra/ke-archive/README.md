@@ -5,8 +5,9 @@ profile (328, 337, 349, 352, 355, 401, 407, 408, 410, 411, 418, 428, 431, 432,
 434). It replaces the hand-wired `~/ke-archive-unit` flow on Sunny.
 
 ```
-python3 -I infra/ke-archive/ke_archive.py plan      # live, read-only plan per recording
-python3 -I infra/ke-archive/ke_archive.py run --units 6
+python3 -I infra/ke-archive/ke_archive.py plan      # live, read-only plan per recording, largest first
+python3 -I infra/ke-archive/ke_archive.py run --units 6 [--recordings 428,431] [--order largest|given] [--worker IP ...]
+python3 -I infra/ke-archive/ke_archive.py parity --worker IP   # decide-only E5 parity, nothing staged
 python3 -I infra/ke-archive/ke_archive.py status    # totals from local receipts
 ```
 
@@ -25,16 +26,32 @@ file per local hour comes out, and real gaps stay separate files.
    clips are not catalog-adjacent, have a DB gap, change capture job or lease,
    or skip a capture sequence. Otherwise the shipped E5 chain runs unchanged:
    `cmd/e5win` window, showinfo keyframe flags, then
-   `classifier85_reject_only_v2.decision`. A seam joins only on a nomination
-   with verdict `continuous` and equal media parameters. Overlap, jump,
-   low-motion, unknown and error all stay split. Measured per-join upper bound
-   for this rule: 0.0926% (`false-join-e5-20261130` README section 3; E5 pooled
-   is 0.067476%). Every proof records both.
+   `classifier85_reject_only_v2.decision`. The join rule is ruling (b): the
+   measured rule (`false-join-e5-20261130/scripts/runcls.py:84`, join = nomination,
+   approved at 0.067476%) with PLAN.md 337's split. A nominated seam joins on
+   `continuous`, `jump` or `low_motion` with equal media. Overlap, unknown
+   verdicts and errors stay split, and so does any seam the shipped collation
+   itself would split (`shipped_hold`, ported from `backend/internal/collation`
+   with every boundary refusing within 2 µs: packet replay, codec signature,
+   previous clip cut short, content span off the catalog span, unknown frame
+   duration, unplayable; and any clip whose key or SHA-256 repeats in the hour).
+   Seams that cross a capture attempt also split. On the
+   measurement's 461 labelled seams (`testdata/e5-measured-labelled.tsv`), that is
+   exactly the measured joins less the 23 overlap ones. Mooney's final ruling
+   (b2, 2026-12-02) adopts it because it joins strictly fewer real skips (88 vs
+   102); a nominated `jump` or `low_motion` seam stays joinable (Deniz, Nov 26:
+   "safety is important not to stitch things that are actually skips in time..
+   but otherwise do relaly want things as stitched as possible"; Nov 30: "Stitch
+   anyway"). Every proof records the rule's source SHA-256, this rule's bound of
+   0.080094% per join (all 414 skips and 47 controls, overlap and unknown
+   split), and the approved pooled 0.067476% for reference, each with its
+   method. A worker whose `e5.py` differs from that SHA-256 halts
+   the run.
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
    avcC, duration, the per-track packet payload SHA-256 chain, per-packet
-   timing, and one strict full decode. One part per unit also gets framemd5.
+   timing, and exactly one strict full decode; no other decode runs.
 5. **Stage** each part through `r2.py put` on Jelly. The bytes stream from
    the worker over SSH into one create-only PUT (`If-None-Match: *`,
    server-checked `x-amz-checksum-sha256`), so nothing lands on Jelly's disk.
@@ -68,24 +85,74 @@ stops the run before any import.
   on live rows (identity, coverage by membership and time, receipts, staged
   lineage, hand-built worklists).
 
-## Where it runs
+## Cloud path (droplet workers)
 
-The worker reaches the outside through two seams in `ke_archive.py`. `r2_cmd`
-carries every R2 operation (source fetch, create-only stage with full
-read-back, lineage) as the `r2.py` CLI, and `sql` carries every read-only DB
-query. Today both go to Jelly over SSH. A worker beside R2 changes only
-`r2_cmd`, so that it runs the same `r2.py` locally with the four `R2_*`
-variables. Nothing else in the pipeline moves.
+Sunny stays the controller. It plans, re-checks admission, writes receipts and
+proofs, and takes no batch slot. The media work runs on DigitalOcean droplets
+in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
 
-## Deploy and run (Sunny)
+1. Joins follow the same rule as the home path (step 2 above).
+2. Jelly's `r2.py presign` mints one capability per object: a SigV4 query-signed
+   URL plus the headers the worker must send. Lifetime is at most an hour.
+   - `source` is an exact GET with `If-Match` on the catalog ETag.
+   - `create` is a PUT of one `objects/<sha256>.mp4` key, with `If-None-Match: *`,
+     length, type and `x-amz-checksum-sha256` all signed.
+   - `readback` is an exact GET of a staged key.
+   This goes through the Python signer, not the Go `PresignPutCreateOnlyRequest`,
+   whose writer admission INSERTs a database row.
+3. Capabilities travel from Jelly to Sunny on ssh stdout and from Sunny to the
+   worker on ssh stdin, never in argv, logs, receipts or proofs. Worker replies
+   carry fixed failure codes. A reply that still contains a URL or signature is
+   replaced by `url_leak`.
+4. `worker.py build` fetches each clip at its catalog size and SHA-256. It then
+   runs the same pinned E5 chain, builder and proof as the home path
+   (`worker.build_unit`) and returns seams, groups and part identities.
+5. After `still_eligible`, `worker.py stage` PUTs each part (at most one PUT,
+   4.995 GiB; a larger part is refused and its clips stay raw). It then reads the
+   part back in full, and Sunny checks Jelly's own HEAD against size, MD5 ETag
+   and checksum. The proof goes up through the Jelly relay, as in the home path.
+6. R2's guards are proved against real R2 using 64-byte `guard-probe/` objects
+   only, never a part:
+   - `guard --create-fixed` (the canary) creates the one fixed probe object;
+   - every cloud run first proves again, from each worker, that a fresh probe key
+     refuses a body that differs from its signed checksum (400) and a request
+     missing the signed `If-None-Match` (403), and is still absent afterwards;
+   - it also proves that the fixed probe refuses a second create (412) and a stale
+     `If-Match` (412), and reads back exactly.
 
-`deploy.sh <commit>` runs from a checkout and needs git and ssh only. It
-unpacks the commit's pipeline files into `~/ke-archive/release` on Sunny and on
-Jelly (Jelly runs only `r2.py`). On Sunny it also copies the pinned `e5win`
-into `~/ke-archive/bin/`. `com.stoarama.ke-archive.plist` starts a cycle every
-15 minutes under `darma run --slot`. launchd never overlaps one job with
-itself.
+   Every proof is logged in `~/ke-archive/guard-proofs.jsonl` with its keys. Any
+   other answer, an identity mismatch, or a worker contradiction
+   (`readback_mismatch`, an HTTP refusal of a create or read-back) writes
+   `~/ke-archive/HALT`. No run starts again until a person reviews it and removes
+   that file. Each upload is journaled (`putting`, then `staged`) in
+   `~/ke-archive/staged-objects.jsonl` before its proof, so an orphan is always
+   findable.
+7. `run --build-only` does everything except stage. Its receipts go under
+   `~/ke-archive/dry/` and are never indexed, so they decide nothing.
 
-Throughput is bounded by the home WAN, which all minis share (December 2:
-about 4–5 MB/s down and 4–6 MB/s up). Each stitched byte crosses it three
-times: source download, upload, and read-back.
+The droplet E5 runs the linux build of the same `e5win` source (`build-e5win.sh`,
+pinned in `pins.py`) on the pinned FFmpeg N-126239, not on the Mac toolchain E5
+was measured with. Before any droplet output is staged, `ke_archive.py parity
+--worker IP` reruns E5, deciding only, on every seam the hand-built units decided
+on the Mac. It passes only when every verdict and nomination agrees. `run
+--worker` refuses to start without a passing report for each worker, and halts if
+a worker's FFmpeg, ffprobe, e5win, platform or code revision differs from that
+report. Every proof and receipt records the hashes it ran with. Droplet host keys
+are pinned (`StrictHostKeyChecking=yes`).
+
+## Deploy and run
+
+`deploy.sh <commit> [droplet-ip ...]` runs from a checkout and needs only git
+and ssh. It unpacks the commit's pipeline files into `~/ke-archive/release` on
+Sunny, on Jelly (which runs only `r2.py`) and on each droplet (through Sunny).
+It installs the pinned linux `e5win` on the droplets.
+
+`com.stoarama.ke-archive.plist` runs a cycle on Sunny every 15 minutes for the
+droplets in `~/ke-archive/workers`, one line per unit slot: a droplet listed N
+times runs N units at once, which overlaps cold R2 fetches (minutes per unit)
+with the CPU work of the others. Scaling means editing that file, and with an
+empty file nothing runs. A transient unit is skipped and retried next cycle;
+three in one run stop it. On a droplet one process works on a unit at a time. launchd never overlaps a job
+with itself, and a lock refuses a second controller. The home path,
+`ke_archive.py run` without `--worker`, stays as the fallback under
+`darma run --slot`.
