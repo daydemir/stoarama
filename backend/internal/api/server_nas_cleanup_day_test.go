@@ -557,7 +557,10 @@ else:
 		t.Helper()
 		plan, _ := json.Marshal(map[string]any{"units": []map[string]any{
 			{"relative_dir": units[0].RelativeDir, "local_date": units[0].LocalDate, "stream_id": 3},
-			{"relative_dir": unit("2026-09-20", 1, 1).RelativeDir, "local_date": "2026-09-20", "stream_id": 3},
+			// In the window the unit is a keep-20 swap: the catalog reads only its
+			// named clips, and this fixture has no stitched copy covering it.
+			{"relative_dir": unit("2026-09-20", 1, 1).RelativeDir, "local_date": "2026-09-20", "stream_id": 3,
+				"names": []nasCleanupDayName{dayMedia(dayDate("2026-09-20"), "103000", 400)}},
 			{"relative_dir": unit("2026-10-12", 1, 1).RelativeDir, "local_date": "2026-10-12", "stream_id": 3}}})
 		sql, err := osexec.Command(python, "-B", "-c", `import json, sys
 from pathlib import Path
@@ -605,7 +608,7 @@ print("\x00".join(job.queries))`, string(plan)).Output()
 			t.Fatalf("runner catalog lacks %s: %s", want, got)
 		}
 	}
-	if !strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1`) ||
+	if !strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1, "dir_held" : false, "named" : 1, "uncovered" : 1`) ||
 		!strings.Contains(got, `"local_date" : "2026-10-12", "held" : 1`) {
 		t.Fatalf("runner catalog: %s", got)
 	}
