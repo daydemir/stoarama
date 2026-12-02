@@ -1019,7 +1019,10 @@ class CloudControllerTests(unittest.TestCase):
         def unregistered(cj):
             raise worker.Failure(worker.UNREGISTERED)
         a = argparse.Namespace(worker=[], build_only=False, recordings=(418,), order=ke_archive.Order.GIVEN, units=1)
+        d = Path(tempfile.mkdtemp())
+        (d / 'REVISION').write_text('rev\n')
         with mock.patch.object(ke_archive, 'exclusive', lambda: None), mock.patch.object(pins, 'mismatches', lambda: []), \
+                mock.patch.object(pins, 'ROOT', d), \
                 mock.patch.object(worker, 'tools', unregistered), \
                 mock.patch.object(ke_archive, 'plan', side_effect=AssertionError('planned')):
             with self.assertRaises(SystemExit):
