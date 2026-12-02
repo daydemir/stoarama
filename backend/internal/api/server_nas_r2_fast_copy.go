@@ -84,7 +84,9 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	sourceJoin := "LEFT JOIN recording_clips c ON c.id=q.source_id"
 	etagSQL := "coalesce(c.etag,'')"
 	versionSQL := "''::text"
-	priority := ""
+	rawOrder := ` ORDER BY (q.work_mode=control.last_mode),CASE WHEN q.work_mode='verify_existing' THEN q.updated_at END,q.id LIMIT $3`
+	query := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,` + etagSQL + `,` + versionSQL + `
+ FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin + ` WHERE ` + eligible + rawOrder
 	if nasDeliveryCopyVersion(version) {
 		eligible = strings.Replace(eligible, "q.kind='raw'", "(q.kind='raw' OR (q.kind IN ('collated','joined') AND q.work_mode='copy'))", 1)
 		sourceJoin = "LEFT JOIN recording_clips c ON q.kind='raw' AND c.id=q.source_id LEFT JOIN recording_joined_artifacts a ON q.kind='joined' AND a.id=q.source_id"
@@ -92,11 +94,17 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		versionSQL = "coalesce(a.version_id,'')"
 		// Every admitted delivery object precedes raw copies, including the
 		// covered hours. Raw work remains queued and retains its original order.
-		priority = "(q.kind='raw'),"
+		// The delivery branch reads its own partial index (0301) in id order and
+		// the outer LIMIT stops before the raw branch's full sort while delivery
+		// work remains: one combined ORDER BY took 2.2 s on 155k pending rows,
+		// past the lease's request deadline, so every lease answered 503.
+		cols := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,` + etagSQL + `,` + versionSQL + `
+ FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin
+		query = `(` + cols + ` WHERE q.connection_id=$1 AND q.kind IN ('collated','joined') AND q.work_mode='copy' AND q.state IN ('pending','leased')
+ AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` ORDER BY q.id LIMIT $3)
+ UNION ALL (` + cols + ` WHERE ` + nasR2FastCopyEligible + rawOrder + `) LIMIT $3`
 	}
-	rows, err := s.pool.Query(ctx, `SELECT q.id,q.item,q.policy_sha256,q.work_mode,`+etagSQL+`,`+versionSQL+`
- FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control `+sourceJoin+`
- WHERE `+eligible+` ORDER BY `+priority+`(q.work_mode=control.last_mode),CASE WHEN q.work_mode='verify_existing' THEN q.updated_at END,q.id LIMIT $3`, cid, verify, limit)
+	rows, err := s.pool.Query(ctx, query, cid, verify, limit)
 	if err != nil {
 		log.Printf("nas fast copy: copy queue unavailable: %v", err)
 		util.WriteError(w, 503, "copy queue unavailable")
