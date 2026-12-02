@@ -10,7 +10,7 @@ import (
 
 // The live-window and swap-day releases keep the delivery-copy release's copy contract.
 func TestNASR2DeliveryFastCopyLeaseAndReceipt(t *testing.T) {
-	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion} {
+	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion} {
 		t.Run(version, func(t *testing.T) { testNASR2DeliveryFastCopy(t, version) })
 	}
 }
