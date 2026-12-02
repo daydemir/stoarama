@@ -1,4 +1,4 @@
--- Keep-20 raw->stitched swap coverage (0301 admits the swap-day release).
+-- Keep-20 raw->stitched swap coverage (0302 admits the swap-day release).
 -- Owner (Deniz, Dec 1): keep-20 on the NAS should be STITCHED, "we dont need
 -- both". A raw clip of a keep-20 day leaves the NAS only when a stitched copy
 -- of it verifiably stays there.

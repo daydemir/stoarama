@@ -240,7 +240,7 @@ type nasCleanupDayCover struct {
 
 // cleanupDaySwapCovers returns the deduplicated stitched outputs that cover the
 // clips, ordered by path, or refuses when any clip has none. Coverage is
-// nas_cleanup_day_swap_covers (0302): an unheld collated output whose
+// nas_cleanup_day_swap_covers (0303): an unheld collated output whose
 // source_clip_ids name the clip, present on the NAS at its exact path and size
 // (a joined ACK or a verified delivery receipt) and never removed by cleanup.
 func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, clips []int64) ([]nasCleanupDayCover, error) {

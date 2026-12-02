@@ -318,7 +318,7 @@ finally:
 func TestNASStorageBindingV8FastCopyMigration(t *testing.T) {
 	s, pool := storageHeartbeatFixture(t)
 	ctx := context.Background()
-	for _, name := range []string{"0237_nas_storage_v8_cleanup_binding.sql", "0238_nas_storage_v8_keep20_cleanup_binding.sql", "0239_nas_storage_v8_fast_copy_binding.sql", "0246_nas_storage_v8_tunable_copy_binding.sql", "0250_nas_storage_v8_tunable_day_binding.sql", "0254_nas_storage_v8_tunable_modes_binding.sql", "0257_nas_storage_v8_ke_day_binding.sql", "0264_nas_storage_v8_output_restore_binding.sql", "0270_nas_storage_v8_inventory_binding.sql", "0274_nas_installed_receipt_copy_binding.sql", "0278_nas_verification_only_copy_binding.sql", "0295_nas_inventory_scratch_storage_binding.sql", "0301_nas_swap_day_storage_binding.sql"} {
+	for _, name := range []string{"0237_nas_storage_v8_cleanup_binding.sql", "0238_nas_storage_v8_keep20_cleanup_binding.sql", "0239_nas_storage_v8_fast_copy_binding.sql", "0246_nas_storage_v8_tunable_copy_binding.sql", "0250_nas_storage_v8_tunable_day_binding.sql", "0254_nas_storage_v8_tunable_modes_binding.sql", "0257_nas_storage_v8_ke_day_binding.sql", "0264_nas_storage_v8_output_restore_binding.sql", "0270_nas_storage_v8_inventory_binding.sql", "0274_nas_installed_receipt_copy_binding.sql", "0278_nas_verification_only_copy_binding.sql", "0295_nas_inventory_scratch_storage_binding.sql", "0302_nas_swap_day_storage_binding.sql"} {
 		body, err := os.ReadFile("../../../infra/sql/migrations/" + name)
 		if err != nil {
 			t.Fatal(err)

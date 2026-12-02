@@ -398,7 +398,7 @@ release `r2-copy-v8-live-window-day` reads the permit's own
 Owner (Deniz, Dec 1): keep-20 on the NAS should be stitched, "we dont need
 both". A raw day unit inside or adjacent to a stream's live keep window is
 admissible only as a names-mode swap: every named raw clip is a source of a
-collated output that `nas_cleanup_day_swap_covers` (0302) proves on the NAS - a
+collated output that `nas_cleanup_day_swap_covers` (0303) proves on the NAS - a
 joined ACK or a verified delivery receipt at its exact path and size, never
 reserved by per-file cleanup or named by a collated day unit, and unheld. Every
 raw-clip hold still applies to the named clips; unnamed clips of the day stay.

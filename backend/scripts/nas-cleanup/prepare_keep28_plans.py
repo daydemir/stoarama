@@ -412,7 +412,7 @@ def day_stream_rows(w, psql):
     """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
     when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
     outputs only a live R2 HEAD can release); the NAS-present clips near the live keep window whose
-    stitched copy verifiably stays on the NAS (0302 nas_cleanup_day_swap_covers, the server's swap rule);
+    stitched copy verifiably stays on the NAS (0303 nas_cleanup_day_swap_covers, the server's swap rule);
     the units a live or deleted day plan already claimed; whether
     a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's live
     keep window from the served ledger authority (0290: first-3 .. last+3 inclusive); and whether a
