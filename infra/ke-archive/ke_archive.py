@@ -6,9 +6,9 @@
   ke_archive.py status            totals from the local receipts
 
 Scope is PLAN.md 337 only: the 15 KE recordings without a usable clock profile,
-where the shipped E5 classifier is the join authority (archive-only, 0.067476%
-pooled per-join upper bound) and every disputed, unknown, overlap or jump seam
-stays split. Output is one file per local hour at most; real gaps stay separate.
+where the shipped E5 classifier is the join authority (archive-only; this rule's
+measured per-join upper bound is 0.0926%, E5 pooled 0.067476%) and every
+disputed, unknown, overlap or jump seam stays split. Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
 
 Safety: the database is read through Jelly's read-only sqlro.py. R2 is reached
 only through r2.py on Jelly (create-only under joined/ke-no-clock-e5-20261130/,
@@ -55,14 +55,19 @@ RECEIPTS = STATE / 'receipts'
 INDEX = RECEIPTS / 'index.jsonl'  # one line per receipt: what plan and status read
 LINEAGE = STATE / 'staged-lineage.jsonl'
 E5WIN = STATE / 'bin/e5win'
+OBJECTS = STATE / 'staged-objects.jsonl'  # every staged part, written before its proof: finds an orphan
 CLAIMED = str(Path.home() / 'ke-archive-unit/unit-*/engine-worklist.json')  # hand-built units in flight
+HOUR_GRACE_US = 24 * 3600 * 1_000_000  # an hour is planned only this long after it ends: late clips land first
 FETCH_WORKERS = 4
 UNIT_WORKERS = 2  # one unit downloads while another uploads; the home WAN is the limit
 STATE_LOCK = threading.Lock()  # receipts index and lineage cache
 JOIN_AUTHORITY = {
-    'rule': 'E5 pooled: 0.067476% per-join upper, KE archive-only exception',
+    'rule': 'E5 nomination AND frame_match verdict continuous AND equal media; every other seam splits',
     'source': 'PLAN.md line 337; Deniz verbatim "Stitch anyway"',
     'scope': 'KE archive only; not delivery, not Best-14',
+    'measurement': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/README.md section 3',
+    # "accept continuous only": 0/7 skips joined (cp95 34.8%), 14/14 controls (cp95 lower 80.7%).
+    'rule_per_join_upper_pct': 0.0926,
     'pooled_per_join_upper_pct': 0.067476,
     'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
                    'control_join_cp95_lower_pct': 90.2999},
@@ -87,7 +92,9 @@ def ssh(remote: str) -> list:
 
 
 def r2_cmd(*args) -> list:
-    return ssh(f'set -a; . {JELLY_ENV}; set +a; exec /usr/bin/python3 -I {JELLY_R2} ' + ' '.join(map(shlex.quote, args)))
+    """r2.py on Jelly with only its four R2_* variables taken from render.env."""
+    env = f"eval \"$(grep -E '^R2_(ACCOUNT_ID|ACCESS_KEY_ID|SECRET_ACCESS_KEY|BUCKET)=' {JELLY_ENV})\""
+    return ssh(f'set -a; {env}; set +a; exec /usr/bin/python3 -I {JELLY_R2} ' + ' '.join(map(shlex.quote, args)))
 
 
 def sql(query: str) -> list:
@@ -128,6 +135,11 @@ def local_hour(us: int, tz: str) -> str:
     return t.strftime('%Y-%m-%dT%H%z')
 
 
+def hour_end_us(us: int, tz: str) -> int:
+    t = datetime.datetime.fromtimestamp(us / 1e6, ZoneInfo(tz)).replace(minute=0, second=0, microsecond=0)
+    return int(t.timestamp()) * 1_000_000 + 3_600_000_000
+
+
 def covered_in_time(outputs: list):
     """outputs [(start_us, end_us)] -> f(start, end): does any output overlap [start, end)?"""
     outputs = sorted(outputs)
@@ -143,19 +155,25 @@ def covered_in_time(outputs: list):
     return f
 
 
-def plan_recording(rec: dict, clips: list, outputs: list, members: set, decided: set) -> list:
-    """Units for one recording: the eligible clips of each local hour, catalog order kept.
+def admissible(c: dict, overlaps, members: set, decided: set) -> bool:
+    """Unpurged, unretired, in no DB output (by membership or by time), decided by no receipt, proof or hand-built unit."""
+    return (c['unpurged'] and not c['retired'] and c['clip_id'] not in members and c['clip_id'] not in decided
+            and not overlaps(c['start_us'], c['end_us']))
 
-    clips: catalog rows in (clip_start_at, id) order. A clip is eligible when it is
-    unpurged, unretired, in no DB output (by membership or by time) and not already
-    decided by a receipt or a staged proof. Seams are planned between consecutive
-    eligible clips of one hour; e5.forced_split refuses those the metadata gate forbids.
+
+def plan_recording(rec: dict, clips: list, outputs: list, members: set, decided: set, now_us: int) -> list:
+    """Units for one recording: the admissible clips of each closed local hour, catalog order kept.
+
+    clips: catalog rows in (clip_start_at, id) order. An hour is closed HOUR_GRACE_US
+    after it ends, so a unit never receipts an hour that is still filling. Seams are
+    planned between consecutive admissible clips of one hour; e5.forced_split refuses
+    those the metadata gate forbids.
     """
     overlaps = covered_in_time(outputs)
     hours = {}
     for i, c in enumerate(clips):
-        if (c['unpurged'] and not c['retired'] and c['clip_id'] not in members and c['clip_id'] not in decided
-                and not overlaps(c['start_us'], c['end_us'])):
+        if (admissible(c, overlaps, members, decided)
+                and hour_end_us(c['start_us'], rec['timezone']) + HOUR_GRACE_US <= now_us):
             c = dict(c, catalog_index=i, recording_id=rec['id'], start_utc=utc(c['start_us']), end_utc=utc(c['end_us']))
             hours.setdefault(local_hour(c['start_us'], rec['timezone']), []).append(c)
     units = []
@@ -175,7 +193,7 @@ CLIPS_SQL = """SELECT c.id, c.recording_job_id, c.capture_sequence,
  (extract(epoch from c.clip_end_at)*1000000)::bigint AS end_us,
  c.purged_at IS NULL AS unpurged,
  EXISTS (SELECT 1 FROM r2_object_retirements t WHERE t.kind='raw' AND t.source_id=c.id) AS retired
-FROM recording_clips c WHERE c.recording_id={rid} ORDER BY c.clip_start_at, c.id;"""
+FROM recording_clips c WHERE {where} ORDER BY c.clip_start_at, c.id;"""
 
 OUTPUTS_SQL = """SELECT h.recording_id, (extract(epoch from o.start_at)*1000000)::bigint AS start_us,
  (extract(epoch from o.end_at)*1000000)::bigint AS end_us, array_to_string(o.source_clip_ids,' ') AS ids
@@ -207,22 +225,28 @@ def decided_ids() -> set:
     return ids
 
 
+def exclusions(recordings) -> tuple:
+    """({recording: [(start_us, end_us)] of DB outputs}, output member clip ids, decided clip ids), all live."""
+    outputs, members = {}, set()
+    for r in sql(OUTPUTS_SQL.format(ids=','.join(map(str, recordings)))):
+        outputs.setdefault(int(r['recording_id']), []).append((int(r['start_us']), int(r['end_us'])))
+        members.update(int(x) for x in r['ids'].split())
+    return outputs, members, decided_ids() | set(staged_lineage())
+
+
 def plan(recordings=RECORDINGS) -> list:
     ids = ','.join(map(str, recordings))
+    now_us = int(time.time()) * 1_000_000
     recs = {int(r['id']): dict(id=int(r['id']), stream_id=int(r['stream_id']), timezone=r['cron_timezone'],
                                keep_everything=r['keep_everything'] == 't')
             for r in sql(RECORDINGS_SQL.format(account=ACCOUNT, ids=ids))}
     if sorted(recs) != sorted(recordings) or not all(r['keep_everything'] for r in recs.values()):
         raise SystemExit(f'scope check failed: {sorted(recs)} keep_everything={[r["keep_everything"] for r in recs.values()]}')
-    outputs, members = {}, set()
-    for r in sql(OUTPUTS_SQL.format(ids=ids)):
-        outputs.setdefault(int(r['recording_id']), []).append((int(r['start_us']), int(r['end_us'])))
-        members.update(int(x) for x in r['ids'].split())
-    decided = decided_ids() | set(staged_lineage())
+    outputs, members, decided = exclusions(recordings)
     units = []
     for rid in recordings:
-        clips = [clip_row(r) for r in sql(CLIPS_SQL.format(rid=rid))]
-        units += sorted(plan_recording(recs[rid], clips, outputs.get(rid, []), members, decided),
+        clips = [clip_row(r) for r in sql(CLIPS_SQL.format(where=f'c.recording_id={rid}'))]
+        units += sorted(plan_recording(recs[rid], clips, outputs.get(rid, []), members, decided, now_us),
                         key=lambda u: u['clips'][0]['start_us'])
     return units
 
@@ -269,17 +293,14 @@ def stage(key: str, path: str, content_type: str) -> dict:
 
 
 def still_eligible(unit: dict) -> bool:
-    """Admission re-check right before staging: live rows unchanged and nothing staged since."""
+    """Admission re-check right before staging: the plan's own exclusions, on live rows, and identical clip rows."""
+    rid = unit['recording_id']
     ids = ','.join(str(c['clip_id']) for c in unit['clips'])
-    rows = sql(f"""SELECT c.id, c.object_key, c.etag, c.size_bytes, c.sha256, c.purged_at IS NULL AS unpurged,
- EXISTS (SELECT 1 FROM r2_object_retirements t WHERE t.kind='raw' AND t.source_id=c.id) AS retired,
- EXISTS (SELECT 1 FROM recording_collation_outputs o WHERE o.source_clip_ids @> ARRAY[c.id]) AS member
-FROM recording_clips c WHERE c.id IN ({ids});""")
-    live = {int(r['id']): r for r in rows}
-    staged = staged_lineage()
+    live = {r['clip_id']: r for r in map(clip_row, sql(CLIPS_SQL.format(where=f'c.recording_id={rid} AND c.id IN ({ids})')))}
+    outputs, members, decided = exclusions((rid,))
+    overlaps = covered_in_time(outputs.get(rid, []))
     return len(live) == len(unit['clips']) and all(
-        (r['object_key'], r['etag'].strip('"'), int(r['size_bytes']), r['sha256'], r['unpurged'], r['retired'], r['member'])
-        == (c['object_key'], c['etag'], c['size_bytes'], c['sha256'], 't', 'f', 'f') and c['clip_id'] not in staged
+        all(c[k] == v for k, v in r.items()) and admissible(r, overlaps, members, decided)
         for c in unit['clips'] for r in [live[c['clip_id']]])
 
 
@@ -374,6 +395,8 @@ def process(cj, classifier, unit: dict, release: str) -> Path | None:
                        md5_etag=ident['md5'], content_type='video/mp4',
                        checksum_sha256_b64=base64.b64encode(bytes.fromhex(ident['sha256'])).decode())
             media = stage(key, out, 'video/mp4')
+            with STATE_LOCK, OBJECTS.open('a') as f:
+                f.write(json.dumps(dict(unit_id=unit['unit_id'], key=key, sha256=ident['sha256'], clip_ids=g)) + '\n')
             proof_path = os.path.join(work, f'proof-{g[0]}.json')
             with open(proof_path, 'w') as f:
                 json.dump(part_proof(unit, [by_id[i] for i in g], seams, obj, v, release), f, indent=1, sort_keys=True)

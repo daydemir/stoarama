@@ -143,6 +143,7 @@ class PlanTests(unittest.TestCase):
     REC = dict(id=349, stream_id=17239, timezone='Asia/Tokyo')
     # 2026-07-29 11:58:00 Tokyo
     T0 = int(datetime.datetime(2026, 7, 29, 2, 58, tzinfo=datetime.timezone.utc).timestamp() * 1e6)
+    LATER = T0 + 30 * 24 * 3600 * 1_000_000
 
     def rows(self, n):
         rows = []
@@ -158,15 +159,23 @@ class PlanTests(unittest.TestCase):
         rows[3]['retired'] = True
         rows[5]['unpurged'] = False
         outputs = [(rows[6]['start_us'] + 1, rows[6]['end_us'] - 1)]
-        units = ke_archive.plan_recording(self.REC, rows, outputs, members={100}, decided={107})
+        units = ke_archive.plan_recording(self.REC, rows, outputs, members={100}, decided={107}, now_us=self.LATER)
         self.assertEqual([u['local_hour'] for u in units], ['2026-07-29T11+0900', '2026-07-29T12+0900'])
         self.assertEqual([[c['clip_id'] for c in u['clips']] for u in units], [[101], [102, 104]])
         self.assertEqual([u['candidate_seams'] for u in units], [0, 0])  # 102 -> 104 skips a catalog clip
 
     def test_hour_boundary_is_a_split_and_contiguous_clips_are_candidates(self):
-        units = ke_archive.plan_recording(self.REC, self.rows(6), [], set(), set())
+        units = ke_archive.plan_recording(self.REC, self.rows(6), [], set(), set(), self.LATER)
         self.assertEqual([len(u['clips']) for u in units], [2, 4])
         self.assertEqual([u['candidate_seams'] for u in units], [1, 3])
+
+    def test_an_hour_is_planned_only_after_it_closes_and_its_grace_passes(self):
+        rows = self.rows(6)  # 11:58 .. 12:03 Tokyo; the 11 o'clock hour ends at T0 + 2 min
+        closes_11 = self.T0 + 2 * 60_000_000 + ke_archive.HOUR_GRACE_US
+        hours = lambda now: [u['local_hour'] for u in ke_archive.plan_recording(self.REC, rows, [], set(), set(), now)]
+        self.assertEqual(hours(closes_11 - 1), [])
+        self.assertEqual(hours(closes_11), ['2026-07-29T11+0900'])
+        self.assertEqual(hours(closes_11 + 3600 * 1_000_000), ['2026-07-29T11+0900', '2026-07-29T12+0900'])
 
     def test_time_coverage(self):
         f = ke_archive.covered_in_time([(0, 10), (100, 200), (50, 60)])
@@ -174,6 +183,64 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(f(190, 300))
         self.assertFalse(f(10, 50))
         self.assertFalse(f(200, 300))
+
+
+class StillEligibleTests(unittest.TestCase):
+    """The pre-stage re-check applies the plan's own exclusions to live rows."""
+
+    def live(self, clips, outputs=()):
+        def sql(q):
+            if 'recording_collation_outputs' in q:
+                return [dict(recording_id='349', start_us=str(s), end_us=str(e), ids=ids) for s, e, ids in outputs]
+            return [dict(id=str(c['clip_id']), recording_job_id=str(c['recording_job_id']),
+                         capture_sequence=str(c['capture_sequence']), lease=c['lease'], object_key=c['object_key'],
+                         etag='"' + c['etag'] + '"', size_bytes=str(c['size_bytes']), sha256=c['sha256'],
+                         audio_present='t' if c['audio_present'] else 'f', start_us=str(c['start_us']),
+                         end_us=str(c['end_us']), unpurged='t', retired='f') for c in clips]
+        return sql
+
+    def check(self, unit, sql, claimed=(), staged=()):
+        with mock.patch.object(ke_archive, 'sql', sql), \
+                mock.patch.object(ke_archive, 'decided_ids', lambda: set(claimed)), \
+                mock.patch.object(ke_archive, 'staged_lineage', lambda: {i: 'k' for i in staged}):
+            return ke_archive.still_eligible(unit)
+
+    def setUp(self):
+        cs = [dict(clip(i, i * 60_000_000), unpurged=True, retired=False) for i in range(3)]
+        self.unit = dict(unit_id='u', recording_id=349, clips=cs)
+
+    def test_unchanged_rows_pass(self):
+        self.assertTrue(self.check(self.unit, self.live(self.unit['clips'])))
+
+    def test_a_new_output_covering_a_clip_in_time_refuses(self):
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips'], [(60_000_001, 60_000_002, '')])))
+
+    def test_a_new_output_naming_a_clip_refuses(self):
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips'], [(10**15, 10**15 + 1, '101')])))
+
+    def test_a_clip_claimed_by_a_hand_built_unit_or_staged_refuses(self):
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips']), claimed=[102]))
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips']), staged=[100]))
+
+    def test_a_changed_or_missing_row_refuses(self):
+        changed = [dict(c) for c in self.unit['clips']]
+        changed[1]['sha256'] = 'f' * 64
+        self.assertFalse(self.check(self.unit, self.live(changed)))
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips'][:2])))
+
+
+class R2EnvTests(unittest.TestCase):
+    def test_r2_py_gets_only_the_four_r2_variables(self):
+        d = Path(tempfile.mkdtemp())
+        (d / 'render.env').write_text('R2_ACCOUNT_ID=a\nR2_ACCESS_KEY_ID=b\nR2_SECRET_ACCESS_KEY=c\nR2_BUCKET=stoarama\n'
+                                      'R2_REGION=auto\nDATABASE_URL=postgres://secret\nOTHER_TOKEN=x\n')
+        (d / 'show.py').write_text('import os, sys; print(sorted(k for k in os.environ if k.startswith(("R2_", "DATABASE", "OTHER"))), sys.argv[1:])')
+        with mock.patch.object(ke_archive, 'JELLY_ENV', str(d / 'render.env')), \
+                mock.patch.object(ke_archive, 'JELLY_R2', str(d / 'show.py')):
+            remote = ke_archive.r2_cmd('get', "k'ey", 'etag')[-1]
+        out = subprocess.run(['/bin/sh', '-c', remote], capture_output=True, text=True, check=True).stdout
+        want = ['R2_ACCESS_KEY_ID', 'R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_SECRET_ACCESS_KEY'], ['get', "k'ey", 'etag']
+        self.assertEqual(out.strip(), ' '.join(map(str, want)))
 
 
 class ProcessTests(unittest.TestCase):

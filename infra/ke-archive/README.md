@@ -12,10 +12,12 @@ python3 -I infra/ke-archive/ke_archive.py status    # totals from local receipts
 
 ## What one unit is
 
-A unit is one local hour of one recording: its clips that are unpurged,
+A unit is one closed local hour of one recording: its clips that are unpurged,
 unretired, in no DB collation output (by membership or by time), in no staged
-proof under `joined/ke-no-clock-e5-20261130/proofs/` and in no earlier receipt.
-At most one file per local hour comes out, and real gaps stay separate files.
+proof under `joined/ke-no-clock-e5-20261130/proofs/`, in no earlier receipt and
+in no hand-built `~/ke-archive-unit` worklist. An hour is planned only 24 hours
+after it ends, so late clips land before its receipt is written. At most one
+file per local hour comes out, and real gaps stay separate files.
 
 1. **Fetch** each clip through `r2.py get` on Jelly (signed there; If-Match on
    the catalog ETag). A clip is accepted only at its catalog size and SHA-256.
@@ -25,7 +27,9 @@ At most one file per local hour comes out, and real gaps stay separate files.
    `cmd/e5win` window, showinfo keyframe flags, then
    `classifier85_reject_only_v2.decision`. A seam joins only on a nomination
    with verdict `continuous` and equal media parameters. Overlap, jump,
-   low-motion, unknown and error all stay split.
+   low-motion, unknown and error all stay split. Measured per-join upper bound
+   for this rule: 0.0926% (`false-join-e5-20261130` README section 3; E5 pooled
+   is 0.067476%). Every proof records both.
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
@@ -34,8 +38,11 @@ At most one file per local hour comes out, and real gaps stay separate files.
 5. **Stage** each part through `r2.py put` on Jelly. The bytes stream from
    the worker over SSH into one create-only PUT (`If-None-Match: *`,
    server-checked `x-amz-checksum-sha256`), so nothing lands on Jelly's disk.
+   `r2.py` gets only the four `R2_*` variables from Jelly's `render.env`.
    Then come a HEAD and a full streamed GET read-back. The part goes to
-   `objects/<sha256>.mp4` and its proof to `proofs/<sha256>.json`.
+   `objects/<sha256>.mp4` and its proof to `proofs/<sha256>.json`. Every staged
+   object is journaled in `~/ke-archive/staged-objects.jsonl` before its proof
+   goes up, so an object whose proof upload failed can be found.
 6. **Receipt** per unit in `~/ke-archive/receipts/<recording>/<unit>.json`,
    indexed in `~/ke-archive/receipts/index.jsonl`.
 
@@ -57,8 +64,9 @@ stops the run before any import.
 - R2: `r2.py` writes only `joined/ke-no-clock-e5-20261130/{objects,proofs}/`,
   never replaces an object, and has no delete. Credentials stay on Jelly.
 - NAS: untouched.
-- Admission is re-checked against the live rows and staged lineage after the
-  build and before any upload.
+- Right before any upload, admission is re-checked with the plan's own exclusions
+  on live rows (identity, coverage by membership and time, receipts, staged
+  lineage, hand-built worklists).
 
 ## Deploy and run (Sunny)
 
