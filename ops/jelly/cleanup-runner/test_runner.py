@@ -2550,13 +2550,13 @@ class DayLoopTests(unittest.TestCase):
             # After stream 3: 5, 9, then 3; each stream's swaps alone first, then every lane.
             self.assertEqual(calls, [(5, True, False), (5, False, False), (9, True, False), (9, False, False),
                                      (3, True, False), (3, False, False)])
-            # A stall pauses only that stream's swaps: no swap pass, and its full walk plans no swaps.
+            # A stall pauses only that stream's swaps until its next full walk, which plans no swaps.
             calls.clear()
-            job.status['day_stalled'] = {'9': r.time.time()}
+            job.status['day_stalled'] = {'9': r.time.time() - 10 * r.SWAP_RECHECK_SEC}
             r.Runner.day_pick(job)
             self.assertEqual(calls, [(5, True, False), (5, False, False), (9, False, True), (3, True, False), (3, False, False)])
+            self.assertEqual(job.status['day_stalled'], {})
             calls.clear()
-            job.status['day_stalled'] = {'9': r.time.time() - r.SWAP_RECHECK_SEC}
             job.status['day_last_stream'] = 999  # a stream that left the windows: the walk wraps
             r.Runner.day_pick(job)
             self.assertEqual([c[0] for c in calls], [3, 3, 5, 5, 9, 9])

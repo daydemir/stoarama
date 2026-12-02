@@ -77,9 +77,9 @@ SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried af
 # A running day plan with no unfinished permitted unit and no change for this
 # long holds units the server will not permit now (a halted swap lane, a swap
 # whose re-check keeps retrying, a lane check): it is closed, its never-permitted
-# units are replanned. When it left a swap open, that stream's swaps pause for
-# SWAP_RECHECK_SEC (saved across restarts): its swap pass is skipped and its full
-# walk plans no swaps, so its collated and KE units still run.
+# units are replanned. When it left a swap open, that stream's swaps pause until
+# its next full walk (saved across restarts): its swap pass is skipped and that
+# walk plans no swaps, so its collated and KE units get a turn before its swaps.
 DAY_STALL_SEC = 1800
 # The server's refusal of a swap at its permit-time re-check (0306): it halts the
 # swap lane only, durably, whatever happens to its plan.
@@ -2131,7 +2131,7 @@ class Runner:
         idle = self.__dict__.setdefault('swap_idle', {})
         now = time.monotonic()
         stalled = self.status.get('day_stalled') or {}
-        paused = {sid for sid in streams if time.time() - stalled.get(str(sid), 0) < SWAP_RECHECK_SEC}
+        paused = {sid for sid in streams if str(sid) in stalled}
         waiting = self.swap_waiting()
         last = self.status.get('day_last_stream') or 0
         order = sorted(streams, key=lambda sid: (sid <= last, sid))
@@ -2145,6 +2145,10 @@ class Runner:
             prefix = ('kswap-' if swap else 'kday-') + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
             flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else ['--no-swaps'] if sid in paused else [])
+            if not swap and sid in paused:
+                # The stream's other lanes get this walk; its swaps resume after it.
+                stalled = {k: v for k, v in stalled.items() if k != str(sid)}
+                self.save(self.status.get('phase', 'day_dry_run'), day_stalled=stalled)
             if not self.prepare_stream(sid, ['--day-plans', *flags, '--max-plans', '1', '--max-units', str(units),
                                              '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
