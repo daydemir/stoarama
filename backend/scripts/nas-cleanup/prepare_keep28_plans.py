@@ -440,11 +440,9 @@ def day_stream_rows(w, psql):
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
- 'swap_covered',(SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id
-  FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
-  JOIN recording_clips c ON c.recording_id=r.id
-  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
-  WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v),
+ -- Interim (Dec 2): no keep-20 swap is planned on this build; 0303's cover read outran the statement
+ -- timeout on every large stream. #739 (0306) brings swaps back. Empty coverage plans no swap unit.
+ 'swap_covered','[]'::json,
  'collated',(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
   (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
