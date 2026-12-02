@@ -422,7 +422,7 @@ def day_digest(units):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def day_stream_rows(w, psql, swap_only=False):
+def day_stream_rows(w, psql, swap_only=False, no_swaps=False):
     """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
     when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
     outputs only a live R2 HEAD can release); the NAS-present clips near the live keep window whose
@@ -478,8 +478,9 @@ def day_stream_rows(w, psql, swap_only=False):
    FROM nas_cleanup_day_window(""" + str(sid) + """)),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13),
  'swap_halted',nas_cleanup_day_swap_halted(13) IS NOT NULL)""", psql)
-    if facts['swap_halted']:
-        # The swap lane is halted at a first mismatch (0306) until an audited lift: no coverage, no swap.
+    if facts['swap_halted'] or no_swaps:
+        # The swap lane is halted at a first mismatch (0306) until an audited lift, or the runner paused
+        # swaps after a stalled plan (--no-swaps): no coverage, no swap.
         facts['swap_covered'] = []
         return facts
     # Coverage is its own statement, so each read has the whole statement timeout: on the largest streams
@@ -833,7 +834,7 @@ def day_main(a, policy):
         ke = bool(policy[sid]['keep_everything'])
         if ke and not a.ke_day:
             continue
-        facts = day_stream_rows(policy[sid], a.psql, a.swap_only)
+        facts = day_stream_rows(policy[sid], a.psql, a.swap_only, a.no_swaps)
         # A live or rollback GSS source is held by SQL; the server's own live R2 HEAD proof is the only
         # authority that releases it, so the preparer asks before it plans. A pre-filter failure holds.
         gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7] and not c[3]])
@@ -1008,12 +1009,13 @@ def main():
     ap.add_argument('--day-plans', action='store_true', help='prepare NAS-only day-directory plans')
     ap.add_argument('--ke-day', action='store_true', help="--day-plans: also prepare Keep Everything day units (NAS_CLEANUP_DAY_KE_ENABLED), each needing a live stitched survivor")
     ap.add_argument('--swap-only', action='store_true', help='--day-plans: prepare only keep-20 swap units (they run ahead of the other lanes)')
+    ap.add_argument('--no-swaps', action='store_true', help='--day-plans: prepare no keep-20 swap units (the runner paused swaps)')
     ap.add_argument('--max-units', type=int, default=5, help='--day-plans: cumulative trial bound; units already claimed by live or deleted day plans count too (1..1000)')
     a = ap.parse_args()
     if a.max_bytes is None:
         a.max_bytes = 10e9 if a.day_plans else MAX_PLAN_BYTES
-    if a.swap_only and not a.day_plans:
-        raise SystemExit('--swap-only needs --day-plans')
+    if (a.swap_only or a.no_swaps) and not a.day_plans or a.swap_only and a.no_swaps:
+        raise SystemExit('--swap-only and --no-swaps each need --day-plans, and exclude each other')
     if a.summary_only and (a.submit or len(a.stream) != 1):
         raise SystemExit('--summary-only requires exactly one stream and no --submit')
     if not 1 <= a.max_items <= MAX_PLAN_ITEMS or not 0 < a.max_bytes <= MAX_PLAN_BYTES or a.max_plans < 0 or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}', a.label_prefix):

@@ -2497,15 +2497,53 @@ class DayLoopTests(unittest.TestCase):
                     with self.assertRaises(StopIteration):
                         r.Runner.day_monitor(job, 77)
                 self.assertNotIn('day-plans/77/close', job.events)
-        # A unit permitted between the stall read and the pause stops the close.
-        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+
+    def test_no_close_path_lifts_the_server_halt_of_an_unfinished_unit(self):
+        swap_refusal = r.DAY_SWAP_HALT_REFUSAL + 'catalogued clip is held'
+        absent = dict(state='client_refused', attempt=1, refusal='permitted directory is absent', receipts=[
+            dict(attempt=1, outcome='refused', media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
+                 remaining_files=0, refusal='permitted directory is absent', client_version='v')])
+        for unit, closes in ((dict(state='pending', attempt=1), False),      # partial receipt
+                             (dict(state='permitted', attempt=1), False),    # expired, no receipt
+                             (dict(state='refused', attempt=1, refusal='a resumed re-check failed'), False),
+                             (dict(state='refused', attempt=1, refusal=swap_refusal), True),
+                             (dict(state='deleted', attempt=1), True),
+                             (absent, True),
+                             (dict(state='pending', attempt=0), True)):
+            for mode in ('enabled', 'paused', 'retired'):
+                with self.subTest(unit=unit['state'], refusal=unit.get('refusal'), mode=mode), tempfile.TemporaryDirectory() as root, \
+                        patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+                    job = FakeDayRunner(root)
+                    job.alert = lambda subject: job.events.append('alert')
+                    job.day.update(mode=mode, approved_until=(NOW - timedelta(hours=1)).isoformat())
+                    job.day['units'][0].update(dict(refusal='', receipts=[]), **unit)
+                    job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'])
+                    if closes:
+                        r.Runner.day_finish(job, job.day_plan(77))
+                        self.assertIsNone(job.status['current_day_plan'])
+                        self.assertEqual(job.day['mode'], 'retired')
+                    else:
+                        with self.assertRaisesRegex(r.Halt, 'permitted day unit did not finish'):
+                            r.Runner.day_finish(job, job.day_plan(77))
+                        self.assertNotIn('day-plans/77/close', job.events)
+
+    def test_paused_swaps_leave_the_full_walk_without_swaps(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
-            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
-            p = copy.deepcopy(job.day)
-            job.day['units'][0].update(state='pending', attempt=1)
-            with self.assertRaisesRegex(r.Halt, 'stalled day plan'):
-                r.Runner.day_finish(job, p, stalled=True)
-            self.assertNotIn('day-plans/77/close', job.events)
+            calls = []
+            job.day_trial_bound = lambda: 1
+            job.trial_bound_override = lambda: (1, 1)
+            job.swap_waiting = lambda: set(job.windows)
+            job.prepare_stream = lambda sid, args, exclusions: calls.append(args) or False
+            job.swap_paused_at = r.time.monotonic()
+            r.Runner.day_pick(job)
+            self.assertTrue(calls)
+            self.assertTrue(all('--no-swaps' in a and '--swap-only' not in a for a in calls))
+            calls.clear()
+            job.swap_paused_at = r.time.monotonic() - r.SWAP_RECHECK_SEC
+            r.Runner.day_pick(job)
+            self.assertTrue(any('--swap-only' in a for a in calls))
+            self.assertFalse(any('--no-swaps' in a for a in calls))
 
     def test_an_absent_refusal_beside_a_partial_unit_stops(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):

@@ -461,6 +461,11 @@ class DayPlanTests(unittest.TestCase):
         with patch.object(k, 'query', side_effect=lambda q, psql: halted.append(q) or {'swap_halted': True}):
             self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True)['swap_covered'], [])
         self.assertEqual(len(halted), 1)
+        # Swaps the runner paused after a stalled plan (--no-swaps): no coverage read either.
+        paused = []
+        with patch.object(k, 'query', side_effect=lambda q, psql: paused.append(q) or {'swap_halted': False}):
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', False, True)['swap_covered'], [])
+        self.assertEqual(len(paused), 1)
         # Coverage is its own statement, with its own statement timeout.
         self.assertEqual(swap_covers, full_covers)
         self.assertIn('nas_cleanup_day_swap_covers', swap_covers)
@@ -644,7 +649,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
     def test_day_main_adopts_and_records_the_receipt(self):
         detail = dict(id=11, label=self.plan['label'], plan_sha256=self.plan['plan_sha256'], mode='dry_run', policy_sha256=k.POLICY_SHA,
                       files=2, bytes=300, units=[dict(u, state='pending', receipts=[]) for u in self.plan['units']])
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[293], psql='psql', swap_only=False, summary_only=False, max_plans=1,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[293], psql='psql', swap_only=False, no_swaps=False, summary_only=False, max_plans=1,
                             label_prefix='kday-x', submit=True, api='https://example.invalid', r2prune=None, bucket='stoarama')
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', return_value={}), \
@@ -662,7 +667,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
         # larger ceiling, so the server balance wins for units and the flags'
         # 100 bytes bound still caps bytes. A unit too large for what is left is
         # skipped, not a stop.
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % (i + 1), 'stream_id': 9, 'files': 1, 'bytes': n,
                   'names': [{'name': 'p.mp4', 'size_bytes': n}]} for i, n in enumerate((1, 90, 10, 20, 30))]
@@ -683,7 +688,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
 
     def test_the_preparers_own_bound_is_an_additional_min(self):
         # The server has plenty left; --max-units/--max-bytes stay the ceiling.
-        a = SimpleNamespace(max_units=2, max_bytes=50, out=None, stream=[9], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=2, max_bytes=50, out=None, stream=[9], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
                  for n in range(1, 5)]
@@ -701,7 +706,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
     def test_a_drained_server_balance_prepares_nothing(self):
         # Either side of the balance at zero means the pilot is spent: the run
         # lists what it may and admits no unit, never inventing its own numbers.
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x', 'local_date': '2026-09-01', 'stream_id': 9, 'files': 1, 'bytes': 10}]
         facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True)
@@ -725,7 +730,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
                 k.day_pilot_balance('https://example.invalid')
 
     def test_day_main_prepares_only_requested_lanes_under_the_trial_bound(self):
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama',
                             ke_day=False)
         policy = {5: {'keep_everything': True}, 9: {'keep_everything': False}, 6: {'keep_everything': False}}
@@ -733,7 +738,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
         units = [{'relative_dir': 'a/x', 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
                  for n in range(1, 9)]
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
-             patch.object(k, 'day_stream_rows', side_effect=lambda w, psql, swap_only: w), patch('builtins.print'), \
+             patch.object(k, 'day_stream_rows', side_effect=lambda w, psql, swap_only, no_swaps: w), patch('builtins.print'), \
              patch.object(k, 'day_pilot_balance', return_value=(5, 10e9)), \
              patch.object(k, 'day_units', side_effect=lambda w, f, facts, gss_held=None, ke_held=None, swap_only=False: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
             a.out = out

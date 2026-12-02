@@ -74,18 +74,15 @@ TRIAL_MAX_UNITS = 5
 TRIAL_MAX_BYTES = 10 * 10**9
 DAY_PLAN_DIR = re.compile(r'k(?:day|swap)-([0-9]{8}-[0-9]{6})-s([0-9]+)')
 SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried after this; stitched copies land continuously.
-# A running day plan whose every unit is never permitted or deleted, with no
-# change for this long, holds units the server will not permit now (a halted swap
-# lane, a swap whose re-check keeps retrying, a lane check): it is closed, its
-# never-permitted units are replanned, and swap passes pause for SWAP_RECHECK_SEC
-# so the other lanes get the next picks. A plan with any other permitted unit
-# (partial, in flight, refused) is never closed this way.
+# A running day plan with no unfinished permitted unit and no change for this
+# long holds units the server will not permit now (a halted swap lane, a swap
+# whose re-check keeps retrying, a lane check): it is closed, its never-permitted
+# units are replanned, and swaps pause for SWAP_RECHECK_SEC (swap passes, and
+# swaps in the other passes) so the collated and KE lanes get the next picks.
 DAY_STALL_SEC = 1800
-
-
-def day_settled(plan):
-    """Every unit was never permitted or finished deleting: closing loses no receipt or halt."""
-    return all(u['attempt'] == 0 or u['state'] == 'deleted' for u in plan['units'])
+# The server's refusal of a swap at its permit-time re-check (0306): it halts the
+# swap lane only, durably, whatever happens to its plan.
+DAY_SWAP_HALT_REFUSAL = 'keep-20 swap failed its permit-time re-check; the swap lane halts: '
 AWS = Path.home() / 'aws-cli' / 'aws'
 RESTORE_SAMPLE = 20
 # Bound the entire sample, not just reads which produce output.
@@ -481,6 +478,14 @@ def day_absent(u):
     return (u['attempt'] == 1 and DAY_ABSENT_REFUSAL.fullmatch(u.get('refusal') or '') is not None
             and len(receipts) == 1 and receipts[0].get('outcome') == 'refused'
             and all(receipts[0].get(k) == 0 for k in ('media_files', 'media_bytes', 'sidecar_files', 'sidecar_bytes')))
+
+
+def day_unfinished(u):
+    """A permitted unit whose receipts leave the server's day-lane halt standing (nasCleanupDayHaltSQL):
+    not deleted, not an absent refusal, and not a swap refused at its re-check (the swap lane's own halt).
+    Closing its plan would lift that halt, so no plan holding one is ever closed."""
+    return u['attempt'] > 0 and not (u['state'] == 'deleted' or u['state'] == 'client_refused' and day_absent(u)
+                                     or u['state'] == 'refused' and (u.get('refusal') or '').startswith(DAY_SWAP_HALT_REFUSAL))
 
 
 def day_state(plan, now):
@@ -2134,7 +2139,7 @@ class Runner:
                 continue
             prefix = ('kswap-' if swap else 'kday-') + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
-            flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else [])
+            flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else ['--no-swaps'] if paused else [])
             if not self.prepare_stream(sid, ['--day-plans', *flags, '--max-plans', '1', '--max-units', str(units),
                                              '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
@@ -2230,11 +2235,11 @@ class Runner:
                 self.day_finish(p)
                 return
             progress = [(u['state'], u['attempt'], len(u.get('receipts') or [])) for u in p['units']]
-            if progress != seen or not day_settled(p):
+            if progress != seen or any(day_unfinished(u) for u in p['units']):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
                 self.swap_paused_at = time.monotonic()
-                self.day_finish(p, stalled=True)
+                self.day_finish(p)
                 return
             active = self.active()
             require(not active['plans'] and active['batches'] == 0 and active['day_plans'] in ([], [pid]),
@@ -2242,7 +2247,7 @@ class Runner:
             self.save('day_running', day_deleted_files=p['deleted_media_files'], day_deleted_bytes=p['deleted_media_bytes'])
             time.sleep(60)
 
-    def day_finish(self, p, stalled=False):
+    def day_finish(self, p):
         """Pause, let live permits expire with their receipts, then close."""
         pid, state = p['id'], day_state(p, utcnow())
         if p['mode'] == 'enabled':
@@ -2258,8 +2263,10 @@ class Runner:
         require(p['plan_sha256'] == self.status.get('started_day_plan_sha256', p['plan_sha256']), 'day plan digest differs')
         state = day_state(p, utcnow())
         require(state != 'anomaly', 'NAS client refused a permitted directory-day; owner review required')
-        # A unit permitted between the stall read and the pause must have finished.
-        require(not stalled or day_settled(p), 'a stalled day plan has a permitted unit without a deleted receipt; owner review required')
+        # Every close path (done, stopped, expired, stalled, a restart): a permitted
+        # unit that neither deleted nor was refused absent or as a swap keeps the
+        # server's lane halt, so it STOPs for the owner instead of a close.
+        require(not any(day_unfinished(u) for u in p['units']), 'a permitted day unit did not finish; owner review required')
         excluded = dict(self.status.get(DAY_EXCLUSIONS) or {})
         if state == 'absent':
             # The NAS differs from the catalogue for this stream: its day lane
