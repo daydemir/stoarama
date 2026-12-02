@@ -64,8 +64,9 @@ experimental stitching repairs, `clock-prestitch-*` batches, and
   `joined/<batch>/`. Server (`NASR2ServedCopyPath`) and client
   (`served_copy_batch`) apply the same rule.
 - Queue: run `stoaramactl nas-r2-copy queue-served` (dry run), then
-  `--apply`. The dry run already allocates the identity-only source rows,
-  so it validates exactly the items `--apply` queues. It queues live served keys that have no catalogue route
+  `--apply`. The dry run is read-only: its `unrouted` count is what
+  `--apply` allocates and queues, each item through ordinary admission
+  (refusals are listed, never fatal). It queues live served keys that have no catalogue route
   (neither a `recording_joined_artifacts` row nor an unreserved collation
   output) and no served queue row yet. Each item passes ordinary manifest
   admission. Rerunning it after a new generation publishes queues only what
