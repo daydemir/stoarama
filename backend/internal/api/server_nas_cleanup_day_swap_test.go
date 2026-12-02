@@ -158,9 +158,10 @@ COMMIT`, covered))
 	}
 }
 
-// Only the swap-day release is permitted a swap, and its permit lists covers.
-// Another release's attempt leaves the unit untouched.
-func TestNASCleanupDaySwapPermit(t *testing.T) {
+// daySwapEnabled admits and enables the fixture's swap unit, and returns the
+// permit call and the unit's (state, attempt, pilot spend).
+func daySwapEnabled(t *testing.T) (*pgxpool.Pool, func(string, ...any), nasCleanupDayUnit, string,
+	func(string) *httptest.ResponseRecorder, func() (string, int, int64)) {
 	pool, exec, unit, covered, _ := daySwapFixture(t)
 	ctx := context.Background()
 	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}}
@@ -192,6 +193,13 @@ func TestNASCleanupDaySwapPermit(t *testing.T) {
 		}
 		return
 	}
+	return pool, exec, unit, covered, permit, state
+}
+
+// Only the swap-day release is permitted a swap, and its permit lists covers.
+// Another release's attempt leaves the unit untouched.
+func TestNASCleanupDaySwapPermit(t *testing.T) {
+	_, _, unit, covered, permit, state := daySwapEnabled(t)
 	for _, version := range []string{nasLiveWindowDayClientVersion, nasDayInventoryClientVersion} {
 		if w := permit(version); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDaySwapClientBlock) {
 			t.Fatalf("%s was permitted a swap: %d %s", version, w.Code, w.Body)
@@ -226,6 +234,22 @@ func TestNASCleanupDaySwapPermit(t *testing.T) {
 		{Attempt: 2, Outcome: nasCleanupDayDeleted, MediaFiles: 2, MediaBytes: 300, ClientVersion: nasSwapDayClientVersion}}}
 	if files, bytes := cleanupDayDeletedMedia([]nasCleanupDayStatusUnit{status}); files != 2 || bytes != 300 {
 		t.Fatalf("swap deleted media %d files %d bytes", files, bytes)
+	}
+}
+
+// A swap re-checks every stitched copy at permit time: a source-held clip whose
+// second copy appeared off the NAS after enable is refused, never permitted.
+func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
+	pool, exec, _, _, permit, state := daySwapEnabled(t)
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
+	daySwapOutput(t, context.Background(), pool, 9, 90, false, 1)
+	permit(nasSwapDayClientVersion)
+	var refusal string
+	if err := pool.QueryRow(context.Background(), `SELECT refusal FROM nas_cleanup_day_units`).Scan(&refusal); err != nil {
+		t.Fatal(err)
+	}
+	if st, attempt, spent := state(); st != "refused" || attempt != 0 || spent != 0 || refusal != "catalogued clip is held" {
+		t.Fatalf("a swap whose stitched copy left the NAS after enable: %s %d %d %q", st, attempt, spent, refusal)
 	}
 }
 
@@ -280,6 +304,47 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	}
 	if !held(3, false) {
 		t.Fatal("a GSS source whose stitched copy is off the NAS is not held")
+	}
+	// A pin the latest roster load did not serve live proves nothing (0300's
+	// held_without_proof answers the same unknown row): held.
+	replica(`DELETE FROM gss_public_generation_pin`)
+	if !held(1, false) {
+		t.Fatal("an unattributed GSS hold was waived under an unproven pin")
+	}
+	replica(`INSERT INTO gss_public_generation_pin(generation) VALUES('` + dayGSSLive + `')`)
+	// An attributed live generation with no recorded output is not the
+	// unattributed hold: held, whatever the NAS holds.
+	replica(`INSERT INTO nas_cleanup_gss_source_generation_clips(generation,clip_id) VALUES('` + dayGSSLive + `',1)`)
+	if !held(1, false) {
+		t.Fatal("an attributed GSS source with no recorded output was waived")
+	}
+	// Its recorded object must be a stitched copy of the clip at the registry's
+	// exact key AND size.
+	replica(`INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes,etag)
+ SELECT '` + dayGSSLive + `',object_key,1,size_bytes+1,'' FROM recording_collation_outputs WHERE id=7`)
+	if !held(1, false) {
+		t.Fatal("a GSS object at another size than its stitched copy was waived")
+	}
+	replica(`UPDATE nas_cleanup_gss_source_outputs SET size_bytes=150 WHERE clip_id=1`)
+	if held(1, false) {
+		t.Fatal("a GSS object that is the clip's on-NAS stitched copy at its exact size is held")
+	}
+	// The same attributed clip under an unproven pin: held.
+	replica(`DELETE FROM gss_public_generation_pin`)
+	if !held(1, false) {
+		t.Fatal("an attributed GSS source was waived under an unproven pin")
+	}
+	replica(`INSERT INTO gss_public_generation_pin(generation) VALUES('` + dayGSSLive + `')`)
+	// A known GSS object that is no collated output (an R2-only delivery
+	// object): held, though every stitched copy is on the NAS.
+	replica(`UPDATE nas_cleanup_gss_source_outputs SET object_key='datasets/global-street-scores-delivery/47/assets/r2-only' WHERE clip_id=1`)
+	if !held(1, false) {
+		t.Fatal("a GSS source of an R2-only object was waived")
+	}
+	replica(`DELETE FROM nas_cleanup_gss_source_outputs`)
+	replica(`DELETE FROM nas_cleanup_gss_source_generation_clips`)
+	if held(1, false) {
+		t.Fatal("fixture: clip 1 should be the waived unattributed hold again")
 	}
 	// A second stitched copy off the NAS keeps it; acked at another size too.
 	daySwapOutput(t, ctx, pool, 9, 90, false, 1)

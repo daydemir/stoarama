@@ -69,14 +69,34 @@ CREATE FUNCTION nas_cleanup_day_swap_sources_on_nas(clip bigint) RETURNS boolean
    AND NOT nas_cleanup_day_swap_output_on_nas(o.id))
 $$;
 
+-- The clip's GSS hold (nas_cleanup_day_gss_live, 0300) is one a swap may waive:
+-- none, or the current pin is proven by the latest roster load (0300's
+-- "unproven" test, so held_without_proof never waives) and every row is either
+-- - a known live or rollback object that is itself a collated output naming the
+--   clip, at the registry's exact object key AND size, or
+-- - the unattributed historical hold itself: generation '', a 0261 hold, and no
+--   generation attribution for the clip at all.
+-- Any other row - an attributed generation with no recorded output, an unknown
+-- object, a NULL anywhere - refuses (IS NOT TRUE fails closed).
+CREATE FUNCTION nas_cleanup_day_swap_gss_waivable(clip bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT NOT EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip))
+  OR (EXISTS(SELECT 1 FROM (SELECT l.live_generation FROM nas_cleanup_gss_roster_loads l ORDER BY l.id DESC LIMIT 1) l
+    JOIN gss_public_generation_pin p ON p.generation=l.live_generation)
+   AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip) g WHERE (CASE WHEN g.object_known
+    THEN EXISTS(SELECT 1 FROM recording_collation_outputs o WHERE o.object_key=g.object_key
+     AND o.size_bytes=g.size_bytes AND o.source_clip_ids @> ARRAY[clip])
+    ELSE g.generation='' AND EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds h WHERE h.clip_id=clip)
+     AND NOT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips sc WHERE sc.clip_id=clip) END) IS NOT TRUE))
+$$;
+
 -- A keep-20 swap's raw-clip hold. Keep Everything: unchanged (the KE predicate;
 -- the server adds its live R2 survivor proof). Otherwise every 0289 refusal
 -- stays except two, each waived only while every stitched copy of the clip stays
--- on the NAS: an unreleased delivery source hold, and the GSS hold
--- (nas_cleanup_day_gss_live) - where an attributed live or rollback object must
--- itself be one of those copies, and an unattributed one is decided by them.
--- Incident holds and a raw clip that is itself delivered (path, content or
--- object key: nas_cleanup_day_delivery_held) always refuse.
+-- on the NAS: an unreleased delivery source hold, and a GSS hold
+-- nas_cleanup_day_swap_gss_waivable allows. Incident holds and a raw clip that
+-- is itself delivered (path, content or object key:
+-- nas_cleanup_day_delivery_held) always refuse. The server reads this and the
+-- covers in one statement, so both see one snapshot.
 CREATE FUNCTION nas_cleanup_day_swap_clip_held(clip bigint, keep_everything boolean) RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT CASE WHEN keep_everything THEN nas_cleanup_day_ke_clip_held(clip) ELSE
   EXISTS(SELECT 1 FROM nas_cleanup_incident_sources h WHERE h.clip_id=clip)
@@ -84,7 +104,5 @@ CREATE FUNCTION nas_cleanup_day_swap_clip_held(clip bigint, keep_everything bool
   OR nas_cleanup_day_delivery_held(clip)
   OR ((EXISTS(SELECT 1 FROM delivery_nas_source_holds h WHERE h.clip_id=clip AND NOT delivery_nas_source_hold_released(clip))
     OR EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip)))
-   AND NOT (nas_cleanup_day_swap_sources_on_nas(clip)
-    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip) g WHERE g.object_known
-     AND NOT EXISTS(SELECT 1 FROM recording_collation_outputs o WHERE o.object_key=g.object_key AND o.source_clip_ids @> ARRAY[clip])))) END
+   AND (nas_cleanup_day_swap_sources_on_nas(clip) AND nas_cleanup_day_swap_gss_waivable(clip)) IS NOT TRUE) END
 $$;

@@ -245,9 +245,15 @@ type nasCleanupDayCover struct {
 // source_clip_ids name the clip, present on the NAS at its exact path and size
 // (a joined ACK or a verified delivery receipt) and never removed by cleanup. A
 // delivery hold keeps an output on the NAS, so a held output covers too.
-func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, clips []int64) ([]nasCleanupDayCover, error) {
-	rows, err := q.Query(ctx, `SELECT c.id,v.relative_path,v.size_bytes FROM unnest($1::bigint[]) c(id)
- LEFT JOIN nas_cleanup_day_swap_covers($1::bigint[]) v ON v.clip_id=c.id ORDER BY v.relative_path,c.id`, clips)
+//
+// The same statement refuses when any dated clip is held by the swap predicate
+// (nas_cleanup_day_swap_clip_held, 0306), whose source-hold waiver requires
+// every stitched copy on the NAS: one statement is one snapshot, so the covers
+// the permit carries are the copies that waiver saw.
+func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, dated, clips []int64, keepEverything bool) ([]nasCleanupDayCover, error) {
+	rows, err := q.Query(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_swap_clip_held(id,$3)),
+ c.id,v.relative_path,v.size_bytes FROM unnest($2::bigint[]) c(id)
+ LEFT JOIN nas_cleanup_day_swap_covers($2::bigint[]) v ON v.clip_id=c.id ORDER BY v.relative_path,c.id`, dated, clips, keepEverything)
 	if err != nil {
 		return nil, err
 	}
@@ -255,11 +261,15 @@ func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, clips []int6
 	var covers []nasCleanupDayCover
 	var uncovered []int64
 	for rows.Next() {
+		var held bool
 		var clip int64
 		var rel *string
 		var size *int64
-		if err := rows.Scan(&clip, &rel, &size); err != nil {
+		if err := rows.Scan(&held, &clip, &rel, &size); err != nil {
 			return nil, err
+		}
+		if held {
+			return nil, errors.New("catalogued clip is held")
 		}
 		switch {
 		case rel == nil || size == nil:
@@ -698,17 +708,16 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	}
 	// Every 0261 refusal except the GSS hold: incident, delivery source and
 	// delivery path holds, and a live R2 counterpart for Keep Everything. A
-	// keep-20 swap reads its own predicate (0306): a GSS or delivery source hold
-	// leaves only while every stitched copy of the clip stays on the NAS.
-	heldSQL := `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`
-	if swap {
-		heldSQL = `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_swap_clip_held(id,$2))`
-	}
-	if err := q.QueryRow(ctx, heldSQL, dated, w.KeepEverything).Scan(&held); err != nil {
-		return nil, nil, err
-	}
-	if held {
-		return nil, nil, errors.New("catalogued clip is held")
+	// keep-20 swap reads its own predicate (0306) in the statement that reads
+	// its covers (cleanupDaySwapCovers): a GSS or delivery source hold leaves
+	// only while every stitched copy of the clip stays on the NAS.
+	if !swap {
+		if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`, dated, w.KeepEverything).Scan(&held); err != nil {
+			return nil, nil, err
+		}
+		if held {
+			return nil, nil, errors.New("catalogued clip is held")
+		}
 	}
 	if !w.KeepEverything && !swap {
 		gssHeld, err := cleanupDayGSSHeld(ctx, q, store, dated, proof)
@@ -768,7 +777,7 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	}
 	// A swap's named raw clips leave only against their stitched copies on the
 	// NAS; the permit carries those covers for the client to check first.
-	covers, err := cleanupDaySwapCovers(ctx, q, kept)
+	covers, err := cleanupDaySwapCovers(ctx, q, dated, kept, w.KeepEverything)
 	if err != nil {
 		return nil, nil, err
 	}
