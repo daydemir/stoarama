@@ -528,7 +528,9 @@ func TestNASR2CopyQueueRegisteredDelivery(t *testing.T) {
  CREATE TABLE recording_collation_outputs(id bigint PRIMARY KEY,collation_hour_id bigint,nas_relative_path text,object_key text,sha256 text,size_bytes bigint,start_at timestamptz,end_at timestamptz,source_clip_ids bigint[],r2_verified_at timestamptz);
  CREATE FUNCTION nas_delivery_allowed(bigint,text,bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
  INSERT INTO recording_collation_hours VALUES(1,2,'2026-09-20',1,2);
- ALTER TABLE r2_object_retirements ADD COLUMN bucket text, ADD COLUMN object_key text;`); err != nil {
+ ALTER TABLE r2_object_retirements ADD COLUMN id bigserial, ADD COLUMN bucket text, ADD COLUMN object_key text,
+  ADD COLUMN size_bytes bigint, ADD COLUMN sha256 text, ADD COLUMN retired_at timestamptz DEFAULT now();
+ CREATE TABLE r2_retirement_restorations(retirement_id bigint, verified_at timestamptz);`); err != nil {
 		t.Fatal(err)
 	}
 	item := items[0]
