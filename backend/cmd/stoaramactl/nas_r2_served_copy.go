@@ -32,7 +32,7 @@ type nasServedQueueSummary struct {
 	Applied    bool     `json:"applied"`
 }
 
-// queueNASR2ServedCopy allocates a source ID to, and with apply queues, every
+// queueNASR2ServedCopy with apply allocates a source ID to, and queues, every
 // live served file with no usable catalogue route and no served queue row yet. It is the served registry minus what the
 // queue already holds, so a rerun queues only what a new generation added.
 // Each item passes the same admission as a reviewed manifest item; one refused
@@ -47,13 +47,15 @@ func queueNASR2ServedCopy(ctx context.Context, pool *pgxpool.Pool, bucket string
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM (`+api.NASR2ServedCopyUnroutedSQL+`) x`, bucket).Scan(&sum.Unrouted); err != nil {
 			return err
 		}
-		// Source IDs are identity only, so even a dry run allocates them: it then
-		// validates exactly the items --apply would queue.
-		tag, err := tx.Exec(ctx, api.NASR2ServedCopyAllocateSQL, bucket)
-		if err != nil {
-			return err
+		// A dry run is read-only, so it allocates nothing: it reports the
+		// unrouted files --apply allocates, queues and validates one by one.
+		if apply {
+			tag, err := tx.Exec(ctx, api.NASR2ServedCopyAllocateSQL, bucket)
+			if err != nil {
+				return err
+			}
+			sum.Allocated = tag.RowsAffected()
 		}
-		sum.Allocated = tag.RowsAffected()
 		rows, err := tx.Query(ctx, api.NASR2ServedCopyCandidatesSQL, bucket)
 		if err != nil {
 			return err
