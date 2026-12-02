@@ -410,9 +410,9 @@ def day_digest(units):
 
 def day_stream_rows(w, psql):
     """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
-    when the NAS last reported it, whether it is a source of a live or rollback GSS generation (whose
-    outputs only a live R2 HEAD can release), and for a NAS-present clip near the live keep window whether
-    a stitched copy verifiably stays on the NAS (0302 nas_cleanup_day_swap_covers, the server's swap rule);
+    when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
+    outputs only a live R2 HEAD can release); the NAS-present clips near the live keep window whose
+    stitched copy verifiably stays on the NAS (0302 nas_cleanup_day_swap_covers, the server's swap rule);
     the units a live or deleted day plan already claimed; whether
     a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's live
     keep window from the served ledger authority (0290: first-3 .. last+3 inclusive); and whether a
@@ -422,13 +422,15 @@ def day_stream_rows(w, psql):
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   nas_cleanup_day_clip_held_base(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
   (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
-  EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)),
-  f.size_bytes IS NOT NULL AND c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days'
-   AND EXISTS(SELECT 1 FROM nas_cleanup_day_swap_covers(c.id)))),'[]')
+  EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)))),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
-  LEFT JOIN nas_cleanup_day_window(""" + str(sid) + """) w ON true
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
+ 'swap_covered',(SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id
+  FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
+  JOIN recording_clips c ON c.recording_id=r.id
+  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v),
  'collated',(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
   (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
@@ -600,8 +602,8 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
     gss_held = None if gss_held is None else set(gss_held)
     ke_held = None if ke_held is None else set(ke_held)
     groups, refused = defaultdict(list), set()
-    covered = set()
-    for path, a, b, held, size, cid, seen, gss_live, cover in facts['clips']:
+    covered = set(facts.get('swap_covered') or ())
+    for path, a, b, held, size, cid, seen, gss_live in facts['clips']:
         directory, name = path.rsplit('/', 1) if '/' in path else ('', path)
         if not (DAY_PLAZA_DIR.fullmatch(directory) or DAY_FLAT_DIR.fullmatch(directory)) or folders.get(folder_key(directory)) != sid:
             continue
@@ -619,8 +621,6 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         if ke and size >= 0 and (ke_held is None or cid in ke_held):
             held = True
         groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen))
-        if cover:
-            covered.add(cid)
     # Swaps: raw days inside or adjacent to the window, naming only covered, unheld, NAS-present clips.
     swaps = []
     for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0])):

@@ -1844,7 +1844,7 @@ class Runner:
         units = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
             (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke,(x->>'swap')::boolean swap
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
-          c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside FROM u
+          c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap FROM u
             JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
             WHERE left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0
               AND CASE WHEN u.swap THEN EXISTS(SELECT 1 FROM jsonb_array_elements(u.names) n WHERE c.display_path=u.dir||'/'||(n->>'name'))
@@ -1853,6 +1853,7 @@ class Runner:
         # rule): unlive, none whose own raw R2 object is live (a stitched output is not the same content);
         # mismatch, one whose catalogued and present NAS inventory sha256 differ; hashless, none with both.
         catalog = self.query(units + """,
+          cov AS (SELECT DISTINCT v.clip_id FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap)) v),
           o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
               (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
                 OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
@@ -1873,8 +1874,8 @@ class Runner:
               +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
             'named',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d),
-            'uncovered',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND u.swap
-              AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_swap_covers(c.id))),
+            'uncovered',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.swap
+              AND c.id NOT IN (SELECT cov.clip_id FROM cov)),
             'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
             'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
             'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed),

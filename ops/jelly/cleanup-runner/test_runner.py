@@ -2082,7 +2082,7 @@ class DayVerifyTests(unittest.TestCase):
             j.day_catalog(plan)
         payload = json.loads(r.base64.b64decode(r.re.search(r"decode\('([^']+)'", sql[0])[1]))
         self.assertEqual([u['swap'] for u in payload], [True])
-        self.assertIn('nas_cleanup_day_swap_covers(c.id)', sql[0])
+        self.assertIn('nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap))', sql[0])
         # Every catalog query reads the same clip set: a swap's named clips only.
         self.assertTrue(all("CASE WHEN u.swap THEN" in q for q in sql))
         # A swap names its clips, so it never queues a directory-day inventory.

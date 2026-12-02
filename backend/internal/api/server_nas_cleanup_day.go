@@ -245,7 +245,7 @@ type nasCleanupDayCover struct {
 // (a joined ACK or a verified delivery receipt) and never removed by cleanup.
 func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, clips []int64) ([]nasCleanupDayCover, error) {
 	rows, err := q.Query(ctx, `SELECT c.id,v.relative_path,v.size_bytes FROM unnest($1::bigint[]) c(id)
- LEFT JOIN LATERAL nas_cleanup_day_swap_covers(c.id) v ON true ORDER BY v.relative_path,c.id`, clips)
+ LEFT JOIN nas_cleanup_day_swap_covers($1::bigint[]) v ON v.clip_id=c.id ORDER BY v.relative_path,c.id`, clips)
 	if err != nil {
 		return nil, err
 	}
