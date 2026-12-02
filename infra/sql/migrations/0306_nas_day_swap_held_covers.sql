@@ -93,13 +93,15 @@ $$;
 -- none, or the objects that actually cause it (0289's
 -- delivery_nas_source_hold_clip_objects: the clip's own held raw key, a held
 -- output naming it, an output the dependency ledger records) exist and every
--- one is a collated output naming the clip. A hold with no attributable
--- contributor, or one caused by the raw object itself, refuses.
+-- one is a collated output naming the clip, at the size every delivery keep
+-- hold on that key records. A hold with no attributable contributor, one caused
+-- by the raw object itself, or a held key at another size refuses.
 CREATE FUNCTION nas_cleanup_day_swap_delivery_waivable(clip bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT NOT EXISTS(SELECT 1 FROM delivery_nas_source_holds h WHERE h.clip_id=clip AND NOT delivery_nas_source_hold_released(clip))
   OR (EXISTS(SELECT 1 FROM delivery_nas_source_hold_clip_objects(clip))
    AND NOT EXISTS(SELECT 1 FROM delivery_nas_source_hold_clip_objects(clip) k WHERE NOT EXISTS(
-    SELECT 1 FROM recording_collation_outputs o WHERE o.object_key=k.object_key AND o.source_clip_ids @> ARRAY[clip])))
+    SELECT 1 FROM recording_collation_outputs o WHERE o.object_key=k.object_key AND o.source_clip_ids @> ARRAY[clip]
+     AND NOT EXISTS(SELECT 1 FROM delivery_keep_holds h WHERE h.object_key=k.object_key AND h.size_bytes IS DISTINCT FROM o.size_bytes))))
 $$;
 
 -- A keep-20 swap's raw-clip hold. Keep Everything: unchanged (the KE predicate;

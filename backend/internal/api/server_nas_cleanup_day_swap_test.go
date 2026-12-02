@@ -107,6 +107,22 @@ func TestNASCleanupDaySwapAdmission(t *testing.T) {
 		!strings.Contains(err.Error(), nasCleanupDaySwapUncoveredBlock+": clips 3") {
 		t.Fatalf("an uncovered clip qualified: %v", err)
 	}
+	// A swap deletes exactly its names: a name not on the NAS, one at another
+	// size, or a NAS file that is not the catalogued clip refuses the unit.
+	for _, names := range [][]nasCleanupDayName{
+		{dayMedia(d, "100000", 100), dayMedia(d, "100100", 200), dayMedia(d, "100500", 50)},
+		{dayMedia(d, "100000", 100), dayMedia(d, "100100", 201)},
+	} {
+		u := dayNamed(nasCleanupDayUnit{RelativeDir: unit.RelativeDir, LocalDate: swapDay, StreamID: 3}, names...)
+		if _, _, err := cleanupDayCheck(ctx, pool, u, nil, cleanupDayGSSProof{}); err == nil || err.Error() != nasCleanupDaySwapNamesBlock {
+			t.Fatalf("a swap with a mismatched name qualified: %v %v", names, err)
+		}
+	}
+	exec(`UPDATE recording_clips SET size_bytes=size_bytes+1 WHERE id=2`)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || err.Error() != nasCleanupDaySwapNamesBlock {
+		t.Fatalf("a NAS file that is not the catalogued clip qualified: %v", err)
+	}
+	exec(`UPDATE recording_clips SET size_bytes=size_bytes-1 WHERE id=2`)
 	// A verified delivery receipt at the output's exact path and size is NAS
 	// presence too; one at another size is not.
 	receipt := func(size int64) {
@@ -426,6 +442,13 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	if held(1, false) || !held(3, false) {
 		t.Fatal("delivery source hold: waived only while every stitched copy is on the NAS")
 	}
+	// A delivery keep hold on the copy's key at another size contradicts it.
+	replica(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,relative_path)
+ SELECT 'other',object_key,'etag',size_bytes+50,'live_file','' FROM recording_collation_outputs WHERE id=7`)
+	if !held(1, false) {
+		t.Fatal("a delivery hold at another size than its stitched copy was waived")
+	}
+	replica(`DELETE FROM delivery_keep_holds WHERE bucket='other'`)
 	// A contributor that is the raw clip's own object refuses (it is itself
 	// delivered, nas_cleanup_day_delivery_held, and no collated copy).
 	replica(`UPDATE recording_clips SET bucket='fixture',object_key='raw/1-own' WHERE id=1`)

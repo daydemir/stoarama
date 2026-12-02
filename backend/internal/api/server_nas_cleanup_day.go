@@ -96,6 +96,9 @@ const (
 	// permit's covers on the NAS before any unlink. The unit is left unchanged.
 	nasCleanupDaySwapClientBlock = "keep-20 swap unit needs the swap-day NAS client release"
 	nasCleanupDaySwapWindowBlock = "keep-20 swap coverage and the permit window disagree; retry"
+	// nasCleanupDaySwapNamesBlock: a swap deletes exactly its approved names,
+	// each present on the NAS at its named size, which is the catalogued size.
+	nasCleanupDaySwapNamesBlock = "keep-20 swap names a clip not present on the NAS at its named and catalogued size"
 	// nasCleanupDaySwapRecheckBlock: a swap failed its permit-time re-check. The
 	// unit is refused and recorded in nas_cleanup_day_swap_halts (0306), which
 	// halts the connection's day lane across plan expiry and replanning.
@@ -781,6 +784,16 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	}
 	if !swap {
 		return entries, nil, nil
+	}
+	// A swap deletes exactly its approved names: every one present at its named
+	// size, and that NAS file the catalogued clip (inventory size = catalogued
+	// size). Any name missing, resized or not the catalogued clip refuses the
+	// whole unit; at permit time that is the first-mismatch halt.
+	if len(kept) != len(u.Names) || slices.ContainsFunc(files, func(f present) bool {
+		_, ok := named[f.media.Name]
+		return ok && f.media.SizeBytes != f.catalogued
+	}) {
+		return nil, nil, errors.New(nasCleanupDaySwapNamesBlock)
 	}
 	// A swap's named raw clips leave only against their stitched copies on the
 	// NAS; the permit carries those covers for the client to check first.
