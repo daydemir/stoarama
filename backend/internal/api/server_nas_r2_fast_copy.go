@@ -23,7 +23,7 @@ const (
 	nasR2FastCopyLeaseTTL   = time.Hour
 	nasR2FastCopyBatchMax   = 64
 	nasR2FastCopyBatchSize  = 32
-	nasR2FastCopyHeadBudget = 1400 * time.Millisecond
+	nasR2FastCopyHeadBudget = 500 * time.Millisecond
 	nasR2FastCopyMaxWorkers = 32
 	// A fast-copy object must finish within one lease even at a slow 0.6 MB/s;
 	// a partial transfer restarts from zero, so larger objects would never land.
@@ -129,9 +129,8 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	// HEAD and signing run without database locks. Nothing is returned until
 	// the copy admission lock protects source revalidation and lease commit.
 	// One wave: every candidate HEADs in parallel within nasR2FastCopyHeadBudget,
-	// so the whole lease answers inside the NAS client's 2 s control deadline
-	// (R2_COPY_TIMEOUT). Two 750 ms waves left no slack, and a slow R2 HEAD
-	// from the API host granted nothing (every lease 503, Dec 2).
+	// leaving the rest of the 1.5 s control budget (nasR2CopyControlBudget) for
+	// the candidate read and the grant transaction.
 	var group errgroup.Group
 	group.SetLimit(nasR2FastCopyBatchMax)
 	for i := range candidates {
