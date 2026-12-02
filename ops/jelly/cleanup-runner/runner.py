@@ -2122,8 +2122,12 @@ class Runner:
                 latest[int(m[2])] = max(latest.get(int(m[2]), ('', d)), (m[1], d))
         waiting = set(self.windows) - set(latest)
         for sid, (_, d) in latest.items():
-            summary = json.loads((d / 'summary.json').read_text())
-            if summary['receipts'] or summary.get('swap_uncovered_bytes', 1) > 0:
+            # A scheduling hint only: an unreadable or malformed summary reads as unknown, never a STOP.
+            try:
+                summary = json.loads((d / 'summary.json').read_text())
+                if summary['receipts'] or summary.get('swap_uncovered_bytes', 1) > 0:
+                    waiting.add(sid)
+            except (OSError, ValueError, KeyError, TypeError):
                 waiting.add(sid)
         return waiting
 

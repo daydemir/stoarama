@@ -2321,6 +2321,9 @@ class DayLoopTests(unittest.TestCase):
             self.assertEqual(calls, [(3, False, 'kday')])
             (done / 'summary.json').write_text(json.dumps({'receipts': [], 'swap_uncovered_bytes': 7}))
             self.assertEqual(r.Runner.swap_waiting(job), {3, 5})  # 5's latest swap pass admitted a plan.
+            for bad in ('{', '{}', '{"receipts": [], "swap_uncovered_bytes": null}', '[]'):
+                (done / 'summary.json').write_text(bad)
+                self.assertEqual(r.Runner.swap_waiting(job), {3, 5})  # Unknown, never a STOP.
 
     def test_day_pick_fails_closed_without_a_gss_roster(self):
         with tempfile.TemporaryDirectory() as root:
