@@ -79,6 +79,32 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	if path, ok := NASR2ServedCopyPath(served.ObjectKey, served.SHA256, "folder/September/Sunday/2_hour_08_part_01.mp4"); !ok || path != served.RelativePath {
 		t.Fatalf("served path %q %t", path, ok)
 	}
+	// A collated output a retired cleanup plan confirmed deleted from the NAS may
+	// be copied back; a live plan or an unconfirmed deletion still refuses.
+	f.bucket.put(collated.ObjectKey, body)
+	for _, c := range []struct {
+		mode, state string
+		admitted    bool
+	}{{"retired", "deleted", true}, {"retired", "unverified", false}, {"retired", "keep", false}, {"paused", "deleted", false}} {
+		tx, err := BeginNASR2CopyTx(f.ctx, f.pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(f.ctx, `INSERT INTO nas_cleanup_plans(id,account_id,connection_id,label,report_sha256,manifest,plan_sha256,mode)
+ VALUES(900,47,13,'k28-deleted',repeat('a',64),jsonb_build_array(jsonb_build_object('kind','collated','source_id',$1::bigint)),repeat('b',64),$2)`, collated.SourceID, c.mode); err != nil {
+			tx.Rollback(f.ctx)
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(f.ctx, `INSERT INTO nas_cleanup_items(plan_id,ordinal,state,delete_ever_issued) VALUES(900,1,$1,true)`, c.state); err != nil {
+			tx.Rollback(f.ctx)
+			t.Fatal(err)
+		}
+		_, err = LoadNASR2CopySource(f.ctx, tx, collated)
+		tx.Rollback(f.ctx)
+		if (err == nil) != c.admitted {
+			t.Fatalf("%s plan with a %s item: admitted=%t err=%v", c.mode, c.state, err == nil, err)
+		}
+	}
 	policy, _, _ := Keep28Policy()
 	for _, item := range []NASR2CopyItem{collated, legacy, served} {
 		f.bucket.put(item.ObjectKey, body)

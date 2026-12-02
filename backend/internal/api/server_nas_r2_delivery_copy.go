@@ -71,7 +71,12 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
 	}
 	// Match every immutable field and apply the same exact-key reservation and
 	// cleanup hold vetoes as raw copy. A source outside the live window has
-	// already been rejected by the caller.
+	// already been rejected by the caller. A per-file cleanup reservation vetoes
+	// the copy unless its only reservations are deletions the NAS confirmed in a
+	// retired plan: the file is gone, and the keep window has since moved over it
+	// (Mooney, 2026-12-02: 488 in-window collated outputs keep-28 cleanup deleted
+	// on Nov 14/16 must return to the NAS before R2 may drop them). A live plan,
+	// an unconfirmed deletion or a missing item row still vetoes.
 	var exact bool
 	err := tx.QueryRow(ctx, `WITH source AS (`+sourceSQL+`)
  SELECT EXISTS(SELECT 1 FROM source x(recording_id,stream_id,object_key,relative_path,size_bytes,sha256,start_at,end_at,timezone,members)
@@ -80,7 +85,10 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
  AND cardinality(x.members)>0
  AND NOT EXISTS(SELECT 1 FROM unnest(x.members) member(id) LEFT JOIN recording_clips c ON c.id=member.id
  WHERE c.id IS NULL OR c.recording_id<>x.recording_id)
- AND NOT nas_cleanup_file_reserved($11,$1)
+ AND NOT EXISTS(SELECT 1 FROM nas_cleanup_plans p CROSS JOIN LATERAL jsonb_array_elements(p.manifest) WITH ORDINALITY e(value,n)
+ LEFT JOIN nas_cleanup_items ci ON ci.plan_id=p.id AND ci.ordinal=e.n
+ WHERE nas_cleanup_manifest_keys(p.manifest) @> ARRAY[$11||':'||$1::text] AND e.value->>'kind'=$11 AND (e.value->>'source_id')::bigint=$1
+ AND (p.mode<>'retired' OR ci.id IS NULL OR (ci.delete_ever_issued AND ci.state<>'deleted')))
  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_incident_roster i WHERE (i.kind=$11 AND i.source_id=$1) OR (i.bucket=$12 AND i.object_key=$4))
  AND NOT EXISTS(SELECT 1 FROM r2_retirement_reservations t WHERE (t.kind=$11 AND t.source_id=$1) OR (t.bucket=$12 AND t.object_key=$4))
  AND NOT EXISTS(SELECT 1 FROM r2_object_retirements t WHERE (t.kind=$11 AND t.source_id=$1) OR (t.bucket=$12 AND t.object_key=$4))
