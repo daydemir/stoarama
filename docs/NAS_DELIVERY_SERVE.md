@@ -181,14 +181,20 @@ whose sha256 differs; it keeps that partial for inspection.
 ## Relay settings (SCL's EC2)
 
 `infra/nas-delivery-relay/setup-relay.sh` sets up the relay. Run it once as root on the instance:
-- It downloads the pinned frps for the instance's architecture and checks the archive's sha256.
-- It creates the config below with a fresh 44-character key, and a hardened systemd unit. The unit
-  uses `DynamicUser`, so frps never runs as root, and passes the config in as a systemd credential.
-- It starts the service and prints the key once, for SCL to send us through a secure channel.
+- It downloads the pinned frps for the instance's architecture. It checks the sha256 of both the
+  archive and the binary, on every run.
+- It creates the config below with a fresh 44-character key. The key is never printed; SCL reads it
+  with `sudo grep auth.token /etc/frp/frps.toml` and sends it to us through a secure channel.
+- It runs `frps verify` on the config, and installs a hardened systemd unit. The unit uses
+  `DynamicUser`, so frps never runs as root, and passes the config in as a systemd credential.
+- It starts the service and checks that it is still running 3 seconds later.
 
-It only creates things. A rerun keeps what exists, prints no new key, and refuses a file that
-differs instead of replacing it. CI runs it under a scratch root against the real release, and
-`frps verify` checks the config it writes.
+It only creates things. A rerun keeps what exists. A config, unit, archive or binary that differs is
+refused, not replaced. CI runs the script under a scratch root against the real release.
+
+The tunnel's TLS (`transport.tls.enable`) encrypts traffic but frpc does not verify the relay's
+certificate, which is frp's default. Integrity still holds end to end: the downloader checks every
+file's sha256 against the published manifest and never keeps a file that differs.
 
 frps 0.71.1 (`frp_0.71.1_linux_arm64.tar.gz`, sha256
 `8edf590b0c396fa42f9c147121a76af83cfc2002b08f5aef0ea1008c43482019`) with `/etc/frp/frps.toml`:
