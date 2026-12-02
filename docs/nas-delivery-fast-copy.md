@@ -97,20 +97,24 @@ hours 1-12) in the stream's `nas_media_keep20_windows.timezone`.
 - Deferred: an unleased (`lease_token IS NULL`) pending raw row with
   `work_mode='copy'` whose start and `end - 1 ms` both fall in local hours
   08-19 of one local day in its stream's keep-20 timezone. Night rows, rows
-  that straddle 08:00 or 20:00, rows of a stream with no keep-20 window,
-  leased rows and every non-raw kind stay as they are.
+  that straddle 08:00 or 20:00, rows of a stream with no keep-20 window or a
+  Keep Everything window (never stitched), leased rows and every non-raw kind
+  stay as they are.
 - `--keep-hours` (required) lists daytime hours whose raw keeps copying,
   because a stitched output for them is not coming soon or ever. Examples:
   quarantined sources, Keep Everything archive recordings, clock-gated
   recordings that stay as separate clips, and a batch whose NAS raw is the
   stitch source. It is a TSV whose header starts with
   the tab-separated columns `stream_id`, `local_date`, `delivery_hour`; a `cause` column and any other
-  extra columns are ignored. A row stays pending when its start hour or its
-  `end - 1 ms` hour is local hour `7 + delivery_hour` on that `local_date`
-  for that stream. A malformed row, a `delivery_hour` outside 1-12 or a
+  extra columns are ignored. A row stays pending when local hour
+  `7 + delivery_hour` on that `local_date` for that stream lies anywhere from
+  its start hour to its `end - 1 ms` hour. A malformed row, a `delivery_hour` outside 1-12 or a
   duplicate row refuses the whole file. The file is bound as array
   parameters, never as SQL text.
 - Undo: `stoaramactl nas-r2-copy reopen-deferred-raw` (dry run) counts every
-  deferred raw row. `--apply` returns all of them to pending through
-  `nas_copy_reopen`, in the same batches. Reopening passes the 20-day
-  window guard again.
+  deferred raw row and, as `out_of_window`, those the 20-day window guard
+  would now refuse. `--apply` returns the rest to pending through
+  `nas_copy_reopen`, in the same batches; out-of-window rows stay deferred.
+- One-shot: a later queue tick can add new daytime raw. Jelly's
+  `r2copy-autoqueue` skips daytime hours outside the keep list; rerun
+  `defer-stitched-raw` after any other raw queueing.

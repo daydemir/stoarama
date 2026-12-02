@@ -512,8 +512,8 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	}
 	if args[0] == "reopen-deferred-raw" {
 		sum, err := reopenDeferredRaw(ctx, pool, *apply)
-		printNASCopyMove(sum, *jsonOutput, fmt.Sprintf("deferred_objects=%d deferred_bytes=%d reopened_objects=%d reopened_bytes=%d applied=%t",
-			sum.Deferred.Objects, sum.Deferred.Bytes, sum.Reopened.Objects, sum.Reopened.Bytes, sum.Applied))
+		printNASCopyMove(sum, *jsonOutput, fmt.Sprintf("deferred_objects=%d deferred_bytes=%d out_of_window_objects=%d out_of_window_bytes=%d reopened_objects=%d reopened_bytes=%d applied=%t",
+			sum.Deferred.Objects, sum.Deferred.Bytes, sum.OutOfWindow.Objects, sum.OutOfWindow.Bytes, sum.Reopened.Objects, sum.Reopened.Bytes, sum.Applied))
 		if err != nil {
 			pool.Close()
 			log.Fatal(err)

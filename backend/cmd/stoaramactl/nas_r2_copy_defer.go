@@ -89,22 +89,28 @@ func readNASKeepHours(path string) (nasKeepHours, error) {
 }
 
 // nasStitchedRawRows classifies every pending raw copy row ($1-$3: keep hours).
-// daytime: an unleased ordinary copy whose start and (end - 1 ms) fall in local
-// 08-19 of one local day in its window's timezone. kept: that start or end hour
-// is a keep hour. A row without a keep-20 window is never daytime. OFFSET 0
-// evaluates each row's classification once instead of at every reference.
+// daytime: an unleased ordinary copy of a stitched (not Keep Everything) stream
+// whose start and (end - 1 ms) fall in local 08-19 of one local day in its
+// window's timezone. kept: a keep hour of that day lies anywhere from its start
+// hour to its end hour. A row without a keep-20 window is never daytime. OFFSET
+// 0 evaluates each row's classification once instead of at every reference.
 const nasStitchedRawRows = ` FROM nas_r2_copy_items c
  LEFT JOIN nas_media_keep20_windows w ON w.stream_id=(c.item->>'stream_id')::bigint
  CROSS JOIN LATERAL (SELECT l.s::date s_date, extract(hour FROM l.s)::int s_hour, l.e::date e_date, extract(hour FROM l.e)::int e_hour
   FROM (SELECT (c.item->>'start_at')::timestamptz AT TIME ZONE w.timezone s,
    ((c.item->>'end_at')::timestamptz - interval '1 millisecond') AT TIME ZONE w.timezone e) l OFFSET 0) t
  CROSS JOIN LATERAL (SELECT
-  coalesce(c.work_mode='copy' AND c.lease_token IS NULL AND t.s_date=t.e_date AND t.s_hour BETWEEN 8 AND 19 AND t.e_hour BETWEEN 8 AND 19,false) daytime,
-  coalesce((w.stream_id,t.s_date,t.s_hour) IN (SELECT * FROM unnest($1::bigint[],$2::date[],$3::int[]))
-   OR (w.stream_id,t.e_date,t.e_hour) IN (SELECT * FROM unnest($1::bigint[],$2::date[],$3::int[])),false) kept OFFSET 0) g
+  coalesce(NOT w.keep_everything AND c.work_mode='copy' AND c.lease_token IS NULL AND t.s_date=t.e_date AND t.s_hour BETWEEN 8 AND 19 AND t.e_hour BETWEEN 8 AND 19,false) daytime,
+  EXISTS(SELECT 1 FROM unnest($1::bigint[],$2::date[],$3::int[]) k(s,d,h)
+   WHERE k.s=w.stream_id AND k.d=t.s_date AND k.h BETWEEN t.s_hour AND t.e_hour) kept OFFSET 0) g
  WHERE c.connection_id=13 AND c.kind='raw' AND c.state='pending'`
 
 const nasDeferredRawRows = ` FROM nas_r2_copy_items c WHERE c.connection_id=13 AND c.kind='raw' AND c.state='deferred'`
+
+// nasReopenable mirrors 0236's copy guard: once the 20-day window has moved past
+// a deferred row, returning it to pending raises, so reopen leaves it deferred
+// and counts it instead of failing its whole batch.
+const nasReopenable = `(NOT EXISTS(SELECT 1 FROM nas_media_keep20_epoch) OR nas_media_keep20_copy_item(c.item))`
 
 const nasCopyRowBytes = `(c.item->>'size_bytes')::bigint`
 
@@ -117,9 +123,10 @@ type nasStitchedRawSummary struct {
 }
 
 type nasDeferredRawSummary struct {
-	Deferred nasCopyStat `json:"deferred"`
-	Reopened nasCopyStat `json:"reopened"`
-	Applied  bool        `json:"applied"`
+	Deferred    nasCopyStat `json:"deferred"`
+	OutOfWindow nasCopyStat `json:"out_of_window"`
+	Reopened    nasCopyStat `json:"reopened"`
+	Applied     bool        `json:"applied"`
 }
 
 // printNASCopyMove reports a summary, even one cut short by an error.
@@ -153,11 +160,13 @@ func deferStitchedRaw(ctx context.Context, pool nasCopyMoveDB, keep nasKeepHours
 
 func reopenDeferredRaw(ctx context.Context, pool nasCopyMoveDB, apply bool) (nasDeferredRawSummary, error) {
 	s := nasDeferredRawSummary{Applied: apply}
-	err := pool.QueryRow(ctx, `SELECT count(*),coalesce(sum(`+nasCopyRowBytes+`),0)`+nasDeferredRawRows).Scan(&s.Deferred.Objects, &s.Deferred.Bytes)
+	b := nasCopyRowBytes
+	err := pool.QueryRow(ctx, `SELECT count(*),coalesce(sum(`+b+`),0),count(*) FILTER(WHERE NOT `+nasReopenable+`),coalesce(sum(`+b+`) FILTER(WHERE NOT `+nasReopenable+`),0)`+nasDeferredRawRows).
+		Scan(&s.Deferred.Objects, &s.Deferred.Bytes, &s.OutOfWindow.Objects, &s.OutOfWindow.Bytes)
 	if err != nil || !apply {
 		return s, err
 	}
-	s.Reopened, err = moveNASCopyRows(ctx, pool, nasDeferredRawRows, nil, nasCopyReopen)
+	s.Reopened, err = moveNASCopyRows(ctx, pool, nasDeferredRawRows+` AND `+nasReopenable, nil, nasCopyReopen)
 	return s, err
 }
 

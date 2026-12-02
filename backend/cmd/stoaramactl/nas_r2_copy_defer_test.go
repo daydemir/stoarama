@@ -46,9 +46,12 @@ func TestDeferStitchedRaw(t *testing.T) {
 	if err := db.MigrateUp(ctx, pool, joinedPurgeMigrationsDir()); err != nil {
 		t.Fatal(err)
 	}
-	var stream int64
+	var stream, keStream int64
 	var tz, schema string
-	if err := pool.QueryRow(ctx, `SELECT stream_id,timezone,current_schema() FROM nas_media_keep20_windows ORDER BY stream_id LIMIT 1`).Scan(&stream, &tz, &schema); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT stream_id,timezone,current_schema() FROM nas_media_keep20_windows WHERE NOT keep_everything ORDER BY stream_id LIMIT 1`).Scan(&stream, &tz, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT stream_id FROM nas_media_keep20_windows WHERE keep_everything AND timezone=$1 ORDER BY stream_id LIMIT 1`, tz).Scan(&keStream); err != nil {
 		t.Fatal(err)
 	}
 	loc, err := time.LoadLocation(tz)
@@ -85,6 +88,8 @@ func TestDeferStitchedRaw(t *testing.T) {
 	add("no keep-20 window", "raw", 999999999, at(11, 0), at(11, 5), 100, "pending", nil)
 	add("keep hour start", "raw", stream, at(14, 0), at(14, 5), 1000, "pending", nil)
 	add("keep hour end", "raw", stream, at(14, 58), at(15, 1), 1000, "pending", nil)
+	add("keep hour inside", "raw", stream, at(16, 50), at(18, 10), 1000, "pending", nil)
+	add("keep everything", "raw", keStream, at(11, 0), at(11, 5), 100, "pending", nil)
 	add("leased", "raw", stream, at(11, 0), at(11, 5), 7, "leased", "lease")
 	add("collated", "collated", stream, at(11, 0), at(11, 5), 7, "pending", nil)
 	// More than one batch of daytime rows.
@@ -101,6 +106,7 @@ func TestDeferStitchedRaw(t *testing.T) {
 	if err = os.WriteFile(keepFile, []byte("stream_id\tlocal_date\tdelivery_hour\tcause\textra\n"+
 		strconv.FormatInt(stream, 10)+"\t2026-09-20\t7\tquarantine\tignored\n"+
 		strconv.FormatInt(stream, 10)+"\t2026-09-20\t8\tkeep_everything\n"+
+		strconv.FormatInt(stream, 10)+"\t2026-09-20\t10\tquarantine\n"+
 		"999999999\t2026-09-20\t4\tclock_gated\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +145,7 @@ func TestDeferStitchedRaw(t *testing.T) {
 
 	toDefer := nasCopyStat{Objects: nasCopyMoveBatch + 3, Bytes: 3 + 10*(nasCopyMoveBatch+1)}
 	dry, err := deferStitchedRaw(ctx, readOnly, keep, false)
-	want := nasStitchedRawSummary{Defer: toDefer, Kept: nasCopyStat{2, 2000}, Stay: nasCopyStat{5, 500}}
+	want := nasStitchedRawSummary{Defer: toDefer, Kept: nasCopyStat{3, 3000}, Stay: nasCopyStat{6, 600}}
 	if err != nil || dry != want {
 		t.Fatalf("dry run: %+v %v, want %+v", dry, err, want)
 	}
@@ -164,7 +170,7 @@ func TestDeferStitchedRaw(t *testing.T) {
 	}
 
 	again, err := deferStitchedRaw(ctx, pool, keep, true)
-	if want := (nasStitchedRawSummary{Kept: nasCopyStat{2, 2000}, Stay: nasCopyStat{5, 500}, Applied: true}); err != nil || again != want {
+	if want := (nasStitchedRawSummary{Kept: nasCopyStat{3, 3000}, Stay: nasCopyStat{6, 600}, Applied: true}); err != nil || again != want {
 		t.Fatalf("second defer: %+v %v, want %+v", again, err, want)
 	}
 
@@ -181,5 +187,33 @@ func TestDeferStitchedRaw(t *testing.T) {
 	}
 	if after := states(); !maps.Equal(before, after) {
 		t.Fatalf("reopen: %v, want %v", after, before)
+	}
+
+	// Once the 20-day window is active and has moved past a deferred row, its
+	// return to pending would raise (0236's copy guard): reopen counts it and
+	// leaves it deferred instead of failing.
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `SET LOCAL session_replication_role=replica`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO nas_media_keep20_epoch(connection_id) VALUES(13)`); err != nil {
+		t.Fatal(err)
+	}
+	add("aged out", "raw", 999999999, at(11, 0), at(11, 5), 9, "deferred", nil)
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agedOut := nasCopyStat{1, 9}
+	if dry, err := reopenDeferredRaw(ctx, readOnly, false); err != nil || dry != (nasDeferredRawSummary{Deferred: agedOut, OutOfWindow: agedOut}) {
+		t.Fatalf("aged-out reopen dry run: %+v %v", dry, err)
+	}
+	if got, err := reopenDeferredRaw(ctx, pool, true); err != nil || got != (nasDeferredRawSummary{Deferred: agedOut, OutOfWindow: agedOut, Applied: true}) {
+		t.Fatalf("aged-out reopen: %+v %v", got, err)
+	}
+	if state := states()["aged out"]; state != "deferred" {
+		t.Fatalf("aged out: %s, want deferred", state)
 	}
 }
