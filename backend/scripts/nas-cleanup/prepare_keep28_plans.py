@@ -430,8 +430,11 @@ def day_stream_rows(w, psql):
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids))),o.size_bytes,o.id,
   EXISTS(SELECT 1 FROM recording_collation_output_acks a
    WHERE a.output_id=o.id AND a.connection_id=13 AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes)
-  AND o.id NOT IN (SELECT (p.manifest->(i.ordinal-1)->>'source_id')::bigint FROM nas_cleanup_items i JOIN nas_cleanup_plans p ON p.id=i.plan_id
-   WHERE i.state IN ('delete_issued','deleted','unverified') AND p.manifest->(i.ordinal-1)->>'kind'='collated'))),'[]')
+  AND o.id NOT IN (SELECT (e.v->>'source_id')::bigint
+   FROM nas_cleanup_plans p CROSS JOIN LATERAL jsonb_array_elements(p.manifest) WITH ORDINALITY e(v,n)
+   JOIN nas_cleanup_items i ON i.plan_id=p.id AND i.ordinal=e.n
+   WHERE p.id IN (SELECT DISTINCT plan_id FROM nas_cleanup_items WHERE state IN ('delete_issued','deleted','unverified'))
+    AND i.state IN ('delete_issued','deleted','unverified') AND e.v->>'kind'='collated'))),'[]')
   FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id JOIN recordings r ON r.id=h.recording_id
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """),
  'claimed',(SELECT coalesce(json_agg(json_build_array(u.relative_dir,u.local_date::text,u.state,u.names,u.updated_at)),'[]') FROM nas_cleanup_day_units u
