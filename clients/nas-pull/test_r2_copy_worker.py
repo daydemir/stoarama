@@ -21,7 +21,7 @@ class R2CopyWorkerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = support.NASPullTests().config(Path(self.tmp.name))
-        self.runtime = SimpleNamespace(lock=threading.Lock(), capacity_reserved_bytes=0)
+        self.runtime = SimpleNamespace(lock=threading.Lock(), capacity_reserved_bytes=0, storage_releases=0)
         self.runtime.release_storage_reservation = lambda n: setattr(self.runtime, "capacity_reserved_bytes", self.runtime.capacity_reserved_bytes - n)
         self.inventory = pull.Inventory(self.cfg)
         self.addCleanup(self.inventory.close)
@@ -202,7 +202,8 @@ class R2CopyWorkerTests(unittest.TestCase):
                 mock.patch.object(pull.os.path, "ismount", return_value=True), \
                 mock.patch.object(pull, "storage_status", return_value={"available": True, "free_bytes": free}):
             self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
-            pull.storage_status.side_effect = lambda cfg: (self.assertTrue(self.runtime.lock.locked()), {"available": True, "free_bytes": free})[1]
+            # The NAS is sampled outside runtime.lock, which the heartbeat shares.
+            pull.storage_status.side_effect = lambda cfg: (self.assertFalse(self.runtime.lock.locked()), {"available": True, "free_bytes": free})[1]
             self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
             pull.storage_status.side_effect = None
             pull.storage_status.return_value = {"available": True, "free_bytes": pull.R2_COPY_FLOOR}

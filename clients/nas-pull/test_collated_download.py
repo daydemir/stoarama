@@ -57,6 +57,7 @@ class CollatedDownloadTests(unittest.TestCase):
         self.runtime = pull.Runtime.__new__(pull.Runtime)
         self.runtime.lock = threading.Lock()
         self.runtime.capacity_reserved_bytes = 0
+        self.runtime.storage_releases = 0
         self.runtime.capacity_blocked = False
         self.runtime.collated_after_id = 0
         self.runtime.collated_next_poll = 0.0

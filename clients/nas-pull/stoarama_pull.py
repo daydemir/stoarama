@@ -2205,6 +2205,8 @@ class Runtime:
         # write can never resurrect an older durable "unblocked" decision.
         self.capacity_blocked = True
         self.capacity_reserved_bytes = 0
+        # Counts reservation releases, so a copy can sample disk outside the lock (copy_storage_locked).
+        self.storage_releases = 0
         self.batch = {
             "completed_at": None,
             "clips": 0,
@@ -2448,6 +2450,7 @@ class Runtime:
     def release_storage_reservation(self, expected_bytes):
         with self.lock:
             self.capacity_reserved_bytes = max(0, self.capacity_reserved_bytes - max(0, int(expected_bytes)))
+            self.storage_releases += 1
 
     def upload_probe_activity(self):
         with self.lock:
@@ -55459,16 +55462,29 @@ def r2_copy_resources(cfg, runtime, needed=R2_COPY_RANGE, *, subtract_reservatio
         available = min(available, limit - int(used))
     if available < R2_COPY_MIN_MEMORY:
         raise R2CopyHold("copy memory headroom")
-    # Sample disk under the reservation lock: a copy that finishes and releases
-    # its reservation between a stale sample and the lock would be counted twice.
-    with runtime.lock:
-        status = storage_status(cfg)
+    with copy_storage_locked(cfg, runtime) as status:
         free = int(status.get("free_bytes", 0))
         if subtract_reservations:
             free -= runtime.capacity_reserved_bytes
     if not status.get("available") or free < R2_COPY_FLOOR + needed:
         raise R2CopyHold("copy free-space floor")
     return free
+
+
+@contextmanager
+def copy_storage_locked(cfg, runtime):
+    """Yield a storage sample with runtime.lock held, consistent with the reservations. The NAS is
+    sampled outside the lock (a stalled mount must not block the heartbeat); the sample is used only
+    if no reservation was released since it was taken, else the NAS is sampled again. A copy that
+    finished and released in between would otherwise be counted twice and admit a copy below
+    R2_COPY_FLOOR. A writer still holding its reservation only makes the check conservative."""
+    while True:
+        released = runtime.storage_releases
+        status = storage_status(cfg)
+        with runtime.lock:
+            if runtime.storage_releases == released:
+                yield status
+                return
 
 
 class R2CopyGuard:
@@ -55786,8 +55802,7 @@ def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
                     length = min(R2_COPY_RANGE, item["size_bytes"] - offset)
                     # Coordinate with all existing downloads, then enforce
                     # the larger copy floor while the reservation is held.
-                    with runtime.lock:
-                        status = storage_status(cfg)  # under the lock, as in r2_copy_resources
+                    with copy_storage_locked(cfg, runtime) as status:
                         if (not status.get("available") or int(status["free_bytes"]) - runtime.capacity_reserved_bytes
                                 < R2_COPY_FLOOR + length + R2_COPY_SPACE_GUARD):
                             raise R2CopyHold("copy free-space reserve")
@@ -56025,8 +56040,7 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
                 guard.disk()
                 os.ftruncate(fd, 0)
                 needed = item["size_bytes"]
-                with runtime.lock:
-                    storage = storage_status(cfg)  # under the lock, as in r2_copy_resources
+                with copy_storage_locked(cfg, runtime) as storage:
                     if (not storage.get("available") or int(storage["free_bytes"]) - runtime.capacity_reserved_bytes
                             < R2_COPY_FLOOR + needed + R2_COPY_SPACE_GUARD):
                         raise R2CopyHold("copy free-space reserve")
