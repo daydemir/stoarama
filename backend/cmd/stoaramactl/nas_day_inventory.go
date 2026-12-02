@@ -33,10 +33,7 @@ const nasDayInventoryUsage = `usage:
   stoaramactl nas-day-inventory request --days-file TSV --label LABEL [--recording-ids 1,2,3 --max-attempts 3 --dry-run --json]
       TSV has a header row with recording_id and local_date (YYYY-MM-DD) columns; other columns are ignored.
   stoaramactl nas-day-inventory status --label LABEL [--json]
-  stoaramactl nas-day-inventory cancel --label LABEL   (also withdraws the label's restore scope)
-  stoaramactl nas-day-inventory reconcile-missing --label LABEL [--reason TEXT --apply --json]
-      lists every present nas_inventory_files row of a completed unit's day whose catalogued path the
-      unit's raw listing lacks; --apply (with --reason) marks those rows missing and records each`
+  stoaramactl nas-day-inventory cancel --label LABEL   (also withdraws the label's restore scope)`
 
 type nasDayInventoryDay struct {
 	RecordingID int64
@@ -213,65 +210,6 @@ func loadNASDayInventoryStatus(ctx context.Context, pool *pgxpool.Pool, label st
 	})
 }
 
-type nasDayInventoryMissing struct {
-	ConnectionID int64  `json:"connection_id"`
-	UnitID       int64  `json:"unit_id"`
-	ClipID       int64  `json:"clip_id"`
-	RelativePath string `json:"relative_path"`
-}
-
-// nasDayInventoryMissingSQL is the client's own present evidence a completed
-// unit contradicts: a clip of the unit's recording starting on its day, with a
-// catalogued directory the lease sent (nasDayInventoryExpectedDirsSQL), present
-// at that path, not updated since the unit's scan began, and absent from the
-// unit's raw listing. A directory the client could not read fails the unit, and
-// an absent directory lists nothing, so no completed unit skips a directory.
-const nasDayInventoryMissingSQL = `SELECT u.connection_id, u.id, f.clip_id, f.relative_path
- FROM nas_day_inventory_units u
- JOIN recordings r ON r.id=u.recording_id
- JOIN nas_media_keep20_windows w ON w.stream_id=r.stream_id
- JOIN recording_clips c ON c.recording_id=u.recording_id AND c.display_path LIKE '%/%' AND c.display_path NOT LIKE 'joined/%'
-  AND c.clip_start_at>=u.local_date::timestamp AT TIME ZONE w.timezone AND c.clip_start_at<(u.local_date+1)::timestamp AT TIME ZONE w.timezone
- JOIN nas_inventory_files f ON f.connection_id=u.connection_id AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
- WHERE u.label=$1 AND u.state='completed' AND f.client_updated_at<=u.scan_started_at
-  AND NOT EXISTS(SELECT 1 FROM nas_day_inventory_files d WHERE d.unit_id=u.id AND d.kind='raw' AND d.relative_path=f.relative_path)
- ORDER BY u.id, f.relative_path`
-
-// reconcileNASDayInventoryMissing lists the label's contradicted present rows;
-// with apply it marks exactly those missing and records each with its unit, in
-// one transaction. Missing only withholds evidence: cleanup, retirement and R2
-// deletion all need a present row, and a re-copy is create-only.
-func reconcileNASDayInventoryMissing(ctx context.Context, pool *pgxpool.Pool, label, reason string, apply bool) ([]nasDayInventoryMissing, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-	query := nasDayInventoryMissingSQL
-	if apply {
-		query += ` FOR UPDATE OF f`
-	}
-	rows, err := tx.Query(ctx, query, label)
-	if err != nil {
-		return nil, err
-	}
-	missing, err := pgx.CollectRows(rows, pgx.RowToStructByPos[nasDayInventoryMissing])
-	if err != nil || !apply {
-		return missing, err
-	}
-	for _, m := range missing {
-		if _, err = tx.Exec(ctx, `UPDATE nas_inventory_files SET state='missing',verified_at=NULL,client_updated_at=now(),server_received_at=now()
- WHERE connection_id=$1 AND clip_id=$2 AND relative_path=$3 AND state='present'`, m.ConnectionID, m.ClipID, m.RelativePath); err != nil {
-			return nil, fmt.Errorf("mark clip %d missing: %w", m.ClipID, err)
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO nas_inventory_day_reconciliations(connection_id,clip_id,relative_path,day_inventory_unit_id,reason)
- VALUES($1,$2,$3,$4,$5)`, m.ConnectionID, m.ClipID, m.RelativePath, m.UnitID, reason); err != nil {
-			return nil, fmt.Errorf("record clip %d: %w", m.ClipID, err)
-		}
-	}
-	return missing, tx.Commit(ctx)
-}
-
 func runNASDayInventory(ctx context.Context, cfg config.Config, args []string) {
 	if len(args) < 1 {
 		log.Fatal(nasDayInventoryUsage)
@@ -284,8 +222,7 @@ func runNASDayInventory(ctx context.Context, cfg config.Config, args []string) {
 	maxAttempts := fs.Int("max-attempts", 3, "scan attempts per day before it fails")
 	dryRun := fs.Bool("dry-run", false, "validate only; queue nothing")
 	asJSON := fs.Bool("json", false, "print JSON")
-	reason := fs.String("reason", "", "why these days are approved, or why absences are reconciled")
-	apply := fs.Bool("apply", false, "reconcile-missing: mark the listed rows missing")
+	reason := fs.String("reason", "", "why these days are approved")
 	// scope takes no label; every other subcommand needs one.
 	labeled := args[0] != "scope"
 	if err := fs.Parse(args[1:]); err != nil || len(fs.Args()) != 0 || labeled != nasRestoreLabelRE.MatchString(*label) {
@@ -357,22 +294,6 @@ func runNASDayInventory(ctx context.Context, cfg config.Config, args []string) {
 		}
 		fmt.Printf("total units=%d catalog_clips=%d found_raw=%d found_joined=%d matched=%d matched_sha_ok=%d unmatched_raw=%d raw_bytes=%d\n",
 			len(units), total.CatalogClips, total.FoundRaw, total.FoundJoined, total.Matched, total.MatchedSHAOK, total.Unmatched, total.RawBytes)
-	case "reconcile-missing":
-		if *apply == (strings.TrimSpace(*reason) == "") {
-			log.Fatal(nasDayInventoryUsage)
-		}
-		missing, err := reconcileNASDayInventoryMissing(ctx, pool, *label, *reason, *apply)
-		if err != nil {
-			log.Fatalf("nas-day-inventory reconcile-missing: %v", err)
-		}
-		if *asJSON {
-			_ = json.NewEncoder(os.Stdout).Encode(missing)
-			return
-		}
-		for _, m := range missing {
-			fmt.Printf("unit=%d clip=%d path=%s\n", m.UnitID, m.ClipID, m.RelativePath)
-		}
-		fmt.Printf("label=%s applied=%t missing=%d\n", *label, *apply, len(missing))
 	case "cancel":
 		tag, err := pool.Exec(ctx, `UPDATE nas_day_inventory_units SET state='canceled', completed_at=now(), lease_expires_at=NULL
  WHERE label=$1 AND state IN ('pending','leased','completed')`, *label)

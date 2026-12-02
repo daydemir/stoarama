@@ -2157,38 +2157,46 @@ class DayVerifyTests(unittest.TestCase):
         self.assertEqual(r.day_state(plan, NOW, frozenset()), 'anomaly')
 
 
-    def test_an_operator_reconciled_partial_closes_and_nothing_else_does(self):
+    def test_a_named_partial_closes_only_while_its_evidence_holds(self):
         partial = dict(state='pending', attempt=1, refusal='', receipts=[
             dict(attempt=1, outcome='partial', media_files=1, media_bytes=5, sidecar_files=1, sidecar_bytes=1,
                  remaining_files=2, refusal='', client_version='v')])
         refused = dict(partial, state='client_refused', refusal='x', receipts=[dict(partial['receipts'][0], outcome='refused', refusal='x')])
-        for unit, entry_plan, closes in ((partial, 77, True), (dict(partial, state='retired'), 77, True),
-                                         (partial, 78, False),          # reconciled for another plan
-                                         (dict(partial, state='permitted'), 77, False),
-                                         (dict(partial, receipts=[]), 77, False),
-                                         (refused, 77, False)):
-            with self.subTest(state=unit['state'], plan=entry_plan, receipts=len(unit['receipts'])), tempfile.TemporaryDirectory() as root, \
-                    patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+        for unit, entry, evidence, closes in ((partial, {}, True, True), (dict(partial, state='retired'), {}, True, True),
+                                              (partial, {}, False, False),                 # the server's records disagree
+                                              (partial, dict(plan_id=78), True, False),     # named for another plan
+                                              (partial, dict(plan_sha256='c' * 64), True, False),  # another digest
+                                              (dict(partial, state='permitted'), {}, True, False),
+                                              (dict(partial, receipts=[]), {}, True, False),
+                                              (refused, {}, True, False)):
+            with self.subTest(state=unit['state'], entry=entry, evidence=evidence, receipts=len(unit['receipts'])), \
+                    tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
                 job = FakeDayRunner(root)
                 job.alert = lambda subject: job.events.append('alert')
                 job.day.update(mode='enabled', approved_until=(NOW - timedelta(hours=1)).isoformat())
                 job.day['units'][0].update(unit)
+                uid = job.day['units'][0]['unit_id']
+                queries = []
+                job.query = lambda sql, step: queries.append(sql) or evidence
                 job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'], **{r.DAY_RECONCILED: {
-                    str(job.day['units'][0]['unit_id']): dict(unit_id=job.day['units'][0]['unit_id'], plan_id=entry_plan,
-                                                              reason='inventory matched', operator='op', at='2026-12-02T20:00:00Z')}})
+                    str(uid): dict(dict(unit_id=uid, plan_id=77, plan_sha256=job.day['plan_sha256'], inventory_label='reconcile-1',
+                                        reason='inventory matched', operator='op', at='2026-12-02T20:00:00Z'), **entry)}})
                 if closes:
                     r.Runner.day_finish(job, job.day_plan(77))
                     self.assertIsNone(job.status['current_day_plan'])
                     self.assertEqual(job.day['mode'], 'retired')
+                    self.assertIn("i.label='reconcile-1'", queries[-1])
+                    self.assertIn('d.id=%d AND d.plan_id=77' % uid, queries[-1])
                 else:
                     with self.assertRaises(r.Halt):
                         r.Runner.day_finish(job, job.day_plan(77))
                     self.assertNotIn('day-plans/77/close', job.events)
 
     def test_reconciled_units_must_be_well_formed_ownership_state(self):
-        good = {'5': dict(unit_id=5, plan_id=77, reason='r', operator='op', at='t')}
+        good = {'5': dict(unit_id=5, plan_id=77, plan_sha256='b' * 64, inventory_label='reconcile-1', reason='r', operator='op', at='t')}
         for bad in ({'5': dict(good['5'], unit_id=6)}, {'5': dict(good['5'], reason=' ')}, {'5': dict(good['5'], plan_id='77')},
-                    {'x': good['5']}, {'5': dict(good['5'], operator=None)}):
+                    {'x': good['5']}, {'5': dict(good['5'], operator=None)}, {'5': dict(good['5'], plan_sha256='B' * 64)},
+                    {'5': dict(good['5'], inventory_label="x' OR true --")}, {'5': {k: v for k, v in good['5'].items() if k != 'inventory_label'}}):
             with self.subTest(bad=bad), tempfile.TemporaryDirectory() as root:
                 (Path(root) / 'status.json').write_text(json.dumps({'current_plan': None, 'last_error': None, r.DAY_RECONCILED: bad}))
                 job = r.Runner(Path('.'), Path(root))
@@ -2199,8 +2207,28 @@ class DayVerifyTests(unittest.TestCase):
             (Path(root) / 'status.json').write_text(json.dumps({'current_plan': None, 'last_error': None, r.DAY_RECONCILED: good}))
             job = r.Runner(Path('.'), Path(root))
             job.initialize()
-            self.assertEqual(r.Runner.day_reconciled(job, 77), frozenset({5}))
-            self.assertEqual(r.Runner.day_reconciled(job, 78), frozenset())
+            job.query = lambda sql, step: True
+            self.assertEqual(r.Runner.day_reconciled(job, {'id': 77, 'plan_sha256': 'b' * 64}), frozenset({5}))
+            self.assertEqual(r.Runner.day_reconciled(job, {'id': 78, 'plan_sha256': 'b' * 64}), frozenset())
+            job.query = lambda sql, step: False
+            self.assertEqual(r.Runner.day_reconciled(job, {'id': 77, 'plan_sha256': 'b' * 64}), frozenset())
+            job.lock.close()
+
+    def test_the_reconcile_tool_refuses_while_the_runner_holds_its_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'status.json').write_text(json.dumps({'current_plan': None, 'last_error': None}))
+            args = [sys.executable, str(Path(r.__file__).with_name('reconcile_day_unit.py')), '--state', root, '--plan-id', '115',
+                    '--plan-sha256', 'b' * 64, '--unit-id', '1219', '--inventory-label', 'reconcile-1219', '--operator', 'op', '--reason', 'r']
+            job = r.Runner(Path('.'), Path(root))
+            job.initialize()
+            held = subprocess.run(args, capture_output=True, text=True)
+            self.assertIn('holds its lock', held.stderr)
+            job.lock.close()
+            self.assertEqual(subprocess.run(args, capture_output=True, text=True).returncode, 0)
+            entry = json.loads((Path(root) / 'status.json').read_text())[r.DAY_RECONCILED]['1219']
+            self.assertEqual((entry['plan_id'], entry['inventory_label']), (115, 'reconcile-1219'))
+            job = r.Runner(Path('.'), Path(root))
+            job.initialize()  # the entry it wrote is valid ownership state
             job.lock.close()
 
 class FakeDayRunner(FakeRunner):
