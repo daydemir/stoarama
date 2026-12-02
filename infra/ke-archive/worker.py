@@ -44,8 +44,11 @@ STATE = Path.home() / 'ke-archive'
 WORK = STATE / 'work'
 E5WIN = STATE / 'bin/e5win'
 FETCH_WORKERS = 8
-MIN_RATE = 1 << 20  # bytes/s; R2 in-region normally serves ~10x this per connection
-SLOW_AFTER_S = 20
+# A trickling GET (seen: ~17 kB/s for minutes) is dropped and restarted. The floor is per
+# SLOW_WINDOW_S window, not since the start, and far below a fair share of the droplet's link
+# (~45 MB/s over FETCH_WORKERS streams), so contention alone never trips it.
+MIN_RATE = 256 << 10  # bytes/s
+SLOW_WINDOW_S = 30
 FETCH_TRIES = 3
 CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
@@ -106,7 +109,8 @@ class Slow(Exception):
 
 
 def fetch_once(cap: dict, clip: dict, path: str) -> None:
-    h, n, started = hashlib.sha256(), 0, time.monotonic()
+    h, n = hashlib.sha256(), 0
+    mark, mark_n = time.monotonic(), 0
     try:
         r = send(cap)
         if r.status in (404, 412):
@@ -118,10 +122,12 @@ def fetch_once(cap: dict, clip: dict, path: str) -> None:
                 f.write(b)
                 h.update(b)
                 n += len(b)
-                elapsed = time.monotonic() - started
-                if elapsed > SLOW_AFTER_S and n / elapsed < MIN_RATE:
-                    r.close()
-                    raise Slow()
+                now = time.monotonic()
+                if now - mark >= SLOW_WINDOW_S:
+                    if n - mark_n < MIN_RATE * (now - mark):
+                        r.close()
+                        raise Slow()
+                    mark, mark_n = now, n
     except (OSError, http.client.HTTPException):
         raise Failure('source_network', clip['clip_id']) from None
     if (n, h.hexdigest()) != (clip['size_bytes'], clip['sha256']):
@@ -130,7 +136,8 @@ def fetch_once(cap: dict, clip: dict, path: str) -> None:
 
 def fetch(cap: dict, clip: dict, path: str) -> None:
     """Exact source bytes, accepted only at the catalog size and SHA-256. A GET that trickles below
-    MIN_RATE (one slow R2 connection stalls a whole unit) is dropped and started again, FETCH_TRIES times."""
+    MIN_RATE over a SLOW_WINDOW_S window (one slow R2 connection stalls a whole unit) is dropped and
+    started again, FETCH_TRIES times."""
     for _ in range(FETCH_TRIES):
         try:
             return fetch_once(cap, clip, path)

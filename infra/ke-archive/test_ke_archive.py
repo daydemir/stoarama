@@ -686,7 +686,7 @@ class WorkerTests(unittest.TestCase):
         FakeR2.store['raw/s.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
         clip = dict(clip_id=7, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
         cap = self.cap(op='source', key='raw/s.mp4', etag=hashlib.md5(body).hexdigest())
-        with mock.patch.object(worker, 'SLOW_AFTER_S', -1), mock.patch.object(worker, 'MIN_RATE', 1e12):
+        with mock.patch.object(worker, 'SLOW_WINDOW_S', -1), mock.patch.object(worker, 'MIN_RATE', 1e12):
             with self.assertRaises(worker.Failure) as e:
                 worker.fetch(cap, clip, str(self.work / 'slow.mp4'))
         self.assertEqual(e.exception.code, 'source_slow')
