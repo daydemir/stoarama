@@ -54033,13 +54033,13 @@ class DeliveryServe:
         self.binary = None  # read-only memfd of the verified frpc, fetched once per process
 
     def start(self, relay):
-        if self.server is None:
-            self.server = DeliveryServer(self.state, DELIVERY_SERVE_PORT)
-            threading.Thread(target=self.server.serve_forever, daemon=True, name="nas-delivery-server").start()
         if self.tunnel is not None and self.tunnel.poll() is None and relay == self.relay:
             return
         self.stop_tunnel()
-        stop_stale_frpc()
+        stop_stale_frpc()  # before the server opens, so no earlier tunnel ever reaches it
+        if self.server is None:
+            self.server = DeliveryServer(self.state, DELIVERY_SERVE_PORT)
+            threading.Thread(target=self.server.serve_forever, daemon=True, name="nas-delivery-server").start()
         if self.binary is None:
             self.binary = memory_file(FRPC_MEMORY_NAME, frpc_binary())
         CLIENT_LOG_RING.add_secrets([relay[1]])
@@ -54071,12 +54071,14 @@ class DeliveryServe:
         self.relay = None
 
     def stop(self):
-        self.stop_tunnel()
-        stop_stale_frpc()
-        if self.server is not None:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
+        try:
+            self.stop_tunnel()
+            stop_stale_frpc()
+        finally:  # the server closes even when tunnel cleanup fails
+            if self.server is not None:
+                self.server.shutdown()
+                self.server.server_close()
+                self.server = None
 
 
 def fetch_delivery_map(cfg):

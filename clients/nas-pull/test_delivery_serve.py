@@ -18,7 +18,9 @@ TOKEN = "relay-token-0123456789"
 
 
 def snapshot(root):
-    return sorted((str(p.relative_to(root)), p.lstat().st_size, p.lstat().st_ino) for p in Path(root).rglob("*"))
+    return sorted((str(p.relative_to(root)), p.lstat().st_size, p.lstat().st_ino,
+                   hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() and not p.is_symlink() else None)
+                  for p in Path(root).rglob("*"))
 
 
 class DeliveryServeTestCase(unittest.TestCase):
@@ -298,15 +300,16 @@ class MemoryTunnelLinuxTests(unittest.TestCase):
 
 
 class LoopTests(DeliveryServeTestCase):
-    def run_loop(self, settings, mapped=None, frpc=None):
+    def run_loop(self, settings, mapped=None, frpc=None, polls=1):
         stop = threading.Event()
         logs = []
         waits = []
 
         def wait(_seconds):
             waits.append(1)
-            stop.set()
-            return True
+            if len(waits) >= polls:
+                stop.set()
+            return stop.is_set()
 
         stop.wait = wait
         patches = [mock.patch.object(pull, "request_json", side_effect=[settings] if isinstance(settings, dict) else settings),
@@ -356,8 +359,37 @@ class LoopTests(DeliveryServeTestCase):
         self.assertIsNotNone(started[0].poll(), "frpc kept running after the loop stopped")
         self.assertEqual(memory[pull.FRPC_MEMORY_NAME], b"frpc")
         self.assertIn(TOKEN, memory["stoarama-frpc-config"].decode())
-        self.assertEqual(snapshot(self.root), before)  # neither clips nor state gained or lost a file
+        self.assertEqual(snapshot(self.root), before)  # no file in clips or state was added, removed or changed
         self.assertFalse(any(TOKEN in message for _, message in logs))
+
+    def test_switching_off_closes_the_server_even_when_the_stale_scan_fails(self):
+        events, servers, started = [], [], []
+        real_server, real_popen = pull.DeliveryServer, pull.subprocess.Popen
+        scans = iter([None, PermissionError("scan refused"), None])
+
+        def scan():
+            events.append("scan")
+            failure = next(scans)
+            if failure:
+                raise failure
+
+        def server(*args):
+            events.append("server")
+            servers.append(real_server(*args))
+            return servers[-1]
+
+        def frpc_process(binary, config):
+            started.append(real_popen(["sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            return started[-1]
+
+        relay = {"mode": "serve", "relay": {"addr": "relay.example.org:7000", "token": TOKEN}}
+        with mock.patch.object(pull, "stop_stale_frpc", side_effect=scan), mock.patch.object(pull, "DeliveryServer", side_effect=server), \
+                mock.patch.object(pull, "frpc_process", side_effect=frpc_process):
+            logs = self.run_loop([relay, {"mode": "off"}], frpc=lambda name, data: os.open(os.devnull, os.O_RDONLY), polls=2)
+        self.assertEqual(events[:2], ["scan", "server"])  # stale tunnels go before the server opens
+        self.assertIn(("ERROR", "delivery-serve off failed: scan refused"), logs)
+        self.assertEqual(servers[0].socket.fileno(), -1)  # closed despite the failed scan
+        self.assertIsNotNone(started[0].poll())
 
 
 if __name__ == "__main__":

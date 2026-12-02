@@ -94,8 +94,9 @@ for 10 minutes, the server itself answers 503 to every request, however long the
 The map refreshes hourly. A leftover frpc from an earlier client image (a self-update execs in
 place, and the client is the container's PID 1) is still the client's child. On every `off` or
 `check` poll, and before each tunnel start, the client stops and reaps any child running the memory
-frpc. It never signals a process that is not its own child, so a reused pid can't be hit. A failure
-is logged as an ERROR and retried next poll. frpc output is redacted before it is printed.
+frpc. It never signals a process that is not its own child, so a reused pid can't be hit. The scan runs
+before the file server opens, and switching off closes the file server even if the scan fails. A
+failure is logged as an ERROR and retried next poll. frpc output is redacted before it is printed.
 
 ### Why no hard-link `delivery/` folder (changed from the consult's plan)
 
