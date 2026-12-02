@@ -428,9 +428,11 @@ func queueNASR2Copy(ctx context.Context, pool nasCopyDB, h nasCopyHeader, manife
 	return group.Wait()
 }
 
+const nasR2CopyUsage = "nas-r2-copy plan|queue|queue-served|status|activate-keep20|defer-stitched-raw|reopen-deferred-raw"
+
 func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	if len(args) == 0 {
-		log.Fatal("nas-r2-copy plan|queue|queue-served|status|activate-keep20")
+		log.Fatal(nasR2CopyUsage)
 	}
 	fs := flag.NewFlagSet("nas-r2-copy", flag.ExitOnError)
 	input := fs.String("input", "", "source copy.jsonl[.gz] or batch")
@@ -439,6 +441,7 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	jsonOutput := fs.Bool("json", false, "machine-readable status")
 	apply := fs.Bool("apply", false, "queue validated copy work; default read-only")
 	maintenanceReason := fs.String("maintenance-reason", "", "activate-keep20 only: release the matching maintenance fence during activation")
+	keepHoursFile := fs.String("keep-hours", "", "defer-stitched-raw only: TSV stream_id, local_date, delivery_hour of daytime hours whose raw keeps copying")
 	_ = fs.Parse(args[1:])
 	if fs.NArg() != 0 {
 		log.Fatal("unexpected arguments")
@@ -490,6 +493,33 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		}
 		return
 	}
+	if args[0] == "defer-stitched-raw" {
+		if *keepHoursFile == "" {
+			log.Fatal("defer-stitched-raw requires --keep-hours FILE")
+		}
+		keep, err := readNASKeepHours(*keepHoursFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		sum, err := deferStitchedRaw(ctx, pool, keep, *apply)
+		printNASCopyMove(sum, *jsonOutput, fmt.Sprintf("defer_objects=%d defer_bytes=%d kept_objects=%d kept_bytes=%d stay_objects=%d stay_bytes=%d deferred_objects=%d deferred_bytes=%d applied=%t",
+			sum.Defer.Objects, sum.Defer.Bytes, sum.Kept.Objects, sum.Kept.Bytes, sum.Stay.Objects, sum.Stay.Bytes, sum.Deferred.Objects, sum.Deferred.Bytes, sum.Applied))
+		if err != nil {
+			pool.Close()
+			log.Fatal(err)
+		}
+		return
+	}
+	if args[0] == "reopen-deferred-raw" {
+		sum, err := reopenDeferredRaw(ctx, pool, *apply)
+		printNASCopyMove(sum, *jsonOutput, fmt.Sprintf("deferred_objects=%d deferred_bytes=%d out_of_window_objects=%d out_of_window_bytes=%d reopened_objects=%d reopened_bytes=%d applied=%t",
+			sum.Deferred.Objects, sum.Deferred.Bytes, sum.OutOfWindow.Objects, sum.OutOfWindow.Bytes, sum.Reopened.Objects, sum.Reopened.Bytes, sum.Applied))
+		if err != nil {
+			pool.Close()
+			log.Fatal(err)
+		}
+		return
+	}
 	if args[0] == "status" {
 		if *jsonOutput {
 			status, err := loadNASCopyStatus(ctx, pool)
@@ -521,7 +551,7 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		return
 	}
 	if args[0] != "queue" {
-		log.Fatal("nas-r2-copy plan|queue|queue-served|status|activate-keep20")
+		log.Fatal(nasR2CopyUsage)
 	}
 	// A queued batch is validated against the same live keep window authority
 	// the planner read, so an in-window day queues and a day the served ledger
