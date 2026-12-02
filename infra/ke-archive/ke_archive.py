@@ -93,14 +93,24 @@ JOIN_AUTHORITY = {
     'ruling': 'Mooney ruling (b), relayed 2026-12-02: join on the pooled E5 rule as measured; PLAN 337 split holds. '
               'Mooney b2 (~17:15Z): "It obeys PLAN 337\'s split list and joins strictly fewer real skips (88 vs 102). '
               'Deniz\'s intent is about not hiding skips, so fewer absolute false joins wins over a prettier ratio. '
-              'Record 0.080094% per join in every proof." A nominated jump seam stays joinable; only overlap and '
-              'unknown split ("jump-disagreement" is the evidence-disagreement refusal).',
-    'source': 'PLAN.md line 337 (November 30, clockless KE archive exception); Deniz verbatim "Stitch anyway"',
+              'Record 0.080094% per join in every proof." Final ruling b2 relayed 2026-12-02. A nominated jump or '
+              'low_motion seam stays joinable; only overlap and unknown split ("jump-disagreement" is the '
+              'evidence-disagreement refusal).',
+    'source': 'PLAN.md line 337 (November 30, clockless KE archive exception); Deniz verbatim, Nov 30: "Stitch anyway"; '
+              'Nov 26: "safety is important not to stitch things that are actually skips in time.. but otherwise do '
+              'relaly want things as stitched as possible"',
     'scope': 'KE archive only; not delivery, not Best-14',
-    'approved_per_join_upper_pct': 0.067476,
-    # This rule measured the approved way (all 414 skips, all 47 controls of the labelled set):
-    # skips 88/414 joined (CP95 upper 24.83%), controls 37/47 (CP95 lower 66.59%).
-    'rule_per_join_upper_pct': 0.080094,
+    'approved_per_join_upper_pct': 0.067476,  # the pooled measured rule, PLAN 337
+    # This rule's bounds on the labelled set, each with its method (both reproduced by the tests):
+    'rule_bounds': [
+        {'per_join_upper_pct': 0.080094,
+         'method': 'unconditioned controls (conservative; Mooney b2): skips 88/414 joined (CP95 upper 24.83%), '
+                   'controls 37/47 (CP95 lower 66.59%), prevalence upper 0.214764%'},
+        {'per_join_upper_pct': 0.062078,
+         'method': 'README section 3, conditioned on the kept verdicts: skips 88/385 joined (CP95 upper 26.6571%), '
+                   'controls 37/37 (CP95 lower 92.2225%), prevalence upper 0.214764%; assumes skips and controls are '
+                   'non-overlap at the same rate (93.0% vs 78.7% observed)'},
+    ],
     'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
                    'control_join_cp95_lower_pct': 90.2999},
     'per_stream_rate_measured': False,

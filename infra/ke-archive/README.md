@@ -37,12 +37,16 @@ file per local hour comes out, and real gaps stay separate files.
    duration, unplayable; and any clip whose key or SHA-256 repeats in the hour).
    Seams that cross a capture attempt also split. On the
    measurement's 461 labelled seams (`testdata/e5-measured-labelled.tsv`), that is
-   exactly the measured joins less the 23 overlap ones. Measured the approved
-   way (all 414 skips, all 47 controls) this rule's bound is 0.080094% per join;
-   Mooney (b2, 2026-12-02) accepted it because it joins strictly fewer real skips
-   (88 vs 102). A nominated `jump` seam stays joinable. Every proof records the
-   rule's source SHA-256, 0.080094% and the approved 0.067476%, and a worker
-   whose `e5.py` differs from that SHA-256 halts the run.
+   exactly the measured joins less the 23 overlap ones. Mooney's final ruling
+   (b2, 2026-12-02) adopts it because it joins strictly fewer real skips (88 vs
+   102); a nominated `jump` or `low_motion` seam stays joinable (Deniz, Nov 26:
+   "safety is important not to stitch things that are actually skips in time..
+   but otherwise do relaly want things as stitched as possible"; Nov 30: "Stitch
+   anyway"). Every proof records the rule's source SHA-256, the approved pooled
+   0.067476%, and this rule's two bounds with their methods: 0.080094% with
+   unconditioned controls (conservative) and 0.062078% by README §3's
+   conditioned method. A worker whose `e5.py` differs from that SHA-256 halts
+   the run.
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
