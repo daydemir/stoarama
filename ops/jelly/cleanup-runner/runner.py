@@ -77,8 +77,9 @@ SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried af
 # A running day plan with no unfinished permitted unit and no change for this
 # long holds units the server will not permit now (a halted swap lane, a swap
 # whose re-check keeps retrying, a lane check): it is closed, its never-permitted
-# units are replanned, and swaps pause for SWAP_RECHECK_SEC (swap passes, and
-# swaps in the other passes) so the collated and KE lanes get the next picks.
+# units are replanned, its stream sits out picks and swaps pause (swap passes,
+# and swaps in the other passes), both for SWAP_RECHECK_SEC and both saved across
+# restarts, so the other streams and the collated and KE lanes get the next picks.
 DAY_STALL_SEC = 1800
 # The server's refusal of a swap at its permit-time re-check (0306): it halts the
 # swap lane only, durably, whatever happens to its plan.
@@ -2129,6 +2130,8 @@ class Runner:
         idle = self.__dict__.setdefault('swap_idle', {})
         now = time.monotonic()
         paused = time.time() - (self.status.get('swap_paused_at') or 0) < SWAP_RECHECK_SEC
+        stalled = self.status.get('day_stalled') or {}
+        streams = {sid for sid in streams if time.time() - stalled.get(str(sid), 0) >= SWAP_RECHECK_SEC}
         waiting = self.swap_waiting()
         passes = [(sid, True) for sid in sorted(streams)
                   if not paused and sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
@@ -2238,8 +2241,9 @@ class Runner:
             if progress != seen or any(day_unfinished(u) for u in p['units']):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
-                # Saved, so a restart keeps the pause.
-                self.save(self.status.get('phase', 'day_running'), swap_paused_at=time.time())
+                # Saved, so a restart keeps both.
+                stalled = dict(self.status.get('day_stalled') or {}, **{str(p['units'][0]['stream_id']): time.time()})
+                self.save(self.status.get('phase', 'day_running'), swap_paused_at=time.time(), day_stalled=stalled)
                 self.day_finish(p)
                 return
             active = self.active()

@@ -2482,6 +2482,7 @@ class DayLoopTests(unittest.TestCase):
             self.assertIn('day-plans/77/close', job.events)
             self.assertEqual(job.day['mode'], 'retired')
             self.assertGreater(job.status['swap_paused_at'], 0)
+            self.assertGreater(job.status['day_stalled'][str(job.day['units'][0]['stream_id'])], 0)
             self.assertIsNone(job.status['current_day_plan'])
 
     def test_a_stalled_plan_with_a_permitted_unit_is_never_closed_by_the_stall(self):
@@ -2544,6 +2545,16 @@ class DayLoopTests(unittest.TestCase):
             r.Runner.day_pick(job)
             self.assertTrue(any('--swap-only' in a for a in calls))
             self.assertFalse(any('--no-swaps' in a for a in calls))
+            # A stalled stream sits out picks for SWAP_RECHECK_SEC; the others go on.
+            calls.clear()
+            streams = []
+            job.prepare_stream = lambda sid, args, exclusions: streams.append(sid) or False
+            job.status['day_stalled'] = {str(sid): r.time.time() for sid in job.windows}
+            r.Runner.day_pick(job)
+            self.assertEqual(streams, [])
+            job.status['day_stalled'] = {str(sid): r.time.time() - r.SWAP_RECHECK_SEC for sid in job.windows}
+            r.Runner.day_pick(job)
+            self.assertTrue(streams)
 
     def test_an_absent_refusal_beside_a_partial_unit_stops(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
