@@ -144,6 +144,18 @@ class FastCopyTests(unittest.TestCase):
             self.assertFalse(self.path(task).exists())
             self.assertEqual(self.runtime.capacity_reserved_bytes, 0)
 
+    def test_admission_samples_free_space_under_the_reservation_lock(self):
+        # A copy that releases its reservation between a stale sample and the lock
+        # would be counted twice and let this one land below R2_COPY_FLOOR.
+        def sample(cfg):
+            self.assertTrue(self.runtime.lock.locked())
+            return {"available": True, "free_bytes": pull.R2_COPY_FLOOR + 2_000_000_000}
+        self.patch("storage_status", side_effect=sample)
+        with mock.patch.object(pull.urllib.request, "build_opener", return_value=SimpleNamespace(open=self.open)):
+            self.local(self.task())
+        self.assertTrue(pull.storage_status.called)
+        self.assertEqual(self.runtime.capacity_reserved_bytes, 0)
+
     def test_publish_refuses_a_racing_final(self):
         task = self.task()
         def raced(request, timeout):

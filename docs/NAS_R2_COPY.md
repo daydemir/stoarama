@@ -424,9 +424,12 @@ to 2 TB once keep-20 is done."
   `r2-copy-v8-swap-day` hold 2 TB; `r2-copy-v8-floor-1tb` and later hold 1 TB.
   Through `r2-copy-v8-served-copy` that minimum is raised to the raw-capture
   reserve (`STOARAMA_MIN_FREE_BYTES`, default 1.25 TB), so their copy floor is
-  really 1.25 TB. From `r2-copy-v8-delivery-serve` on, R2 and collated copies
-  hold `R2_COPY_FLOOR` alone; the reserve gates raw capture only (Mooney,
-  2026-12-02: capture idle for ~12 days, the copy floor is Deniz's 1 TB).
+  really 1.25 TB. From `r2-copy-v8-delivery-serve` on, the R2 copy worker
+  (every queued kind: raw, collated, joined, served) holds `R2_COPY_FLOOR`
+  alone, sampling free space under the reservation lock (Mooney, 2026-12-02:
+  capture idle for ~12 days, the copy floor is Deniz's 1 TB). Raw capture and
+  the separate collated-download lane (`reserve_joined_storage`) still yield to
+  the raw-capture reserve.
 - **Restore:** once keep-20 is fully on the NAS, set `NASR2CopyFloor` back to
   2 TB and deploy the API. That is a server-only change; no client release.
 

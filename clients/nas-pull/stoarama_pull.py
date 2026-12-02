@@ -55459,8 +55459,10 @@ def r2_copy_resources(cfg, runtime, needed=R2_COPY_RANGE, *, subtract_reservatio
         available = min(available, limit - int(used))
     if available < R2_COPY_MIN_MEMORY:
         raise R2CopyHold("copy memory headroom")
-    status = storage_status(cfg)
+    # Sample disk under the reservation lock: a copy that finishes and releases
+    # its reservation between a stale sample and the lock would be counted twice.
     with runtime.lock:
+        status = storage_status(cfg)
         free = int(status.get("free_bytes", 0))
         if subtract_reservations:
             free -= runtime.capacity_reserved_bytes
@@ -55784,8 +55786,8 @@ def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
                     length = min(R2_COPY_RANGE, item["size_bytes"] - offset)
                     # Coordinate with all existing downloads, then enforce
                     # the larger copy floor while the reservation is held.
-                    status = storage_status(cfg)
                     with runtime.lock:
+                        status = storage_status(cfg)  # under the lock, as in r2_copy_resources
                         if (not status.get("available") or int(status["free_bytes"]) - runtime.capacity_reserved_bytes
                                 < R2_COPY_FLOOR + length + R2_COPY_SPACE_GUARD):
                             raise R2CopyHold("copy free-space reserve")
@@ -56023,8 +56025,8 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
                 guard.disk()
                 os.ftruncate(fd, 0)
                 needed = item["size_bytes"]
-                storage = storage_status(cfg)
                 with runtime.lock:
+                    storage = storage_status(cfg)  # under the lock, as in r2_copy_resources
                     if (not storage.get("available") or int(storage["free_bytes"]) - runtime.capacity_reserved_bytes
                             < R2_COPY_FLOOR + needed + R2_COPY_SPACE_GUARD):
                         raise R2CopyHold("copy free-space reserve")

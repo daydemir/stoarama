@@ -202,6 +202,9 @@ class R2CopyWorkerTests(unittest.TestCase):
                 mock.patch.object(pull.os.path, "ismount", return_value=True), \
                 mock.patch.object(pull, "storage_status", return_value={"available": True, "free_bytes": free}):
             self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
+            pull.storage_status.side_effect = lambda cfg: (self.assertTrue(self.runtime.lock.locked()), {"available": True, "free_bytes": free})[1]
+            self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
+            pull.storage_status.side_effect = None
             pull.storage_status.return_value = {"available": True, "free_bytes": pull.R2_COPY_FLOOR}
             with self.assertRaisesRegex(pull.R2CopyHold, "copy free-space floor"):
                 pull.r2_copy_resources(self.cfg, self.runtime)
