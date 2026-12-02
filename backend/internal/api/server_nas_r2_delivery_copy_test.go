@@ -35,12 +35,12 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql", "0307_nas_served_copy.sql", "0308_nas_served_copy_storage_binding.sql", "0310_nas_delivery_serve_storage_binding.sql")
+	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql", "0307_nas_served_copy.sql", "0308_nas_served_copy_storage_binding.sql", "0310_nas_delivery_serve_storage_binding.sql", "0311_r2_retirement_restorations.sql")
 	body := []byte("verified kept R2 footage")
 	etag := md5.Sum(body)
 	collated := raw
 	collated.Kind = NASR2CopyCollated
-	collated.ObjectKey = "joined/example/objects/" + raw.SHA256 + ".mp4"
+	collated.ObjectKey = "joined/goodplus-example/objects/" + raw.SHA256 + ".mp4"
 	collated.RelativePath = "joined/folder/2/joined/2026-09-20/2_2026-09-20_hour_08_080000-080100.mp4"
 	legacy := collated
 	legacy.Kind = NASR2CopyJoined
@@ -104,6 +104,39 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 		tx.Rollback(f.ctx)
 		if (err == nil) != c.admitted {
 			t.Fatalf("%s plan with a %s item: admitted=%t err=%v", c.mode, c.state, err == nil, err)
+		}
+	}
+	// An R2 retirement of the output vetoes its copy until a full read-back after
+	// it proved that exact object back in place (0311): a restoration of other
+	// bytes, or one older than the retirement, still vetoes.
+	for _, c := range []struct {
+		name, sha string
+		restored  string
+		admitted  bool
+	}{{"retired", collated.SHA256, "", false}, {"restored", collated.SHA256, "now()+interval '1 second'", true},
+		{"other bytes restored", strings.Repeat("c", 64), "now()+interval '1 second'", false},
+		{"restored before retiring", collated.SHA256, "now()-interval '1 hour'", false}} {
+		tx, err := BeginNASR2CopyTx(f.ctx, f.pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id int64
+		if err = tx.QueryRow(f.ctx, `INSERT INTO r2_object_retirements(kind,source_id,stream_id,bucket,object_key,size_bytes,sha256,reason,choice,manifest_sha256,policy_sha256)
+ VALUES('collated',$1,$2,$3,$4,$5,$6,'r2prune_test','none',repeat('a',64),repeat('b',64)) RETURNING id`,
+			collated.SourceID, collated.StreamID, collated.Bucket, collated.ObjectKey, collated.SizeBytes, c.sha).Scan(&id); err != nil {
+			tx.Rollback(f.ctx)
+			t.Fatal(err)
+		}
+		if c.restored != "" {
+			if _, err = tx.Exec(f.ctx, `INSERT INTO r2_retirement_restorations(retirement_id,etag,version_id,operator,reason,verified_at) VALUES($1,'e','v','op','custody restore',`+c.restored+`)`, id); err != nil {
+				tx.Rollback(f.ctx)
+				t.Fatal(err)
+			}
+		}
+		_, err = LoadNASR2CopySource(f.ctx, tx, collated)
+		tx.Rollback(f.ctx)
+		if (err == nil) != c.admitted {
+			t.Fatalf("%s: admitted=%t err=%v", c.name, err == nil, err)
 		}
 	}
 	policy, _, _ := Keep28Policy()

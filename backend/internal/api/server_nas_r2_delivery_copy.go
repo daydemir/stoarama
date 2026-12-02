@@ -76,7 +76,9 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
 	// retired plan: the file is gone, and the keep window has since moved over it
 	// (Mooney, 2026-12-02: 488 in-window collated outputs keep-28 cleanup deleted
 	// on Nov 14/16 must return to the NAS before R2 may drop them). A live plan,
-	// an unconfirmed deletion or a missing item row still vetoes.
+	// an unconfirmed deletion or a missing item row still vetoes. An R2
+	// retirement vetoes too, unless a full R2 read-back after it proved this
+	// exact object (key, size, sha256) back in place (0311).
 	var exact bool
 	err := tx.QueryRow(ctx, `WITH source AS (`+sourceSQL+`)
  SELECT EXISTS(SELECT 1 FROM source x(recording_id,stream_id,object_key,relative_path,size_bytes,sha256,start_at,end_at,timezone,members)
@@ -91,7 +93,9 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
  AND (p.mode<>'retired' OR ci.id IS NULL OR (ci.delete_ever_issued AND ci.state<>'deleted')))
  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_incident_roster i WHERE (i.kind=$11 AND i.source_id=$1) OR (i.bucket=$12 AND i.object_key=$4))
  AND NOT EXISTS(SELECT 1 FROM r2_retirement_reservations t WHERE (t.kind=$11 AND t.source_id=$1) OR (t.bucket=$12 AND t.object_key=$4))
- AND NOT EXISTS(SELECT 1 FROM r2_object_retirements t WHERE (t.kind=$11 AND t.source_id=$1) OR (t.bucket=$12 AND t.object_key=$4))
+ AND NOT EXISTS(SELECT 1 FROM r2_object_retirements t WHERE ((t.kind=$11 AND t.source_id=$1) OR (t.bucket=$12 AND t.object_key=$4))
+ AND NOT EXISTS(SELECT 1 FROM r2_retirement_restorations rr WHERE rr.retirement_id=t.id AND rr.verified_at>t.retired_at
+ AND t.kind=$11 AND t.source_id=$1 AND t.bucket=$12 AND t.object_key=$4 AND t.size_bytes=$6 AND t.sha256=$7))
  AND NOT EXISTS(SELECT 1 FROM nas_r2_copy_items q WHERE q.connection_id=13 AND q.item->>'relative_path'=$5
  AND (q.kind<>$11 OR q.source_id<>$1)))`, i.SourceID, i.RecordingID, i.StreamID, i.ObjectKey, i.RelativePath, i.SizeBytes, i.SHA256, i.StartAt, i.EndAt, timezone, i.Kind, i.Bucket).Scan(&exact)
 	if err != nil {
