@@ -158,7 +158,8 @@ class ServerTests(DeliveryServeTestCase):
             connection.request("GET", "/v1/%s/big.mp4" % sha)
             response = connection.getresponse()
             received = len(response.read(1024 * 1024))
-            self.delivery.serve_until = 0.0  # the switch loop's off
+            self.delivery.refuse()  # the switch loop's off ...
+            self.delivery.serve_until = pull.time.monotonic() + 600  # ... and serving resumed before the chunk returned
             try:
                 while True:
                     chunk = response.read(1024 * 1024)
@@ -170,6 +171,25 @@ class ServerTests(DeliveryServeTestCase):
             connection.close()
         self.assertEqual(response.status, 200)
         self.assertLess(received, len(big) // 2)
+
+    def test_a_stalled_receiver_times_out(self):
+        self.assertEqual(pull.DeliveryRequestHandler.timeout, pull.DELIVERY_SOCKET_TIMEOUT_SEC)
+        big = os.urandom(32 * 1024 * 1024)
+        (self.clips / "joined/big.mp4").write_bytes(big)
+        sha = hashlib.sha256(big).hexdigest()
+        self.delivery.files = dict(self.delivery.files, **{"big.mp4": pull.DeliveryFile("joined/big.mp4", len(big), sha)})
+        self.before = snapshot(self.clips)
+        with mock.patch.object(pull.DeliveryRequestHandler, "timeout", 0.5):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request("GET", "/v1/%s/big.mp4" % sha)
+            response = connection.getresponse()
+            pull.time.sleep(2)  # never read: the server's send stalls, then times out
+            try:
+                received = len(response.read())
+            except http.client.IncompleteRead as short:
+                received = len(short.partial)
+            connection.close()
+        self.assertLess(received, len(big))
 
     def test_binds_loopback_only(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
@@ -424,14 +444,63 @@ class LoopTests(DeliveryServeTestCase):
         self.assertEqual(closed_after_off, [True, True])  # server closed and tunnel stopped despite the failed scan
 
 
+class SendRangeTests(unittest.TestCase):
+    class Connection:
+        def __init__(self, data, per_call):
+            self.data, self.per_call, self.calls, self.out = data, per_call, [], b""
+
+        def sendfile(self, source, offset, count):
+            self.calls.append((offset, count))
+            chunk = self.data[offset:offset + min(count, self.per_call)]
+            self.out += chunk
+            return len(chunk)
+
+    def test_ranges_partial_sends_and_chunks_cover_exactly_the_range(self):
+        data = bytes(range(256)) * 40
+        with mock.patch.object(pull, "DELIVERY_SEND_CHUNK", 1000):
+            for start, end, per_call in ((0, len(data) - 1, 10 ** 9), (1500, 7499, 700), (9, 9, 1)):
+                connection = self.Connection(data, per_call)
+                self.assertTrue(pull.send_range(connection, None, start, end - start + 1, lambda: True))
+                self.assertEqual(connection.out, data[start:end + 1])
+                self.assertTrue(all(count <= 1000 for _, count in connection.calls))
+
+    def test_early_end_of_file_raises(self):
+        with self.assertRaises(ConnectionError):
+            pull.send_range(self.Connection(b"x" * 100, 10 ** 9), None, 0, 200, lambda: True)
+
+    def test_cut_when_serving_stops(self):
+        answers = iter([True, True, False])
+        connection = self.Connection(b"x" * 5000, 10 ** 9)
+        with mock.patch.object(pull, "DELIVERY_SEND_CHUNK", 1000):
+            self.assertFalse(pull.send_range(connection, None, 0, 5000, lambda: next(answers)))
+        self.assertEqual(connection.calls, [(0, 1000), (1000, 1000)])
+
+    def test_off_changes_the_epoch(self):
+        state = pull.DeliveryState(Path("."))
+        state.serve_until = pull.time.monotonic() + 600
+        epoch = state.epoch
+        self.assertTrue(state.serving(epoch))
+        state.refuse()
+        state.serve_until = pull.time.monotonic() + 600
+        self.assertFalse(state.serving(epoch))
+        self.assertTrue(state.serving(state.epoch))
+
+
 class DeliveryServeStopTests(DeliveryServeTestCase):
-    def test_a_tunnel_that_fails_to_stop_is_dropped_for_the_stale_scan(self):
+    def test_a_tunnel_that_fails_to_stop_stays_owned_and_blocks_serving(self):
         serve = pull.DeliveryServe(self.cfg)
-        serve.tunnel, serve.relay = mock.Mock(**{"terminate.side_effect": OSError("refused"), "poll.return_value": None}), ("relay:7000", TOKEN)
-        serve.server = mock.Mock()
-        with mock.patch.object(pull, "stop_stale_frpc"), self.assertRaises(OSError):
-            serve.stop()
-        self.assertEqual((serve.tunnel, serve.relay, serve.server), (None, None, None))  # a restart is not blocked
+        tunnel = mock.Mock(**{"terminate.side_effect": OSError("refused"), "poll.return_value": None})
+        relay = ("relay:7000", TOKEN)
+        serve.tunnel, serve.relay, serve.server = tunnel, relay, mock.Mock()
+        with mock.patch.object(pull, "stop_stale_frpc") as scan, mock.patch.object(pull, "DeliveryServer") as server:
+            with self.assertRaises(OSError):
+                serve.stop()
+            self.assertIs(serve.tunnel, tunnel)  # still owned: nothing else may reap it
+            self.assertIsNone(serve.server)  # but the server closed
+            with self.assertRaises(OSError):  # the same relay retries the stop instead of returning early
+                serve.start(relay)
+            scan.assert_not_called()  # never scans while an owned tunnel is unstopped
+            server.assert_not_called()  # and never reopens the server
 
     def test_a_failed_shutdown_still_closes_the_socket(self):
         serve = pull.DeliveryServe(self.cfg)

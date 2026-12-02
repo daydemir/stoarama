@@ -53720,7 +53720,8 @@ DELIVERY_SERVE_POLL_SEC = 120
 DELIVERY_SERVE_CONFIRM_SEC = 600  # serving stops when the switch goes unconfirmed this long
 DELIVERY_MAP_REFRESH_SEC = 3600
 DELIVERY_MAP_READ_LIMIT = 64 * 1024 * 1024
-DELIVERY_SEND_CHUNK = 8 * 1024 * 1024  # each chunk rechecks the deadline, so off cuts transfers in flight
+DELIVERY_SEND_CHUNK = 8 * 1024 * 1024  # each chunk rechecks the switch, so off cuts transfers in flight
+DELIVERY_SOCKET_TIMEOUT_SEC = 60  # a stalled receiver cannot hold a chunk open longer
 DELIVERY_SERVE_PORT = 18787
 DELIVERY_RELAY_REMOTE_PORT = 8080
 DELIVERY_URL = re.compile(r"/v1/([0-9a-f]{64})/([^?#]+)(?:\?[^#]*)?")
@@ -53839,15 +53840,38 @@ class DeliveryState:
     """The served map; the switch loop replaces files whole, request threads only read it.
 
     serve_until is the monotonic deadline of the last serve confirmation: past
-    it every request gets 503, however long the switch loop is blocked."""
+    it every request gets 503, however long the switch loop is blocked. epoch
+    changes on every refusal, so a transfer begun before an off is cut even
+    if serving resumes before its current chunk returns."""
     def __init__(self, output_dir):
         self.output_dir = output_dir
         self.files = {}
         self.serve_until = 0.0
+        self.epoch = 0
+
+    def refuse(self):
+        self.serve_until = 0.0
+        self.epoch += 1
+
+    def serving(self, epoch):
+        return epoch == self.epoch and time.monotonic() < self.serve_until
+
+
+def send_range(connection, source, offset, remaining, serving):
+    """Send source bytes [offset, offset + remaining) in chunks while serving() holds; False when cut."""
+    while remaining:
+        if not serving():
+            return False
+        sent = connection.sendfile(source, offset, min(remaining, DELIVERY_SEND_CHUNK))
+        if sent == 0:
+            raise ConnectionError("delivery file ended early")
+        offset, remaining = offset + sent, remaining - sent
+    return True
 
 
 class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = DELIVERY_SOCKET_TIMEOUT_SEC
     server_version = "stoarama-nas-delivery"
     sys_version = ""
 
@@ -53888,7 +53912,9 @@ class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
         return entry if entry is not None and entry.sha256 == match[1] else None
 
     def answer(self, body):
-        if time.monotonic() >= self.server.delivery.serve_until:
+        delivery = self.server.delivery
+        epoch = delivery.epoch
+        if not delivery.serving(epoch):
             return self.empty(503)
         entry = self.lookup()
         if entry is None:
@@ -53912,15 +53938,8 @@ class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if body:
                 self.wfile.flush()
-                offset, remaining = start, end - start + 1
-                while remaining:
-                    if time.monotonic() >= self.server.delivery.serve_until:
-                        self.close_connection = True  # switched off or unconfirmed mid-transfer: cut it short
-                        return
-                    sent = os.sendfile(self.connection.fileno(), source.fileno(), offset, min(remaining, DELIVERY_SEND_CHUNK))
-                    if sent == 0:
-                        raise ConnectionError("delivery file ended early")
-                    offset, remaining = offset + sent, remaining - sent
+                if not send_range(self.connection, source, start, end - start + 1, lambda: delivery.serving(epoch)):
+                    self.close_connection = True  # switched off or unconfirmed mid-transfer: cut it short
 
 
 class DeliveryServer(http.server.ThreadingHTTPServer):
@@ -54042,7 +54061,7 @@ class DeliveryServe:
         self.binary = None  # read-only memfd of the verified frpc, fetched once per process
 
     def start(self, relay):
-        if self.tunnel is not None and self.tunnel.poll() is None and relay == self.relay:
+        if self.server is not None and self.tunnel is not None and self.tunnel.poll() is None and relay == self.relay:
             return
         self.stop_tunnel()
         stop_stale_frpc()  # before the server opens, so no earlier tunnel ever reaches it
@@ -54068,16 +54087,19 @@ class DeliveryServe:
                 log("WARN", "delivery-serve frpc: %s" % line.decode("utf-8", "replace").replace(token, "[REDACTED]").strip()[:500])
 
     def stop_tunnel(self):
-        # Drop the reference first: a tunnel this fails to stop is still our child, so the stale scan gets it.
-        tunnel, self.tunnel, self.relay = self.tunnel, None, None
-        if tunnel is None:
+        # Keep the reference until the tunnel is reaped: dropping it would let Popen's own
+        # cleanup reap the pid at any time, racing the stale scan. If this raises, callers
+        # skip the stale scan and never open the server, and the next poll retries.
+        if self.tunnel is None:
             return
-        tunnel.terminate()
+        self.tunnel.terminate()
         try:
-            tunnel.wait(10)
+            self.tunnel.wait(10)
         except subprocess.TimeoutExpired:
-            tunnel.kill()
-            tunnel.wait()
+            self.tunnel.kill()
+            self.tunnel.wait()
+        self.tunnel = None
+        self.relay = None
 
     def stop(self):
         try:
@@ -54125,7 +54147,10 @@ def delivery_serve_loop(cfg, stop_event):
                 log("WARN", "delivery-serve switch unavailable: %s" % exc)
             if time.monotonic() - confirmed_at > DELIVERY_SERVE_CONFIRM_SEC:
                 mode, relay = DeliveryServeMode.OFF, None
-            serve.state.serve_until = confirmed_at + DELIVERY_SERVE_CONFIRM_SEC if mode is DeliveryServeMode.SERVE else 0.0
+            if mode is DeliveryServeMode.SERVE:
+                serve.state.serve_until = confirmed_at + DELIVERY_SERVE_CONFIRM_SEC
+            else:
+                serve.state.refuse()
             if mode is DeliveryServeMode.OFF:
                 serve.state.files, mapped_at = {}, None
             elif mapped_at is None or time.monotonic() - mapped_at >= DELIVERY_MAP_REFRESH_SEC:

@@ -85,7 +85,8 @@ or `/clips` is created, changed or removed.
 
 **What "stop" means.** Switching to `off` or `check`, or 10 minutes without a confirmed switch, makes
 the NAS refuse new requests and cut every transfer in flight within one 8 MiB chunk, even if frpc
-could not be killed. `off` and `check` also kill frpc. Neither stops CloudFront from
+could not be killed and even if serving resumes before that chunk returns. A receiver that stalls
+holds a chunk at most 60 seconds. `off` and `check` also kill frpc. Neither stops CloudFront from
 delivering bytes it has already fetched or cached: revoking those takes a CloudFront invalidation.
 
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`
