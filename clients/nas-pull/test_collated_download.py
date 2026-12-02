@@ -103,7 +103,7 @@ class CollatedDownloadTests(unittest.TestCase):
             return pull.drain_collated(self.cfg, self.runtime, threading.Event())
 
     def handoff_floor(self):
-        return max(pull.R2_COPY_FLOOR, self.cfg.min_free_bytes) + pull.R2_COPY_SPACE_GUARD
+        return pull.R2_COPY_FLOOR + pull.R2_COPY_SPACE_GUARD
 
     def handoff_threshold(self):
         return self.cfg.min_free_bytes + pull.JOINED_RAW_HEADROOM_BYTES

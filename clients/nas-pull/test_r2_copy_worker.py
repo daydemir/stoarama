@@ -191,6 +191,21 @@ class R2CopyWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(pull.R2CopyHold, "copy memory headroom"):
                 pull.r2_copy_resources(self.cfg, self.runtime)
 
+    def test_copy_floor_is_r2_copy_floor_not_the_capture_reserve(self):
+        # Mooney, 2026-12-02: the 1.25 TB raw-capture reserve no longer gates R2 copies.
+        self.cfg.min_free_bytes = pull.R2_COPY_FLOOR + 250_000_000_000
+        free = pull.R2_COPY_FLOOR + 100_000_000_000
+        with mock.patch.object(pull, "r2_copy_resources", self.real_copy_resources), \
+                mock.patch.object(pull, "_read_text", return_value=""), \
+                mock.patch.object(pull, "meminfo_bytes", return_value=(2 << 30, 2 << 30)), \
+                mock.patch.object(pull, "cgroup_memory_limit", return_value=None), \
+                mock.patch.object(pull.os.path, "ismount", return_value=True), \
+                mock.patch.object(pull, "storage_status", return_value={"available": True, "free_bytes": free}):
+            self.assertEqual(pull.r2_copy_resources(self.cfg, self.runtime), free)
+            pull.storage_status.return_value = {"available": True, "free_bytes": pull.R2_COPY_FLOOR}
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy free-space floor"):
+                pull.r2_copy_resources(self.cfg, self.runtime)
+
     def test_unthrottled_hash_keeps_the_exact_digest(self):
         source = Path(self.tmp.name) / "sample"
         source.write_bytes(self.body)

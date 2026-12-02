@@ -79,8 +79,13 @@ FLOOR_1TB_CLIENT_VERSION = "r2-copy-v8-floor-1tb"
 # written to joined/<batch>/<served path> (Deniz, 2026-12-02: the NAS must hold
 # every served file before the website moves). Everything else is floor-1tb's.
 SERVED_COPY_CLIENT_VERSION = "r2-copy-v8-served-copy"
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION,))
-NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION, SERVED_COPY_CLIENT_VERSION))
+# The delivery-serve release is the served-copy release whose R2 and collated
+# copy floor is R2_COPY_FLOOR alone (1 TB), no longer raised to the raw-capture
+# reserve (min_free_bytes), and which carries the switched-off delivery serve
+# thread (docs/NAS_DELIVERY_SERVE.md). Everything else is served-copy's.
+DELIVERY_SERVE_CLIENT_VERSION = "r2-copy-v8-delivery-serve"
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION))
+NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
@@ -24623,7 +24628,7 @@ class CollatedHandoffMount:
 
     def __init__(self, cfg, approved):
         self.root = cfg.output_dir
-        self.floor = max(R2_COPY_FLOOR, cfg.min_free_bytes) + R2_COPY_SPACE_GUARD
+        self.floor = R2_COPY_FLOOR + R2_COPY_SPACE_GUARD
         self.fd = os.open(self.root, self.flags)
         try:
             self.identity = self.mount_identity(self.fd)
@@ -54916,8 +54921,9 @@ def copy_r2_manifest(cfg, filename, expected_sha, max_bytes):
 
 # Server-issued R2 keep28 copies. This worker is intentionally independent of
 # the raw delivery cursor: it neither releases clips nor retires R2 objects.
-# The client's hard free-space minimum; the server's floor_bytes (NASR2CopyFloor)
-# gates every lease and checkpoint above it (Deniz, 2026-12-02: 1 TB).
+# The client's hard free-space minimum for R2 and collated copies; the server's
+# floor_bytes (NASR2CopyFloor) gates every lease and checkpoint above it (Deniz,
+# 2026-12-02: 1 TB). The raw-capture reserve (min_free_bytes) gates capture only.
 R2_COPY_FLOOR = 1_000_000_000_000
 # Each signed range is buffered for identity validation before it reaches disk.
 # One worker may own a control child and a short-lived range child at once.
@@ -55458,7 +55464,7 @@ def r2_copy_resources(cfg, runtime, needed=R2_COPY_RANGE, *, subtract_reservatio
         free = int(status.get("free_bytes", 0))
         if subtract_reservations:
             free -= runtime.capacity_reserved_bytes
-    if not status.get("available") or free < max(R2_COPY_FLOOR, cfg.min_free_bytes) + needed:
+    if not status.get("available") or free < R2_COPY_FLOOR + needed:
         raise R2CopyHold("copy free-space floor")
     return free
 
@@ -55781,7 +55787,7 @@ def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
                     status = storage_status(cfg)
                     with runtime.lock:
                         if (not status.get("available") or int(status["free_bytes"]) - runtime.capacity_reserved_bytes
-                                < max(R2_COPY_FLOOR, cfg.min_free_bytes) + length + R2_COPY_SPACE_GUARD):
+                                < R2_COPY_FLOOR + length + R2_COPY_SPACE_GUARD):
                             raise R2CopyHold("copy free-space reserve")
                         runtime.capacity_reserved_bytes += length
                     try:
@@ -56020,7 +56026,7 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
                 storage = storage_status(cfg)
                 with runtime.lock:
                     if (not storage.get("available") or int(storage["free_bytes"]) - runtime.capacity_reserved_bytes
-                            < max(R2_COPY_FLOOR, cfg.min_free_bytes) + needed + R2_COPY_SPACE_GUARD):
+                            < R2_COPY_FLOOR + needed + R2_COPY_SPACE_GUARD):
                         raise R2CopyHold("copy free-space reserve")
                     runtime.capacity_reserved_bytes += needed
                 resources.callback(runtime.release_storage_reservation, needed)

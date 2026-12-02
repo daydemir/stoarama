@@ -4,13 +4,14 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
 
 // The live-window and swap-day releases keep the delivery-copy release's copy contract.
 func TestNASR2DeliveryFastCopyLeaseAndReceipt(t *testing.T) {
-	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion} {
+	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion} {
 		t.Run(version, func(t *testing.T) { testNASR2DeliveryFastCopy(t, version) })
 	}
 }
@@ -108,7 +109,7 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 		t.Fatalf("floor: %d", out.Code)
 	}
 	order := []NASR2CopyItem{collated, legacy}
-	if version == nasServedCopyClientVersion {
+	if slices.Contains(nasServedCopyVersions, version) {
 		order = []NASR2CopyItem{served, collated, legacy}
 	}
 	for _, item := range order {
@@ -151,7 +152,7 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	// A parked row keeps its unverified state and is never leased; it leases
 	// again once reopened.
 	var parked int64
-	if version != nasServedCopyClientVersion {
+	if !slices.Contains(nasServedCopyVersions, version) {
 		if err := f.pool.QueryRow(f.ctx, `SELECT nas_copy_defer(ARRAY[(SELECT id FROM nas_r2_copy_items WHERE kind='served')])`).Scan(&parked); err != nil || parked != 1 {
 			t.Fatalf("defer: %d %v", parked, err)
 		}
