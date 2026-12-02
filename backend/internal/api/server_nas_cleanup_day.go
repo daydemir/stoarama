@@ -241,9 +241,10 @@ type nasCleanupDayCover struct {
 
 // cleanupDaySwapCovers returns the deduplicated stitched outputs that cover the
 // clips, ordered by path, or refuses when any clip has none. Coverage is
-// nas_cleanup_day_swap_covers (0303): an unheld collated output whose
+// nas_cleanup_day_swap_covers (0303, 0306): a collated output whose
 // source_clip_ids name the clip, present on the NAS at its exact path and size
-// (a joined ACK or a verified delivery receipt) and never removed by cleanup.
+// (a joined ACK or a verified delivery receipt) and never removed by cleanup. A
+// delivery hold keeps an output on the NAS, so a held output covers too.
 func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, clips []int64) ([]nasCleanupDayCover, error) {
 	rows, err := q.Query(ctx, `SELECT c.id,v.relative_path,v.size_bytes FROM unnest($1::bigint[]) c(id)
  LEFT JOIN nas_cleanup_day_swap_covers($1::bigint[]) v ON v.clip_id=c.id ORDER BY v.relative_path,c.id`, clips)
@@ -696,14 +697,20 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		return nil, nil, errors.New("no catalogued NAS media in the directory-day")
 	}
 	// Every 0261 refusal except the GSS hold: incident, delivery source and
-	// delivery path holds, and a live R2 counterpart for Keep Everything.
-	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`, dated, w.KeepEverything).Scan(&held); err != nil {
+	// delivery path holds, and a live R2 counterpart for Keep Everything. A
+	// keep-20 swap reads its own predicate (0306): a GSS or delivery source hold
+	// leaves only while every stitched copy of the clip stays on the NAS.
+	heldSQL := `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`
+	if swap {
+		heldSQL = `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_swap_clip_held(id,$2))`
+	}
+	if err := q.QueryRow(ctx, heldSQL, dated, w.KeepEverything).Scan(&held); err != nil {
 		return nil, nil, err
 	}
 	if held {
 		return nil, nil, errors.New("catalogued clip is held")
 	}
-	if !w.KeepEverything {
+	if !w.KeepEverything && !swap {
 		gssHeld, err := cleanupDayGSSHeld(ctx, q, store, dated, proof)
 		if err != nil {
 			return nil, nil, err

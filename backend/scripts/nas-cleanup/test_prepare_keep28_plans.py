@@ -332,10 +332,11 @@ def plaza(date, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9'):
 
 
 def clip(date, size=10, held=False, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9', cid=0,
-         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False):
+         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False, swap_held=None):
     start = k.datetime.datetime.combine(date, k.datetime.time(10, 30), k.zoneinfo.ZoneInfo(zone))
     end = start + k.datetime.timedelta(minutes=1)
-    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live]
+    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live,
+            held if swap_held is None else swap_held]
 
 
 SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78 is Keep Everything.
@@ -432,6 +433,13 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual(text, k.hashlib.sha256(('%s\npolicy %s\nunit 3 2026-09-20 2 30 %s\nname 10 %s\nname 20 %s\n' % (
             k.DAY_DIGEST_TAG, k.POLICY_SHA, units[1]['relative_dir'], units[1]['names'][0]['name'],
             units[1]['names'][1]['name'])).encode()).hexdigest())
+        # A swap names a clip by its own hold (0306), every other unit by the base
+        # hold: a GSS source whose stitched copies all stay on the NAS swaps, and a
+        # clip the swap hold keeps stays even when the base hold would release it.
+        sw = self.facts(clip(inside, 10, cid=1, held=True, swap_held=False), clip(inside, 20, hhmmss='113000', cid=2, swap_held=True),
+                        clip(out, 5, cid=8, held=True, swap_held=False), swap_covered=[1, 2, 8])
+        self.assertEqual([(u['local_date'], [n['size_bytes'] for n in u.get('names', ())]) for u in k.day_units(self.policy[3], self.folders, sw)[0]],
+                         [('2026-09-20', [10])])
         # A delivery path hold in the directory, or a claimed day, is never a swap.
         self.assertEqual([u['local_date'] for u in k.day_units(self.policy[3], self.folders, self.facts(
             *facts['clips'], swap_covered=facts['swap_covered'], held_dirs=[units[1]['relative_dir']]))[0]], ['2026-10-01', '2026-09-12'])
@@ -453,10 +461,16 @@ class DayPlanTests(unittest.TestCase):
         self.assertNotIn('nas_cleanup_day_swap_covers', swap + full)
         self.assertIn("'collated','[]'::json", swap)
         self.assertNotIn('recording_collation_hours', swap)
-        self.assertIn("CASE WHEN c.clip_start_at<(SELECT end_at FROM nas_cleanup_day_window(3))+interval '3 days'", swap)
-        self.assertIn('THEN nas_cleanup_day_clip_held_base(c.id,false) ELSE true END', swap)
-        self.assertIn('THEN EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)) ELSE false END', swap)
-        self.assertNotIn('CASE WHEN', full)
+        # Every clip carries its swap hold (0306), read only near the window.
+        swap_held = "CASE WHEN c.clip_start_at<(SELECT end_at FROM nas_cleanup_day_window(3))+interval '3 days'"
+        for q in (swap, full):
+            self.assertIn(swap_held, q)
+            self.assertIn('THEN nas_cleanup_day_swap_clip_held(c.id,false) ELSE true END', q)
+        # A swap pass reads no base hold or GSS source: every clip is held for any other unit.
+        self.assertNotIn('nas_cleanup_day_clip_held_base', swap)
+        self.assertNotIn('nas_cleanup_day_gss_live', swap)
+        self.assertIn('nas_cleanup_day_clip_held_base(c.id,false)', full)
+        self.assertIn('EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))', full)
         self.assertIn('recording_collation_hours', full)
 
 
@@ -467,7 +481,7 @@ class DayPlanTests(unittest.TestCase):
         start = k.datetime.datetime(2026, 9, 12, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         flat_clip = lambda stamp, size: [flat + '/%d.mp4' % int(stamp.timestamp()), stamp.isoformat(),
                                          (stamp + k.datetime.timedelta(minutes=1)).isoformat(), False, size, 0,
-                                         '2026-11-01T00:00:00+00:00', False]
+                                         '2026-11-01T00:00:00+00:00', False, True]
         a = start + k.datetime.timedelta(hours=1)
         b = k.datetime.datetime(2026, 9, 11, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         facts = self.facts(flat_clip(start, 10), flat_clip(a, 20), flat_clip(b, 5))

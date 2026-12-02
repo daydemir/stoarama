@@ -114,12 +114,14 @@ func TestNASCleanupDaySwapAdmission(t *testing.T) {
 	if _, covers, err := cleanupDayCheck(ctx, pool, all, nil, cleanupDayGSSProof{}); err != nil || len(covers) != 2 || covers[1].RelativePath != unacked {
 		t.Fatalf("a verified delivery receipt did not cover clip 3: %v %v", covers, err)
 	}
-	// A held output (a delivery path hold) covers nothing.
+	// A held output (a delivery path hold) covers (0306): the hold keeps it on
+	// the NAS against every cleanup lane.
 	exec(fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role=replica;
 INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,relative_path) VALUES('fixture','held/7','etag',150,'live_file','%s');
 COMMIT`, covered))
-	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), nasCleanupDaySwapUncoveredBlock+": clips 1, 2") {
-		t.Fatalf("a held output covered: %v", err)
+	if _, covers, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err != nil ||
+		fmt.Sprint(covers) != fmt.Sprint([]nasCleanupDayCover{{RelativePath: covered, SizeBytes: 150}}) {
+		t.Fatalf("a held output did not cover: %v %v", covers, err)
 	}
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_keep_holds WHERE object_key='held/7'; COMMIT`)
 	// An output a collated day unit names may leave the NAS: it covers nothing.
@@ -132,12 +134,23 @@ COMMIT`, covered))
 		t.Fatalf("an output named by a collated day unit covered: %v", err)
 	}
 	exec(`UPDATE nas_cleanup_day_units SET state='retired' WHERE plan_id=90`)
-	// Every raw-clip hold still applies to a named clip.
+	// A delivery source hold leaves with the swap only while every stitched
+	// copy of the clip stays on the NAS (0306); an incident hold never does.
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
-	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), "held") {
-		t.Fatalf("a held clip qualified: %v", err)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err != nil {
+		t.Fatalf("a source-held clip whose stitched copies are on the NAS did not swap: %v", err)
 	}
+	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), "held") {
+		t.Fatalf("a source-held clip with a stitched copy off the NAS qualified: %v", err)
+	}
+	exec(`DELETE FROM recording_collation_outputs WHERE id=9`)
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_nas_source_holds; COMMIT`)
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; CREATE OR REPLACE VIEW nas_cleanup_incident_roster AS SELECT * FROM (VALUES ('raw'::text,1::bigint,''::text,''::text,ARRAY[1]::bigint[])) v(kind,source_id,bucket,object_key,raw_source_ids); COMMIT`)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), "held") {
+		t.Fatalf("an incident-held clip qualified: %v", err)
+	}
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; CREATE OR REPLACE VIEW nas_cleanup_incident_roster AS SELECT * FROM (VALUES ('raw'::text,-1::bigint,''::text,''::text,ARRAY[-1]::bigint[])) v(kind,source_id,bucket,object_key,raw_source_ids); COMMIT`)
 	// An unnamed clip's hold does not keep the named ones.
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(3); COMMIT`)
 	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err != nil {
@@ -229,5 +242,104 @@ func TestNASCleanupDaySwapOutsideWindowHasNoCovers(t *testing.T) {
 	}
 	if _, covers, err := cleanupDayCheck(ctx, pool, u, nil, cleanupDayGSSProof{}); err != nil || covers != nil {
 		t.Fatalf("outside-window covers %v %v", covers, err)
+	}
+}
+
+// TestNASCleanupDaySwapClipHeld is 0306's swap hold: a GSS or delivery source
+// hold is waived only while every stitched copy of the clip is on the NAS at its
+// exact path and size (and there is one); incidents and a raw clip that is
+// itself delivered always hold; Keep Everything keeps its whole predicate.
+func TestNASCleanupDaySwapClipHeld(t *testing.T) {
+	pool, exec, _, _, _ := daySwapFixture(t)
+	ctx := context.Background()
+	held := func(clip int64, ke bool) bool {
+		t.Helper()
+		var h bool
+		if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_swap_clip_held($1,$2)`, clip, ke).Scan(&h); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	replica := func(sql string, args ...any) {
+		t.Helper()
+		exec(`BEGIN; SET LOCAL session_replication_role=replica; `+sql+`; COMMIT`, args...)
+	}
+	if held(1, false) || held(3, false) {
+		t.Fatal("an unheld clip is held")
+	}
+	// The unattributed historical GSS hold (0300) answers one unknown row.
+	dayGSSRoster(t, exec, 1)
+	replica(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(1),(3)`)
+	var known bool
+	if err := pool.QueryRow(ctx, `SELECT object_known FROM nas_cleanup_day_gss_live(1)`).Scan(&known); err != nil || known {
+		t.Fatalf("fixture: clip 1 is not an unattributed GSS source: %v %v", known, err)
+	}
+	// Clip 1's one stitched copy (output 7) is acked on the NAS: waived.
+	if held(1, false) {
+		t.Fatal("a GSS source whose every stitched copy is on the NAS is held")
+	}
+	if !held(3, false) {
+		t.Fatal("a GSS source whose stitched copy is off the NAS is not held")
+	}
+	// A second stitched copy off the NAS keeps it; acked at another size too.
+	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
+	if !held(1, false) {
+		t.Fatal("a GSS source with a stitched copy off the NAS is not held")
+	}
+	exec(`INSERT INTO recording_collation_output_acks(output_id,connection_id,nas_relative_path,size_bytes,sha256)
+ SELECT id,13,nas_relative_path,size_bytes+1,sha256 FROM recording_collation_outputs WHERE id=9`)
+	if !held(1, false) {
+		t.Fatal("an ack at another size put a stitched copy on the NAS")
+	}
+	replica(`UPDATE recording_collation_output_acks SET size_bytes=90 WHERE output_id=9`)
+	if held(1, false) {
+		t.Fatal("every stitched copy acked at its exact size, still held")
+	}
+	// A stitched copy reserved by per-file cleanup, or named by a live collated day unit, may leave: it holds.
+	exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,gss_index_sha256)
+ VALUES(91,47,13,'collated-claim-9',$1,repeat('e',64),1,1,90,'')`, cleanupPolicySHA)
+	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,names)
+ SELECT 91,1,3,'joined/'||regexp_replace(nas_relative_path,'/[^/]*$',''),$1,1,90,
+  jsonb_build_array(jsonb_build_object('name',regexp_replace(nas_relative_path,'^.*/',''),'size_bytes',90))
+ FROM recording_collation_outputs WHERE id=9`, swapDay)
+	if !held(1, false) {
+		t.Fatal("a stitched copy a live collated day unit names counted as staying")
+	}
+	exec(`UPDATE nas_cleanup_day_units SET state='retired' WHERE plan_id=91`)
+	if held(1, false) {
+		t.Fatal("a retired, never-started collated unit still held the clip")
+	}
+	// A delivery source hold is decided the same way.
+	replica(`DELETE FROM nas_cleanup_gss_source_holds`)
+	replica(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1),(3)`)
+	if held(1, false) || !held(3, false) {
+		t.Fatal("delivery source hold: waived only while every stitched copy is on the NAS")
+	}
+	// A source hold on a clip no stitched output names stays.
+	replica(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(2)`)
+	exec(`UPDATE recording_collation_outputs SET source_clip_ids=ARRAY[1]::bigint[] WHERE id=7`)
+	if !held(2, false) {
+		t.Fatal("a source hold on a clip no stitched output names was waived")
+	}
+	exec(`UPDATE recording_collation_outputs SET source_clip_ids=ARRAY[1,2]::bigint[] WHERE id=7`)
+	// Incidents and a raw clip that is itself delivered always hold.
+	replica(`CREATE OR REPLACE VIEW nas_cleanup_incident_roster AS SELECT * FROM (VALUES ('raw'::text,1::bigint,''::text,''::text,ARRAY[1]::bigint[])) v(kind,source_id,bucket,object_key,raw_source_ids)`)
+	if !held(1, false) {
+		t.Fatal("an incident-held clip was waived")
+	}
+	replica(`CREATE OR REPLACE VIEW nas_cleanup_incident_roster AS SELECT * FROM (VALUES ('raw'::text,-1::bigint,''::text,''::text,ARRAY[-1]::bigint[])) v(kind,source_id,bucket,object_key,raw_source_ids)`)
+	replica(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,relative_path)
+ SELECT 'fixture','raw/1','etag',size_bytes,'page_link',display_path FROM recording_clips WHERE id=1`)
+	if !held(1, false) {
+		t.Fatal("a raw clip that is itself delivered was waived")
+	}
+	replica(`DELETE FROM delivery_keep_holds WHERE object_key='raw/1'`)
+	if held(1, false) {
+		t.Fatal("fixture: clip 1 should be waived again")
+	}
+	// Keep Everything keeps its whole predicate: a delivery source hold holds.
+	var keBase bool
+	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_ke_clip_held(1)`).Scan(&keBase); err != nil || !keBase || !held(1, true) {
+		t.Fatalf("a KE swap waived a KE hold: %v %v", keBase, err)
 	}
 }

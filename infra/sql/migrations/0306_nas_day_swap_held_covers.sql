@@ -1,0 +1,90 @@
+-- Keep-20 swap: a delivery-held stitched output is a cover, and a raw clip held
+-- only as a GSS or delivery SOURCE leaves when its stitched copies stay.
+--
+-- Owner (Deniz, Nov 26: "we dont need both"; Nov 28: keep-20 on the NAS; goal 2:
+-- "fully stitched keep 20 on NAS"). Chief of staff (Mooney, Dec 2), approving:
+-- 1. "A delivery-HELD stitched output counts as a cover when it's acked or
+--    verified on the NAS at its exact path+size. The hold guarantees it stays,
+--    so it's the strongest cover." 0303 refused held outputs; production found
+--    every in-window stitched output delivery-held (stream 195: 352 of 352), so
+--    no raw could leave.
+-- 2. "A raw clip held only as a GSS/delivery SOURCE of an output that is itself
+--    verified on the NAS at exact path+size may be swapped ... Keep refusing raw
+--    held for any other reason (incident, KE sole copy, page_link with no
+--    covering output on the NAS, unknown)." For the unattributed historical GSS
+--    hold (0300: one row, object_known false), approved: waived only when EVERY
+--    collated output whose source_clip_ids names the clip is on the NAS at its
+--    exact path and size, and there is at least one.
+-- 3. NAS only: nothing here touches R2 or any R2 lane. delivery_nas_held()
+--    (0191), which the R2 lanes and the delivery page read, is unchanged.
+--
+-- Only keep-20 swap units read nas_cleanup_day_swap_clip_held; every other day
+-- unit keeps nas_cleanup_day_clip_held_base and the GSS proof. A Keep Everything
+-- swap keeps the whole KE predicate (nas_cleanup_day_ke_clip_held) and the
+-- server's live R2 survivor proof for every NAS-present clip of the day. Every
+-- permit still lists its covers and the NAS client refuses the whole unit unless
+-- each cover is a regular file of exactly its size before any unlink.
+
+-- The relative_dir lookup the cover predicate makes per output (0303 scanned
+-- every unit's names for each candidate output).
+CREATE INDEX nas_cleanup_day_units_dir ON nas_cleanup_day_units(relative_dir);
+
+-- One collated output that verifiably stays on the NAS: at its exact path and
+-- size by a joined ACK or a verified delivery receipt, never reserved or issued
+-- by per-file cleanup, named by no live or started collated day unit, and on no
+-- incident roster. A delivery hold is not a refusal: it keeps the output on the
+-- NAS against every cleanup lane.
+CREATE FUNCTION nas_cleanup_day_swap_output_on_nas(output bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT EXISTS(SELECT 1 FROM recording_collation_outputs o WHERE o.id=output AND o.nas_relative_path<>'' AND o.size_bytes>0
+  AND (EXISTS(SELECT 1 FROM recording_collation_output_acks a WHERE a.output_id=o.id AND a.connection_id=13
+    AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes)
+   OR EXISTS(SELECT 1 FROM nas_r2_copy_items q WHERE q.connection_id=13 AND q.item->>'relative_path'='joined/'||o.nas_relative_path
+    AND q.kind='collated' AND q.source_id=o.id AND q.state='verified'
+    AND q.delivery_receipt->>'relative_path'='joined/'||o.nas_relative_path
+    AND (q.delivery_receipt->>'size_bytes')::bigint=o.size_bytes))
+  AND NOT nas_cleanup_file_reserved('collated',o.id)
+  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_units u CROSS JOIN LATERAL jsonb_array_elements(u.names) n
+   WHERE u.relative_dir='joined/'||regexp_replace(o.nas_relative_path,'/[^/]*$','')
+    AND n->>'name'=regexp_replace(o.nas_relative_path,'^.*/','') AND (u.attempt>0 OR u.state IN ('pending','permitted')))
+  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
+  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids)))
+$$;
+
+-- 0303's signature and shape, with nas_cleanup_day_swap_output_on_nas as the
+-- one cover rule: held outputs now cover.
+CREATE OR REPLACE FUNCTION nas_cleanup_day_swap_covers(clips bigint[])
+RETURNS TABLE(clip_id bigint, output_id bigint, relative_path text, size_bytes bigint) LANGUAGE sql STABLE AS $$
+ WITH o AS MATERIALIZED (SELECT o.id,o.nas_relative_path,o.size_bytes,o.source_clip_ids
+  FROM recording_collation_outputs o WHERE o.source_clip_ids && clips AND o.nas_relative_path<>'' AND o.size_bytes>0),
+ v AS MATERIALIZED (SELECT o.* FROM o WHERE nas_cleanup_day_swap_output_on_nas(o.id))
+ SELECT c.id clip_id,v.id output_id,'joined/'||v.nas_relative_path relative_path,v.size_bytes
+ FROM v CROSS JOIN LATERAL unnest(v.source_clip_ids) s(id) JOIN unnest(clips) c(id) ON c.id=s.id
+$$;
+
+-- Every stitched copy of the clip stays on the NAS: at least one collated output
+-- names it, and every one that does is on the NAS (nas_cleanup_day_swap_output_on_nas).
+CREATE FUNCTION nas_cleanup_day_swap_sources_on_nas(clip bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT EXISTS(SELECT 1 FROM recording_collation_outputs o WHERE o.source_clip_ids @> ARRAY[clip])
+  AND NOT EXISTS(SELECT 1 FROM recording_collation_outputs o WHERE o.source_clip_ids @> ARRAY[clip]
+   AND NOT nas_cleanup_day_swap_output_on_nas(o.id))
+$$;
+
+-- A keep-20 swap's raw-clip hold. Keep Everything: unchanged (the KE predicate;
+-- the server adds its live R2 survivor proof). Otherwise every 0289 refusal
+-- stays except two, each waived only while every stitched copy of the clip stays
+-- on the NAS: an unreleased delivery source hold, and the GSS hold
+-- (nas_cleanup_day_gss_live) - where an attributed live or rollback object must
+-- itself be one of those copies, and an unattributed one is decided by them.
+-- Incident holds and a raw clip that is itself delivered (path, content or
+-- object key: nas_cleanup_day_delivery_held) always refuse.
+CREATE FUNCTION nas_cleanup_day_swap_clip_held(clip bigint, keep_everything boolean) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT CASE WHEN keep_everything THEN nas_cleanup_day_ke_clip_held(clip) ELSE
+  EXISTS(SELECT 1 FROM nas_cleanup_incident_sources h WHERE h.clip_id=clip)
+  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files h WHERE h.kind='raw' AND h.source_id=clip)
+  OR nas_cleanup_day_delivery_held(clip)
+  OR ((EXISTS(SELECT 1 FROM delivery_nas_source_holds h WHERE h.clip_id=clip AND NOT delivery_nas_source_hold_released(clip))
+    OR EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip)))
+   AND NOT (nas_cleanup_day_swap_sources_on_nas(clip)
+    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(clip) g WHERE g.object_known
+     AND NOT EXISTS(SELECT 1 FROM recording_collation_outputs o WHERE o.object_key=g.object_key AND o.source_clip_ids @> ARRAY[clip])))) END
+$$;

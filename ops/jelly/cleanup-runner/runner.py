@@ -1842,7 +1842,9 @@ class Runner:
                 for u in plan['units']]
         encoded = base64.b64encode(json.dumps(rows).encode()).decode()
         # The day's catalogued clips: those starting in the local day, or for a
-        # keep-20 swap exactly its named clips (every other clip stays).
+        # keep-20 swap exactly its named clips (every other clip stays). A swap
+        # reads its own hold (0306), which decides GSS sources against their
+        # stitched copies on the NAS, so it asks no R2 GSS proof.
         units = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
             (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke,(x->>'swap')::boolean swap
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
@@ -1875,7 +1877,8 @@ class Runner:
               (count(k.object_key)=1 AND coalesce(bool_and(k.cat_sha ~ '^[0-9a-f]{64}$' AND k.nas_sha ~ '^[0-9a-f]{64}$'),false)) hashed
             FROM n LEFT JOIN k ON k.dir=n.dir AND k.d=n.d AND k.name=n.name GROUP BY n.dir,n.d,n.name)
           SELECT coalesce(json_agg(json_build_object('relative_dir',u.dir,'local_date',u.d::text,
-            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held_base(c.id,u.ke))
+            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND CASE WHEN c.swap
+              THEN nas_cleanup_day_swap_clip_held(c.id,u.ke) ELSE nas_cleanup_day_clip_held_base(c.id,u.ke) END)
               +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.held),
             'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside)
               +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.inside),
@@ -1896,7 +1899,7 @@ class Runner:
         # server's admission, enable and permit checks stay the authority.
         live = self.query(units + """
           SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
-          WHERE EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))""", 'day GSS source query') or []
+          WHERE NOT c.swap AND EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))""", 'day GSS source query') or []
         gss_held = self.day_gss_held([clip for _dir, _day, clip in live])
         gss_by_day = defaultdict(set)
         for directory, day, clip in live:
