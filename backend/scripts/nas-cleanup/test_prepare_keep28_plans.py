@@ -444,9 +444,13 @@ class DayPlanTests(unittest.TestCase):
         # (any other clip reads as held), and no collated output is read.
         sql = []
         with patch.object(k, 'query', side_effect=lambda q, psql: sql.append(q) or {}):
-            k.day_stream_rows(self.policy[3], 'psql', True)
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True), {'swap_covered': {}})
             k.day_stream_rows(self.policy[3], 'psql')
-        swap, full = sql
+        swap, swap_covers, full, full_covers = sql
+        # Coverage is its own statement, with its own statement timeout.
+        self.assertEqual(swap_covers, full_covers)
+        self.assertIn('nas_cleanup_day_swap_covers', swap_covers)
+        self.assertNotIn('nas_cleanup_day_swap_covers', swap + full)
         self.assertIn("'collated','[]'::json", swap)
         self.assertNotIn('recording_collation_hours', swap)
         self.assertIn("CASE WHEN c.clip_start_at<(SELECT end_at FROM nas_cleanup_day_window(3))+interval '3 days'", swap)
@@ -454,8 +458,7 @@ class DayPlanTests(unittest.TestCase):
         self.assertIn('THEN EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)) ELSE false END', swap)
         self.assertNotIn('CASE WHEN', full)
         self.assertIn('recording_collation_hours', full)
-        # The coverage rule is the same 0303 read either way.
-        self.assertIn('nas_cleanup_day_swap_covers', swap)
+
 
     def test_a_flat_directory_names_its_exact_media(self):
         # A flat recordings/<id> directory holds every day of its recording, so the

@@ -444,18 +444,13 @@ def day_stream_rows(w, psql, swap_only=False):
                 " AND c.clip_end_at>(SELECT start_at FROM " + window + ")-interval '3 days'")
         held = 'CASE WHEN ' + near + ' THEN ' + held + ' ELSE true END'
         gss = 'CASE WHEN ' + near + ' THEN ' + gss + ' ELSE false END'
-    return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
+    facts = query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   """ + held + """,coalesce(f.size_bytes,-1),c.id,
   (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
   """ + gss + """)),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
- 'swap_covered',(SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id
-  FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
-  JOIN recording_clips c ON c.recording_id=r.id
-  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
-  WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v),
  'collated',""" + ("'[]'::json" if swap_only else """(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
   (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
@@ -482,6 +477,14 @@ def day_stream_rows(w, psql, swap_only=False):
  'window',(SELECT json_build_object('timezone',timezone,'start_at',start_at,'end_at',end_at,'keep_everything',keep_everything)
    FROM nas_cleanup_day_window(""" + str(sid) + """)),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
+    # Coverage is its own statement, so each read has the whole statement timeout: on the largest streams
+    # the two together outran it (stream 12725, Dec 2).
+    facts['swap_covered'] = query("""SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id
+  FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
+  JOIN recording_clips c ON c.recording_id=r.id
+  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v""", psql)
+    return facts
 
 
 def day_gss_held(api, clips):
