@@ -451,6 +451,7 @@ def day_stream_rows(w, psql):
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids))),o.size_bytes,o.id,
   EXISTS(SELECT 1 FROM recording_collation_output_acks a
    WHERE a.output_id=o.id AND a.connection_id=13 AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes)
+  AND NOT EXISTS(SELECT 1 FROM nas_r2_copy_items q WHERE q.connection_id=13 AND q.kind='collated' AND q.source_id=o.id AND q.state<>'verified')
   AND o.id NOT IN (SELECT (e.v->>'source_id')::bigint
    FROM nas_cleanup_plans p CROSS JOIN LATERAL jsonb_array_elements(p.manifest) WITH ORDINALITY e(v,n)
    JOIN nas_cleanup_items i ON i.plan_id=p.id AND i.ordinal=e.n

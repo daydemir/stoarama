@@ -61,6 +61,28 @@ func TestNASCleanupDayCollatedUnitIsExactNames(t *testing.T) {
 			t.Errorf("%s: collated unit admitted", label)
 		}
 	}
+	// The copy lane rewriting a named output at its canonical path keeps the
+	// unit until that copy is verified.
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `SET LOCAL session_replication_role=replica`); err == nil {
+		_, err = tx.Exec(ctx, `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item) VALUES(13,'collated',7,repeat('a',64),repeat('b',64),'{}')`)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dayCheck(ctx, pool, unit); err == nil || !strings.Contains(err.Error(), "in copy") {
+		t.Fatalf("a collated output in copy was named: %v", err)
+	}
+	exec(`UPDATE nas_r2_copy_items SET state='verified' WHERE source_id=7`)
+	if files, _, err := dayCheck(ctx, pool, unit); err != nil || files != 1 {
+		t.Fatalf("a verified copy still held the day: %d %v", files, err)
+	}
 	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,sha256) VALUES('stoarama','k','e',100,'media',repeat('c',64))`)
 	if _, _, err := dayCheck(ctx, pool, unit); err == nil || !strings.Contains(err.Error(), "held") {
 		t.Fatalf("a delivery hold did not keep the collated day: %v", err)

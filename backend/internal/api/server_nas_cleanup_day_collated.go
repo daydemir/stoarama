@@ -109,6 +109,23 @@ func cleanupDayCollatedCheck(ctx context.Context, q cleanupDayQuerier, u nasClea
 	if len(entries) == 0 {
 		return nil, errors.New("no named collated outputs in the directory-day")
 	}
+	// A named output the copy lane is (re)writing, or one a per-file plan
+	// reserved or issued, is never named: copy repair recreates such a file at
+	// its canonical path between lease and receipt. Checked at admission,
+	// enable and every permit, in the permit's transaction.
+	namedIDs := make([]int64, len(named))
+	for i, o := range named {
+		namedIDs[i] = o.id
+	}
+	var copying bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) i
+ WHERE EXISTS(SELECT 1 FROM nas_r2_copy_items c WHERE c.connection_id=13 AND c.kind='collated' AND c.source_id=i AND c.state<>'verified')
+  OR nas_cleanup_file_reserved('collated',i))`, namedIDs).Scan(&copying); err != nil {
+		return nil, err
+	}
+	if copying {
+		return nil, errors.New("a named collated output is in copy or reserved by per-file cleanup")
+	}
 	if w.KeepEverything {
 		if store == nil {
 			return nil, errors.New("R2 unavailable for the Keep Everything collated copy check")
