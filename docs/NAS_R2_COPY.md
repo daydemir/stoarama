@@ -661,22 +661,30 @@ completed and a worker slot idles, each remaining GET that has run
 `R2_FAST_COPY_STRAGGLER_SEC` (120 s) and written a new block in this lease stops
 at its next block boundary; a lone task or one still re-hashing is never cut, so
 every cut is progress. The batch reports cut tasks token-only (hold `copy
-straggler cut`, no backoff) and leases again. A GET that ends early (cut,
-truncation, timeout, socket error) yields to cleanup's disk priority, truncates
-its hidden `.NAME.r2-copy-SOURCE.part` to the written-and-hashed prefix, fsyncs
-it, and records it in the local `r2_fast_copy_resume` table keyed by item id,
-object key, ETag, SHA-256 and size, with the prefix digest, file identity and
-time. The next lease of the same object checks that identity and digest (from
-this process's kept digest state, else a re-hash), then sends an unsigned
-`Range: bytes=N-` with the lease's `If-Match` (as the collated and joined
-downloads do on the same exact-GET presign) and requires 206, `Content-Range:
-bytes N-(size-1)/size` and the same strong ETag. Any other identity, file,
-digest, status, ETag or HTTP error forgets the row and the next attempt
-truncates the partial to zero. A resumed file is re-hashed whole from its
-descriptor before publication; a mismatch restarts it whole rather than
-latching `checksum_mismatch`. A final verified in place forgets its row and
-empties its partial (which still meets the existing partial-conflict check),
-and startup forgets rows older than `R2_FAST_COPY_RESUME_DAYS` (7).
+straggler cut`, no backoff) and leases again.
+
+A GET that ends early (cut, truncation, timeout, socket error, 5xx or 429)
+yields to cleanup's disk priority, truncates its hidden
+`.NAME.r2-copy-SOURCE.part` to the written-and-hashed prefix, yields again,
+fsyncs it, and records it in the local `r2_fast_copy_resume` table keyed by item
+id, object key, ETag, SHA-256 and size, with the prefix digest, file identity,
+path and time. Kept prefixes total at most `R2_FAST_COPY_RESUME_MAX_BYTES`
+(64 GiB); past that a failed GET empties its own partial instead. The next lease
+of the same object checks that identity and digest (from this process's kept
+digest state, else a re-hash), then sends an unsigned `Range: bytes=N-` with the
+lease's `If-Match` (as the collated and joined downloads do on the same
+exact-GET presign) and requires 206, `Content-Range: bytes N-(size-1)/size` and
+the same strong ETag. Any other identity, file, digest, status, ETag or 4xx
+(but 429) forgets the row and the attempt truncates the partial to zero.
+
+A resumed (or reread) file records its complete state, then is re-hashed whole
+from its descriptor before publication; an interrupted read-back verifies the
+complete partial locally next lease, and a mismatch restarts it whole rather
+than latching `checksum_mismatch`. The row is forgotten only after publication.
+A final verified in place unlinks a kept partial only while it is still exactly
+the recorded file (any other file there keeps the `partial_conflict` latch), and
+before each lease rows older than `R2_FAST_COPY_RESUME_DAYS` (7) are forgotten
+the same way.
 
 Each lease response carries `workers`, the number of parallel object streams,
 from `connections.r2_fast_copy_workers` (default 16, 1..32; migration 0252).
