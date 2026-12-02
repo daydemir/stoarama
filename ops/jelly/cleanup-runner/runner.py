@@ -2128,8 +2128,9 @@ class Runner:
             require(not self.status.get('shutdown_or_recovery_failed') and not self.status.get('recovery_error'),
                     'live ownership failure requires shutdown')
             p = self.day_plan(pid)
-            if (day_state(p, utcnow()) != 'running' or p.get('day_deletion_enabled') is not True
-                    or any(u['stream_id'] in self.keep_everything for u in p['units'])):
+            # A plan is one lane's; it runs while that lane's own switch stays on.
+            lane = 'ke_day_deletion_enabled' if p['units'][0]['stream_id'] in self.keep_everything else 'day_deletion_enabled'
+            if day_state(p, utcnow()) != 'running' or p.get(lane) is not True:
                 self.day_finish(p)
                 return
             active = self.active()

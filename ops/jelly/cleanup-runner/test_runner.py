@@ -2268,6 +2268,25 @@ class DayLoopTests(unittest.TestCase):
             job.write = job.query = None
             self.assertTrue(r.Runner.day_inventories(job, dict(id=78, units=[dict(relative_dir='f/August/12-Wednesday', local_date='2026-08-12', stream_id=78)])))
 
+    def test_a_running_keep_everything_plan_is_monitored_on_its_own_lane(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
+            job = FakeDayRunner(root)
+            plan = dict(units=[dict(stream_id=78)], ke_day_deletion_enabled=True, day_deletion_enabled=False,
+                        deleted_media_files=0, deleted_media_bytes=0)
+            job.day_plan = lambda pid: plan
+            job.day_finish = lambda p: (_ for _ in ()).throw(AssertionError('finished a running KE plan'))
+            job.active = lambda: {'plans': [], 'batches': 0, 'day_plans': [77]}
+            with patch.object(r, 'day_state', return_value='running'), \
+                    patch.object(r.time, 'sleep', side_effect=StopIteration):
+                with self.assertRaises(StopIteration):
+                    r.Runner.day_monitor(job, 77)
+            finished = []
+            job.day_finish = finished.append
+            plan['ke_day_deletion_enabled'] = False
+            with patch.object(r, 'day_state', return_value='running'):
+                r.Runner.day_monitor(job, 77)
+            self.assertEqual(finished, [plan])
+
     def test_day_activation_needs_the_day_switch(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
