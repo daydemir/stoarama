@@ -92,17 +92,19 @@ func readNASKeepHours(path string) (nasKeepHours, error) {
 // daytime: an unleased ordinary copy of a stitched (not Keep Everything) stream
 // whose start and (end - 1 ms) fall in local 08-19 of one local day in its
 // window's timezone. kept: a keep hour of that day lies anywhere from its start
-// hour to its end hour. A row without a keep-20 window is never daytime. OFFSET
-// 0 evaluates each row's classification once instead of at every reference.
+// hour to its end hour. The keep list joins once per (stream, local date), so a
+// row scans only that day's keep hours. A row without a keep-20 window is never
+// daytime. OFFSET 0 evaluates each row's classification once instead of at
+// every reference.
 const nasStitchedRawRows = ` FROM nas_r2_copy_items c
  LEFT JOIN nas_media_keep20_windows w ON w.stream_id=(c.item->>'stream_id')::bigint
  CROSS JOIN LATERAL (SELECT l.s::date s_date, extract(hour FROM l.s)::int s_hour, l.e::date e_date, extract(hour FROM l.e)::int e_hour
   FROM (SELECT (c.item->>'start_at')::timestamptz AT TIME ZONE w.timezone s,
    ((c.item->>'end_at')::timestamptz - interval '1 millisecond') AT TIME ZONE w.timezone e) l OFFSET 0) t
+ LEFT JOIN (SELECT s,d,array_agg(h) hours FROM unnest($1::bigint[],$2::date[],$3::int[]) k(s,d,h) GROUP BY s,d) k ON k.s=w.stream_id AND k.d=t.s_date
  CROSS JOIN LATERAL (SELECT
   coalesce(NOT w.keep_everything AND c.work_mode='copy' AND c.lease_token IS NULL AND t.s_date=t.e_date AND t.s_hour BETWEEN 8 AND 19 AND t.e_hour BETWEEN 8 AND 19,false) daytime,
-  EXISTS(SELECT 1 FROM unnest($1::bigint[],$2::date[],$3::int[]) k(s,d,h)
-   WHERE k.s=w.stream_id AND k.d=t.s_date AND k.h BETWEEN t.s_hour AND t.e_hour) kept OFFSET 0) g
+  EXISTS(SELECT 1 FROM unnest(k.hours) h WHERE h BETWEEN t.s_hour AND t.e_hour) kept OFFSET 0) g
  WHERE c.connection_id=13 AND c.kind='raw' AND c.state='pending'`
 
 const nasDeferredRawRows = ` FROM nas_r2_copy_items c WHERE c.connection_id=13 AND c.kind='raw' AND c.state='deferred'`
