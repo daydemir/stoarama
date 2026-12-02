@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import pathlib
 import urllib.error
+import http.client
 import io
+import socket
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -152,10 +154,53 @@ class Keep28PlanTests(unittest.TestCase):
             with self.assertRaises(k.ReadFailed):
                 k.query('SELECT 1', 'psql')
         corrupt = k.subprocess.CompletedProcess([], 1, b'', b'ERROR:  XX001: invalid page in block 7 of relation base/1/2')
+        with patch('subprocess.run', return_value=failed) as run, patch.object(k, 'pg_env', return_value={}), \
+             patch.object(k.time, 'sleep') as sleep, self.assertRaises(k.ReadFailed):
+            k.query('SELECT 1', 'psql')
+        self.assertEqual((run.call_count, sleep.call_count), (1, 0))  # A statement timeout names a query to fix.
+        mixed = k.subprocess.CompletedProcess([], 1, b'', b'ERROR:  57014: canceling statement\nFATAL:  57P01: terminating connection')
+        with patch('subprocess.run', return_value=mixed) as run, patch.object(k, 'pg_env', return_value={}), \
+             patch.object(k.time, 'sleep') as sleep, self.assertRaises(k.ReadFailed):
+            k.query('SELECT 1', 'psql')
+        self.assertEqual((run.call_count, sleep.call_count), (1, 0))
         with patch('subprocess.run', return_value=corrupt), patch.object(k, 'pg_env', return_value={}):
             with self.assertRaisesRegex(RuntimeError, 'query failed') as caught:
                 k.query('SELECT 1', 'psql')
         self.assertNotIsInstance(caught.exception, k.ReadFailed)
+
+    def test_a_dropped_catalogue_connection_is_retried_then_stops(self):
+        dropped = k.subprocess.CompletedProcess([], 2, b'', b'server closed the connection unexpectedly\nSSL SYSCALL error: EOF detected')
+        ok = k.subprocess.CompletedProcess([], 0, b'[1]', b'')
+        with patch('subprocess.run', side_effect=[dropped, ok]) as run, patch.object(k, 'pg_env', return_value={}), \
+             patch.object(k.time, 'sleep') as sleep:
+            self.assertEqual(k.query('SELECT 1', 'psql'), [1])
+        self.assertEqual((run.call_count, sleep.call_count), (2, 1))
+        n = len(k.READ_RETRY_DELAYS)
+        with patch('subprocess.run', return_value=dropped) as run, patch.object(k, 'pg_env', return_value={}), \
+             patch.object(k.time, 'sleep') as sleep, self.assertRaises(k.ReadFailed):
+            k.query('SELECT 1', 'psql')
+        self.assertEqual((run.call_count, sleep.call_count), (n, n - 1))
+
+    def test_service_get_retries_transport_failures_but_not_refusals(self):
+        def err(code):
+            return urllib.error.HTTPError('/x', code, 'x', {}, io.BytesIO(b''))
+        # socket.timeout is the read timeout of 2026-12-02 (an OSError, not a TimeoutError, on Python 3.9).
+        for failure in (socket.timeout('The read operation timed out'), ConnectionResetError(54, 'reset'),
+                        urllib.error.URLError(ConnectionResetError(54, 'reset')), http.client.IncompleteRead(b''), err(502)):
+            with self.subTest(failure=failure), patch.object(k, 'service', side_effect=[failure, {'ok': 1}]) as get, \
+                 patch.object(k.time, 'sleep') as sleep:
+                self.assertEqual(k.service_get('https://example.invalid', 'day-pilot'), {'ok': 1})
+                self.assertEqual((get.call_count, sleep.call_count), (2, 1))
+        n = len(k.READ_RETRY_DELAYS)
+        with patch.object(k, 'service', side_effect=socket.timeout('t')) as get, patch.object(k.time, 'sleep') as sleep, \
+             self.assertRaises(socket.timeout):
+            k.service_get('https://example.invalid', 'day-pilot')
+        self.assertEqual((get.call_count, sleep.call_count), (n, n - 1))
+        for refusal in (err(404), err(409), ValueError('bad json')):
+            with self.subTest(refusal=refusal), patch.object(k, 'service', side_effect=refusal) as get, \
+                 patch.object(k.time, 'sleep') as sleep, self.assertRaises(type(refusal)):
+                k.service_get('https://example.invalid', 'day-pilot')
+            self.assertEqual((get.call_count, sleep.call_count), (1, 0))
 
     def test_preparer_requires_current_delivery_hold_check(self):
         with patch.object(k, 'query', return_value=[]) as query:
@@ -525,7 +570,8 @@ class DayAdmissionReconcileTests(unittest.TestCase):
                 return exc, post.call_count, read.call_count, sleep.call_count
 
     def test_committed_admission_behind_a_5xx_or_transport_failure_is_adopted(self):
-        for failure in (self.err(502), self.err(504), urllib.error.URLError('reset'), TimeoutError(), ConnectionResetError()):
+        for failure in (self.err(502), self.err(504), urllib.error.URLError('reset'), TimeoutError(), ConnectionResetError(),
+                        socket.timeout('The read operation timed out'), http.client.RemoteDisconnected('closed')):
             with self.subTest(failure=failure):
                 self.assertEqual(self.admit([failure], [[[11, self.plan['plan_sha256']]]]), ((11, None), 1, 1, 0))
 
