@@ -104,16 +104,20 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		// in nasR2DeliveryLeaseKinds order: the served files the website needs
 		// first, then registered collated and legacy joined media. Raw work
 		// remains queued and retains its original order. Each delivery branch
-		// reads the per-kind partial index (0307) in id order and the outer LIMIT
-		// stops before a later branch, including the raw branch's full sort,
-		// while earlier work remains: one combined ORDER BY took 2.2 s on 155k
-		// pending rows, past the lease's request deadline (Dec 2).
+		// reads the per-kind partial index (0307) and the outer LIMIT stops
+		// before a later branch, including the raw branch's full sort, while
+		// earlier work remains: one combined ORDER BY took 2.2 s on 155k pending
+		// rows, past the lease's request deadline (Dec 2). Within a kind, fewer
+		// attempts lease first: the client waits for its whole batch, so an item
+		// that keeps failing would otherwise lead and stall every batch (Dec 2:
+		// four served items, two to seven attempts each, held each batch 5-9
+		// min). A top-N sort of the kind's rows: 8 ms served, 94 ms for 23k joined.
 		cols := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,` + etagSQL + `,` + versionSQL + `
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin
 		query = ""
 		for _, kind := range kinds {
 			query += `(` + cols + ` WHERE q.connection_id=$1 AND q.kind='` + string(kind) + `' AND q.work_mode='copy' AND q.state IN ('pending','leased')
- AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` ORDER BY q.id LIMIT $3) UNION ALL `
+ AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` ORDER BY q.attempts,q.id LIMIT $3) UNION ALL `
 		}
 		query += `(` + cols + ` WHERE ` + nasR2FastCopyEligible + rawOrder + `) LIMIT $3`
 	}

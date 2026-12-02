@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The live-window and swap-day releases keep the delivery-copy release's copy contract.
@@ -174,6 +175,36 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	}
 	if tasks := fastCopyLease(t, f).Tasks; len(tasks) != 1 || tasks[0].Item.Kind != NASR2CopyRaw {
 		t.Fatalf("ordinary raw lost: %+v", tasks)
+	}
+	// Within a kind, an item that keeps failing leases after a fresh one: the
+	// older row (lower id) with two attempts waits behind the newer row.
+	retried, fresh := collated, collated
+	retried.SourceID, retried.ObjectKey = collated.SourceID+10, "joined/retried/objects/"+raw.SHA256+".mp4"
+	retried.RelativePath = "joined/folder/2/joined/2026-09-20/2_2026-09-20_hour_09_090000-090100.mp4"
+	retried.StartAt, retried.EndAt = collated.StartAt.Add(time.Hour), collated.EndAt.Add(time.Hour)
+	fresh.SourceID, fresh.ObjectKey = collated.SourceID+11, "joined/fresh/objects/"+raw.SHA256+".mp4"
+	fresh.RelativePath = "joined/folder/2/joined/2026-09-20/2_2026-09-20_hour_10_100000-100100.mp4"
+	fresh.StartAt, fresh.EndAt = collated.StartAt.Add(2*time.Hour), collated.EndAt.Add(2*time.Hour)
+	for _, item := range []NASR2CopyItem{retried, fresh} {
+		f.bucket.put(item.ObjectKey, body)
+		data, _ := json.Marshal(item)
+		if _, err = f.pool.Exec(f.ctx, `INSERT INTO recording_collation_outputs(id,collation_hour_id,nas_relative_path,object_key,sha256,size_bytes,start_at,end_at,source_clip_ids,r2_verified_at) VALUES($1,1,$2,$3,$4,$5,$6,$7,ARRAY[901],now())`, item.SourceID, strings.TrimPrefix(item.RelativePath, "joined/"), item.ObjectKey, item.SHA256, item.SizeBytes, item.StartAt, item.EndAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.pool.Exec(f.ctx, `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item) VALUES(13,$1,$2,repeat('a',64),$3,$4)`, item.Kind, item.SourceID, policy, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET attempts=2 WHERE kind='collated' AND source_id=$1`, retried.SourceID); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int64{fresh.SourceID, retried.SourceID} {
+		if tasks := fastCopyLease(t, f).Tasks; len(tasks) != 1 || tasks[0].Item.SourceID != want {
+			t.Fatalf("attempt order: want %d, got %+v", want, tasks)
+		}
+		if _, err = f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='verified',verified_at=now(),lease_token=NULL,lease_expires_at=NULL WHERE kind='collated' AND source_id=$1`, want); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// A parked row keeps its unverified state and is never leased; it leases
 	// again once reopened.
