@@ -53725,12 +53725,15 @@ DELIVERY_RELAY_REMOTE_PORT = 8080
 DELIVERY_URL = re.compile(r"/v1/([0-9a-f]{64})/([^?#]+)(?:\?[^#]*)?")
 DELIVERY_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
 DELIVERY_RELAY_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
-DELIVERY_RELAY_TOKEN = re.compile(r"[!#-\[\]-~]{16,256}")  # printable, no quote or backslash
+DELIVERY_RELAY_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{16,256}")  # nothing TOML or frp's config template would interpret
 FRPC_VERSION = "0.71.1"
 FRPC_ARCHIVE_URL = "https://github.com/fatedier/frp/releases/download/v0.71.1/frp_0.71.1_linux_amd64.tar.gz"
 FRPC_ARCHIVE_SHA256 = "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803"
 FRPC_BINARY_SHA256 = "35c6054d4549bbcf2f02875543895fd9e44c2aae2925f61cd8ff5a693703c28b"
 FRPC_ARCHIVE_LIMIT = 64 * 1024 * 1024
+FRPC_MEMORY_NAME = "stoarama-frpc"  # unversioned, so a later pin still finds an older stale tunnel
+FRPC_EXE = "/memfd:%s (deleted)" % FRPC_MEMORY_NAME  # how /proc/<pid>/exe names an frpc run from memory
+PROC_FD = "/proc/self/fd/%d"
 
 
 class DeliveryFile(NamedTuple):
@@ -53812,24 +53815,6 @@ def open_delivery_file(output_dir, entry):
         os.close(descriptor)
         raise FileNotFoundError(entry.nas_path)
     return descriptor
-
-
-def delivery_state_dir(cfg):
-    """The tunnel's state directory, created if absent; refused unless it is a real directory outside the clips root."""
-    frp = cfg.state_dir / "frp"
-    clips = Path(os.path.realpath(cfg.output_dir))
-
-    def refuse_inside_clips():
-        real = Path(os.path.realpath(frp))
-        if real == clips or clips in real.parents or real in clips.parents:
-            raise RuntimeError("delivery state directory must be outside the clips root")
-
-    refuse_inside_clips()  # before creating anything
-    frp.mkdir(mode=0o700, exist_ok=True)
-    refuse_inside_clips()
-    if not stat_module.S_ISDIR(os.lstat(frp).st_mode):
-        raise RuntimeError("delivery state directory must be a real directory")
-    return frp
 
 
 def delivery_range(header, size):
@@ -53941,12 +53926,8 @@ class DeliveryServer(http.server.ThreadingHTTPServer):
         pass  # a download the researcher cancels is not a client error
 
 
-def frpc_binary(cfg):
-    """The pinned frpc, fetched once into the state dir and checked by sha256."""
-    directory = cfg.state_dir / "frp"
-    binary = directory / ("frpc-" + FRPC_VERSION)
-    if binary.exists() and sha256_file(binary)[1] == FRPC_BINARY_SHA256:
-        return binary
+def frpc_binary():
+    """The pinned frpc's bytes, fetched and checked by the archive's and the binary's sha256."""
     with urllib.request.urlopen(FRPC_ARCHIVE_URL, timeout=HTTP_TIMEOUT_SEC) as response:
         archive = response.read(FRPC_ARCHIVE_LIMIT + 1)
     if len(archive) > FRPC_ARCHIVE_LIMIT or hashlib.sha256(archive).hexdigest() != FRPC_ARCHIVE_SHA256:
@@ -53956,25 +53937,25 @@ def frpc_binary(cfg):
         data = bundle.extractfile(bundle.getmember("frp_%s_linux_amd64/frpc" % FRPC_VERSION)).read()
     if hashlib.sha256(data).hexdigest() != FRPC_BINARY_SHA256:
         raise RuntimeError("frpc binary checksum mismatch")
-    write_delivery_state_file(binary, data, 0o700)
-    return binary
+    return data
 
 
-def write_delivery_state_file(path, data, mode):
-    """Write a fresh exclusive temporary in path's pinned directory, then rename it over path (never through a link)."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    directory = os.open(path.parent, flags)
+def memory_file(name, data):
+    """A read-only descriptor of an in-memory file (memfd) holding data. Nothing is written to any disk."""
+    writable = os.memfd_create(name)
     try:
-        temporary = ".%s.%s" % (path.name, uuid.uuid4().hex)
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), mode, dir_fd=directory)
-        with os.fdopen(descriptor, "wb") as output:
+        with open(writable, "wb", closefd=False) as output:
             output.write(data)
-            output.flush()
-            os.fchmod(output.fileno(), mode)
-            os.fsync(output.fileno())
-        os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        # Exec may refuse a file still open for writing, so hand out a read-only reopen.
+        return os.open(PROC_FD % writable, os.O_RDONLY | os.O_CLOEXEC)
     finally:
-        os.close(directory)
+        os.close(writable)
+
+
+def frpc_process(binary, config):
+    """Run frpc from in-memory files; the child inherits both descriptors at the same numbers."""
+    return subprocess.Popen([PROC_FD % binary, "-c", PROC_FD % config], pass_fds=(binary, config),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
 def frpc_config(relay):
@@ -53999,20 +53980,46 @@ def frpc_config(relay):
     )).encode("ascii")
 
 
-def stop_stale_frpc(cfg):
-    """Stop any frpc an earlier client process left running (a self-update execs in place): any process run from the state frp dir."""
-    frp = str(cfg.state_dir / "frp") + "/"
+def proc_parent(pid):
+    with open("/proc/%d/stat" % pid, "rb") as stat:
+        return int(stat.read().rsplit(b")", 1)[1].split()[1])
+
+
+def stop_child(pid):
+    """SIGTERM a child of this process, then reap it (SIGKILL after 10 seconds)."""
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    while os.waitpid(pid, os.WNOHANG)[0] == 0:
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return
+        time.sleep(0.1)
+
+
+def stop_stale_frpc():
+    """Stop and reap any memory-run frpc that is our child but not our current tunnel.
+
+    The client is the container's PID 1 and self-updates by execve in place, so an frpc an
+    earlier image started is still our child. A child's pid cannot be reused until it is
+    reaped, and this process reaps no child it did not start, so the pid matched here is that
+    frpc until stop_child reaps it. Processes that are not our children are never signalled.
+    Callers stop their own tunnel first, so every match is stale.
+    """
     try:
-        pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+        names = os.listdir("/proc")
     except FileNotFoundError:
         return
-    for pid in pids:
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
         try:
-            exe = os.readlink("/proc/%d/exe" % pid)
-            if exe.startswith(frp) and Path(exe).name.startswith("frpc-") and pid != os.getpid():
-                os.kill(pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            continue  # exited during the scan
+            stale = proc_parent(pid) == os.getpid() and os.readlink("/proc/%d/exe" % pid) == FRPC_EXE
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited (or a zombie) during the scan
+        if stale:
+            stop_child(pid)
 
 
 class DeliveryServe:
@@ -54023,6 +54030,7 @@ class DeliveryServe:
         self.server = None
         self.tunnel = None
         self.relay = None
+        self.binary = None  # read-only memfd of the verified frpc, fetched once per process
 
     def start(self, relay):
         if self.server is None:
@@ -54031,14 +54039,15 @@ class DeliveryServe:
         if self.tunnel is not None and self.tunnel.poll() is None and relay == self.relay:
             return
         self.stop_tunnel()
-        stop_stale_frpc(self.cfg)
-        delivery_state_dir(self.cfg)
-        binary = frpc_binary(self.cfg)
+        stop_stale_frpc()
+        if self.binary is None:
+            self.binary = memory_file(FRPC_MEMORY_NAME, frpc_binary())
         CLIENT_LOG_RING.add_secrets([relay[1]])
-        config = self.cfg.state_dir / "frp" / "frpc.toml"
-        write_delivery_state_file(config, frpc_config(relay), 0o600)
-        self.tunnel = subprocess.Popen([str(binary), "-c", str(config)], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        config = memory_file("stoarama-frpc-config", frpc_config(relay))
+        try:
+            self.tunnel = frpc_process(self.binary, config)
+        finally:
+            os.close(config)  # frpc holds its own copy
         self.relay = relay
         threading.Thread(target=self.relay_tunnel_log, args=(self.tunnel, relay[1]), daemon=True, name="nas-delivery-frpc-log").start()
 
@@ -54063,6 +54072,7 @@ class DeliveryServe:
 
     def stop(self):
         self.stop_tunnel()
+        stop_stale_frpc()
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()
@@ -54089,7 +54099,6 @@ def delivery_serve_loop(cfg, stop_event):
     serve = DeliveryServe(cfg)
     mode, relay, confirmed_at, mapped_at = DeliveryServeMode.OFF, None, time.monotonic(), None
     try:
-        stop_stale_frpc(cfg)
         while not stop_event.is_set():
             try:
                 mode, relay = delivery_serve_settings(request_json(cfg, "GET", "/account/connections/delivery-serve"))
@@ -54105,23 +54114,21 @@ def delivery_serve_loop(cfg, stop_event):
                 mode, relay = DeliveryServeMode.OFF, None
             serve.state.serve_until = confirmed_at + DELIVERY_SERVE_CONFIRM_SEC if mode is DeliveryServeMode.SERVE else 0.0
             if mode is DeliveryServeMode.OFF:
-                serve.stop()
                 serve.state.files, mapped_at = {}, None
-            else:
-                if mapped_at is None or time.monotonic() - mapped_at >= DELIVERY_MAP_REFRESH_SEC:
-                    try:
-                        generation, serve.state.files, report = delivery_map(cfg.output_dir, fetch_delivery_map(cfg))
-                        mapped_at = time.monotonic()
-                        log("INFO", "delivery-serve mode=%s generation=%s %s" % (mode.value, generation, " ".join("%s=%d" % item for item in report.items())))
-                    except Exception as exc:
-                        log("WARN", "delivery-serve map refresh failed: %s" % exc)
+            elif mapped_at is None or time.monotonic() - mapped_at >= DELIVERY_MAP_REFRESH_SEC:
+                try:
+                    generation, serve.state.files, report = delivery_map(cfg.output_dir, fetch_delivery_map(cfg))
+                    mapped_at = time.monotonic()
+                    log("INFO", "delivery-serve mode=%s generation=%s %s" % (mode.value, generation, " ".join("%s=%d" % item for item in report.items())))
+                except Exception as exc:
+                    log("WARN", "delivery-serve map refresh failed: %s" % exc)
+            try:
                 if mode is DeliveryServeMode.SERVE:
-                    try:
-                        serve.start(relay)
-                    except Exception as exc:
-                        log("WARN", "delivery-serve start failed: %s" % exc)
+                    serve.start(relay)
                 else:
                     serve.stop()
+            except Exception as exc:  # retried next poll; the 503 deadline still bounds serving
+                log("ERROR", "delivery-serve %s failed: %s" % (mode.value, exc))
             stop_event.wait(DELIVERY_SERVE_POLL_SEC)
     finally:
         serve.stop()

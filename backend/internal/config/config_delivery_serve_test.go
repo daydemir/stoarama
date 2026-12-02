@@ -24,6 +24,7 @@ func TestNASDeliveryServeDefaultsOffAndServeNeedsRelay(t *testing.T) {
 		{"serve", "relay.example.org:70000", "relay-token-0123456789"},
 		{"serve", "relay.example.org:7000", "short"},
 		{"serve", "relay.example.org:7000", "relay-token-01234567\"89"},
+		{"serve", "relay.example.org:7000", "relay-token-0123456789{{"},
 	} {
 		t.Setenv("NAS_DELIVERY_SERVE_MODE", bad.mode)
 		t.Setenv("NAS_DELIVERY_RELAY_ADDR", bad.addr)

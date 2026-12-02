@@ -1092,6 +1092,8 @@ const (
 	NASDeliveryServeServe NASDeliveryServeMode = "serve"
 )
 
+var nasDeliveryRelayToken = regexp.MustCompile(`^[A-Za-z0-9._~+/=-]{16,256}$`) // nothing TOML or frp's config template would interpret
+
 var nasDeliveryRelayAddr = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:[1-9][0-9]{0,4}$`)
 
 // nasDeliveryServeEnv reads NAS_DELIVERY_SERVE_MODE (default off). Serve
@@ -1110,8 +1112,8 @@ func nasDeliveryServeEnv() (NASDeliveryServeMode, string, string, error) {
 	if port, _ := strconv.Atoi(addr[strings.LastIndex(addr, ":")+1:]); !nasDeliveryRelayAddr.MatchString(addr) || port > 65535 {
 		return "", "", "", fmt.Errorf("NAS_DELIVERY_RELAY_ADDR must be host:port when serving")
 	}
-	if len(token) < 16 || len(token) > 256 || strings.IndexFunc(token, func(r rune) bool { return r < '!' || r > '~' || r == '"' || r == '\\' }) >= 0 {
-		return "", "", "", fmt.Errorf("NAS_DELIVERY_RELAY_TOKEN must be 16-256 printable characters when serving")
+	if !nasDeliveryRelayToken.MatchString(token) {
+		return "", "", "", fmt.Errorf("NAS_DELIVERY_RELAY_TOKEN must be 16-256 of A-Z a-z 0-9 . _ ~ + / = - when serving")
 	}
 	return mode, addr, token, nil
 }

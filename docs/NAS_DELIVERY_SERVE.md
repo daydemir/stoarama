@@ -79,20 +79,23 @@ plan, so the relay keeps a public IP that only CloudFront can reach. Sources:
 5. **CloudFront** allows GET/HEAD only. The relay's port is open only to CloudFront's
    origin-facing address list.
 
-The tunnel's state lives only in `/state/frp/`. The client refuses to start the tunnel if that
-directory resolves inside `/clips`, and writes its files through a pinned no-follow directory handle.
+**The tunnel writes nothing on the NAS.** The verified frpc binary and its config (which holds the
+relay token) live only in in-memory files (`memfd`), and frpc runs from them. No path under `/state`
+or `/clips` is created, changed or removed.
 
-**What "stop" means.** The 10-minute deadline refuses new requests. Switching to `off` or `check`
-also kills frpc, which cuts every transfer in flight. Neither revokes bytes CloudFront has already
-cached: revoking those takes a CloudFront invalidation.
+**What "stop" means.** The 10-minute deadline makes the NAS refuse new requests. Switching to `off`
+or `check` also kills frpc, which cuts every origin transfer in flight. Neither stops CloudFront from
+delivering bytes it has already fetched or cached: revoking those takes a CloudFront invalidation.
 
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`
 or `serve`. `check` makes the NAS fetch the map and report what is present, and serve nothing.
 `off` stops the server and the tunnel within one poll (2 minutes). Once the switch has gone unconfirmed
 for 10 minutes, the server itself answers 503 to every request, however long the loop is blocked.
-The map refreshes hourly. A leftover frpc from an earlier client process (a self-update execs in
-place) is found by its executable under `/state/frp/` and stopped. frpc output is redacted
-before it is printed.
+The map refreshes hourly. A leftover frpc from an earlier client image (a self-update execs in
+place, and the client is the container's PID 1) is still the client's child. On every `off` or
+`check` poll, and before each tunnel start, the client stops and reaps any child running the memory
+frpc. It never signals a process that is not its own child, so a reused pid can't be hit. A failure
+is logged as an ERROR and retried next poll. frpc output is redacted before it is printed.
 
 ### Why no hard-link `delivery/` folder (changed from the consult's plan)
 
@@ -171,7 +174,7 @@ frps 0.71.1 (`frp_0.71.1_linux_arm64.tar.gz`, sha256
 ```toml
 bindPort = 7000
 auth.method = "token"
-auth.token = "<random 32+ characters, shared once with us>"
+auth.token = "<random 32+ characters from A-Z a-z 0-9 . _ ~ + / = -, shared once with us>"
 transport.tls.force = true
 allowPorts = [{ single = 8080 }]
 ```
@@ -181,8 +184,10 @@ allowPorts = [{ single = 8080 }]
 - CloudFront: custom origin `<instance public DNS>`, HTTP only, port 8080. Viewer protocol: redirect
   to HTTPS. Allowed methods: GET, HEAD. Default cache settings. Pro flat-rate plan.
 
-The NAS client pins frpc 0.71.1 for linux/amd64 (the NAS reports x86_64). It downloads frpc once
-into `/state/frp/` and checks the archive's and the binary's sha256.
+The NAS client pins frpc 0.71.1 for linux/amd64 (the NAS reports x86_64). It downloads frpc into
+memory when the tunnel first starts, checks the archive's and the binary's sha256, and runs it from
+a memory file. CI runs that pinned binary from memory against the generated config (`frpc verify`).
+The relay token is 16–256 characters from `A-Z a-z 0-9 . _ ~ + / = -`.
 
 ## Operate
 

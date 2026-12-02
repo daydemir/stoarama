@@ -1,6 +1,8 @@
 import hashlib
 import http.client
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -56,7 +58,8 @@ class SettingsTests(DeliveryServeTestCase):
         self.assertEqual(relay, ("relay.example.org:7000", TOKEN))
         for relay in ({"addr": "relay.example.org", "token": TOKEN}, {"addr": "relay.example.org:0", "token": TOKEN},
                       {"addr": "-bad:7000", "token": TOKEN}, {"addr": "relay:7000", "token": "short"},
-                      {"addr": "relay:7000", "token": TOKEN + '"'}, {"addr": "relay:7000", "token": TOKEN + "\\"}):
+                      {"addr": "relay:7000", "token": TOKEN + '"'}, {"addr": "relay:7000", "token": TOKEN + "\\"},
+                      {"addr": "relay:7000", "token": TOKEN + "{{"}, {"addr": "relay:7000", "token": TOKEN + " x"}):
             with self.assertRaises(ValueError):
                 pull.delivery_serve_settings({"mode": "serve", "relay": relay})
 
@@ -209,46 +212,89 @@ class ServerTests(DeliveryServeTestCase):
 
 
 class StaleTunnelTests(DeliveryServeTestCase):
-    def test_stops_only_processes_run_from_the_state_frp_dir(self):
-        links = {"/proc/7/exe": str(self.state / "frp/frpc-0.70.0"), "/proc/8/exe": "/usr/bin/python3",
-                 "/proc/9/exe": str(self.state / "frpx/frpc-0.71.1"), "/proc/10/exe": str(self.state / "frp/other"),
-                 "/proc/11/exe": str(self.state / "frp/frpc-0.71.1")}
+    def scan(self, parents, exes):
+        def parent(pid):
+            if isinstance(parents[pid], Exception):
+                raise parents[pid]
+            return parents[pid]
 
         def readlink(path):
-            if path == "/proc/12/exe":
-                raise FileNotFoundError(path)
-            return links[path]
+            pid = int(path.split("/")[2])
+            if isinstance(exes[pid], Exception):
+                raise exes[pid]
+            return exes[pid]
 
-        def kill(pid, _signal):
-            if pid == 11:
-                raise ProcessLookupError(pid)
-
-        with mock.patch.object(pull.os, "listdir", return_value=["7", "8", "9", "10", "11", "12", "self"]), \
+        names = [str(pid) for pid in parents] + ["self", "net"]
+        with mock.patch.object(pull.os, "listdir", return_value=names), \
+                mock.patch.object(pull, "proc_parent", side_effect=parent), \
                 mock.patch.object(pull.os, "readlink", side_effect=readlink), \
-                mock.patch.object(pull.os, "kill", side_effect=kill) as killed:
-            pull.stop_stale_frpc(self.cfg)
-        self.assertEqual(killed.call_args_list, [mock.call(7, pull.signal.SIGTERM), mock.call(11, pull.signal.SIGTERM)])
+                mock.patch.object(pull, "stop_child") as stopped:
+            pull.stop_stale_frpc()
+        return [c.args[0] for c in stopped.call_args_list]
 
-    def test_state_dir_inside_clips_is_refused(self):
-        cfg = SimpleNamespace(output_dir=self.clips, state_dir=self.clips / "state")
-        with self.assertRaises(RuntimeError):
-            pull.delivery_state_dir(cfg)
-        (self.root / "alias").symlink_to(self.clips, target_is_directory=True)
-        with self.assertRaises(RuntimeError):
-            pull.delivery_state_dir(SimpleNamespace(output_dir=self.clips, state_dir=self.root / "alias"))
-        self.assertFalse((self.clips / "state").exists())
-        self.assertFalse((self.clips / "frp").exists())  # refused before creating anything
-        self.assertEqual(pull.delivery_state_dir(self.cfg), self.state / "frp")
+    def test_stops_only_our_own_memory_run_frpc(self):
+        me = os.getpid()
+        parents = {7: me, 8: 1234, 9: me, 10: FileNotFoundError(10), 11: me, 12: ProcessLookupError(12), 13: me}
+        exes = {7: pull.FRPC_EXE, 8: pull.FRPC_EXE, 9: "/usr/bin/python3", 11: FileNotFoundError(11),
+                13: "/memfd:stoarama-frpc-config (deleted)"}
+        self.assertEqual(self.scan(parents, exes), [7])
 
-    def test_state_files_replace_links_instead_of_writing_through_them(self):
-        (self.state / "frp").mkdir()
-        outside = self.root / "outside.txt"
-        outside.write_text("keep")
-        (self.state / "frp/frpc.toml").symlink_to(outside)
-        pull.write_delivery_state_file(self.state / "frp/frpc.toml", b"new", 0o600)
-        self.assertEqual(outside.read_text(), "keep")
-        self.assertEqual((self.state / "frp/frpc.toml").read_bytes(), b"new")
-        self.assertFalse((self.state / "frp/frpc.toml").is_symlink())
+    def test_unexpected_errors_are_raised_not_hidden(self):
+        with self.assertRaises(PermissionError):
+            self.scan({7: os.getpid()}, {7: PermissionError(7)})
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "memfd and /proc are Linux")
+class MemoryTunnelLinuxTests(unittest.TestCase):
+    """The real launch path, run on Linux CI: a program and its config run from memory files."""
+
+    def run_from_memory(self, script):
+        binary = pull.memory_file(pull.FRPC_MEMORY_NAME, Path("/bin/sh").read_bytes())
+        config = pull.memory_file("stoarama-frpc-config", script)
+        try:
+            return pull.frpc_process(binary, config)
+        finally:
+            os.close(binary)
+            os.close(config)
+
+    def test_program_and_config_run_from_memory(self):
+        process = self.run_from_memory(b"#!/bin/sh\necho from-memory\n")
+        with process.stdout:
+            self.assertEqual(process.stdout.read(), b"from-memory\n")
+        self.assertEqual(process.wait(10), 0)
+
+    def test_stale_tunnel_is_stopped_and_reaped_and_nothing_else(self):
+        # Two commands keep the memory-run shell itself alive as the parent of sleep.
+        binary = pull.memory_file(pull.FRPC_MEMORY_NAME, Path("/bin/sh").read_bytes())
+        try:
+            tunnel = subprocess.Popen([pull.PROC_FD % binary, "-c", "sleep 20; :"], pass_fds=(binary,))
+        finally:
+            os.close(binary)
+        bystander = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(bystander.wait)
+        self.addCleanup(bystander.kill)
+        for _ in range(100):  # the exec is asynchronous
+            if os.readlink("/proc/%d/exe" % tunnel.pid) == pull.FRPC_EXE:
+                break
+            pull.time.sleep(0.05)
+        self.assertEqual(os.readlink("/proc/%d/exe" % tunnel.pid), pull.FRPC_EXE)
+        pull.stop_stale_frpc()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(tunnel.pid, 0)  # stopped and reaped, not left a zombie
+        self.assertIsNone(bystander.poll())
+
+    @unittest.skipUnless(os.environ.get("STOARAMA_FRPC_LIVE_TEST") == "1", "downloads the pinned frpc")
+    def test_pinned_frpc_accepts_its_memory_config(self):
+        binary = pull.memory_file(pull.FRPC_MEMORY_NAME, pull.frpc_binary())
+        config = pull.memory_file("stoarama-frpc-config", pull.frpc_config(("relay.example.org:7000", TOKEN)))
+        try:
+            run = subprocess.run([pull.PROC_FD % binary, "verify", "-c", pull.PROC_FD % config], pass_fds=(binary, config),
+                                 capture_output=True, text=True, timeout=60)
+        finally:
+            os.close(binary)
+            os.close(config)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("syntax is ok", run.stdout + run.stderr)
 
 
 class LoopTests(DeliveryServeTestCase):
@@ -268,7 +314,8 @@ class LoopTests(DeliveryServeTestCase):
                    mock.patch.object(pull, "log", side_effect=lambda level, message: logs.append((level, message))),
                    mock.patch.object(pull, "DELIVERY_SERVE_PORT", 0)]
         if frpc is not None:
-            patches.append(mock.patch.object(pull, "frpc_binary", return_value=frpc))
+            patches.append(mock.patch.object(pull, "frpc_binary", return_value=b"frpc"))
+            patches.append(mock.patch.object(pull, "memory_file", side_effect=frpc))
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -290,25 +337,26 @@ class LoopTests(DeliveryServeTestCase):
             logs = self.run_loop({"mode": "check"})
         self.assertEqual(logs, [("INFO", "delivery-serve mode=check generation=%s served=1 present=1 missing=0 unmapped=0 present_bytes=%d missing_bytes=0" % ("c" * 32, len(self.body)))])
 
-    def test_serve_runs_and_stops_the_tunnel(self):
-        frpc = self.root / ("frpc-%s" % pull.FRPC_VERSION)
-        frpc.write_text("#!/bin/sh\nexec sleep 30\n")
-        frpc.chmod(0o700)
-        started = []
+    def test_serve_runs_and_stops_the_tunnel_writing_nothing(self):
+        memory, started = {}, []
         real_popen = pull.subprocess.Popen
 
-        def popen(*args, **kwargs):
-            started.append(real_popen(*args, **kwargs))
+        def memory_file(name, data):
+            memory[name] = data
+            return os.open(os.devnull, os.O_RDONLY)
+
+        def frpc_process(binary, config):
+            started.append(real_popen(["sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
             return started[-1]
 
-        with mock.patch.object(pull.subprocess, "Popen", side_effect=popen):
-            logs = self.run_loop({"mode": "serve", "relay": {"addr": "relay.example.org:7000", "token": TOKEN}}, frpc=frpc)
+        before = snapshot(self.root)
+        with mock.patch.object(pull, "frpc_process", side_effect=frpc_process):
+            logs = self.run_loop({"mode": "serve", "relay": {"addr": "relay.example.org:7000", "token": TOKEN}}, frpc=memory_file)
         self.assertEqual(len(started), 1)
         self.assertIsNotNone(started[0].poll(), "frpc kept running after the loop stopped")
-        config = (self.state / "frp/frpc.toml")
-        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
-        self.assertIn(TOKEN, config.read_text())
-        self.assertEqual(sorted(p.name for p in (self.state / "frp").iterdir()), ["frpc.toml"])
+        self.assertEqual(memory[pull.FRPC_MEMORY_NAME], b"frpc")
+        self.assertIn(TOKEN, memory["stoarama-frpc-config"].decode())
+        self.assertEqual(snapshot(self.root), before)  # neither clips nor state gained or lost a file
         self.assertFalse(any(TOKEN in message for _, message in logs))
 
 
