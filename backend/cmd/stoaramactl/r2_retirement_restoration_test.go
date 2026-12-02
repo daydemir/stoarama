@@ -76,9 +76,25 @@ func TestR2RetirementRestorationRecord(t *testing.T) {
 	if _, err := recordR2RetirementRestoration(ctx, pool, good, id, "op", "again", true); err == nil {
 		t.Fatal("second restoration of one retirement accepted")
 	}
-	for _, sql := range []string{`UPDATE r2_retirement_restorations SET reason='x'`, `DELETE FROM r2_retirement_restorations`} {
-		if _, err := pool.Exec(ctx, sql); err == nil {
-			t.Fatalf("%s accepted", sql)
+	for _, replica := range []bool{false, true} {
+		for _, sql := range []string{`UPDATE r2_retirement_restorations SET reason='x'`, `DELETE FROM r2_retirement_restorations`, `TRUNCATE r2_retirement_restorations`} {
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replica {
+				if _, err = tx.Exec(ctx, `SET LOCAL session_replication_role=replica`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = tx.Exec(ctx, sql)
+			_ = tx.Rollback(ctx)
+			if err == nil {
+				t.Fatalf("%s accepted (replica=%t)", sql, replica)
+			}
 		}
+	}
+	if recorded() != 1 {
+		t.Fatal("restoration lost")
 	}
 }

@@ -18,3 +18,8 @@ CREATE FUNCTION guard_r2_retirement_restorations() RETURNS trigger LANGUAGE plpg
 END $$;
 CREATE TRIGGER r2_retirement_restorations_append_only BEFORE UPDATE OR DELETE ON r2_retirement_restorations
  FOR EACH ROW EXECUTE FUNCTION guard_r2_retirement_restorations();
+CREATE TRIGGER r2_retirement_restorations_no_truncate BEFORE TRUNCATE ON r2_retirement_restorations
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_r2_retirement_restorations();
+-- Like 0306: a replica-role session does not bypass the append-only guard.
+ALTER TABLE r2_retirement_restorations ENABLE ALWAYS TRIGGER r2_retirement_restorations_append_only;
+ALTER TABLE r2_retirement_restorations ENABLE ALWAYS TRIGGER r2_retirement_restorations_no_truncate;
