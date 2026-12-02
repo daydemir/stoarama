@@ -7,8 +7,8 @@ the decision from `classifier85_reject_only_v2.decision` loaded through the
 unmodified `runner.classifier()`. Nothing here decides a join on its own.
 
 The join rule is the measured one (false-join-e5-20261130/scripts/runcls.py:84:
-join = the classifier's nomination, pooled per-join upper 0.067476%) with PLAN.md
-337's split applied: an `overlap` or unknown verdict never joins. A seam joins only
+join = the classifier's nomination) with PLAN.md 337's split applied: an `overlap`
+or unknown verdict never joins (Mooney's ruling b2: per-join upper 0.080094%). A seam joins only
 when every test passes: the metadata gate (catalog adjacent, zero DB gap, one
 capture job, attempt and lease, consecutive capture sequence), an E5 nomination, a verdict
 in JOIN_VERDICTS, equal media parameters, and none of the shipped collation's own

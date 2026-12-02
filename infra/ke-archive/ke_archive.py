@@ -6,8 +6,8 @@
   ke_archive.py status            totals from the local receipts
 
 Scope is PLAN.md 337 only: the 15 KE recordings without a usable clock profile,
-where the shipped E5 classifier is the join authority (archive-only; ruling (b):
-the measured rule, pooled per-join upper 0.067476%). PLAN 337, verbatim: "Every
+where the shipped E5 classifier is the join authority (archive-only; Mooney's ruling
+b2: the measured rule with overlap and unknown split, per-join upper 0.080094%). PLAN 337, verbatim: "Every
 disputed, unknown, overlap or jump-disagreement seam stays split; the exception
 never widens a join." Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
 
