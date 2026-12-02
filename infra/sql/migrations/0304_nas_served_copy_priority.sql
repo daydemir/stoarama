@@ -36,11 +36,11 @@ BEGIN
  WITH pin AS MATERIALIZED (SELECT generation FROM gss_public_generation_pin WHERE singleton),
  preferred AS (
  INSERT INTO nas_r2_copy_served_pending(generation,copy_id)
- SELECT pin.generation,q.id FROM pin CROSS JOIN nas_r2_copy_items q
+ SELECT (SELECT generation FROM pin),q.id FROM nas_r2_copy_items q
  WHERE q.connection_id=13 AND q.kind IN ('joined','collated') AND q.work_mode='copy'
  AND q.state IN ('pending','leased') AND NOT EXISTS (
-  SELECT 1 FROM nas_r2_copy_served_pending a WHERE a.generation=pin.generation AND a.copy_id=q.id)
- AND EXISTS (SELECT 1 FROM nas_cleanup_gss_source_outputs o WHERE o.generation=pin.generation
+  SELECT 1 FROM nas_r2_copy_served_pending a WHERE a.generation=(SELECT generation FROM pin) AND a.copy_id=q.id)
+ AND EXISTS (SELECT 1 FROM nas_cleanup_gss_source_outputs o WHERE o.generation=(SELECT generation FROM pin)
   AND o.object_key=q.item->>'object_key' AND o.size_bytes=(q.item->>'size_bytes')::bigint)
  ON CONFLICT DO NOTHING RETURNING 1)
  SELECT count(*) INTO added FROM preferred;

@@ -459,6 +459,12 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	if err != nil {
 		log.Fatal("invalid database configuration")
 	}
+	// The periodic refresh can scan the full served roster after a pin change.
+	// It runs outside the lease, publication and copy-admission transactions.
+	if args[0] == "refresh-priority" {
+		pc.ConnConfig.RuntimeParams["statement_timeout"] = "90s"
+		pc.ConnConfig.RuntimeParams["lock_timeout"] = "2s"
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
 		log.Fatal("copy database unavailable")
