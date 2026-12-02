@@ -89,10 +89,17 @@ JOIN_AUTHORITY = {
     'rule_source_sha256': pins.sha256_file(Path(e5.__file__)),
     'measured_rule': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/scripts/runcls.py:84 '
                      "join=bool(r.get('nomination'))",
-    'ruling': 'Mooney ruling (b), relayed 2026-12-02: join on the pooled E5 rule as measured; PLAN 337 split holds',
+    'ruling': 'Mooney ruling (b), relayed 2026-12-02: join on the pooled E5 rule as measured; PLAN 337 split holds. '
+              'Mooney b2 (~17:15Z): "It obeys PLAN 337\'s split list and joins strictly fewer real skips (88 vs 102). '
+              'Deniz\'s intent is about not hiding skips, so fewer absolute false joins wins over a prettier ratio. '
+              'Record 0.080094% per join in every proof." A nominated jump seam stays joinable; only overlap and '
+              'unknown split ("jump-disagreement" is the evidence-disagreement refusal).',
     'source': 'PLAN.md line 337 (November 30, clockless KE archive exception); Deniz verbatim "Stitch anyway"',
     'scope': 'KE archive only; not delivery, not Best-14',
     'approved_per_join_upper_pct': 0.067476,
+    # This rule measured the approved way (all 414 skips, all 47 controls of the labelled set):
+    # skips 88/414 joined (CP95 upper 24.83%), controls 37/47 (CP95 lower 66.59%).
+    'rule_per_join_upper_pct': 0.080094,
     'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
                    'control_join_cp95_lower_pct': 90.2999},
     'per_stream_rate_measured': False,

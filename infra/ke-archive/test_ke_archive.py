@@ -118,6 +118,11 @@ class MeasuredRuleTests(unittest.TestCase):
             cj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in ct)
             return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
         self.assertEqual(bound(ALL), ke_archive.JOIN_AUTHORITY['approved_per_join_upper_pct'])
+        sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
+        sj, cj = (sum(e5.screen(r[3], r[2], True) is None for r in x) for x in (sk, ct))
+        self.assertEqual((sj, len(sk), cj, len(ct)), (88, 414, 37, 47))
+        self.assertEqual(round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6),
+                         ke_archive.JOIN_AUTHORITY['rule_per_join_upper_pct'])
         self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], pins.sha256_file(e5.__file__))
 
 
