@@ -254,19 +254,43 @@ func TestNASCleanupDaySwapPermit(t *testing.T) {
 // second copy appeared off the NAS after enable is refused, never permitted.
 func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	pool, exec, _, _, permit, state := daySwapEnabled(t)
+	ctx := context.Background()
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
 	daySwapDeliveryContributor(exec, 7)
-	daySwapOutput(t, context.Background(), pool, 9, 90, false, 1)
-	// The lane stops at the unit: it stays first in order, so every later
-	// permit meets the same refusal until the copy is back.
-	for range 2 {
-		if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRecheckBlock) ||
-			!strings.Contains(w.Body.String(), "catalogued clip is held") {
-			t.Fatalf("a swap whose stitched copy left the NAS after enable: %d %s", w.Code, w.Body)
-		}
-		if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 {
-			t.Fatalf("a refused swap changed the unit: %s %d %d", st, attempt, spent)
-		}
+	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
+	// The first mismatch refuses the unit and halts the lane (0306).
+	if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
+		t.Fatalf("a swap whose stitched copy left the NAS after enable: %d %s", w.Code, w.Body)
+	}
+	var refusal string
+	var planID int64
+	if err := pool.QueryRow(ctx, `SELECT h.refusal,u.plan_id FROM nas_cleanup_day_swap_halts h JOIN nas_cleanup_day_units u ON u.id=h.unit_id`).Scan(&refusal, &planID); err != nil ||
+		!strings.HasPrefix(refusal, nasCleanupDaySwapRecheckBlock) || !strings.Contains(refusal, "catalogued clip is held") {
+		t.Fatalf("no swap halt recorded: %q %v", refusal, err)
+	}
+	if st, attempt, spent := state(); st != "refused" || attempt != 0 || spent != 0 {
+		t.Fatalf("a refused swap: %s %d %d", st, attempt, spent)
+	}
+	// The runner reads the halt from the plan status as an anomaly.
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}}
+	var status struct {
+		Units []struct {
+			SwapHalted bool `json:"swap_halted"`
+		} `json:"units"`
+	}
+	if w := dayCall(s.handleServiceNASCleanupDayStatus, fmt.Sprint(planID), nil); w.Code != 200 ||
+		json.Unmarshal(w.Body.Bytes(), &status) != nil || len(status.Units) != 1 || !status.Units[0].SwapHalted {
+		t.Fatalf("status does not show the swap halt: %d %s", w.Code, w.Body)
+	}
+	// Durable: the copy coming back, and the plan retiring (expiry, replanning),
+	// do not lift it.
+	exec(`DELETE FROM recording_collation_outputs WHERE id=9`)
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; UPDATE nas_cleanup_day_plans SET mode='retired' WHERE id=` + fmt.Sprint(planID) + `; COMMIT`)
+	if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
+		t.Fatalf("a retired plan lifted the swap halt: %d %s", w.Code, w.Body)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM nas_cleanup_day_swap_halts`); err == nil {
+		t.Fatal("a swap halt was deleted")
 	}
 }
 

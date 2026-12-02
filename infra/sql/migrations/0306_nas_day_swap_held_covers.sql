@@ -121,3 +121,23 @@ CREATE FUNCTION nas_cleanup_day_swap_clip_held(clip bigint, keep_everything bool
    AND (nas_cleanup_day_swap_sources_on_nas(clip) AND nas_cleanup_day_swap_delivery_waivable(clip)
     AND nas_cleanup_day_swap_gss_waivable(clip)) IS NOT TRUE) END
 $$;
+
+-- A keep-20 swap that failed its permit-time re-check: the first mismatch.
+-- Chief of staff (Mooney, Dec 2): "re-checked per permit, with first-mismatch
+-- stop". The day lane halts on such a row for every plan of the connection,
+-- retired or not, so neither plan expiry nor replanning resumes deletion; and
+-- the runner reads it as an anomaly (owner review). Append-only: only a later
+-- reviewed act may lift it.
+CREATE TABLE nas_cleanup_day_swap_halts (
+ unit_id bigint PRIMARY KEY REFERENCES nas_cleanup_day_units(id),
+ refusal text NOT NULL CHECK(refusal<>''),
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE FUNCTION guard_nas_cleanup_day_swap_halt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'NAS day swap halts are append-only';
+END $$;
+CREATE TRIGGER nas_cleanup_day_swap_halts_immutable BEFORE UPDATE OR DELETE ON nas_cleanup_day_swap_halts
+ FOR EACH ROW EXECUTE FUNCTION guard_nas_cleanup_day_swap_halt();
+CREATE TRIGGER nas_cleanup_day_swap_halts_no_truncate BEFORE TRUNCATE ON nas_cleanup_day_swap_halts
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_day_swap_halt();

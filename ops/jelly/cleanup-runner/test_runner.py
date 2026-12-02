@@ -1914,7 +1914,7 @@ def day_fixture(*days, folder='f', stream=3, flat=False):
         units.append(dict(ordinal=n, unit_id=100 + n, stream_id=stream,
                           relative_dir=FLAT if flat else day_dir(folder, d), local_date=d.isoformat(),
                           files=max(len(names), 1), bytes=sum(x['size_bytes'] for x in names) or 100, names=names,
-                          state='pending', attempt=0, permit_live=False, refusal='', receipts=[]))
+                          state='pending', attempt=0, permit_live=False, refusal='', receipts=[], swap_halted=False))
     plan = dict(id=77, label='kday-s3-day-0001', policy_sha256=r.POLICY_SHA, plan_sha256=r.day_digest(units), mode='dry_run',
                 approval_reason='', approved_until=None, files=sum(u['files'] for u in units),
                 bytes=sum(u['bytes'] for u in units), units=units,
@@ -2154,6 +2154,8 @@ class DayVerifyTests(unittest.TestCase):
         plan['units'][0]['state'] = 'deleted'
         self.assertEqual(r.day_state(plan, NOW), 'done')
         plan['units'][0]['state'] = 'client_refused'
+        self.assertEqual(r.day_state(plan, NOW), 'anomaly')
+        plan['units'][0].update(state='refused', swap_halted=True)
         self.assertEqual(r.day_state(plan, NOW), 'anomaly')
 
 

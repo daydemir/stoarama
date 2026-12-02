@@ -63,9 +63,12 @@ const (
 	nasCleanupDayHaltBlock       = "day cleanup halted at the first mismatch; reconcile the unit before any successor"
 	// nasCleanupDayLaneLockSQL serializes day permits with day receipts per connection.
 	nasCleanupDayLaneLockSQL = `SELECT pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), $1::int)`
-	// nasCleanupDayHaltSQL names the first unit that halts the connection's day lane.
+	// nasCleanupDayHaltSQL names the first unit that halts the connection's day
+	// lane: an attempted unit of a live plan that did not end deleted, or a keep-20
+	// swap that failed its permit-time re-check (0306), whatever its plan's mode.
 	nasCleanupDayHaltSQL = `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
- WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
+ WHERE p.connection_id=$1 AND (p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
+  OR EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id))
  ORDER BY u.plan_id,u.ordinal LIMIT 1`
 	nasCleanupDayPilotBlock = "day cleanup pilot bound is exhausted"
 	// nasCleanupDayInventoryBlock: a directory-mode permit deletes every dated
@@ -93,10 +96,10 @@ const (
 	// permit's covers on the NAS before any unlink. The unit is left unchanged.
 	nasCleanupDaySwapClientBlock = "keep-20 swap unit needs the swap-day NAS client release"
 	nasCleanupDaySwapWindowBlock = "keep-20 swap coverage and the permit window disagree; retry"
-	// nasCleanupDaySwapRecheckBlock: a swap failed its permit-time re-check.
-	// The lane stops at that unit (it stays pending, first in order), so no
-	// later unit is permitted past the first mismatch.
-	nasCleanupDaySwapRecheckBlock = "keep-20 swap failed its permit-time re-check; the day lane stops at this unit"
+	// nasCleanupDaySwapRecheckBlock: a swap failed its permit-time re-check. The
+	// unit is refused and recorded in nas_cleanup_day_swap_halts (0306), which
+	// halts the connection's day lane across plan expiry and replanning.
+	nasCleanupDaySwapRecheckBlock = "keep-20 swap failed its permit-time re-check; the day lane halts"
 )
 
 type nasCleanupDayOutcome string
@@ -910,7 +913,8 @@ func (s *Server) handleServiceNASCleanupDayStatus(w http.ResponseWriter, r *http
  'units',(SELECT coalesce(jsonb_agg(jsonb_build_object('unit_id',u.id,'ordinal',u.ordinal,'stream_id',u.stream_id,
    'relative_dir',u.relative_dir,'local_date',u.local_date::text,'files',u.files,'bytes',u.bytes,'names',u.names,'dropped_names',u.dropped_names,'state',u.state,
    'attempt',u.attempt,'permit_live',u.state='permitted' AND u.permit_expires_at>clock_timestamp(),
-   'refusal',u.refusal,'receipts',u.receipts) ORDER BY u.ordinal),'[]') FROM nas_cleanup_day_units u WHERE u.plan_id=p.id))
+   'refusal',u.refusal,'receipts',u.receipts,
+   'swap_halted',EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id)) ORDER BY u.ordinal),'[]') FROM nas_cleanup_day_units u WHERE u.plan_id=p.id))
  FROM nas_cleanup_day_plans p WHERE p.id=$1 AND p.account_id=47 AND p.connection_id=13`, id).Scan(&body)
 	if errors.Is(err, pgx.ErrNoRows) {
 		util.WriteError(w, 404, "day cleanup plan not found")
@@ -1543,8 +1547,18 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// output that vanished since enable refuses the unit.
 		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
 		if err != nil && cleanupDaySwap(permitWindow, unit) {
-			util.WriteError(w, 409, fmt.Sprintf("%s: unit %d: %v", nasCleanupDaySwapRecheckBlock, unitID, err))
-			return
+			// The first mismatch: refuse the unit and halt the lane durably; the
+			// next pass of this loop reads the halt, commits and answers 409.
+			refusal := fmt.Sprintf("%s: %v", nasCleanupDaySwapRecheckBlock, err)
+			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, refusal); err != nil {
+				util.WriteError(w, 500, "day cleanup refusal failed")
+				return
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO nas_cleanup_day_swap_halts(unit_id,refusal) VALUES($1,$2)`, unitID, refusal); err != nil {
+				util.WriteError(w, 500, "day cleanup refusal failed")
+				return
+			}
+			continue
 		}
 		if err != nil {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
