@@ -78,6 +78,7 @@ PUT_TTL_S = 3600
 # a minute after a one-byte read, from the droplet or from home). Each dispatch warms the unit two waves ahead.
 PREWARM_S = 60
 PREWARM_WORKERS = 16
+PREWARM_TIMEOUT_S = 30  # the read only has to reach R2; a slow one is just a miss
 HALT = STATE / 'HALT'
 GUARD_EXPECTED = dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=412, stale_if_match=412,
                       fresh_stored=False, fixed_identity=True, fixed_readback=True)
@@ -158,7 +159,8 @@ def ssh(remote: str) -> list:
 
 
 def r2_cmd(*args) -> list:
-    """The one route to R2: fetch, create-only stage with read-back, and lineage all run the r2.py CLI here.
+    """The one route to R2 with a credential: fetch, create-only stage with read-back, and lineage all run the
+    r2.py CLI here. Everything else reaches R2 only on presigned capabilities (workers, and prewarm's reads).
 
     Today the Jelly relay, with only its four R2_* variables from render.env. A worker
     beside R2 would run the same r2.py locally with those variables: this function only.
@@ -554,7 +556,7 @@ def prewarm(units: list) -> int:
 
     def touch(cap: dict) -> bool:
         try:
-            r = worker.send(cap, headers=dict(cap['headers'], Range='bytes=0-0'))
+            r = worker.send(cap, headers=dict(cap['headers'], Range='bytes=0-0'), timeout=PREWARM_TIMEOUT_S)
             r.read()
             return r.status == 206
         except (OSError, http.client.HTTPException):
@@ -750,25 +752,29 @@ def cmd_run(a) -> int:
     stop = threading.Event()
     transients = []
     ahead = 2 * slots  # the unit warmed at each dispatch starts about two unit-lengths later
+    dispatched = set()
     warmer = ThreadPoolExecutor(1)
 
-    def warm(batch: list) -> None:
-        if batch:
-            warmer.submit(prewarm, batch).add_done_callback(warmed)
-
-    def warmed(f) -> None:
-        e = f.exception()
-        if e or f.result():
-            print(f'prewarm: {f"{type(e).__name__}: {e}" if e else f"{f.result()} clips not warmed"}', flush=True)
+    def warm(first: int, last: int) -> None:
+        """Best effort by design: the fetch still checks size and SHA-256 and resumes a cold read."""
+        batch = [u for j, u in enumerate(joinable[first:last], first) if j not in dispatched]
+        try:
+            missed = prewarm(batch) if batch else 0
+        except Exception as e:  # noqa: BLE001
+            print('prewarm: ' + worker.SIGNATURE.sub('X-Amz-<redacted>', f'{type(e).__name__}: {e}'), flush=True)
+            return
+        if missed:
+            print(f'prewarm: {missed} clips not warmed', flush=True)
+    warm(0, ahead)
     if joinable:
-        prewarm(joinable[:ahead])
         time.sleep(PREWARM_S)
 
     def one(i):
         unit = joinable[i]
         if stop.is_set():
             return
-        warm(joinable[i + ahead:i + ahead + 1])
+        dispatched.add(i)
+        warmer.submit(warm, i + ahead, i + ahead + 1)
         try:
             path = run_unit(unit)
         except Transient as e:  # this unit only: no receipt, retried next cycle; an outage stops the run
@@ -786,8 +792,11 @@ def cmd_run(a) -> int:
             r = json.loads(path.read_text())
             print(f'{unit["unit_id"]}: {r["status"]} {len(unit["clips"])} clips, {r["staged_bytes"]} B staged, '
                   f'{len(r["singletons"])} raw singletons, {r["seconds"]}', flush=True)
-    with warmer, ThreadPoolExecutor(slots) as pool:
-        list(pool.map(one, range(len(joinable))))
+    try:
+        with ThreadPoolExecutor(slots) as pool:
+            list(pool.map(one, range(len(joinable))))
+    finally:  # a warm-up queued for a unit that is done, stopped or halted is pointless
+        warmer.shutdown(wait=False, cancel_futures=True)
     return 2 if HALT.exists() else 75 if transients or stop.is_set() else 0
 
 
