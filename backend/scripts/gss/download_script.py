@@ -8,6 +8,8 @@ Rerun the same command to resume. Existing files are never overwritten.
 If the server retires the dataset generation mid-run (HTTP 410), the download
 continues on the current generation when it lists the same files (names, sizes,
 checksums); otherwise it stops and says what changed.
+With --files-base, media come from that NAS files host instead of R2 tickets,
+and --server is the static page that published manifests/<stream>.json.
 """
 import argparse,collections,hashlib,json,os,re,sys,time,urllib.request,urllib.error,urllib.parse,unicodedata
 from concurrent.futures import ThreadPoolExecutor,as_completed
@@ -65,6 +67,7 @@ MAX_SWITCHES=3  # generation switches allowed before another output completes
 DATASET_API=None
 API_TOKEN=None
 DELIVERY_GENERATION=None
+FILES_BASE=None
 
 class GenerationRetired(Exception):
  """The access server answered 410: the generation this download uses is retired."""
@@ -73,7 +76,7 @@ class GenerationChanged(Exception):
  """The current generation delivers different files than the retired one."""
 
 def access_request(base,path,generation=None):
- if DATASET_API:
+ if DATASET_API and not FILES_BASE:
   match=re.fullmatch(r'/api/(coverage-downloads|confident-repairs|reviewed-repairs)/ticket/([^/?]+)\?sha256=([0-9a-f]{64})(?:&path=([^&]+))?(?:&generation=([a-f0-9]{32}))?',path)
   if path.startswith(DATASET_API+'/ticket/'):
    if not re.fullmatch(re.escape(DATASET_API)+r'/ticket/(?:[1-9][0-9]*|sha256(?::|%3A)[0-9a-f]{64})\?sha256=[0-9a-f]{64}(?:&path=[^&]+)?(?:&generation=[a-f0-9]{32})?',path):raise ValueError('Invalid authenticated ticket route')
@@ -132,7 +135,21 @@ def storage(t,o,start):
   response.close();raise ValueError('R2 range size differs')
  return response
 
-def direct_request(base,o,start):return storage(ticket(base,o),o,start)
+def nas_request(o,start):
+ """Open the output from the NAS files host at byte start; its URL names the sha256 and delivery path."""
+ url=FILES_BASE+'/v1/'+o['sha256']+'/'+urllib.parse.quote(o['path'])
+ opener=urllib.request.build_opener(NoMediaRedirects())
+ try:response=opener.open(urllib.request.Request(url,headers={'Range':'bytes=%d-'%start,'User-Agent':USER_AGENT}),timeout=90)
+ except urllib.error.HTTPError as e:
+  code=e.code;e.close()
+  if code in (429,500,502,503,504):raise urllib.error.URLError('Temporary NAS transfer failure; retry') from None
+  raise ValueError('NAS transfer rejected (%d); output withheld'%code) from None
+ except urllib.error.URLError:raise urllib.error.URLError('NAS transfer unavailable; retry') from None
+ if response.headers.get('ETag')!='"'+o['sha256']+'"' or response.headers.get('Content-Length')!=str(o['size_bytes']-start):
+  response.close();raise ValueError('NAS file identity differs')
+ return response
+
+def direct_request(base,o,start):return nas_request(o,start) if FILES_BASE else storage(ticket(base,o),o,start)
 
 def fetch(base,o,root):
  final=destination(root,o['path'])
@@ -260,15 +277,19 @@ def follow(base,path,stream,week,outputs):
  return m
 
 def main():
- global DATASET_API,API_TOKEN,DELIVERY_GENERATION
+ global DATASET_API,API_TOKEN,DELIVERY_GENERATION,FILES_BASE
  p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
  p.add_argument('--generation',help='Resume an exact previously published public dataset generation (32 lowercase hex characters)')
  p.add_argument('--manifest',help='Fixed verified manifest path on the configured server; omit for the default Jaworzno manifest')
  p.add_argument('--stream',required=True,type=int,help='Stream ID for its current verified assembled delivery')
  p.add_argument('--scope',choices=('best','available','audited'),default='available',help='Selected delivery period; default available; use best for maximum capture or audited for the original audit')
  p.add_argument('--week',type=int,choices=(1,2),help='Selected period week: 1=days 1–7, 2=days 8–14; omit for all 14 days')
- p.add_argument('--jobs',type=int,choices=range(1,5),default=2,help='Parallel transfers, 1–4; default 2 keeps review playback responsive');p.add_argument('--destination',required=True,type=Path);p.add_argument('--dataset-api',choices=['/api/v1/account/global-street-scores-delivery','/api/v1/global-street-scores-delivery'],default='/api/v1/global-street-scores-delivery',help='Dataset access API prefix');p.add_argument('--api-key-env',help='Environment variable containing your existing account API credential; sent only to the access server');p.add_argument('--server',default=DEFAULT,help='Manifest/access server; video bytes download directly from R2');a=p.parse_args()
+ p.add_argument('--jobs',type=int,choices=range(1,5),default=2,help='Parallel transfers, 1–4; default 2 keeps review playback responsive');p.add_argument('--destination',required=True,type=Path);p.add_argument('--dataset-api',choices=['/api/v1/account/global-street-scores-delivery','/api/v1/global-street-scores-delivery'],default='/api/v1/global-street-scores-delivery',help='Dataset access API prefix');p.add_argument('--api-key-env',help='Environment variable containing your existing account API credential; sent only to the access server');p.add_argument('--server',default=DEFAULT,help='Manifest/access server; video bytes download directly from R2');p.add_argument('--files-base',help='NAS files host: media come from here, manifests from the --server static page');a=p.parse_args()
  base=a.server.rstrip('/')
+ if a.files_base:
+  FILES_BASE=a.files_base.rstrip('/')
+  if not re.fullmatch(r'https?://[^/?#@]+(?:/[^?#]*)?',FILES_BASE) or not re.fullmatch(r'https?://[^/?#@]+(?:/[^?#]*)?',base):p.error('--files-base and --server must be http(s) URLs without credentials')
+  if a.stream is None or a.scope!='available' or a.generation or a.api_key_env:p.error('--files-base serves the published available scope of one --stream')
  DATASET_API=a.dataset_api;API_TOKEN=None;DELIVERY_GENERATION=a.generation
  if DELIVERY_GENERATION and (not re.fullmatch("[a-f0-9]{32}",DELIVERY_GENERATION)or DATASET_API!="/api/v1/global-street-scores-delivery"):p.error("--generation requires the public dataset API and its exact32-hex published generation")
  if a.api_key_env:
@@ -279,10 +300,10 @@ def main():
  if DATASET_API=='/api/v1/account/global-street-scores-delivery' and not API_TOKEN:p.error('--dataset-api requires --api-key-env for an existing account credential')
  origin=urllib.parse.urlsplit(base)
  if origin.username or origin.password or not origin.hostname:p.error('Server must be an origin without embedded credentials')
- if not re.fullmatch(r'https?://[^/?#]+',base):p.error('Server must be an origin URL')
+ if not FILES_BASE and not re.fullmatch(r'https?://[^/?#]+',base):p.error('Server must be an origin URL')
  if a.stream is not None and a.stream<=0:p.error('Stream ID must be positive')
  if a.stream is not None and a.manifest is not None:p.error('Choose --stream or --manifest')
- if a.stream is not None:a.manifest='/api/coverage-delivery/manifest?stream='+str(a.stream)+'&scope='+a.scope
+ if a.stream is not None:a.manifest='/manifests/%d.json'%a.stream if FILES_BASE else '/api/coverage-delivery/manifest?stream='+str(a.stream)+'&scope='+a.scope
  else:
   a.manifest=a.manifest or '/vid/jaworzno-reviewed-repairs-20261009/manifest.json'
   if not re.fullmatch(r'/vid/[A-Za-z0-9_-]+/manifest\.json',a.manifest):p.error('Manifest must be a fixed relative review path')
@@ -296,7 +317,7 @@ def main():
   raise
  generation=m.get('generation')
  if generation:
-  print('Dataset generation '+generation+'. To resume this exact export, add --generation '+generation,flush=True)
+  if not FILES_BASE:print('Dataset generation '+generation+'. To resume this exact export, add --generation '+generation,flush=True)
   DELIVERY_GENERATION=generation  # only public manifests carry one
  # Small receipt manifest enables later audit; media is never archived/duplicated.
  receipt=root/('stitching-'+str(scope)+'-reviewed'+('-week'+str(a.week) if a.week else '')+'.manifest.json')

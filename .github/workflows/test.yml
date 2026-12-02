@@ -114,6 +114,11 @@ jobs:
       - name: Test isolated R2 controls on supported Python 3.9
         working-directory: clients/nas-pull
         run: python -m unittest test_r2_copy_control test_r2_copy_worker test_heartbeat_v5 test_cleanup_fresh_permit -q
+      - name: Test NAS delivery serving, including the pinned frpc run from memory, on Python 3.9
+        working-directory: clients/nas-pull
+        env:
+          STOARAMA_FRPC_LIVE_TEST: "1"
+        run: python -m unittest test_delivery_serve -v
       - name: Test cleanup truth and bounded accounting on Python 3.9
         run: python -m unittest discover -s clients/nas-pull -p 'test_cleanup*.py' -q
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
