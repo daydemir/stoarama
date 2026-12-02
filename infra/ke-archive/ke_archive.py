@@ -92,12 +92,17 @@ def ssh(remote: str) -> list:
 
 
 def r2_cmd(*args) -> list:
-    """r2.py on Jelly with only its four R2_* variables taken from render.env."""
+    """The one route to R2: fetch, create-only stage with read-back, and lineage all run the r2.py CLI here.
+
+    Today the Jelly relay, with only its four R2_* variables from render.env. A worker
+    beside R2 would run the same r2.py locally with those variables: this function only.
+    """
     env = f"eval \"$(grep -E '^R2_(ACCOUNT_ID|ACCESS_KEY_ID|SECRET_ACCESS_KEY|BUCKET)=' {JELLY_ENV})\""
     return ssh(f'set -a; {env}; set +a; exec /usr/bin/python3 -I {JELLY_R2} ' + ' '.join(map(shlex.quote, args)))
 
 
 def sql(query: str) -> list:
+    """The one route to the database: read-only sqlro.py on Jelly."""
     p = subprocess.run(ssh(SQLRO), input=query, capture_output=True, text=True, timeout=900)
     if p.returncode:
         raise Transient('sql: ' + p.stderr.strip()[-300:])

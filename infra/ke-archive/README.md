@@ -68,6 +68,15 @@ stops the run before any import.
   on live rows (identity, coverage by membership and time, receipts, staged
   lineage, hand-built worklists).
 
+## Where it runs
+
+The worker reaches the outside through two seams in `ke_archive.py`. `r2_cmd`
+carries every R2 operation (source fetch, create-only stage with full
+read-back, lineage) as the `r2.py` CLI, and `sql` carries every read-only DB
+query. Today both go to Jelly over SSH. A worker beside R2 changes only
+`r2_cmd`, so that it runs the same `r2.py` locally with the four `R2_*`
+variables. Nothing else in the pipeline moves.
+
 ## Deploy and run (Sunny)
 
 `deploy.sh <commit>` runs from a checkout and needs git and ssh only. It
