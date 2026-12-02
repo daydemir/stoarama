@@ -486,17 +486,21 @@ def day_absent(u):
 
 def day_accounted_sql(unit_id, plan_id, plan_sha256, label):
     """True only while a names-mode partial unit is accounted for file by file: the plan still has this
-    digest; every permit attempt has a receipt, each a partial with no refusal; and the completed day
-    inventory `label` of the unit's stream-day, scanned after the unit's last receipt and permit expiry,
-    lists every permitted name it did not unlink at its permitted size (at least one, so the directory
-    was read) and lacks the rest, whose count and bytes equal the receipts' unlinked media. A listed name
-    at another size, a directory-mode unit (no names) or any other mismatch is False. Read-only; the
-    inputs are validated ownership state (initialize)."""
+    digest; the unit had exactly one permit and its one receipt is a partial with no refusal (a names
+    receipt counts every permitted name absent at that time, cumulative across attempts, so one attempt
+    keeps the arithmetic exact); and the completed day inventory `label` of the unit's stream-day, leased
+    by the server after the receipt (updated_at, server clocks on both sides), lists every permitted name
+    the receipt did not count at its permitted size (at least one, so the directory was read) and lacks
+    the rest, whose count and bytes equal the receipt's media exactly. A listed name at another size, a
+    directory-mode unit (no names) or any other mismatch is False. The inventory sees media only, never
+    sidecars; closing deletes nothing. Closing retires the unit and moves updated_at, so after a close
+    the proof no longer holds and an interrupted close STOPs for review. Read-only; the inputs are
+    validated ownership state (initialize)."""
     return f"""SELECT to_json(EXISTS(SELECT 1 FROM nas_cleanup_day_units d
  JOIN nas_cleanup_day_plans p ON p.id=d.plan_id AND p.plan_sha256='{plan_sha256}'
  JOIN recordings r ON r.stream_id=d.stream_id
  JOIN nas_day_inventory_units i ON i.recording_id=r.id AND i.local_date=d.local_date AND i.connection_id=p.connection_id
-  AND i.label='{label}' AND i.state='completed' AND i.scan_started_at>greatest(d.updated_at,d.permit_expires_at)
+  AND i.label='{label}' AND i.state='completed' AND i.leased_at>d.updated_at
  CROSS JOIN LATERAL (SELECT count(*) n, count(f.relative_path) listed,
    count(*) FILTER (WHERE f.size_bytes=(x->>'size_bytes')::bigint) present,
    count(*) FILTER (WHERE f.relative_path IS NULL) absent,
@@ -507,7 +511,7 @@ def day_accounted_sql(unit_id, plan_id, plan_sha256, label):
    bool_and(rc->>'outcome'='partial' AND rc->>'refusal'='') partial
   FROM jsonb_array_elements(d.receipts) rc) c
  WHERE d.id={int(unit_id)} AND d.plan_id={int(plan_id)} AND d.state IN ('pending','retired')
-  AND c.n>0 AND c.n=d.attempt AND c.partial
+  AND d.attempt=1 AND c.n=1 AND c.partial
   AND a.n=d.files AND a.listed=a.present AND a.present>0 AND a.present+a.absent=a.n
   AND a.absent=c.files AND a.absent_bytes=c.bytes))"""
 
