@@ -1,4 +1,4 @@
-# Rolly finish dead-man (independent watchdog for the Jelly finish tick)
+# Rolly dead-man (independent watchdog for the Jelly finish tick and Durham's stitch worker)
 
 Runs on Rolly, not Jelly, so it survives a dead or wedged Jelly. Every 300 s it
 reads `<status>/status.json` over SSH with a read-only `cat -- <path>` and checks
@@ -8,6 +8,19 @@ state, launchd or the tick; the only write is its own local state directory.
 One tick may legitimately run about 450 s, and lock-contended launches write
 nothing at all, so `--max-age-seconds` defaults to 900 s — three Jelly launch
 intervals plus a full tick's own budget, without reporting a healthy-but-busy tick.
+
+## Durham stitch watch
+
+`--durham-stitch` replaces `--status-path` and watches Durham's direct R2 stitch
+worker instead. Over SSH to `deniz@durham-mac-mini` it runs `systemctl show` for
+`stoarama-durham-stitch.service` inside the `stoarama-stitch` Lima guest.
+`active/running` is `ok`. Any other state is `stopped` with detail
+`<ActiveState>/<SubState>`, such as `activating/auto-restart` for a crash loop or
+`failed/failed` once the unit's start limit trips. A guest that is down or has no
+`limactl` is `missing`; unparseable output is `malformed unit_state`. The alert
+rules below are the same. Install it as a second job with its own state
+directory from `com.stoarama.durham-stitch-deadman.plist.template`
+(`__INSTALL__`, `__STATE__`, `__NOTIFY_AGENT__`), following the steps below.
 
 ## Conditions
 

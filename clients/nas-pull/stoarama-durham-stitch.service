@@ -2,6 +2,10 @@
 Description=Durham direct R2 stitch worker
 After=network-online.target
 Wants=network-online.target
+# Workers retry transient errors in-process, so the process exits only on a
+# pin, credential or state failure. Stop after a few, and let the dead-man alert.
+StartLimitIntervalSec=1h
+StartLimitBurst=5
 
 [Service]
 Type=simple

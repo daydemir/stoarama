@@ -149,6 +149,42 @@ class V85rTests(unittest.TestCase):
                     process.assert_not_called()
                 self.assertEqual(saved.exists(), recovered)
 
+    def test_durham_keeps_only_in_flight_task_scratch(self):
+        live = "2099-01-01T00:00:00+00:00"
+        for outcome in ("delivered", "failed", "expired"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as state:
+                state = Path(state)
+                expires = "2000-01-01T00:00:00+00:00" if outcome == "expired" else live
+                task = {"id": 1, "expires_at": expires, "toolchain": "native"}
+                if outcome == "expired":
+                    (state / "worker-1" / "current" / "media").mkdir(parents=True, mode=0o700)
+                    (state / "worker-1" / "attempt.json").write_text(json.dumps(task))
+                    (state / "worker-1" / "current" / "media" / "clip.mp4").write_bytes(b"clip")
+
+                def process(http, task, root, *_):
+                    (root / "media").mkdir(mode=0o700)
+                    (root / "media" / "clip.mp4").write_bytes(b"clip")
+                    (root / "result.json").write_text("{}")
+                    if outcome == "failed":
+                        raise durham_stitch.DurhamError("transient")
+
+                http = SimpleNamespace(
+                    stop=SimpleNamespace(wait=mock.Mock(side_effect=[False, True])),
+                    post=mock.Mock(return_value={"source": "r2", "task": task}),
+                    v85r=SimpleNamespace(manifest="native"),
+                )
+                with mock.patch.object(durham_stitch.pull, "stitch_priority"), mock.patch.object(
+                    durham_stitch, "process_task", side_effect=process
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    durham_stitch.run_worker(http, 1, state, {})
+                left = sorted(str(p.relative_to(state / "worker-1")) for p in (state / "worker-1").rglob("*"))
+                if outcome == "failed":
+                    # A failed attempt resumes from its scratch while its lease lives.
+                    self.assertEqual(left, ["attempt.json", "current", "current/media", "current/media/clip.mp4",
+                                            "current/result.json"])
+                else:
+                    self.assertEqual(left, [])
+
     def test_durham_resume_checks_the_serving_api_before_io(self):
         http = SimpleNamespace(
             post=mock.Mock(return_value={"state": "leased"}),

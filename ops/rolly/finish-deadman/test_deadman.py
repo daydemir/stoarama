@@ -31,12 +31,14 @@ class DeadmanTest(unittest.TestCase):
         self.ssh_sleep = self.root / 'ssh-sleep'
         self.notifications = self.root / 'notifications'
         self.darma_fail = self.root / 'darma-fail'
+        self.ssh_args = self.root / 'ssh-args'
         ssh = self.bin / 'ssh'
         ssh.write_text('''#!/bin/sh
+printf '%s\\n' "$@" > "{args}"
 if [ -s "{sleep}" ]; then sleep "$(cat "{sleep}")"; fi
 if [ -s "{code}" ]; then printf '%s\\n' 'SECRET-HOST-DETAIL' >&2; exit "$(cat "{code}")"; fi
 cat "{fixture}"
-'''.format(sleep=self.ssh_sleep, code=self.ssh_code, fixture=self.fixture))
+'''.format(sleep=self.ssh_sleep, code=self.ssh_code, fixture=self.fixture, args=self.ssh_args))
         darma = self.bin / 'darma'
         darma.write_text('''#!/bin/sh
 if [ -e "{fail}" ]; then printf '%s\\n' 'SECRET-DARMA-DETAIL' >&2; exit 1; fi
@@ -48,7 +50,8 @@ printf '%s\\n' "$*" >> "{log}"
     def tearDown(self):
         self.stack.cleanup()
 
-    def run_deadman(self, now=NOW, extra=(), fixture=None, ssh_code=None, ssh_sleep=None, darma_fail=False):
+    def run_deadman(self, now=NOW, extra=(), fixture=None, ssh_code=None, ssh_sleep=None, darma_fail=False,
+                    watch=('--status-path', STATUS_PATH)):
         if fixture is not None:
             self.fixture.write_text(fixture)
         for path, value in ((self.ssh_code, ssh_code), (self.ssh_sleep, ssh_sleep)):
@@ -58,7 +61,7 @@ printf '%s\\n' "$*" >> "{log}"
         self.darma_fail.unlink(missing_ok=True)
         if darma_fail:
             self.darma_fail.write_text('')
-        command = [sys.executable, str(DEADMAN), '--ssh-target', 'jelly', '--status-path', STATUS_PATH,
+        command = [sys.executable, str(DEADMAN), '--ssh-target', 'jelly', *watch,
                    '--state', str(self.state), '--notify-agent', 'deniz']
         if now is not None:
             command += ['--now', now]
@@ -224,6 +227,47 @@ printf '%s\\n' "$*" >> "{log}"
         self.assertEqual(result.returncode, 2)
         self.assertIn('must be absolute', result.stderr)
         self.assertEqual(self.sent(), [])
+
+    def run_durham(self, active, sub, **kwargs):
+        return self.run_deadman(fixture='ActiveState=%s\nSubState=%s\n' % (active, sub),
+                                watch=('--durham-stitch',), **kwargs)
+
+    def test_durham_running_unit_is_silent_and_reads_the_guest_unit(self):
+        result = self.run_durham('active', 'running')
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, 'deadman ok'))
+        self.assertEqual(self.sent(), [])
+        remote = self.ssh_args.read_text().splitlines()[-1]
+        self.assertIn('limactl" shell stoarama-stitch -- systemctl show', remote)
+        self.assertTrue(remote.endswith('stoarama-durham-stitch.service'))
+
+    def test_durham_crash_loop_and_start_limit_alert_then_recover(self):
+        looping = self.run_durham('activating', 'auto-restart')
+        self.assertEqual((looping.returncode, looping.stdout.strip()), (1, 'deadman stopped activating/auto-restart'))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn('Stoarama Durham stitch dead-man: stopped (activating/auto-restart) since '
+                      '2026-11-17T12:00:00Z; check stoarama-durham-stitch.service on Durham.', self.sent()[0])
+        failed = self.run_durham('failed', 'failed', now='2026-11-17T12:05:00Z')
+        self.assertEqual(failed.stdout.strip(), 'deadman stopped failed/failed')
+        self.assertEqual(len(self.sent()), 2)
+        recovered = self.run_durham('active', 'running', now='2026-11-17T12:10:00Z')
+        self.assertEqual(recovered.returncode, 0)
+        self.assertIn('Stoarama Durham stitch dead-man: recovered (worker running) after stopped.', self.sent()[2])
+
+    def test_durham_vm_down_and_garbage_alert(self):
+        down = self.run_deadman(fixture='', ssh_code=1, watch=('--durham-stitch',))
+        self.assertEqual(down.stdout.strip(), 'deadman missing')
+        self.assertIn('Stoarama Durham stitch dead-man: missing', self.sent()[0])
+        for fixture in ('', 'ActiveState=active\n', 'ActiveState=ACTIVE $(x)\nSubState=running\n'):
+            with self.subTest(fixture=fixture):
+                result = self.run_deadman(fixture=fixture, watch=('--durham-stitch',))
+                self.assertEqual(result.stdout.strip(), 'deadman malformed unit_state')
+
+    def test_watch_is_exactly_one(self):
+        for watch in ((), ('--durham-stitch', '--status-path', STATUS_PATH)):
+            with self.subTest(watch=watch):
+                result = self.run_deadman(fixture=status(), watch=watch)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(self.sent(), [])
 
 
 if __name__ == '__main__':

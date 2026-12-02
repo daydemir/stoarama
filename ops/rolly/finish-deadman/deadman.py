@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Independent Rolly dead-man check for the Jelly finish tick.
+"""Independent Rolly dead-man check for the Jelly finish tick or Durham's stitch worker.
 
-Reads the tick's published status over SSH and alerts Deniz when the tick stops
-or stops making progress. Read-only: it never touches Jelly state.
+Reads the tick's published status, or the Durham guest's systemd unit state, over
+SSH and alerts Deniz when it stops or stops making progress. Read-only: it never
+touches Jelly or Durham state.
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+from typing import NamedTuple
 
 SCHEMA = 'stoarama.finish-status.v1'
 OK = 'ok'
@@ -32,7 +34,22 @@ MALFORMED_JSON = 'not_json_object'
 MALFORMED_SCHEMA = 'schema'
 MALFORMED_UPDATED_AT = 'updated_at'
 MALFORMED_STOP = 'stop_reason_type'
+MALFORMED_UNIT = 'unit_state'
 FUTURE_ALLOWANCE_SECONDS = 30
+DURHAM_UNIT_COMMAND = ('LIMA_HOME="$HOME/.lima-stoarama" "$HOME/.local/share/stoarama-durham/bin/limactl" '
+                       'shell stoarama-stitch -- systemctl show -p ActiveState -p SubState '
+                       'stoarama-durham-stitch.service')
+UNIT_STATE = re.compile(r'[a-z-]{1,32}')
+
+
+class Watch(NamedTuple):
+    name: str
+    hint: str
+    recovered: str
+
+
+FINISH = Watch('Stoarama finish dead-man', 'check Jelly finish status', 'tick fresh')
+DURHAM = Watch('Stoarama Durham stitch dead-man', 'check stoarama-durham-stitch.service on Durham', 'worker running')
 TIME = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})')
 
 
@@ -72,10 +89,9 @@ def count(value):
     return number
 
 
-def fetch(target, status_path, ssh_timeout):
+def fetch(target, remote_command, ssh_timeout):
     """Return (condition, payload) for transport outcomes, else (None, payload)."""
-    command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target,
-               'cat -- ' + shlex.quote(str(status_path))]
+    command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, remote_command]
     try:
         result = subprocess.run(command, capture_output=True, timeout=ssh_timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -110,6 +126,16 @@ def classify(payload, now, max_age):
         return STOPPED, value if value in STOP_REASONS else 'unknown:' + value
     if (now - updated).total_seconds() > max_age:
         return STALE, ''
+    return OK, ''
+
+
+def classify_unit(payload):
+    fields = dict(line.partition('=')[::2] for line in payload.decode('utf-8', 'replace').splitlines())
+    active, sub = fields.get('ActiveState', ''), fields.get('SubState', '')
+    if not (UNIT_STATE.fullmatch(active) and UNIT_STATE.fullmatch(sub)):
+        return MALFORMED, MALFORMED_UNIT
+    if (active, sub) != ('active', 'running'):
+        return STOPPED, active + '/' + sub
     return OK, ''
 
 
@@ -148,15 +174,18 @@ def notify(agent, message):
     return True
 
 
-def alert_text(condition, detail, since):
-    return ('Stoarama finish dead-man: ' + condition + (' (' + detail + ')' if detail else '')
-            + ' since ' + since + '; check Jelly finish status.')
+def alert_text(watch, condition, detail, since):
+    return (watch.name + ': ' + condition + (' (' + detail + ')' if detail else '')
+            + ' since ' + since + '; ' + watch.hint + '.')
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--ssh-target', required=True)
-    ap.add_argument('--status-path', required=True, type=absolute, help='absolute status.json path on the remote host')
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument('--status-path', type=absolute, help='absolute finish status.json path on the remote host')
+    target.add_argument('--durham-stitch', action='store_true',
+                        help="watch Durham's stoarama-durham-stitch.service inside its Lima guest")
     ap.add_argument('--state', required=True, type=Path, help='existing local state directory')
     ap.add_argument('--notify-agent', required=True)
     ap.add_argument('--max-age-seconds', type=count, default=900)
@@ -193,9 +222,11 @@ def main():
     except ValueError:
         since = None
 
-    condition, payload = fetch(args.ssh_target, args.status_path, args.ssh_timeout)
+    watch = DURHAM if args.durham_stitch else FINISH
+    remote = DURHAM_UNIT_COMMAND if args.durham_stitch else 'cat -- ' + shlex.quote(str(args.status_path))
+    condition, payload = fetch(args.ssh_target, remote, args.ssh_timeout)
     if condition is None:
-        condition, detail = classify(payload, now, args.max_age_seconds)
+        condition, detail = classify_unit(payload) if args.durham_stitch else classify(payload, now, args.max_age_seconds)
     else:
         detail = ''
     unreachable_runs = unreachable_runs + 1 if condition == UNREACHABLE else 0
@@ -212,14 +243,14 @@ def main():
     message = None
     if condition == OK:
         if previous_condition not in (None, OK) and previous_alerted:
-            message = 'Stoarama finish dead-man: recovered (tick fresh) after ' + previous_condition + '.'
+            message = watch.name + ': recovered (' + watch.recovered + ') after ' + previous_condition + '.'
     elif changed or last_alert is None:
         # Also covers retrying a same-condition alert whose notification failed,
         # and the second consecutive unreachable run.
         if condition != UNREACHABLE or unreachable_runs >= 2:
-            message = alert_text(condition, detail, format_time(since))
+            message = alert_text(watch, condition, detail, format_time(since))
     elif last_alert is not None and (now - last_alert).total_seconds() >= args.remind_seconds:
-        message = alert_text(condition, detail, format_time(since))
+        message = alert_text(watch, condition, detail, format_time(since))
 
     failed = False
     if message is not None:
