@@ -761,25 +761,30 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// A Keep Everything unit's survivor is the stitched output whose lineage
 	// manifest covers the clip, verified live in R2 (0286). Every NAS-present
 	// clip of the day - named or not - needs one; an uncovered or unproven clip
-	// refuses the whole unit, because the owner's rule is "unknown = keep".
-	if w.KeepEverything {
+	// refuses the whole unit, because the owner's rule is "unknown = keep". It
+	// runs last, after every check the catalogue and the NAS decide, so an
+	// unanswered HEAD (a retry) never hides a mismatch those checks would find.
+	keSurvivors := func() error {
+		if !w.KeepEverything {
+			return nil
+		}
 		if store == nil {
-			return nil, nil, fmt.Errorf("R2 unavailable for the Keep Everything survivor check: %w", errCleanupDayUnanswered)
+			return fmt.Errorf("R2 unavailable for the Keep Everything survivor check: %w", errCleanupDayUnanswered)
 		}
 		present := make([]int64, 0, len(files))
 		for _, f := range files {
 			present = append(present, f.id)
 		}
 		keHeld, unanswered, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID})
-		if err != nil {
-			return nil, nil, err
+		switch {
+		case err != nil:
+			return err
+		case unanswered:
+			return fmt.Errorf("%s: clips %s: %w", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld), errCleanupDayUnanswered)
+		case len(keHeld) > 0:
+			return fmt.Errorf("%s: clips %s", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld))
 		}
-		if unanswered {
-			return nil, nil, fmt.Errorf("%s: clips %s: %w", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld), errCleanupDayUnanswered)
-		}
-		if len(keHeld) > 0 {
-			return nil, nil, fmt.Errorf("%s: clips %s", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld))
-		}
+		return nil
 	}
 	var entries []nasCleanupDayEntry
 	var kept []int64
@@ -796,6 +801,9 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		return nil, nil, errors.New("no named NAS media in the directory-day")
 	}
 	if !swap {
+		if err := keSurvivors(); err != nil {
+			return nil, nil, err
+		}
 		return entries, nil, nil
 	}
 	// A swap deletes exactly its approved names: each name approved once, the
@@ -820,6 +828,9 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// NAS; the permit carries those covers for the client to check first.
 	covers, err := cleanupDaySwapCovers(ctx, q, dated, kept, w.KeepEverything)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := keSurvivors(); err != nil {
 		return nil, nil, err
 	}
 	return entries, covers, nil
@@ -1511,6 +1522,9 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		util.WriteError(w, 500, "day cleanup lane lock unavailable")
 		return
 	}
+	// Swap units whose re-check did not complete in this request: skipped, so
+	// the units behind them (collated, KE, other swaps) still get their turn.
+	deferred := []int64{}
 	for range 25 {
 		// Checked before every unit, so a resumed unit this loop just refused
 		// halts the lane in the same request (its refusal is committed).
@@ -1540,7 +1554,8 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
  FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
  WHERE p.mode='enabled' AND p.approved_until>clock_timestamp()+interval '1 minute' AND p.connection_id=$1
   AND (u.state='pending' OR (u.state='permitted' AND u.permit_expires_at<=clock_timestamp())) AND p.gss_index_sha256<>''
- ORDER BY u.plan_id,u.ordinal LIMIT 1 FOR UPDATE OF u SKIP LOCKED FOR SHARE OF p`, cid).Scan(&unitID, &permit.PlanID, &permit.PlanSHA,
+  AND u.id<>ALL($2)
+ ORDER BY u.plan_id,u.ordinal LIMIT 1 FOR UPDATE OF u SKIP LOCKED FOR SHARE OF p`, cid, deferred).Scan(&unitID, &permit.PlanID, &permit.PlanSHA,
 			&permit.StreamID, &permit.RelativeDir, &permit.LocalDate, &permit.Files, &permit.Bytes, &names, &until, &admitted, &gssIndex)
 		if errors.Is(err, pgx.ErrNoRows) {
 			break
@@ -1608,16 +1623,28 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 				continue
 			}
 		}
+		// A swap's re-check runs under a savepoint: one that could not complete
+		// is not a mismatch, so everything it wrote rolls back, nothing is
+		// permitted or recorded, and the unit stays pending for the next request.
+		swapUnit := cleanupDaySwap(permitWindow, unit)
+		if swapUnit {
+			if _, err = tx.Exec(ctx, `SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
+				util.WriteError(w, 500, "day cleanup swap check unavailable")
+				return
+			}
+		}
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
 		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
-		// A swap whose re-check could not complete is not a mismatch: nothing is
-		// permitted or recorded (the transaction rolls back) and it retries.
-		if err != nil && cleanupDaySwap(permitWindow, unit) && cleanupDayTransient(err) {
-			util.WriteError(w, 503, fmt.Sprintf("%s: unit %d", nasCleanupDaySwapRetryBlock, unitID))
-			return
+		if err != nil && swapUnit && cleanupDayTransient(err) {
+			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
+				util.WriteError(w, 500, "day cleanup swap check unavailable")
+				return
+			}
+			deferred = append(deferred, unitID)
+			continue
 		}
-		if err != nil && cleanupDaySwap(permitWindow, unit) {
+		if err != nil && swapUnit {
 			// The first mismatch: refuse the unit and halt the swap lane, committed
 			// at once so nothing later in this request can roll the halt back.
 			refusal := fmt.Sprintf("%s: %v", nasCleanupDaySwapRecheckBlock, err)
@@ -1735,6 +1762,10 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 	}
 	if err = tx.Commit(ctx); err != nil {
 		util.WriteError(w, 500, "day cleanup refusal failed")
+		return
+	}
+	if len(deferred) > 0 {
+		util.WriteError(w, 503, fmt.Sprintf("%s: units %s", nasCleanupDaySwapRetryBlock, nasCleanupClipIDs(deferred)))
 		return
 	}
 	util.WriteJSON(w, 200, map[string]any{"unit": nil})

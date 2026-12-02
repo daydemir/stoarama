@@ -245,7 +245,7 @@ func daySwapEnabled(t *testing.T) (*pgxpool.Pool, func(string, ...any), nasClean
 	state := func() (st string, attempt int, spent int64) {
 		t.Helper()
 		if err := pool.QueryRow(ctx, `SELECT u.state,u.attempt,(SELECT spent_units FROM nas_cleanup_day_pilot_bounds WHERE singleton)
- FROM nas_cleanup_day_units u WHERE u.plan_id=$1`, planID).Scan(&st, &attempt, &spent); err != nil {
+ FROM nas_cleanup_day_units u WHERE u.plan_id=$1 AND u.stream_id<100000`, planID).Scan(&st, &attempt, &spent); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -308,12 +308,25 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 		return h
 	}
 	// A re-check that cannot complete (here the cover read errors) is no
-	// mismatch: 503, nothing permitted or recorded, the unit retries.
-	exec(`ALTER FUNCTION nas_cleanup_day_swap_covers(bigint[]) RENAME TO nas_cleanup_day_swap_covers_away`)
-	if w := permit(nasSwapDayClientVersion); w.Code != 503 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRetryBlock) {
+	// mismatch: nothing permitted or recorded, the unit retries, and the units
+	// behind it still get their turn (here one with no live window, refused).
+	away := func() *httptest.ResponseRecorder {
+		t.Helper()
+		exec(`ALTER FUNCTION nas_cleanup_day_swap_covers(bigint[]) RENAME TO nas_cleanup_day_swap_covers_away`)
+		defer exec(`ALTER FUNCTION nas_cleanup_day_swap_covers_away(bigint[]) RENAME TO nas_cleanup_day_swap_covers`)
+		return permit(nasSwapDayClientVersion)
+	}
+	if w := away(); w.Code != 503 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRetryBlock) {
 		t.Fatalf("an incomplete re-check: %d %s", w.Code, w.Body)
 	}
-	exec(`ALTER FUNCTION nas_cleanup_day_swap_covers_away(bigint[]) RENAME TO nas_cleanup_day_swap_covers`)
+	if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 || halted() != nil {
+		t.Fatalf("an incomplete re-check changed the unit or halted: %s %d %d", st, attempt, spent)
+	}
+	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes)
+ SELECT plan_id,ordinal+1,stream_id+100000,relative_dir||'-behind',local_date,1,1 FROM nas_cleanup_day_units`)
+	if w := away(); w.Code == 503 || !strings.Contains(w.Body.String(), "window") {
+		t.Fatalf("an incomplete re-check blocked the unit behind it: %d %s", w.Code, w.Body)
+	}
 	if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 || halted() != nil {
 		t.Fatalf("an incomplete re-check changed the unit or halted: %s %d %d", st, attempt, spent)
 	}
@@ -574,5 +587,33 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	var keBase bool
 	if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_ke_clip_held(1)`).Scan(&keBase); err != nil || !keBase || !held(1, true) {
 		t.Fatalf("a KE swap waived a KE hold: %v %v", keBase, err)
+	}
+}
+
+// A Keep Everything swap decides its names before its live R2 survivor proof:
+// a name gone from the NAS is a mismatch (the swap lane halts) even while R2
+// cannot answer, never a retry that hides it; so is a clip with no cover.
+func TestNASCleanupDaySwapKENamesBeforeR2(t *testing.T) {
+	f := dayKEReady(t)
+	ctx := context.Background()
+	f.day = "2026-09-11"
+	f.dir = dayPlazaDir(dayFixtureKE, dayDate(f.day))
+	f.keClip(t, 1, "100000", 100, 100)
+	d := dayDate(f.day)
+	good := dayNamed(nasCleanupDayUnit{RelativeDir: f.dir, LocalDate: f.day, StreamID: 78}, dayMedia(d, "100000", 100))
+	w, _, _, err := cleanupDayStatic(ctx, f.pool, good)
+	if err != nil || !w.KeepEverything || !cleanupDaySwap(w, good) {
+		t.Fatalf("not a Keep Everything swap: %v %v", w.KeepEverything, err)
+	}
+	// No stitched copy on the NAS: uncovered, whatever R2 would answer.
+	if _, _, err := cleanupDayCheck(ctx, f.pool, good, nil, cleanupDayGSSProof{}); err == nil ||
+		!strings.HasPrefix(err.Error(), nasCleanupDaySwapUncoveredBlock) || cleanupDayTransient(err) {
+		t.Fatalf("an uncovered clip behind an unanswered R2: %v", err)
+	}
+	gone := dayNamed(nasCleanupDayUnit{RelativeDir: f.dir, LocalDate: f.day, StreamID: 78},
+		dayMedia(d, "100000", 100), dayMedia(d, "100500", 50))
+	if _, _, err := cleanupDayCheck(ctx, f.pool, gone, nil, cleanupDayGSSProof{}); err == nil ||
+		err.Error() != nasCleanupDaySwapNamesBlock || cleanupDayTransient(err) {
+		t.Fatalf("a missing name behind an unanswered R2: %v", err)
 	}
 }
