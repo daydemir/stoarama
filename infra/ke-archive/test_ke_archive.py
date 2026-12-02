@@ -116,15 +116,15 @@ class MeasuredRuleTests(unittest.TestCase):
             self.assertEqual([r[1] for r in rows], [r[1] for r in labelled()], inst)  # the same 461 seams
             sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
 
-            def bound(joined, recorded):
+            def bound(joined, method):
                 sj, cj = (sum(map(joined, x)) for x in (sk, ct))
-                self.assertEqual(dict(skips_joined=sj, skips=len(sk), controls_joined=cj, controls=len(ct)),
-                                 {k: v for k, v in recorded.items() if k != 'per_join_upper_pct'}, inst)
-                return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
+                upper, lower = cp_upper(sj, len(sk)), cp_lower(cj, len(ct))
+                return dict(method=method, skips_joined=sj, skips=len(sk), controls_joined=cj, controls=len(ct),
+                            skip_cp95_upper_pct=round(upper * 100, 4), control_cp95_lower_pct=round(lower * 100, 4),
+                            per_join_upper_pct=round(upper * prevalence_upper / lower * 100, 6))
             # Each row is joined by this rule exactly as e5.screen decides on that instrument's own verdict.
-            self.assertEqual(bound(lambda r: e5.screen(r[3], r[2], True) is None, entry['rule_bound']),
-                             entry['rule_bound']['per_join_upper_pct'], inst)
-            self.assertEqual(bound(lambda r: r[3], entry['approved_bound']), entry['approved_bound']['per_join_upper_pct'], inst)
+            self.assertEqual(bound(lambda r: e5.screen(r[3], r[2], True) is None, instruments.RULE), entry['rule_bound'], inst)
+            self.assertEqual(bound(lambda r: r[3], instruments.NOMINATION), entry['nomination_bound'], inst)
             self.assertEqual(entry['fingerprint']['e5_sha256'], pins.sha256_file(e5.__file__), inst)
         self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], instruments.E5_SHA256)
         self.assertEqual({e['rule_bound']['per_join_upper_pct'] for e in instruments.REGISTRY.values()}, {0.08173})
@@ -545,7 +545,7 @@ class ProcessTests(unittest.TestCase):
         unit = self.unit(3)
 
         def unregistered(cj):
-            raise worker.Failure('unregistered_instrument')
+            raise worker.Failure(worker.UNREGISTERED)
         with mock.patch.object(ke_archive, 'fetch', side_effect=AssertionError('fetched')), \
                 mock.patch.object(worker, 'tools', unregistered):
             with self.assertRaises(ke_archive.Halt):
@@ -966,7 +966,7 @@ class CloudControllerTests(unittest.TestCase):
         path = ke_archive.finish(unit, [], [[100, 101]], [], None, 'rev', TOOLS, {}, d)
         self.assertEqual(json.loads(path.read_text())['instrument']['rule_bound']['per_join_upper_pct'], 0.08173)
         obj = dict(key='k', sha256='0' * 64)
-        p = ke_archive.part_proof(unit, unit['clips'], [], obj, {}, 'rev', TOOLS)
+        p = ke_archive.part_proof(unit, unit['clips'], [], obj, {}, 'rev', TOOLS, instruments.record(DROPLET))
         self.assertEqual(p['join_authority']['instrument'], instruments.record(DROPLET))
         self.assertNotIn('rule_bound', ke_archive.JOIN_AUTHORITY)  # no pooled or other-instrument bound anywhere
 
@@ -979,7 +979,7 @@ class CloudControllerTests(unittest.TestCase):
         unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
         with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
                 mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0:
-                                  dict(failure='unregistered_instrument', clip_id=None) if cmd == 'build' else {}):
+                                  dict(failure=worker.UNREGISTERED, clip_id=None) if cmd == 'build' else {}):
             with self.assertRaises(ke_archive.Halt):
                 ke_archive.process_cloud('h', unit, 'rev', None)
         with mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0: dict(fingerprint={}, instrument=None)):
@@ -992,7 +992,38 @@ class CloudControllerTests(unittest.TestCase):
                 mock.patch.object(worker, 'fetch_all', side_effect=AssertionError('fetched')):
             with self.assertRaises(worker.Failure) as e:
                 worker.cmd_build(dict(unit=dict(unit_id='u', clips=[]), sources={}))
-        self.assertEqual(e.exception.code, 'unregistered_instrument')
+        self.assertEqual(e.exception.code, worker.UNREGISTERED)
+
+    def test_a_changed_e5win_is_an_unregistered_instrument_never_a_crash(self):
+        other = Path(tempfile.mkdtemp()) / 'e5win'
+        other.write_bytes(b'not the measured producer')
+        unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
+        out = io.StringIO()
+        with mock.patch.object(worker, 'E5WIN', other), mock.patch.object(worker, 'fetch_all', side_effect=AssertionError('fetched')), \
+                mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(dict(unit=unit, sources={})))), mock.patch.object(sys, 'stdout', out):
+            worker.main(['build'])
+        self.assertEqual(json.loads(out.getvalue()), dict(failure=worker.UNREGISTERED, clip_id=None))
+        with mock.patch.object(worker, 'E5WIN', other):
+            self.assertIsNone(worker.cmd_identify({})['instrument'])
+
+    def test_a_worker_on_another_revision_halts_before_any_receipt(self):
+        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'finish', side_effect=AssertionError('finished')), \
+                mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0: dict(
+                    seams=[], groups=[], parts=[], seconds={}, tools=dict(TOOLS, revision='old')) if cmd == 'build' else {}):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.process_cloud('h', unit, 'rev', None)
+
+    def test_the_home_path_never_starts_on_an_unregistered_machine(self):
+        def unregistered(cj):
+            raise worker.Failure(worker.UNREGISTERED)
+        a = argparse.Namespace(worker=[], build_only=False, recordings=(418,), order=ke_archive.Order.GIVEN, units=1)
+        with mock.patch.object(ke_archive, 'exclusive', lambda: None), mock.patch.object(pins, 'mismatches', lambda: []), \
+                mock.patch.object(worker, 'tools', unregistered), \
+                mock.patch.object(ke_archive, 'plan', side_effect=AssertionError('planned')):
+            with self.assertRaises(SystemExit):
+                ke_archive.cmd_run(a)
 
     def test_a_guard_that_r2_did_not_enforce_halts(self):
         d = Path(tempfile.mkdtemp())
@@ -1112,6 +1143,7 @@ class CloudControllerTests(unittest.TestCase):
                                   dict(failure='source_identity', clip_id=100) if cmd == 'build' else {}):
             path = ke_archive.process_cloud('h', unit, 'rev', d / 'dry')
         self.assertEqual(path, d / 'dry' / '418' / 'u.json')
+        self.assertIsNone(json.loads(path.read_text())['instrument'])
         self.assertFalse((d / 'index.jsonl').exists() or (d / 'receipts').exists())
 
     def test_a_stored_identity_that_differs_halts(self):

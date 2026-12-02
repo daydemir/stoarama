@@ -86,7 +86,7 @@ stops the run before any import.
 
 Sunny stays the controller. It plans, re-checks admission, writes receipts and
 proofs, and takes no batch slot. The media work runs on DigitalOcean droplets
-in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
+in nyc1 (`worker.py`). A droplet holds no R2 or database credential.
 
 1. Joins follow the same rule as the home path (step 2 above).
 2. Jelly's `r2.py presign` mints one capability per object: a SigV4 query-signed
@@ -138,7 +138,7 @@ the CPU model and a SHA-256 of its feature flags. Each also carries that
 instrument's own measurement on the 461 labelled seams, unchanged `runcls`
 harness, every source verified by SHA-256:
 
-| instrument | machine | skips joined | controls joined | per-join bound | approved method (reference) |
+| instrument | machine | skips joined | controls joined | per-join bound | approved method on this instrument (reference) |
 |---|---|---|---|---|---|
 | `droplet-x86-20261202` | DigitalOcean s-8vcpu-16gb-amd (AMD family 23 model 49), image 255376831, FFmpeg N-126239 | 90/414 | 37/47 | 0.081730% | 0.068673% |
 
@@ -156,10 +156,12 @@ in `testdata/`.
 A worker computes its fingerprint at every unit start and refuses
 (`unregistered_instrument`, which halts the run) unless it equals a registered
 one exactly. The controller re-identifies the reported fingerprint before it
-writes a receipt or a proof. Every receipt and proof records the instrument
-(`join_authority.instrument`: id, fingerprint, measurement, bounds). A unit
-with no candidate seam is decided by no instrument and says so
-(`instrument: null`). Any change to the pinned tools, the CPU generation or
+writes a receipt or a proof, and halts if a worker runs another code revision
+than the controller. Every receipt and proof records the instrument
+(`join_authority.instrument`: id, fingerprint, measurement, and each bound with
+its counts, Clopper-Pearson components and prevalence source). A unit with no
+candidate seam, or whose source was refused, was decided by no instrument and
+says so (`instrument: null`). Any change to the pinned tools, the CPU generation or
 `e5.py` means a re-measure and a new registry entry before staging.
 `ke_archive.py identify --worker IP` checks a droplet before it is used.
 Droplet host keys are pinned (`StrictHostKeyChecking=yes`).

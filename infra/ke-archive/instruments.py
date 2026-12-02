@@ -11,6 +11,9 @@ Condition (c): "The droplet instrument is pinned EXACTLY. Any change means a re-
 The Mac instrument (Homebrew ffmpeg 9.0.2_1) enters only once its own re-measure reproduces <=88/414 and >=37/47.
 
 A worker computes fingerprint() at every unit start and refuses to run unless it equals a registered fingerprint.
+e5win is e5win.go beside this file built as cmd/e5win in the v85r producer module (git tree a6b19f73, identical at
+52b630da), go1.27.3: the darwin binary is the one E5 was measured with, the linux one build-e5win.sh's reproducible
+build of the same source. Each bound records its counts, its Clopper-Pearson components and its prevalence source.
 """
 from __future__ import annotations
 
@@ -19,7 +22,11 @@ import hashlib
 import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pins import sha256_file  # noqa: E402
 
 
 class Instrument(enum.Enum):
@@ -30,6 +37,9 @@ FIELDS = ('platform', 'python', 'cpu_model', 'cpu_features_sha256',
           'ffmpeg_sha256', 'ffprobe_sha256', 'e5win_sha256', 'e5_sha256')
 E5_SHA256 = 'ab866d373cf6f522920cc30dae7d5a333cedcda4746593c048ebbf10933c6018'
 PREVALENCE_UPPER_PCT = 0.214764
+PREVALENCE_SOURCE = 'approved fleet 95% upper skip prevalence (PLAN.md 337: no per-stream denominator)'
+RULE = 'this rule (e5.screen: join = nomination; overlap and unknown split, Mooney b2) on all 414 skips and 47 controls'
+NOMINATION = 'reference: the approved pooled method (join = nomination, PLAN.md 337) measured on this instrument'
 
 REGISTRY = {
     Instrument.DROPLET_X86_20261202: dict(
@@ -46,21 +56,15 @@ REGISTRY = {
         measurement='E5 labelled set re-measured 2026-12-02 on ke-stitch-4 with the unchanged runcls harness, every '
                     'source verified by SHA-256: testdata/e5-droplet-x86-20261202-labelled.tsv',
         labelled='testdata/e5-droplet-x86-20261202-labelled.tsv',
-        rule_bound=dict(skips_joined=90, skips=414, controls_joined=37, controls=47, per_join_upper_pct=0.08173),
-        approved_bound=dict(skips_joined=104, skips=414, controls_joined=46, controls=47, per_join_upper_pct=0.068673)),
+        rule_bound=dict(method=RULE, skips_joined=90, skips=414, controls_joined=37, controls=47,
+                        skip_cp95_upper_pct=25.3403, control_cp95_lower_pct=66.5873, per_join_upper_pct=0.08173),
+        nomination_bound=dict(method=NOMINATION, skips_joined=104, skips=414, controls_joined=46, controls=47,
+                              skip_cp95_upper_pct=28.8742, control_cp95_lower_pct=90.2999, per_join_upper_pct=0.068673)),
 }
 
 
 class Unregistered(Exception):
     """This machine is no registered instrument: it must not decide a seam."""
-
-
-def sha256_of(path) -> str:
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for b in iter(lambda: f.read(1 << 20), b''):
-            h.update(b)
-    return h.hexdigest()
 
 
 def cpu() -> tuple:
@@ -85,8 +89,8 @@ def fingerprint(ffmpeg: str, ffprobe: str, e5win, e5_source) -> dict:
     ffmpeg, ffprobe = (shutil.which(t) or t for t in (ffmpeg, ffprobe))
     model, features = cpu()
     return dict(platform=f'{platform.system()}-{platform.machine()}', python=platform.python_version(),
-                cpu_model=model, cpu_features_sha256=features, ffmpeg_sha256=sha256_of(ffmpeg),
-                ffprobe_sha256=sha256_of(ffprobe), e5win_sha256=sha256_of(e5win), e5_sha256=sha256_of(e5_source))
+                cpu_model=model, cpu_features_sha256=features, ffmpeg_sha256=sha256_file(ffmpeg),
+                ffprobe_sha256=sha256_file(ffprobe), e5win_sha256=sha256_file(e5win), e5_sha256=sha256_file(e5_source))
 
 
 def identify(fp: dict) -> Instrument:
@@ -99,4 +103,5 @@ def identify(fp: dict) -> Instrument:
 
 def record(inst: Instrument) -> dict:
     """What a receipt and a proof carry: the instrument's id, pinned fingerprint, measurement and its own bounds."""
-    return dict(id=inst.value, prevalence_upper_pct=PREVALENCE_UPPER_PCT, **REGISTRY[inst])
+    return dict(id=inst.value, prevalence_upper_pct=PREVALENCE_UPPER_PCT, prevalence_source=PREVALENCE_SOURCE,
+                **REGISTRY[inst])

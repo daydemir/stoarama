@@ -95,7 +95,7 @@ JOIN_AUTHORITY = {
             f'{sorted(e5.JOIN_VERDICTS)} AND equal media AND the metadata gate AND no shipped collation split reason; '
             f'overlap, unknown and everything else split',
     'rule_source': 'infra/ke-archive/e5.py screen()',
-    'rule_source_sha256': pins.sha256_file(Path(e5.__file__)),
+    'rule_source_sha256': instruments.E5_SHA256,
     'measured_rule': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/scripts/runcls.py:84 '
                      "join=bool(r.get('nomination'))",
     'ruling': 'Mooney ruling (b), relayed 2026-12-02: join on the pooled E5 rule as measured; PLAN 337 split holds. '
@@ -116,6 +116,8 @@ JOIN_AUTHORITY = {
               'same instrument; every bound is reproduced from its labelled set by the tests',
     'per_stream_rate_measured': False,
 }
+if pins.sha256_file(e5.__file__) != instruments.E5_SHA256:  # a controller on another rule writes no proof
+    raise SystemExit(f'{e5.__file__} is not the registered E5 rule {instruments.E5_SHA256}')
 NON_ACTIONS = ['no DB write or registration', 'no K v4 row', 'no NAS change', 'no raw retirement or delete',
                'no credential movement', 'single clips not uploaded']
 
@@ -381,14 +383,14 @@ def still_eligible(unit: dict) -> bool:
         for c in unit['clips'] for r in [live[c['clip_id']]])
 
 
-def part_proof(unit, members, seams, obj, verification, release, tools) -> dict:
-    """`tools` is the deciding worker's, already checked by registered()."""
+def part_proof(unit, members, seams, obj, verification, release, tools, instrument) -> dict:
+    """`tools` is the deciding worker's and `instrument` its registry record, from registered() in finish()."""
     ids = {c['clip_id'] for c in members}
     key = obj['key']
     return dict(
         schema='stoarama.ke-no-clock.proof.v2', unit_id=unit['unit_id'], recording_id=unit['recording_id'],
         stream_id=unit['stream_id'], timezone=unit['timezone'], local_hour=unit['local_hour'],
-        join_authority=dict(JOIN_AUTHORITY, instrument=instruments.record(instruments.Instrument(tools['instrument']))),
+        join_authority=dict(JOIN_AUTHORITY, instrument=instrument),
         object=obj, release=release, tools=tools,
         classifier=dict(entry='classifier85_reject_only_v2.decision via runner.classifier()',
                         source_sha256=pins.FILES['clients/nas-pull/v85r/policy/v85-experiment-20261010/classifier-source/classifier85_reject_only_v2.py'],
@@ -435,7 +437,8 @@ def raw_receipt(unit: dict, release: str) -> Path:
 
 def refused_receipt(unit: dict, reason: str, release: str, started: float, dry: Path | None = None) -> Path:
     return write_receipt(unit, dict(status='refused', reason=reason, seams=[], parts=[], singletons=[],
-                                    staged_bytes=0, seconds=round(time.time() - started), release=release), dry)
+                                    staged_bytes=0, seconds=round(time.time() - started), release=release,
+                                    instrument=None, e5='not run: source refused, nothing built or staged'), dry)
 
 
 def journal(row: dict) -> None:
@@ -481,7 +484,7 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
         media = stage_part(p, key)
         journal(dict(state='staged', unit_id=unit['unit_id'], key=key, sha256=p['sha256']))
         with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
-            json.dump(part_proof(unit, [by_id[i] for i in p['members']], seams, obj, p['verify'], release, tools), f,
+            json.dump(part_proof(unit, [by_id[i] for i in p['members']], seams, obj, p['verify'], release, tools, instrument), f,
                       indent=1, sort_keys=True)
             f.write('\n')
             f.flush()
@@ -667,12 +670,14 @@ def process_cloud(host: str, unit: dict, release: str, dry: Path | None) -> Path
     caps = presign([dict(op='source', key=c['object_key'], etag=c['etag']) for c in unit['clips']], SOURCE_TTL_S)
     try:
         r = worker_call(host, 'build', dict(unit=unit, sources={str(c['clip_id']): cap for c, cap in zip(unit['clips'], caps)}))
-        if r.get('failure') == 'unregistered_instrument':
+        if r.get('failure') == worker.UNREGISTERED:
             raise Halt(f'{host} is no registered E5 instrument')
         if r.get('failure') in worker.SOURCE_REFUSALS:
             result = refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started, dry)
         elif 'failure' in r:
             raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} clip {r.get("clip_id")} {r.get("detail", "")}')
+        elif r['tools']['revision'] != release:  # proof.py and worker.py are this release's, not only the instrument
+            raise Halt(f'{host} runs revision {r["tools"]["revision"]}, the controller {release}')
         else:
             result = finish(unit, r['seams'], r['groups'], r['parts'], lambda p, key: stage_remote(host, unit, p, key),
                             release, dict(r['tools'], worker=host),
@@ -743,7 +748,6 @@ def cmd_run(a) -> int:
         slots = len(a.worker)
     else:
         cj, runner = pins.load()
-        pins.check_e5win(E5WIN)
         try:
             print(f'this machine: {worker.tools(cj)["instrument"]}', flush=True)  # every unit start checks again
         except worker.Failure as f:
@@ -833,16 +837,7 @@ def identify_worker(host: str) -> str:
 
 def cmd_identify(a) -> int:
     """The E5 instrument fingerprint of a droplet worker (or of this machine) and the registered instrument it is."""
-    if a.worker:
-        r = worker_call(a.worker, 'identify', {})
-    else:
-        cj, _ = pins.load()
-        pins.check_e5win(E5WIN)
-        fp = instruments.fingerprint(cj.FFMPEG, cj.FFPROBE, E5WIN, e5.__file__)
-        try:
-            r = dict(fingerprint=fp, instrument=instruments.identify(fp).value)
-        except instruments.Unregistered:
-            r = dict(fingerprint=fp, instrument=None)
+    r = worker_call(a.worker, 'identify', {}) if a.worker else worker.cmd_identify({})
     print(json.dumps(r, indent=1, sort_keys=True))
     return 0 if r.get('instrument') else 1
 

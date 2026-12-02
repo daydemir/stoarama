@@ -4,7 +4,7 @@
 Runs on a droplet beside R2. Reads one JSON request on stdin, prints one JSON reply on stdout.
 
   build   {unit, sources: {clip_id: capability}}
-          refuse (unregistered_instrument) unless this machine is a registered E5 instrument (instruments.py),
+          refuse (UNREGISTERED) unless this machine is a registered E5 instrument (instruments.py),
           fetch every clip by its presigned exact GET (size and SHA-256 must equal the catalog),
           decide every seam with the pinned E5 chain, build and prove each multi-clip group.
           The unit's work dir stays for stage. Reply: {seams, groups, parts, tools}.
@@ -52,6 +52,7 @@ CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
 SOURCE_REFUSALS = ('source_gone', 'source_identity')
+UNREGISTERED = 'unregistered_instrument'  # this machine is no registered E5 instrument: the run halts
 
 
 class Failure(Exception):
@@ -166,7 +167,7 @@ def tools(cj) -> dict:
     try:
         inst = instruments.identify(fp)
     except instruments.Unregistered:
-        raise Failure('unregistered_instrument') from None
+        raise Failure(UNREGISTERED) from None
     version = subprocess.run([cj.FFMPEG, '-version'], capture_output=True, text=True).stdout.splitlines()[0]
     return dict(fp, instrument=inst.value, ffmpeg_version=version, revision=(pins.ROOT / 'REVISION').read_text().strip())
 
@@ -196,8 +197,8 @@ def build_unit(cj, classifier, e5win: str, clips: list, paths: dict, work: str) 
 
 
 def loaded():
+    """The pinned E5 chain; e5win and the tools are checked by tools(), as part of the instrument."""
     cj, runner = pins.load()
-    pins.check_e5win(E5WIN)
     return cj, e5.Classifier(runner)
 
 
@@ -220,7 +221,6 @@ def cmd_build(req: dict) -> dict:
 def cmd_identify(req: dict) -> dict:
     """This machine's fingerprint and the registered instrument it is (None: it must not decide)."""
     cj, _ = pins.load()
-    pins.check_e5win(E5WIN)
     fp = instruments.fingerprint(cj.FFMPEG, cj.FFPROBE, E5WIN, e5.__file__)
     try:
         return dict(fingerprint=fp, instrument=instruments.identify(fp).value)
