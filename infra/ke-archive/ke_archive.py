@@ -81,16 +81,19 @@ KNOWN_DROPLETS = str(Path.home() / '.ssh/known_hosts')  # droplet host keys, pin
 UNIT_WORKERS = 2  # one unit downloads while another uploads; the home WAN is the limit
 STATE_LOCK = threading.Lock()  # receipts index and lineage cache
 JOIN_AUTHORITY = {
-    'rule': f'E5 nomination AND verdict in {sorted(e5.JOIN_VERDICTS[e5.RULE])} AND equal media; overlap, unknown, '
-            'no nomination and every metadata-gated seam split',
-    'join_rule': e5.RULE.value,
-    'ruling': 'controller ruling (b), 2026-12-02: join per the pooled E5 rule as measured',
-    'source': 'PLAN.md line 337; Deniz verbatim "Stitch anyway"',
+    'rule': f'the measured E5 rule (join = classifier nomination) with PLAN.md 337 split: verdict in '
+            f'{sorted(e5.JOIN_VERDICTS)} AND equal media AND the metadata gate; overlap, unknown and everything else split',
+    'rule_source': 'infra/ke-archive/e5.py screen()',
+    'rule_source_sha256': pins.sha256_file(Path(e5.__file__)),
+    'measured_rule': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/scripts/runcls.py:84 '
+                     "join=bool(r.get('nomination'))",
+    'ruling': 'Mooney ruling (b), relayed 2026-12-02: join on the pooled E5 rule as measured; PLAN 337 split holds',
+    'source': 'PLAN.md line 337 (November 30, clockless KE archive exception); Deniz verbatim "Stitch anyway"',
     'scope': 'KE archive only; not delivery, not Best-14',
-    'measurement': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/README.md section 3',
-    'pooled_per_join_upper_pct': 0.067476,
-    # The same table's "accept continuous only" row, kept for comparison with ruling (a).
-    'continuous_only_per_join_upper_pct': 0.0926,
+    'approved_per_join_upper_pct': 0.067476,
+    # README section 3's method (skips and controls conditioned on the kept verdicts) for this rule:
+    # skips 88/385 joined (CP95 upper 26.6571%), controls 37/37 (CP95 lower 92.2225%).
+    'rule_per_join_upper_pct': 0.062078,
     'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
                    'control_join_cp95_lower_pct': 90.2999},
     'per_stream_rate_measured': False,
@@ -537,9 +540,10 @@ def prove_guards(host: str, create_fixed: bool) -> dict:
     if create_fixed == GUARD_PROBE.exists():
         raise SystemExit(f'{GUARD_PROBE} ' + ('already exists' if create_fixed else 'is missing: run guard --create-fixed'))
     if create_fixed:
-        probe, key, req = guard_probe()
-        GUARD_PROBE.write_text(json.dumps(dict(hex=probe.hex(), key=key, md5=hashlib.md5(probe).hexdigest())) + '\n')
-    fixed = json.loads(GUARD_PROBE.read_text())
+        probe, key, _ = guard_probe()
+        fixed = dict(hex=probe.hex(), key=key, md5=hashlib.md5(probe).hexdigest())
+    else:
+        fixed = json.loads(GUARD_PROBE.read_text())
     fixed_bytes = bytes.fromhex(fixed['hex'])
     fresh, fresh_key, fresh_req = guard_probe()
     caps = presign([fresh_req, dict(guard_probe_request(fixed_bytes, fixed['key'])),
@@ -562,6 +566,8 @@ def prove_guards(host: str, create_fixed: bool) -> dict:
         f.write(json.dumps(record) + '\n')
     if found != want:
         raise Halt(f'R2 guard proof failed from {host}: {found} != {want}')
+    if create_fixed:  # recorded only once R2 holds it exactly
+        GUARD_PROBE.write_text(json.dumps(fixed) + '\n')
     return record
 
 
@@ -572,6 +578,7 @@ def guard_probe_request(probe: bytes, key: str) -> dict:
 
 # Worker failures that contradict a guarantee rather than a network hiccup: they halt.
 CONTRADICTIONS = ('part_identity', 'readback_mismatch')
+REFUSALS = tuple(f'{op}_http_{code}' for op in ('put', 'readback') for code in (400, 403, 404, 412))  # 5xx stays Transient
 
 
 def stage_remote(host: str, unit: dict, p: dict, key: str) -> dict:
@@ -584,7 +591,7 @@ def stage_remote(host: str, unit: dict, p: dict, key: str) -> dict:
     r = worker_call(host, 'stage', dict(unit_id=unit['unit_id'], parts=[part]))
     if 'failure' in r:
         f = r['failure']
-        if f in CONTRADICTIONS or f.startswith(('put_http_', 'readback_http_')):
+        if f in CONTRADICTIONS or f in REFUSALS:
             raise Halt(f'stage {key} on {host}: {f}')
         raise Transient(f'stage {key} on {host}: {f}')
     s = r['staged'][0]
@@ -643,7 +650,8 @@ def exclusive() -> object:
 
 
 def halt(reason: str) -> None:
-    HALT.write_text(f'{datetime.datetime.now(datetime.timezone.utc).isoformat()} {reason}\n')
+    with HALT.open('a') as f:  # the first reason stays first
+        f.write(f'{datetime.datetime.now(datetime.timezone.utc).isoformat()} {reason}\n')
     print(f'HALT: {reason}', flush=True)
 
 
@@ -735,7 +743,7 @@ def passed_parity(host: str) -> dict:
 
 def join_eligible(d: dict) -> bool:
     """What E5 contributes to a join under this pipeline's rule (media equality is checked separately)."""
-    return bool(d['nominal_join']) and d['verdict'] in e5.JOIN_VERDICTS[e5.RULE]
+    return bool(d['nominal_join']) and d['verdict'] in e5.JOIN_VERDICTS
 
 
 def compare(mac: list, cloud: list) -> dict:
@@ -775,7 +783,7 @@ def cmd_parity(a) -> int:
     if not mac:
         raise SystemExit('no Mac decisions to compare')
     c = compare(mac, r['decisions'])
-    report = dict(c, worker=a.worker, tools=r['tools'], sources=sorted(glob.glob(PARITY_SOURCES)), join_rule=e5.RULE.value,
+    report = dict(c, worker=a.worker, tools=r['tools'], sources=sorted(glob.glob(PARITY_SOURCES)), join_rule_sha256=JOIN_AUTHORITY['rule_source_sha256'],
                   passed=c['seams'] == len(mac) > 0 and c['to_join'] == c['verdict_differs'] == c['nomination_differs'] == 0)
     out = PARITY / f'{a.worker}-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}.json'
     out.parent.mkdir(exist_ok=True)

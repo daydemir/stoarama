@@ -26,11 +26,14 @@ file per local hour comes out, and real gaps stay separate files.
    clips are not catalog-adjacent, have a DB gap, change capture job or lease,
    or skip a capture sequence. Otherwise the shipped E5 chain runs unchanged:
    `cmd/e5win` window, showinfo keyframe flags, then
-   `classifier85_reject_only_v2.decision`. Under ruling (b), the pooled E5
-   rule as measured (0.067476%, `false-join-e5-20261130` README), a seam joins
-   on a nomination with verdict `continuous`, `jump` or `low_motion` and equal
-   media parameters. Overlap, unknown verdicts and errors stay split. Every proof
-   records the rule and both measured bounds (continuous-only is 0.0926%).
+   `classifier85_reject_only_v2.decision`. The join rule is ruling (b): the
+   measured rule (`false-join-e5-20261130/scripts/runcls.py:84`, join = nomination,
+   approved at 0.067476%) with PLAN.md 337's split. A nominated seam joins on
+   `continuous`, `jump` or `low_motion` with equal media. Overlap, unknown
+   verdicts and errors stay split. On the measurement's 461 labelled seams
+   (`testdata/e5-measured-labelled.tsv`), that is exactly the measured joins less
+   the 23 overlap ones. By the README §3 method its own bound is 0.062078%. Every
+   proof records the rule's source SHA-256 and both figures.
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
@@ -75,10 +78,7 @@ Sunny stays the controller. It plans, re-checks admission, writes receipts and
 proofs, and takes no batch slot. The media work runs on DigitalOcean droplets
 in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
 
-1. Joins follow ruling (b), relayed 2026-12-02: the pooled E5 rule as measured
-   (0.067476%). A nominated seam joins on `continuous`, `jump` or `low_motion`.
-   Overlap and unknown verdicts, no nomination, unequal media and every
-   metadata-gated seam stay split. `e5.JoinRule.CONTINUOUS_ONLY` is ruling (a).
+1. Joins follow the same rule as the home path (step 2 above).
 2. Jelly's `r2.py presign` mints one capability per object: a SigV4 query-signed
    URL plus the headers the worker must send. Lifetime is at most an hour.
    - `source` is an exact GET with `If-Match` on the catalog ETag.

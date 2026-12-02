@@ -47,26 +47,89 @@ class PinTests(unittest.TestCase):
 class ScreenTests(unittest.TestCase):
     VERDICTS = ('continuous', 'overlap', 'jump', 'low_motion', None, 'something_new')
 
-    def test_pooled_rule_joins_every_nominated_verdict_but_overlap_and_unknown(self):
-        self.assertIs(e5.RULE, e5.JoinRule.POOLED)
+    def test_joins_every_nominated_verdict_but_overlap_and_unknown(self):
         for nominated, verdict, media in itertools.product((True, False), self.VERDICTS, (True, False)):
             joined = e5.screen(nominated, verdict, media) is None
             self.assertEqual(joined, nominated and verdict in ('continuous', 'jump', 'low_motion') and media,
                              (nominated, verdict, media))
 
-    def test_continuous_only_rule(self):
-        for nominated, verdict, media in itertools.product((True, False), self.VERDICTS, (True, False)):
-            joined = e5.screen(nominated, verdict, media, e5.JoinRule.CONTINUOUS_ONLY) is None
-            self.assertEqual(joined, nominated and verdict == 'continuous' and media, (nominated, verdict, media))
-
     def test_media_comparison_never_widens_a_seam_e5_did_not_nominate(self):
-        """Under every rule, the media comparison can only refuse: no nomination, overlap or unknown never joins."""
-        for rule, media in itertools.product(e5.JoinRule, (True, False)):
+        """The media comparison can only refuse: no nomination, overlap or an unknown verdict never joins."""
+        for media in (True, False):
             for verdict in self.VERDICTS:
-                self.assertIsNotNone(e5.screen(False, verdict, media, rule))
+                self.assertIsNotNone(e5.screen(False, verdict, media))
             for verdict in ('overlap', None, 'x'):
-                self.assertIsNotNone(e5.screen(True, verdict, media, rule))
-            self.assertEqual(e5.screen(True, 'continuous', False, rule), 'media_mismatch')
+                self.assertIsNotNone(e5.screen(True, verdict, media))
+        self.assertEqual(e5.screen(True, 'continuous', False), 'media_mismatch')
+
+
+def labelled():
+    """The measurement's labelled decisions: (set, seam, verdict, measured join = nomination)."""
+    rows = [line.split('\t') for line in (Path(__file__).parent / 'testdata/e5-measured-labelled.tsv').read_text().splitlines()
+            if not line.startswith('#')]
+    return [(k, seam, verdict, join == 'True') for k, seam, verdict, join in rows]
+
+
+def cp_upper(k, n):
+    """One-sided Clopper-Pearson 95% upper bound, by bisection on the binomial CDF."""
+    from math import comb
+    lo, hi = 0.0, 1.0
+    for _ in range(200):
+        m = (lo + hi) / 2
+        lo, hi = (m, hi) if sum(comb(n, i) * m ** i * (1 - m) ** (n - i) for i in range(k + 1)) > 0.05 else (lo, m)
+    return hi
+
+
+def cp_lower(k, n):
+    return 1 - cp_upper(n - k, n)
+
+
+class MeasuredRuleTests(unittest.TestCase):
+    """Ruling (b): the measured E5 rule, with PLAN.md 337's overlap/unknown split, on the measurement's own labelled set."""
+
+    def test_the_labelled_set_is_the_measured_one(self):
+        rows = labelled()
+        skips = [r for r in rows if r[0] in ('real', 'synth')]
+        controls = [r for r in rows if r[0] == 'ctrl']
+        self.assertEqual((len(skips), sum(r[3] for r in skips), len(controls), sum(r[3] for r in controls)), (414, 102, 47, 46))
+
+    def test_pipeline_joins_exactly_the_measured_joins_except_overlap(self):
+        joined = {seam for _, seam, verdict, _ in labelled() if e5.screen(_nominated(seam), verdict, True) is None}
+        measured = {seam for _, seam, verdict, join in labelled() if join}
+        overlap = {seam for _, seam, verdict, join in labelled() if join and verdict == 'overlap'}
+        self.assertEqual(joined, measured - overlap)
+        self.assertEqual(len(overlap), 23)
+
+    def test_nothing_outside_the_measured_joins_is_joined_whatever_the_media(self):
+        for _, seam, verdict, join in labelled():
+            for media in (True, False):
+                if e5.screen(join, verdict, media) is None:
+                    self.assertTrue(join, seam)
+
+    def test_bounds_recorded_in_every_proof_reproduce_from_the_labelled_set(self):
+        prevalence_upper = 0.00214764
+        rows = labelled()
+
+        def bound(keep):
+            sk = [r for r in rows if r[0] != 'ctrl' and keep(r[2])]
+            ct = [r for r in rows if r[0] == 'ctrl' and keep(r[2])]
+            sj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in sk)
+            cj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in ct)
+            return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
+        self.assertEqual(bound(ALL), ke_archive.JOIN_AUTHORITY['approved_per_join_upper_pct'])
+        self.assertEqual(bound(lambda v: v != 'overlap'), ke_archive.JOIN_AUTHORITY['rule_per_join_upper_pct'])
+        self.assertLessEqual(ke_archive.JOIN_AUTHORITY['rule_per_join_upper_pct'],
+                             ke_archive.JOIN_AUTHORITY['approved_per_join_upper_pct'])
+        self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], pins.sha256_file(e5.__file__))
+
+
+def ALL(verdict):
+    return True
+
+
+def _nominated(seam):
+    return {s: j for _, s, _, j in labelled()}[seam]
+
 
     def test_trailing_zero_avcc_is_the_same_decoder_configuration(self):
         long, short = avcc(SPS, PPS, b'\x00'), avcc(SPS, PPS)

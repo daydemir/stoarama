@@ -6,20 +6,22 @@ and the staged units' e5-decide.py: the diagnostic window comes from the shipped
 the decision from `classifier85_reject_only_v2.decision` loaded through the
 unmodified `runner.classifier()`. Nothing here decides a join on its own.
 
-A seam joins only when every test passes: the metadata gate (catalog adjacent,
-zero DB gap, one capture job and lease, consecutive capture sequence), an E5
-nomination, frame verdict `continuous`, and equal media parameters. Overlap,
-jump, low-motion, unknown, error and missing evidence all stay split.
+The join rule is the measured one (false-join-e5-20261130/scripts/runcls.py:84:
+join = the classifier's nomination, pooled per-join upper 0.067476%) with PLAN.md
+337's split applied: an `overlap` or unknown verdict never joins. A seam joins only
+when every test passes: the metadata gate (catalog adjacent, zero DB gap, one
+capture job and lease, consecutive capture sequence), an E5 nomination, a verdict
+in JOIN_VERDICTS, and equal media parameters. Everything here can only refuse a
+seam the measured rule joined; nothing joins a seam it did not.
 
 Media parameters compare the parsed avcC decoder configuration (continuity_join's
 `parse_avcc`, which ignores trailing_zero_8bits only), not the raw extradata
 size, so the benign 36 -> 35 byte trailing-zero difference no longer splits a
 seam the classifier joined. That comparison runs only after the classifier
-nominated a `continuous` seam, so it can never widen any other seam.
+nominated the seam, so it can never widen any other seam.
 """
 from __future__ import annotations
 
-import enum
 import json
 import os
 import shutil
@@ -27,20 +29,11 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-class JoinRule(enum.Enum):
-    """Which E5 frame verdicts a nominated seam may join on. Overlap and unknown verdicts never join."""
-    POOLED = 'pooled'  # ruling (b), 2026-12-02: E5 as measured, pooled per-join upper 0.067476%
-    CONTINUOUS_ONLY = 'continuous_only'  # (a): measured 0.0926% for this rule
-
-
-JOIN_VERDICTS = {JoinRule.POOLED: frozenset({'continuous', 'jump', 'low_motion'}),
-                 JoinRule.CONTINUOUS_ONLY: frozenset({'continuous'})}
-RULE = JoinRule.POOLED  # the controller's relayed ruling (b), as staged by the 428 unit
-REFUSED_VERDICTS = {
-    'overlap': 'overlap_never_widened',
-    'jump': 'jump_disagreement',
-    'low_motion': 'low_motion_no_affirmative_continuity',
-}
+# Ruling (b), 2026-12-02: the measured rule minus PLAN 337's overlap/unknown split. On the
+# measurement's labelled set (testdata/e5-measured-labelled.tsv) this joins exactly the
+# measured joins without the 23 overlap ones; by README section 3's method its own bound
+# is 88/385 skips, 37/37 controls: 0.062078% per join, inside the approved 0.067476%.
+JOIN_VERDICTS = frozenset({'continuous', 'jump', 'low_motion'})
 
 
 def forced_split(prev: dict, nxt: dict) -> str | None:
@@ -59,12 +52,14 @@ def forced_split(prev: dict, nxt: dict) -> str | None:
     return None
 
 
-def screen(nominated: bool, verdict, media_match: bool, rule: JoinRule = RULE) -> str | None:
-    """PLAN.md 337 on classifier evidence: the refusal reason, or None for a join."""
+def screen(nominated: bool, verdict, media_match: bool) -> str | None:
+    """The measured rule under PLAN.md 337 on classifier evidence: the refusal reason, or None for a join."""
     if not nominated:
         return 'no_nomination'
-    if verdict not in JOIN_VERDICTS[rule]:
-        return REFUSED_VERDICTS.get(verdict, f'unknown_verdict:{verdict}')
+    if verdict == 'overlap':
+        return 'overlap_never_widened'
+    if verdict not in JOIN_VERDICTS:
+        return f'unknown_verdict:{verdict}'
     if not media_match:
         return 'media_mismatch'
     return None
