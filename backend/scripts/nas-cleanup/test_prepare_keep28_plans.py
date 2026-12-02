@@ -362,6 +362,34 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual([(u['files'], u['bytes']) for u in units], [(1, 100)])
         self.assertEqual(self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, held=True, present=False)])), [])
 
+    def test_a_keep20_day_is_a_swap_of_its_covered_clips(self):
+        # Owner (Dec 1): keep-20 on the NAS should be stitched, "we dont need both".
+        inside, best14, out = self.d(2026, 9, 20), self.d(2026, 10, 1), self.d(2026, 9, 12)
+        facts = self.facts(clip(inside, 10, cid=1), clip(inside, 20, hhmmss='113000', cid=2),
+                           clip(inside, 30, hhmmss='123000', cid=3),  # no stitched copy on the NAS: stays
+                           clip(inside, 40, hhmmss='133000', cid=4, held=True),  # held: stays
+                           clip(inside, -1, hhmmss='143000', cid=5),  # not on the NAS
+                           clip(self.d(2026, 9, 21), 50, cid=6),  # nothing coverable: no unit
+                           clip(best14, 60, cid=7),  # a Best-14 day swaps too
+                           clip(out, 5, cid=8),  # outside: an ordinary directory-mode unit
+                           swap_covered=[1, 2, 4, 5, 7, 8])
+        units, excluded = k.day_units(self.policy[3], self.folders, facts)
+        self.assertEqual([(u['local_date'], u['files'], u['bytes'], [n['size_bytes'] for n in u.get('names', ())]) for u in units],
+                         [('2026-09-12', 1, 5, []), ('2026-09-20', 2, 30, [10, 20]), ('2026-10-01', 1, 60, [60])])
+        counts = k.redundancy_counts(excluded)
+        self.assertEqual((counts['swap_uncovered_files'], counts['swap_uncovered_bytes']), (2, 80))  # clips 3 and 6
+        # The digest keeps its format: the unit line, then its names.
+        text = k.day_digest([units[1]])
+        self.assertEqual(text, k.hashlib.sha256(('%s\npolicy %s\nunit 3 2026-09-20 2 30 %s\nname 10 %s\nname 20 %s\n' % (
+            k.DAY_DIGEST_TAG, k.POLICY_SHA, units[1]['relative_dir'], units[1]['names'][0]['name'],
+            units[1]['names'][1]['name'])).encode()).hexdigest())
+        # A delivery path hold in the directory, or a claimed day, is never a swap.
+        self.assertEqual([u['local_date'] for u in k.day_units(self.policy[3], self.folders, self.facts(
+            *facts['clips'], swap_covered=facts['swap_covered'], held_dirs=[units[1]['relative_dir']]))[0]], ['2026-09-12', '2026-10-01'])
+        self.assertEqual([u['local_date'] for u in k.day_units(self.policy[3], self.folders, self.facts(
+            *facts['clips'], swap_covered=facts['swap_covered'], claimed=[(units[1]['relative_dir'], '2026-09-20', 'deleted', None, '')]))[0]],
+            ['2026-09-12', '2026-10-01'])
+
     def test_a_flat_directory_names_its_exact_media(self):
         # A flat recordings/<id> directory holds every day of its recording, so the
         # unit is names mode and lists exactly the inventoried media of its day.

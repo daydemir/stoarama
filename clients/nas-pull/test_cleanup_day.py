@@ -432,6 +432,123 @@ class DayCleanupTests(unittest.TestCase):
         self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.LOW_MEMORY_CLEANUP_VERSIONS)
         self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.CLEANUP_BULK_VERSIONS)
         self.assertEqual(pull.FAST_COPY_CLIENT_VERSION, 'r2-copy-v8-inventory')
+        # The swap-day release keeps every live-window-day lane.
+        for versions in (pull.LOW_MEMORY_CLEANUP_VERSIONS, pull.CLEANUP_BULK_VERSIONS, pull.FAST_COPY_VERSIONS,
+                         pull.FAST_COPY_READ_VERSIONS, pull.NAS_DELIVERY_COPY_VERSIONS, pull.NAS_LIVE_WINDOW_DAY_VERSIONS):
+            self.assertIn(pull.SWAP_DAY_CLIENT_VERSION, versions)
+            self.assertIn(pull.LIVE_WINDOW_DAY_CLIENT_VERSION, versions)
+
+    def swap(self, covers, **fields):
+        """A keep-20 swap of DIR on 2026-09-25, inside stream 3's window: names mode with covers."""
+        start, end, _ = self.pins['windows'][3]
+        day = datetime.date(2026, 9, 25)
+        directory = 'shinjuku/September/25-Friday'
+        (self.cfg.output_dir / directory).mkdir(parents=True, exist_ok=True)
+        self.swap_raw = [plaza(day, '100000'), plaza(day, '100100')]
+        for name in self.swap_raw:
+            (self.cfg.output_dir / directory / name).write_bytes(b'abc')
+        permit = self.names_permit([(n, 3) for n in self.swap_raw], relative_dir=directory, local_date=day.isoformat(),
+                                   keep_start_at=start.isoformat(), keep_end_at=end.isoformat(), **fields)
+        if covers is not None:
+            permit['covers'] = covers
+        return permit, self.cfg.output_dir / directory
+
+    def stitched(self, data=b'stitched'):
+        """One stitched output of the swap day under joined/, and its cover."""
+        rel = 'joined/shinjuku/September/25-Friday/' + plaza(datetime.date(2026, 9, 25), '10').replace(
+            '_hour_10.mp4', '_hour_10_part_01_100000-101000.mp4')
+        path = self.cfg.output_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path, dict(relative_path=rel, size_bytes=len(data))
+
+    def test_swap_deletes_raw_only_against_present_covers(self):
+        path, cover = self.stitched()
+
+        def reset():
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            elif path.exists() or path.is_symlink():
+                path.unlink()
+            path.write_bytes(b'stitched')
+
+        def symlink():
+            path.unlink()
+            (path.parent / 'real.mp4').write_bytes(b'stitched')
+            path.symlink_to(path.parent / 'real.mp4')
+
+        def directory():
+            path.unlink()
+            path.mkdir()
+
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.SWAP_DAY_CLIENT_VERSION):
+            # Resized, absent, a symlink or not a file: the whole unit is refused and nothing is unlinked.
+            for label, mutate in (('resized', lambda: path.write_bytes(b'stitched!')), ('absent', path.unlink),
+                                  ('symlink', symlink), ('directory', directory)):
+                with self.subTest(label):
+                    self.sent.clear()
+                    reset()
+                    mutate()
+                    self.next_permit, raw_dir = self.swap([cover])
+                    self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+                    [receipt] = self.receipts()
+                    self.assertEqual((receipt['outcome'], receipt['media_files']), ('refused', 0))
+                    self.assertIn('stitched cover', receipt['refusal'])
+                    self.assertEqual(sorted(os.listdir(raw_dir)), sorted(self.swap_raw))
+            reset()
+            self.sent.clear()
+            self.next_permit, raw_dir = self.swap([cover])
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            [receipt] = self.receipts()
+            self.assertEqual((receipt['outcome'], receipt['media_files']), ('deleted', 2))
+            self.assertEqual(os.listdir(raw_dir), [])
+            self.assertEqual(path.read_bytes(), b'stitched')
+
+    def test_swap_window_is_lifted_only_with_covers(self):
+        _, cover = self.stitched()
+        now = datetime.datetime.now(UTC)
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.SWAP_DAY_CLIENT_VERSION):
+            self.assertIsNone(pull.cleanup_day_refusal(self.swap([cover])[0], self.pins, now))
+            # Without covers the permit is exactly a live-window one: a non-KE plaza
+            # day is refused in names mode, a flat day by the window.
+            self.assertIn('dir mode', pull.cleanup_day_refusal(self.swap(None)[0], self.pins, now))
+            self.assertIn('inside or adjacent', pull.cleanup_day_refusal(dict(self.swap(None)[0], relative_dir=FLAT), self.pins, now))
+            # A swap is names mode, never dir mode and never a collated day.
+            self.assertIn('dir mode', pull.cleanup_day_refusal(dict(self.swap([cover])[0], mode='dir', entries=None), self.pins, now))
+            collated = dict(self.swap([cover])[0], relative_dir='joined/shinjuku/September/25-Friday')
+            self.assertEqual(pull.cleanup_day_refusal(collated, self.pins, now), 'a keep-20 swap is a raw day unit')
+            # A swap on a flat directory is names mode too.
+            flat = dict(self.swap([cover])[0], relative_dir=FLAT)
+            self.assertIsNone(pull.cleanup_day_refusal(flat, self.pins, now))
+        # The live-window release ignores covers: the window still refuses the day.
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            self.assertIn('dir mode', pull.cleanup_day_refusal(self.swap([cover])[0], self.pins, now))
+            self.assertIn('inside or adjacent', pull.cleanup_day_refusal(dict(self.swap([cover])[0], relative_dir=FLAT), self.pins, now))
+            self.next_permit, raw_dir = self.swap([cover])
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            [receipt] = self.receipts()
+            self.assertEqual(receipt['outcome'], 'refused')
+            self.assertEqual(sorted(os.listdir(raw_dir)), sorted(self.swap_raw))
+
+    def test_swap_covers_shape_is_validated(self):
+        _, cover = self.stitched()
+        bad = ([], None, 'joined/x.mp4', [dict(cover, extra=1)], [dict(relative_path=cover['relative_path'])],
+               [dict(cover, relative_path='shinjuku/x.mp4')], [dict(cover, relative_path='joined/../x.mp4')],
+               [dict(cover, relative_path='joined//x.mp4')], [dict(cover, relative_path='joined/./x.mp4')],
+               [dict(cover, size_bytes=0)], [dict(cover, size_bytes='8')], [dict(cover, size_bytes=True)])
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.SWAP_DAY_CLIENT_VERSION):
+            for covers in bad:
+                with self.subTest(covers=covers):
+                    self.assertFalse(pull.cleanup_day_valid_scope(dict(self.swap(None)[0], covers=covers)))
+                    self.next_permit = dict(self.swap(None)[0], covers=covers)
+                    with self.assertRaises(pull.CleanupResponseError):
+                        pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+            self.assertTrue(pull.cleanup_day_valid_scope(self.swap([cover])[0]))
+            # Covers only ride a names-mode permit.
+            self.assertFalse(pull.cleanup_day_valid_scope(self.permit(covers=[cover], entries=None)))
+        # An older release never reads covers, whatever their shape.
+        with mock.patch.object(pull, 'CLIENT_VERSION', pull.LIVE_WINDOW_DAY_CLIENT_VERSION):
+            self.assertTrue(pull.cleanup_day_valid_scope(self.swap('joined/x.mp4')[0]))
 
 
 if __name__ == '__main__':

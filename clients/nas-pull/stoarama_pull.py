@@ -64,18 +64,26 @@ FAST_COPY_CLIENT_VERSION = "r2-copy-v8-inventory"
 # window (0290), rather than the embedded frozen pin. Everything else is
 # exactly r2-copy-v8-inventory's.
 LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
+# The swap-day release is the live-window day release that also takes a keep-20
+# swap (owner, Dec 1: keep-20 on the NAS should be stitched, "we dont need
+# both"): a names-mode raw day permit inside the keep window whose covers list
+# the stitched outputs holding its clips. Only this release reads covers, and it
+# unlinks nothing unless every cover is on the NAS at its exact size.
+SWAP_DAY_CLIENT_VERSION = "r2-copy-v8-swap-day"
+# Both releases verify a day permit against its own live keep window.
+NAS_LIVE_WINDOW_DAY_VERSIONS = frozenset((LIVE_WINDOW_DAY_CLIENT_VERSION, SWAP_DAY_CLIENT_VERSION))
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
 # Releases that copy registered collated/joined delivery media; the live-window
-# day release keeps the delivery-copy release's copy and audit behavior.
-NAS_DELIVERY_COPY_VERSIONS = frozenset((NAS_DELIVERY_COPY_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
+# day releases keep the delivery-copy release's copy and audit behavior.
+NAS_DELIVERY_COPY_VERSIONS = NAS_LIVE_WINDOW_DAY_VERSIONS | {NAS_DELIVERY_COPY_VERSION}
 NAS_RECEIPT_ONLY_VERSIONS = frozenset((NAS_INSTALLED_RECEIPT_VERSION, NAS_VERIFICATION_ONLY_VERSION, NAS_DELIVERY_COPY_VERSION))
-FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | {FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION}
-# Both releases support the inventory line's day protocol. The exact live-window
-# release also polls day permits while its per-file worker stays verification-only.
-FAST_COPY_VERSIONS = frozenset((FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
-LOW_MEMORY_CLEANUP_VERSIONS = frozenset((LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION))
+FAST_COPY_READ_VERSIONS = NAS_RECEIPT_ONLY_VERSIONS | NAS_LIVE_WINDOW_DAY_VERSIONS | {FAST_COPY_CLIENT_VERSION}
+# These releases support the inventory line's day protocol. The live-window day
+# releases also poll day permits while their per-file worker stays verification-only.
+FAST_COPY_VERSIONS = NAS_LIVE_WINDOW_DAY_VERSIONS | {FAST_COPY_CLIENT_VERSION}
+LOW_MEMORY_CLEANUP_VERSIONS = NAS_LIVE_WINDOW_DAY_VERSIONS | {LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION}
 # The inventory-scratch release is the inventory line with one client defect
 # fixed: the full-scan scratch mount is identified by the Linux mount id of the
 # state directory's own open descriptor instead of a device-number match that
@@ -18650,7 +18658,7 @@ CLEANUP_V6_VERSIONS: frozenset[str] = frozenset((CLEANUP_GROUP_VERSION, "r2-copy
 CLEANUP_BULK_VERSION = "cleanup-batch-v7"
 CLEANUP_TRUTH_VERSION = "cleanup-batch-v8"
 CLEANUP_FRESH_PERMIT_VERSION = "v85r-nas-proof-v2.2"
-CLEANUP_BULK_VERSIONS: frozenset[str] = frozenset((CLEANUP_BULK_VERSION, CLEANUP_TRUTH_VERSION, CLEANUP_FRESH_PERMIT_VERSION, CLEANUP_CERTIFIED_STITCH_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION, "r2-copy-v2", "r2-copy-v3", "r2-copy-v4", "r2-copy-v5", "r2-copy-v6", "v85r-nas-proof-v1", "v85r-nas-proof-v2", "v85r-nas-proof-v2.1"))
+CLEANUP_BULK_VERSIONS: frozenset[str] = frozenset((CLEANUP_BULK_VERSION, CLEANUP_TRUTH_VERSION, CLEANUP_FRESH_PERMIT_VERSION, CLEANUP_CERTIFIED_STITCH_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION, FAST_COPY_CLIENT_VERSION, LIVE_WINDOW_DAY_CLIENT_VERSION, SWAP_DAY_CLIENT_VERSION, "r2-copy-v2", "r2-copy-v3", "r2-copy-v4", "r2-copy-v5", "r2-copy-v6", "v85r-nas-proof-v1", "v85r-nas-proof-v2", "v85r-nas-proof-v2.1"))
 CLEANUP_GROUP_VERSIONS: frozenset[str] = CLEANUP_V6_VERSIONS | CLEANUP_BULK_VERSIONS
 CLEANUP_EXECUTION_GROUP = 8
 CLEANUP_EXECUTION_INFLIGHT = 1 # execution includes observation through receipt
@@ -19660,7 +19668,7 @@ def cleanup_day_refusal(permit, pins, now):
         # Exactly joined/<folder>/<Month>/<DD-Weekday>, as collated delivery writes it.
         # A Keep Everything collated day is admitted by the server only against
         # its exact live R2 object (name and size), as for KE raw names units.
-        collated = (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and len(parts) == 4 and parts[0] == JOINED_ROOT
+        collated = (CLIENT_VERSION in NAS_LIVE_WINDOW_DAY_VERSIONS and len(parts) == 4 and parts[0] == JOINED_ROOT
                     and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch("/".join(parts[1:])) is not None)
         if (not parts or (parts[0] == JOINED_ROOT and not collated) or "\\" in directory or "\x00" in directory
                 or any(part in ("", ".", "..") for part in parts)):
@@ -19672,10 +19680,15 @@ def cleanup_day_refusal(permit, pins, now):
         pinned = pins["folders"].get(cleanup_folder_key(directory + "/media", "collated" if collated else "raw"))
         if pinned is None or type(stream) is not int or pinned != stream:
             return "pinned folder map does not assign %r to stream %r" % (directory, stream)
-        dir_mode = not collated and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory) and stream not in pins["keep_everything"]
+        # A keep-20 swap is a names-mode raw day unit: its covers stay on the NAS.
+        swap = cleanup_day_swap(permit)
+        if swap and collated:
+            return "a keep-20 swap is a raw day unit"
+        dir_mode = (not collated and not swap and CLEANUP_DAY_PLAZA_DIR_RE.fullmatch(directory)
+                    and stream not in pins["keep_everything"])
         if permit["mode"] != (CleanupDayMode.DIR if dir_mode else CleanupDayMode.NAMES):
-            return "dir mode is for non-Keep-Everything raw plaza day directories only"
-        if (CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION or permit.get("keep_start_at") is not None
+            return "dir mode is for non-Keep-Everything raw plaza day directories outside keep 20 only"
+        if (CLIENT_VERSION in NAS_LIVE_WINDOW_DAY_VERSIONS or permit.get("keep_start_at") is not None
                 or permit.get("keep_end_at") is not None):
             if permit.get("keep_start_at") is None or permit.get("keep_end_at") is None:
                 return "permit must state both live keep window bounds"
@@ -19696,7 +19709,7 @@ def cleanup_day_refusal(permit, pins, now):
             return "directory does not name the permitted date"
         first = keep_start.astimezone(zone).date()
         last = (keep_end - datetime.timedelta(microseconds=1)).astimezone(zone).date()
-        if first - datetime.timedelta(days=2) < day < last + datetime.timedelta(days=2):
+        if not swap and first - datetime.timedelta(days=2) < day < last + datetime.timedelta(days=2):
             return "day %s is inside or adjacent to stream %d keep window %s..%s" % (day, stream, first, last)
         expires = parse_certification_timestamp(permit["permit_expires_at"], "day permit expiry")
         if (expires - now).total_seconds() <= CLEANUP_DAY_PERMIT_MARGIN_SEC:
@@ -19704,6 +19717,28 @@ def cleanup_day_refusal(permit, pins, now):
         return None
     except Exception as exc:
         return "day permit check failed: %s" % str(exc)[:200]
+
+
+def cleanup_day_swap(permit):
+    """A keep-20 swap: a permit with covers, which only the swap-day release reads."""
+    return CLIENT_VERSION == SWAP_DAY_CLIENT_VERSION and permit.get("covers") is not None
+
+
+def cleanup_day_cover_refusal(root, covers):
+    """None when every stitched cover is a regular, non-symlink file at exactly its size under root."""
+    for cover in covers:
+        directory, name = cover["relative_path"].rsplit("/", 1)
+        try:
+            descriptor = cleanup_day_open(root, directory)
+            try:
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            finally:
+                os.close(descriptor)
+        except OSError as exc:
+            return "stitched cover %r is unavailable: %s" % (cover["relative_path"], type(exc).__name__)
+        if not stat_module.S_ISREG(info.st_mode) or info.st_size != cover["size_bytes"]:
+            return "stitched cover %r is not the %d-byte regular file" % (cover["relative_path"], cover["size_bytes"])
+    return None
 
 
 def cleanup_day_open(root, directory):
@@ -19820,7 +19855,7 @@ def cleanup_day_finish(cfg, inventory, receipt, timings):
         {k: v for k, v in receipt.items() if k != "permit_token"}, event="day_receipt", timings=dict(timings), at=utc_now_precise()))
     try:
         ack = cleanup_timed(timings, "receipt_post_ms", cleanup_api_retry, cfg, CLEANUP_DAY_RECEIPT_PATH, receipt)
-        if CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION and (
+        if CLIENT_VERSION in NAS_LIVE_WINDOW_DAY_VERSIONS and (
                 not isinstance(ack, dict) or type(ack.get("unit_id")) is not int
                 or ack["unit_id"] != receipt["unit_id"]
                 or ack.get("state") not in ("deleted", "client_refused", "retired", "pending")):
@@ -19830,7 +19865,7 @@ def cleanup_day_finish(cfg, inventory, receipt, timings):
             raise
         cleanup_ledger_append(cfg, dict(unit_id=receipt["unit_id"], attempt=receipt["attempt"], http_status=exc.code,
                                         event="day_receipt_rejected", at=utc_now_precise()))
-        if CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION:
+        if CLIENT_VERSION in NAS_LIVE_WINDOW_DAY_VERSIONS:
             # Retain the permit, counts and original client label for reconciliation.
             cleanup_day_journal(inventory, receipt["unit_id"], "rejected", receipt)
             raise CleanupResponseError("day receipt rejected; reconcile before retry") from exc
@@ -19874,6 +19909,8 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         files = []
         if refusal is None and descriptor is not None:
             files, refusal = cleanup_day_select(descriptor, permit)
+        if refusal is None and cleanup_day_swap(permit):
+            refusal = cleanup_day_cover_refusal(cfg.output_dir, permit["covers"])
         timings["select_ms"] = round((time.monotonic() - listed) * 1000)
         if refusal is not None:
             cleanup_day_finish(cfg, inventory, cleanup_day_receipt(None, base, CleanupDayOutcome.REFUSED, refusal[:500]), timings)
@@ -19923,10 +19960,25 @@ def cleanup_day_valid_entry(entry):
             and entry["size_bytes"] >= 0 and entry["sidecar"] is cleanup_day_media_name(entry["name"])[1])
 
 
+def cleanup_day_valid_cover(cover):
+    """A stitched cover: exactly joined/<path> with plain parts, and its size."""
+    path = cover.get("relative_path") if isinstance(cover, dict) else None
+    return (isinstance(cover, dict) and set(cover) == {"relative_path", "size_bytes"} and isinstance(path, str)
+            and path.startswith(JOINED_ROOT + "/") and "\\" not in path and "\x00" not in path
+            and not any(part in ("", ".", "..") for part in path.split("/"))
+            and type(cover["size_bytes"]) is int and cover["size_bytes"] > 0)
+
+
 def cleanup_day_valid_scope(permit):
-    """dir mode carries no entries; names mode carries plain media/sidecar names with sizes."""
+    """dir mode carries no entries; names mode carries plain media/sidecar names with sizes.
+    The swap-day release also takes covers, only on a names-mode permit."""
     mode, entries = permit.get("mode"), permit.get("entries")
-    if mode == CleanupDayMode.DIR.value and CLIENT_VERSION == LIVE_WINDOW_DAY_CLIENT_VERSION:
+    if CLIENT_VERSION == SWAP_DAY_CLIENT_VERSION and "covers" in permit:
+        covers = permit["covers"]
+        if not (mode == CleanupDayMode.NAMES.value and isinstance(covers, list) and covers
+                and all(map(cleanup_day_valid_cover, covers))):
+            return False
+    if mode == CleanupDayMode.DIR.value and CLIENT_VERSION in NAS_LIVE_WINDOW_DAY_VERSIONS:
         # The live-window release checks a directory-day name by name.
         return isinstance(entries, list) and len(entries) > 0 and all(map(cleanup_day_valid_entry, entries))
     if mode == CleanupDayMode.DIR.value:
@@ -19970,7 +20022,7 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
                 day_completed = False
                 if CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
-                        if verification_only and CLIENT_VERSION != LIVE_WINDOW_DAY_CLIENT_VERSION:
+                        if verification_only and CLIENT_VERSION not in NAS_LIVE_WINDOW_DAY_VERSIONS:
                             cleanup_day_replay(cfg, inventory)
                         elif cleanup_day_cycle(cfg, inventory, stop_event):
                             if not verification_only:

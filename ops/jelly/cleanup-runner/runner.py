@@ -376,10 +376,18 @@ def day_names_ok(directory, day, tz, names, files, size):
     return len(names) == files and total == size
 
 
-def day_mode(directory, keep_everything):
+def day_swap(window, tz, directory, day):
+    """A keep-20 swap (the server's cleanupDaySwap): a raw day inside or adjacent to the window. Owner,
+    Dec 1: keep-20 on the NAS should be stitched, "we dont need both"; such a unit names only raw clips
+    whose stitched copy verifiably stays on the NAS."""
+    return not DAY_COLLATED_DIR.fullmatch(directory) and not day_outside(window, tz, day)
+
+
+def day_mode(directory, keep_everything, swap=False):
     """The permit mode the NAS client requires (cleanup_day_refusal): a non-Keep-Everything plaza
-    day directory is directory mode; every other layout is an exact-names list."""
-    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) and not DAY_COLLATED_DIR.fullmatch(directory) else 'names'
+    day directory outside keep 20 is directory mode; every other unit is an exact-names list."""
+    return ('dir' if not keep_everything and not swap and DAY_PLAZA_DIR.fullmatch(directory)
+            and not DAY_COLLATED_DIR.fullmatch(directory) else 'names')
 
 
 def day_verify(plan, windows, timezones, keep_everything, best14, folders, catalog, best14_loaded=None):
@@ -417,21 +425,26 @@ def day_verify(plan, windows, timezones, keep_everything, best14, folders, catal
         require(bool(plaza) or bool(DAY_FLAT_DIR.fullmatch(directory)), 'directory is not a dated raw NAS layout')
         require(not plaza or (plaza[1], int(plaza[2]), plaza[3]) == (_MONTHS[day.month - 1], day.day, _WEEKDAYS[day.weekday()]),
                 'directory does not name the local date')
-        require(day_outside(windows[sid], timezones[sid], day), 'directory-day is inside or adjacent to the pinned keep window')
-        require(sid in set(best14_loaded), 'the stream\'s Best-14 ledger days are not loaded')
-        require(day_outside_best14(day, best14.get(sid)),
+        # Inside or adjacent to keep 20 only a swap is admissible: it names its
+        # raw clips, and the catalog proves each one's stitched copy on the NAS.
+        swap = day_swap(windows[sid], timezones[sid], directory, day)
+        require(not swap or names, 'directory-day is inside or adjacent to the pinned keep window')
+        require(swap or sid in set(best14_loaded), 'the stream\'s Best-14 ledger days are not loaded')
+        require(swap or day_outside_best14(day, best14.get(sid)),
                 'directory-day is one of the stream\'s Best-14 ledger days')
         # A unit's names follow the permit mode the NAS client requires: a
-        # non-Keep-Everything plaza day is directory mode and names none; every
-        # other layout names its exact inventoried media.
-        require((day_mode(directory, sid in keep_everything) == 'names') == bool(names),
+        # non-Keep-Everything plaza day outside keep 20 is directory mode and
+        # names none; every other unit names its exact inventoried media.
+        require((day_mode(directory, sid in keep_everything, swap) == 'names') == bool(names),
                 'a names-mode unit names its exact media; a directory-mode unit names none')
         if names:
             require(day_names_ok(directory, day, timezones[sid], names, u['files'], u['bytes']),
                     'day unit names differ from its exact media')
         row = rows.get((directory, u['local_date']))
-        require(row is not None and row['held'] == 0 and row['overlap'] == 0 and row['dir_held'] is False,
+        require(row is not None and row['held'] == 0 and (swap or row['overlap'] == 0) and row['dir_held'] is False,
                 'directory-day has a held or in-window catalogued clip')
+        require(not swap or (row['named'] == len(names) and row['uncovered'] == 0),
+                'a keep-20 swap names a raw clip with no stitched copy verifiably on the NAS')
         require(row.get('gss', 0) == 0, 'directory-day has a GSS delivery source clip')
         # A Keep Everything day needs a live stitched survivor for every
         # NAS-present clip; the catalog's ke count is the server-proved hold.
@@ -915,7 +928,9 @@ class Runner:
     def day_inventories(self, plan):
         """Queue and await the exact stream-day NAS inventory each directory-mode unit needs.
         True when every one is fresh, False when a STOP arrives first."""
-        units = [u for u in plan['units'] if day_mode(u['relative_dir'], u['stream_id'] in self.keep_everything) == 'dir']
+        # A keep-20 swap is names mode (it names its clips), so it needs none.
+        units = [u for u in plan['units'] if day_mode(u['relative_dir'], u['stream_id'] in self.keep_everything) == 'dir'
+                 and not u.get('names')]
         if not units:
             return True
         encoded = base64.b64encode(json.dumps([{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'],
@@ -1810,6 +1825,10 @@ class Runner:
         require(p['id'] == pid, 'day plan identity differs')
         return p
 
+    def day_swap(self, u):
+        sid = u['stream_id']
+        return day_swap(self.windows[sid], self.timezones[sid], u['relative_dir'], date.fromisoformat(u['local_date']))
+
     def day_catalog(self, plan):
         """Read-only per directory-day: held and in-window catalogued clips, delivery path holds, the Keep
         Everything name copies (kept intact for the later KE change, unused here), and which catalogued clips
@@ -1817,18 +1836,24 @@ class Runner:
         proof covers their outputs)."""
         rows = [{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'], 'tz': self.timezones[u['stream_id']],
                  'ws': self.windows[u['stream_id']][0].isoformat(), 'we': self.windows[u['stream_id']][1].isoformat(),
-                 'names': u.get('names') or [], 'ke': u['stream_id'] in self.keep_everything} for u in plan['units']]
+                 'names': u.get('names') or [], 'ke': u['stream_id'] in self.keep_everything, 'swap': self.day_swap(u)}
+                for u in plan['units']]
         encoded = base64.b64encode(json.dumps(rows).encode()).decode()
+        # The day's catalogued clips: those starting in the local day, or for a
+        # keep-20 swap exactly its named clips (every other clip stays).
+        units = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
+            (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke,(x->>'swap')::boolean swap
+          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
+          c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap FROM u
+            JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
+            WHERE left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0
+              AND CASE WHEN u.swap THEN EXISTS(SELECT 1 FROM jsonb_array_elements(u.names) n WHERE c.display_path=u.dir||'/'||(n->>'name'))
+                ELSE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz END)"""
         # Per Keep Everything name, against the stream's catalogued clips of that path and size (the preparer's
         # rule): unlive, none whose own raw R2 object is live (a stitched output is not the same content);
         # mismatch, one whose catalogued and present NAS inventory sha256 differ; hashless, none with both.
-        catalog = self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
-            (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke
-          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
-          c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside FROM u
-            JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
-            WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
-              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
+        catalog = self.query(units + """,
+          cov AS (SELECT DISTINCT v.clip_id FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap)) v),
           o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
               (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
                 OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
@@ -1848,6 +1873,9 @@ class Runner:
             'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside)
               +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
+            'named',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d),
+            'uncovered',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.swap
+              AND c.id NOT IN (SELECT cov.clip_id FROM cov)),
             'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
             'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
             'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed),
@@ -1859,12 +1887,7 @@ class Runner:
         # A live or rollback GSS source is held by SQL; only the server's own live R2 HEAD proof may release it,
         # so ask the read-only pre-filter and hold every clip it names (or every clip on any failure). The
         # server's admission, enable and permit checks stay the authority.
-        live = self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz
-          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
-          c AS (SELECT u.dir,u.d,c.id FROM u JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid
-            JOIN recording_clips c ON c.recording_id=r.id
-            WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
-              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0)
+        live = self.query(units + """
           SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
           WHERE EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))""", 'day GSS source query') or []
         gss_held = self.day_gss_held([clip for _dir, _day, clip in live])
@@ -1875,14 +1898,11 @@ class Runner:
         # Every NAS-present clip of a Keep Everything day needs a live stitched
         # survivor; only the server's own HEAD proof may say which have none, so
         # ask read-only and hold every clip it names (or every clip on failure).
-        ke_live = self.query("""WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz
-          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x)
-          SELECT coalesce(json_agg(json_build_array(u.dir,u.d::text,c.id)),'[]') FROM u
-          JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
-          WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
-            AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0
-            AND EXISTS(SELECT 1 FROM nas_inventory_files f WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present'
-              AND f.relative_path=c.display_path)""", 'day KE survivor query') or []
+        ke_live = self.query(units + """
+          SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
+          WHERE EXISTS(SELECT 1 FROM nas_inventory_files f JOIN recording_clips rc ON rc.id=f.clip_id
+            WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=rc.display_path)""",
+                             'day KE survivor query') or []
         ke_held = self.day_ke_held([clip for _dir, _day, clip in ke_live])
         ke_held_by_day = defaultdict(set)
         for directory, day, clip in ke_live:

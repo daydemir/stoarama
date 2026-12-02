@@ -557,7 +557,10 @@ else:
 		t.Helper()
 		plan, _ := json.Marshal(map[string]any{"units": []map[string]any{
 			{"relative_dir": units[0].RelativeDir, "local_date": units[0].LocalDate, "stream_id": 3},
-			{"relative_dir": unit("2026-09-20", 1, 1).RelativeDir, "local_date": "2026-09-20", "stream_id": 3},
+			// In the window the unit is a keep-20 swap: the catalog reads only its
+			// named clips, and this fixture has no stitched copy covering it.
+			{"relative_dir": unit("2026-09-20", 1, 1).RelativeDir, "local_date": "2026-09-20", "stream_id": 3,
+				"names": []nasCleanupDayName{dayMedia(dayDate("2026-09-20"), "103000", 400)}},
 			{"relative_dir": unit("2026-10-12", 1, 1).RelativeDir, "local_date": "2026-10-12", "stream_id": 3}}})
 		sql, err := osexec.Command(python, "-B", "-c", `import json, sys
 from pathlib import Path
@@ -605,7 +608,7 @@ print("\x00".join(job.queries))`, string(plan)).Output()
 			t.Fatalf("runner catalog lacks %s: %s", want, got)
 		}
 	}
-	if !strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1`) ||
+	if !strings.Contains(got, `"local_date" : "2026-09-20", "held" : 0, "overlap" : 1, "dir_held" : false, "named" : 1, "uncovered" : 1`) ||
 		!strings.Contains(got, `"local_date" : "2026-10-12", "held" : 1`) {
 		t.Fatalf("runner catalog: %s", got)
 	}
@@ -873,7 +876,7 @@ COMMIT`, clip, dir))
 
 // dayCheck totals cleanupDayCheck's media entries.
 func dayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit) (int64, int64, error) {
-	entries, err := cleanupDayCheck(ctx, q, u, nil, cleanupDayGSSProof{})
+	entries, _, err := cleanupDayCheck(ctx, q, u, nil, cleanupDayGSSProof{})
 	files, bytes := cleanupDayMedia(entries)
 	return files, bytes, err
 }
@@ -1008,7 +1011,7 @@ func TestNASCleanupDayDirectoryModeNeedsFreshExactInventory(t *testing.T) {
 	if err != nil || inv == nil {
 		t.Fatalf("fresh inventory read: %+v %v", inv, err)
 	}
-	entries, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{})
+	entries, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1228,7 +1231,7 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	}
 	// A flat directory is names mode: the entries are exactly the inventoried
 	// files, each beside its inventoried sidecar. The plaza day is dir mode.
-	entries, err := cleanupDayCheck(ctx, pool, units[0], nil, cleanupDayGSSProof{})
+	entries, _, err := cleanupDayCheck(ctx, pool, units[0], nil, cleanupDayGSSProof{})
 	want := []nasCleanupDayEntry{{Name: a, SizeBytes: 101}, {Name: a + ".stoarama.json", SizeBytes: 50, Sidecar: true}, {Name: b, SizeBytes: 102}}
 	w0, _, _, w0err := cleanupDayStatic(ctx, pool, units[0])
 	if err != nil || w0err != nil || cleanupDayModeOf(w0, units[0]) != nasCleanupDayNames || fmt.Sprint(entries) != fmt.Sprint(want) {
@@ -1238,7 +1241,7 @@ func TestNASCleanupDayPermitModes(t *testing.T) {
 	if w1err != nil || cleanupDayModeOf(w1, units[1]) != nasCleanupDayDir {
 		t.Fatalf("a non-KE plaza unit must be permitted in dir mode: %v", w1err)
 	}
-	plaza, err := cleanupDayCheck(ctx, pool, units[1], nil, cleanupDayGSSProof{})
+	plaza, _, err := cleanupDayCheck(ctx, pool, units[1], nil, cleanupDayGSSProof{})
 	if pf, pb := cleanupDayMedia(plaza); err != nil || pf != 1 || pb != 500 || len(plaza) != 1 {
 		t.Fatalf("dir check: %v %v", plaza, err)
 	}

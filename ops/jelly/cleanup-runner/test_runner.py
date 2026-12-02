@@ -2042,6 +2042,54 @@ class DayVerifyTests(unittest.TestCase):
         with self.assertRaisesRegex(r.Halt, 'Best-14'):
             r.day_verify(plan, j.windows, j.timezones, j.keep_everything, {3: ['2026-10-08']}, folders, catalog)
 
+    def swap_fixture(self, **row):
+        """A keep-20 swap of stream 3's in-window 2026-09-20, naming two raw clips."""
+        inside = self.d(2026, 9, 20)
+        plan, catalog = day_fixture(inside, folder=TOKYO)
+        unit = plan['units'][0]
+        unit['names'] = day_names(inside, folder=TOKYO)
+        unit['files'], unit['bytes'] = plan['files'], plan['bytes'] = 2, 200
+        plan['plan_sha256'] = r.day_digest(plan['units'])
+        catalog[0].update(dict(dict(overlap=2, named=2, uncovered=0), **row))
+        return plan, catalog
+
+    def test_a_keep20_swap_passes_only_when_every_named_clip_is_covered(self):
+        # Owner (Dec 1): keep-20 on the NAS should be stitched, "we dont need both".
+        j = self.job
+        self.assertTrue(r.day_swap(j.windows[3], j.timezones[3], TOKYO + '/September/20-Sunday', self.d(2026, 9, 20)))
+        self.assertFalse(r.day_swap(j.windows[3], j.timezones[3], 'joined/' + TOKYO + '/September/20-Sunday', self.d(2026, 9, 20)))
+        self.assertEqual(r.day_mode(TOKYO + '/September/20-Sunday', False, swap=True), 'names')
+        # In-window clips are the point of a swap, and its Best-14 requires are relaxed.
+        self.assertEqual(self.verify(*self.swap_fixture(), best14={3: ['2026-09-20'], 78: []}), 200)
+        folders = dict(j.folders, **{FLAT_FOLDER: 3})
+        self.assertEqual(r.day_verify(*self.swap_fixture()[:1], j.windows, j.timezones, j.keep_everything, {}, folders,
+                                      self.swap_fixture()[1], set()), 200)
+        for label, row in {'uncovered clip': dict(uncovered=1), 'unresolved name': dict(named=1), 'held clip': dict(held=1),
+                           'delivery path hold': dict(dir_held=True), 'GSS source': dict(gss=1)}.items():
+            with self.subTest(label), self.assertRaises(r.Halt):
+                self.verify(*self.swap_fixture(**row))
+        # Without names an in-window day is no swap: it stays.
+        plan, catalog = day_fixture(self.d(2026, 9, 20), folder=TOKYO)
+        with self.assertRaisesRegex(r.Halt, 'inside or adjacent'):
+            self.verify(plan, catalog)
+
+    def test_the_day_catalog_checks_a_swap_by_its_named_clips(self):
+        j = self.job
+        plan, _ = self.swap_fixture()
+        sql = []
+        with patch.object(j, 'query', side_effect=lambda q, step='': sql.append(q) or []), \
+                patch.object(j, 'ke_name_copies', return_value='n AS (SELECT 1),k AS (SELECT 1),s AS (SELECT 1)'):
+            j.day_catalog(plan)
+        payload = json.loads(r.base64.b64decode(r.re.search(r"decode\('([^']+)'", sql[0])[1]))
+        self.assertEqual([u['swap'] for u in payload], [True])
+        self.assertIn('nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap))', sql[0])
+        # Every catalog query reads the same clip set: a swap's named clips only.
+        self.assertTrue(all("CASE WHEN u.swap THEN" in q for q in sql))
+        # A swap names its clips, so it never queues a directory-day inventory.
+        with patch.object(j, 'write') as write:
+            self.assertTrue(j.day_inventories(plan))
+        write.assert_not_called()
+
     def test_gss_source_hold_and_delivery_holds_stop(self):
         for change in ({'held': 1}, {'overlap': 1}, {'dir_held': True}, {'gss': 1}):
             plan, catalog = day_fixture(self.d(2026, 10, 8), folder=TOKYO)

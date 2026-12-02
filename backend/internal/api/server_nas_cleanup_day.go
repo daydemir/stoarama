@@ -86,6 +86,13 @@ const (
 	// cleanupDayPermitMargin mirrors the NAS client's CLEANUP_DAY_PERMIT_MARGIN_SEC:
 	// a permit is outstanding until its expiry plus this margin.
 	cleanupDayPermitMargin = 30 * time.Second
+	// nasCleanupDaySwapUncoveredBlock: a swap unit names a raw clip that no
+	// stitched (collated) output verifiably on the NAS covers, so it stays.
+	nasCleanupDaySwapUncoveredBlock = "keep-20 swap names a raw clip with no stitched copy verifiably on the NAS"
+	// nasCleanupDaySwapClientBlock: only nasSwapDayClientVersion checks a swap
+	// permit's covers on the NAS before any unlink. The unit is left unchanged.
+	nasCleanupDaySwapClientBlock = "keep-20 swap unit needs the swap-day NAS client release"
+	nasCleanupDaySwapWindowBlock = "keep-20 swap coverage and the permit window disagree; retry"
 )
 
 type nasCleanupDayOutcome string
@@ -215,6 +222,60 @@ func cleanupDayOutside(w cleanupKeepWindow, day time.Time) bool {
 	return !day.After(first.AddDate(0, 0, -2)) || !day.Before(last.AddDate(0, 0, 2))
 }
 
+// cleanupDaySwap reports a raw unit inside or adjacent to the stream's live
+// keep window. Owner (Deniz, Dec 1): keep-20 on the NAS should be stitched, "we
+// dont need both". Such a unit is admissible only as a names-mode swap: every
+// named raw clip has a stitched (collated) copy verifiably on the NAS, and the
+// permit lists those outputs as its covers. Collated days are never swaps.
+func cleanupDaySwap(w cleanupKeepWindow, u nasCleanupDayUnit) bool {
+	day, err := time.Parse(time.DateOnly, u.LocalDate)
+	return err == nil && !cleanupDayCollatedDir.MatchString(u.RelativeDir) && !cleanupDayOutside(w, day)
+}
+
+// nasCleanupDayCover is one stitched output a swap permit requires on the NAS,
+// at its exact size, before the client unlinks any named raw clip.
+type nasCleanupDayCover struct {
+	RelativePath string `json:"relative_path"`
+	SizeBytes    int64  `json:"size_bytes"`
+}
+
+// cleanupDaySwapCovers returns the deduplicated stitched outputs that cover the
+// clips, ordered by path, or refuses when any clip has none. Coverage is
+// nas_cleanup_day_swap_covers (0303): an unheld collated output whose
+// source_clip_ids name the clip, present on the NAS at its exact path and size
+// (a joined ACK or a verified delivery receipt) and never removed by cleanup.
+func cleanupDaySwapCovers(ctx context.Context, q cleanupDayQuerier, clips []int64) ([]nasCleanupDayCover, error) {
+	rows, err := q.Query(ctx, `SELECT c.id,v.relative_path,v.size_bytes FROM unnest($1::bigint[]) c(id)
+ LEFT JOIN nas_cleanup_day_swap_covers($1::bigint[]) v ON v.clip_id=c.id ORDER BY v.relative_path,c.id`, clips)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var covers []nasCleanupDayCover
+	var uncovered []int64
+	for rows.Next() {
+		var clip int64
+		var rel *string
+		var size *int64
+		if err := rows.Scan(&clip, &rel, &size); err != nil {
+			return nil, err
+		}
+		switch {
+		case rel == nil || size == nil:
+			uncovered = append(uncovered, clip)
+		case len(covers) == 0 || covers[len(covers)-1].RelativePath != *rel:
+			covers = append(covers, nasCleanupDayCover{RelativePath: *rel, SizeBytes: *size})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(uncovered) > 0 {
+		return nil, fmt.Errorf("%s: clips %s", nasCleanupDaySwapUncoveredBlock, nasCleanupClipIDs(uncovered))
+	}
+	return covers, nil
+}
+
 // cleanupDayAuthorityWindow resolves one stream's keep window from the live
 // ledger authority (0290): the served generation's Best-14 days plus three local
 // days on each end. found=false means the authority does not name the stream, so
@@ -303,9 +364,6 @@ func cleanupDayStatic(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayU
 	if !found {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New(nasCleanupDayWindowUnknownBlock)
 	}
-	if dir := cleanupDayModeOf(w, u) == nasCleanupDayDir; dir == (len(u.Names) > 0) {
-		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("a directory-mode unit names none; a names-mode unit names its exact media")
-	}
 	day, err := time.Parse(time.DateOnly, u.LocalDate)
 	if err != nil || day.Year() < 2020 || day.Year() >= 2028 {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("invalid local date")
@@ -315,8 +373,12 @@ func cleanupDayStatic(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayU
 			return cleanupKeepWindow{}, time.Time{}, nil, errors.New("directory does not name the local date")
 		}
 	}
-	if !cleanupDayOutside(w, day) {
+	// Inside the window only a keep-20 swap naming its raw clips is admissible.
+	if !cleanupDayOutside(w, day) && (!cleanupDaySwap(w, u) || len(u.Names) == 0) {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("day is inside or adjacent to the live keep window")
+	}
+	if dir := cleanupDayModeOf(w, u) == nasCleanupDayDir; dir == (len(u.Names) > 0) {
+		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("a directory-mode unit names none; a names-mode unit names its exact media")
 	}
 	loc, err := time.LoadLocation(w.Timezone)
 	if err == nil && len(u.Names) > 0 {
@@ -364,25 +426,29 @@ const (
 )
 
 // cleanupDayModeOf mirrors the NAS client's cleanup_day_refusal: a
-// non-Keep-Everything plaza day directory is a directory-mode permit, every
-// other layout (flat recordings/<id> directories, and Keep Everything units) is
-// an exact-names permit. Issuing the other mode makes the client refuse. The
-// keep-everything pin is the stream's identity from the authority row, so the
-// mode always agrees with the window the same row names.
+// non-Keep-Everything plaza day directory outside the keep window is a
+// directory-mode permit, every other unit (flat recordings/<id> directories,
+// Keep Everything units, collated days and keep-20 swaps) is an exact-names
+// permit. Issuing the other mode makes the client refuse. The keep-everything
+// pin and the window come from the same authority row.
 func cleanupDayModeOf(w cleanupKeepWindow, u nasCleanupDayUnit) nasCleanupDayMode {
-	if !w.KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) && !cleanupDayCollatedDir.MatchString(u.RelativeDir) {
+	if !w.KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) && !cleanupDayCollatedDir.MatchString(u.RelativeDir) && !cleanupDaySwap(w, u) {
 		return nasCleanupDayDir
 	}
 	return nasCleanupDayNames
 }
 
-// cleanupDayModeOfStream is cleanupDayModeOf without a live window read, for
-// callers that only hold a historical receipt and a stream id (status
-// aggregation): a mode is a function of the layout and the stream's
-// keep-everything identity, never of the window's edges, so the frozen pin's
-// pin answers it exactly.
-func cleanupDayModeOfStream(stream int64, u nasCleanupDayUnit) nasCleanupDayMode {
-	return cleanupDayModeOf(cleanupKeepWindow{StreamID: stream, KeepEverything: cleanupEmbeddedPolicyWindow(stream).KeepEverything}, u)
+// cleanupDayModeOfStream is a historical unit's mode without a live window read
+// (status aggregation). Outside a swap, a mode is a function of the layout and
+// the stream's keep-everything identity, so the frozen pin answers it. A keep-20
+// swap is the one names unit of a non-Keep-Everything plaza day, and only the
+// swap-day release is ever permitted one, so its receipts name that release.
+func cleanupDayModeOfStream(stream int64, u nasCleanupDayStatusUnit) nasCleanupDayMode {
+	swap := len(u.Names) > 0 && slices.ContainsFunc(u.Receipts, func(rc nasCleanupDayReceipt) bool { return rc.ClientVersion == nasSwapDayClientVersion })
+	if !swap && !cleanupEmbeddedPolicyWindow(stream).KeepEverything && cleanupDayPlazaDir.MatchString(u.RelativeDir) && !cleanupDayCollatedDir.MatchString(u.RelativeDir) {
+		return nasCleanupDayDir
+	}
+	return nasCleanupDayNames
 }
 
 // nasCleanupDayEntry is one inventoried file of the unit: a media file or the
@@ -541,30 +607,40 @@ func cleanupDayInventoryCheck(ctx context.Context, q cleanupDayQuerier, w cleanu
 // output is held unless every such output is proven present in R2. A proof with
 // an empty Phase writes no receipt (the pre-filter the preparer and runner ask
 // for); the server's own checks name their phase and receipt every verdict.
-func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client, proof cleanupDayGSSProof) ([]nasCleanupDayEntry, error) {
+func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUnit, store *r2.Client, proof cleanupDayGSSProof) ([]nasCleanupDayEntry, []nasCleanupDayCover, error) {
 	w, day, loc, err := cleanupDayStatic(ctx, q, u)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// A day inside the stream's own Best-14 days is the keep window's seed, so
 	// it is already inside the window above; the ledger refusal stays as an
-	// independent second read of the same authority for KE and non-KE units.
-	if err := cleanupDayBest14(ctx, q, u.StreamID, u.LocalDate); err != nil {
-		return nil, err
+	// independent second read of the same authority for KE and non-KE units. A
+	// keep-20 swap lies inside the window by definition: its named raw clips
+	// leave only against stitched copies on the NAS.
+	swap := cleanupDaySwap(w, u)
+	if !swap {
+		if err := cleanupDayBest14(ctx, q, u.StreamID, u.LocalDate); err != nil {
+			return nil, nil, err
+		}
 	}
 	var held bool
 	if err := q.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13) OR nas_cleanup_day_dir_held($1,$2)`, u.RelativeDir, w.KeepEverything).Scan(&held); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if held {
-		return nil, errors.New("keep20 epoch inactive or delivery path hold in directory")
+		return nil, nil, errors.New("keep20 epoch inactive or delivery path hold in directory")
 	}
 	if cleanupDayCollatedDir.MatchString(u.RelativeDir) {
-		return cleanupDayCollatedCheck(ctx, q, u, w, day, loc, store)
+		entries, err := cleanupDayCollatedCheck(ctx, q, u, w, day, loc, store)
+		return entries, nil, err
+	}
+	named := map[string]int64{}
+	for _, n := range u.Names {
+		named[n.Name] = n.SizeBytes
 	}
 	rows, err := q.Query(ctx, cleanupDayUnitSQL, u.RelativeDir, cleanupDayDirPattern.Replace(u.RelativeDir)+"/%")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	type present struct {
@@ -584,20 +660,25 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		var sidecarPath *string
 		var sidecarSize *int64
 		if err := rows.Scan(&id, &p, &a, &b, &stream, &size, &sidecarPath, &sidecarSize, &catalogued); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if stream == nil || *stream != u.StreamID {
-			return nil, errors.New("catalogued clip in the directory belongs to another stream")
+			return nil, nil, errors.New("catalogued clip in the directory belongs to another stream")
 		}
-		named, ok := cleanupDayFileDate(u.RelativeDir, path.Base(p), loc)
+		date, ok := cleanupDayFileDate(u.RelativeDir, path.Base(p), loc)
 		if !ok {
-			return nil, errors.New("catalogued clip name does not name a local date")
+			return nil, nil, errors.New("catalogued clip name does not name a local date")
 		}
-		if !named.Equal(day) {
+		if !date.Equal(day) {
 			continue
 		}
-		if a == nil || b == nil || !b.After(*a) || a.Before(w.end) && b.After(w.start) {
-			return nil, errors.New("catalogued clip intersects the pinned keep window")
+		// A swap concerns only its named clips: every other clip of the day
+		// stays on the NAS, whatever its holds.
+		if _, ok := named[path.Base(p)]; swap && !ok {
+			continue
+		}
+		if a == nil || b == nil || !b.After(*a) || !swap && a.Before(w.end) && b.After(w.start) {
+			return nil, nil, errors.New("catalogued clip intersects the pinned keep window")
 		}
 		dated = append(dated, id)
 		if size >= 0 {
@@ -609,31 +690,27 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(files) == 0 {
-		return nil, errors.New("no catalogued NAS media in the directory-day")
+		return nil, nil, errors.New("no catalogued NAS media in the directory-day")
 	}
 	// Every 0261 refusal except the GSS hold: incident, delivery source and
 	// delivery path holds, and a live R2 counterpart for Keep Everything.
 	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`, dated, w.KeepEverything).Scan(&held); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if held {
-		return nil, errors.New("catalogued clip is held")
+		return nil, nil, errors.New("catalogued clip is held")
 	}
 	if !w.KeepEverything {
 		gssHeld, err := cleanupDayGSSHeld(ctx, q, store, dated, proof)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(gssHeld) > 0 {
-			return nil, fmt.Errorf("%s: clips %s", nasCleanupDayGSSBlock, nasCleanupClipIDs(gssHeld))
+			return nil, nil, fmt.Errorf("%s: clips %s", nasCleanupDayGSSBlock, nasCleanupClipIDs(gssHeld))
 		}
-	}
-	named := map[string]int64{}
-	for _, n := range u.Names {
-		named[n.Name] = n.SizeBytes
 	}
 	// A directory-mode permit covers the whole directory-day; a names-mode
 	// permit covers only the inventoried files it names, at the inventoried size.
@@ -651,7 +728,7 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// refuses the whole unit, because the owner's rule is "unknown = keep".
 	if w.KeepEverything {
 		if store == nil {
-			return nil, errors.New("R2 unavailable for the Keep Everything survivor check")
+			return nil, nil, errors.New("R2 unavailable for the Keep Everything survivor check")
 		}
 		present := make([]int64, 0, len(files))
 		for _, f := range files {
@@ -659,15 +736,17 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		}
 		keHeld, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(keHeld) > 0 {
-			return nil, fmt.Errorf("%s: clips %s", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld))
+			return nil, nil, fmt.Errorf("%s: clips %s", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld))
 		}
 	}
 	var entries []nasCleanupDayEntry
+	var kept []int64
 	for _, f := range files {
 		if keep(f) {
+			kept = append(kept, f.id)
 			entries = append(entries, f.media)
 			if f.sidecar != nil {
 				entries = append(entries, *f.sidecar)
@@ -675,9 +754,18 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		}
 	}
 	if len(entries) == 0 {
-		return nil, errors.New("no named NAS media in the directory-day")
+		return nil, nil, errors.New("no named NAS media in the directory-day")
 	}
-	return entries, nil
+	if !swap {
+		return entries, nil, nil
+	}
+	// A swap's named raw clips leave only against their stitched copies on the
+	// NAS; the permit carries those covers for the client to check first.
+	covers, err := cleanupDaySwapCovers(ctx, q, kept)
+	if err != nil {
+		return nil, nil, err
+	}
+	return entries, covers, nil
 }
 
 // nasCleanupClipIDs names the clips of one refusal; a day unit holds a handful.
@@ -755,7 +843,7 @@ func (s *Server) handleServiceNASCleanupDayCreate(w http.ResponseWriter, r *http
 	for n, u := range req.Units {
 		// Admission writes the first receipt of each unit's GSS proof; the
 		// unit row does not exist yet, so the receipt names the plan neither.
-		entries, err := cleanupDayCheck(ctx, tx, u, s.r2, cleanupDayGSSProof{Phase: "admission"})
+		entries, _, err := cleanupDayCheck(ctx, tx, u, s.r2, cleanupDayGSSProof{Phase: "admission"})
 		if gotFiles, gotBytes := cleanupDayMedia(entries); err == nil && (gotFiles != u.Files || gotBytes != u.Bytes) {
 			err = fmt.Errorf("catalogued NAS media is %d files, %d bytes", gotFiles, gotBytes)
 		}
@@ -1173,7 +1261,7 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 		}
 		// A directory-mode permit covers the whole directory-day, so the fresh
 		// exact stream-day inventory of that day must be what the permit covers.
-		entries, err := cleanupDayCheck(ctx, tx, p.unit, s.r2, cleanupDayGSSProof{Phase: "enable", PlanID: id, UnitID: p.id})
+		entries, _, err := cleanupDayCheck(ctx, tx, p.unit, s.r2, cleanupDayGSSProof{Phase: "enable", PlanID: id, UnitID: p.id})
 		if err == nil {
 			w, _, _, werr := cleanupDayStatic(ctx, tx, p.unit)
 			if werr != nil {
@@ -1270,6 +1358,10 @@ type nasCleanupDayPermit struct {
 	// DroppedNames counts a Keep Everything unit's named files this permit
 	// leaves on the NAS because their R2 counterpart is no longer live.
 	DroppedNames int64 `json:"dropped_names"`
+	// Covers goes only with a keep-20 swap, and only to nasSwapDayClientVersion:
+	// the stitched outputs the client requires on the NAS at their exact size
+	// before it unlinks any named raw clip.
+	Covers []nasCleanupDayCover `json:"covers,omitempty"`
 }
 
 // cleanupDayConnection admits only nasCleanupDayVersions; older literals never
@@ -1412,23 +1504,38 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			}
 			continue
 		}
-		if len(names) > 0 != (cleanupDayModeOf(permitWindow, nasCleanupDayUnit{RelativeDir: permit.RelativeDir, StreamID: permit.StreamID}) == nasCleanupDayNames) {
+		unit := nasCleanupDayUnit{RelativeDir: permit.RelativeDir, LocalDate: permit.LocalDate, StreamID: permit.StreamID, Files: permit.Files, Bytes: permit.Bytes, Names: names}
+		if len(names) > 0 != (cleanupDayModeOf(permitWindow, unit) == nasCleanupDayNames) {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, nasCleanupDayNamesOnlyBlock); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")
 				return
 			}
 			continue
 		}
-		unit := nasCleanupDayUnit{RelativeDir: permit.RelativeDir, LocalDate: permit.LocalDate, StreamID: permit.StreamID, Files: permit.Files, Bytes: permit.Bytes, Names: names}
+		// Only the swap-day release checks a swap's covers before it unlinks,
+		// so no other release is ever permitted one; like a release mismatch,
+		// the unit stays as it is for that release.
+		if cleanupDaySwap(permitWindow, unit) && req.ClientVersion != nasSwapDayClientVersion {
+			util.WriteError(w, 409, nasCleanupDaySwapClientBlock)
+			return
+		}
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
-		entries, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
+		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
 		if err != nil {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")
 				return
 			}
 			continue
+		}
+		// The check read the window again. A swap is decided by its covers, and
+		// they must agree with the window this permit carries: if the window
+		// moved between the two reads, nothing is permitted now (the unit stays
+		// as it is), so no release ever gets in-window raw without covers.
+		if swap := len(covers) > 0; swap != cleanupDaySwap(permitWindow, unit) || (swap && req.ClientVersion != nasSwapDayClientVersion) {
+			util.WriteError(w, 409, nasCleanupDaySwapWindowBlock)
+			return
 		}
 		committed, err := cleanupDayCommittedBytes(ctx, tx, permit.PlanID, unitID)
 		if err != nil {
@@ -1458,6 +1565,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		permit.UnitID, permit.Token = unitID, hex.EncodeToString(secret)
 		permit.Timezone = permitWindow.Timezone
 		permit.Mode = cleanupDayModeOf(permitWindow, unit)
+		permit.Covers = covers
 		// A release that verifies against its embedded frozen pin is only issued
 		// a permit when the live window equals that pin, so its independent
 		// cleanup_day_refusal reaches the same answer the server did. The bytes
@@ -1604,7 +1712,7 @@ func cleanupDayDeletedMedia(units []nasCleanupDayStatusUnit) (files, bytes int64
 		// A names-mode unit is the one whose permit listed its exact media, and
 		// admission already proved that list matches the mode. A directory-mode
 		// unit names none; its receipts are per attempt.
-		if cleanupDayModeOfStream(u.StreamID, u.nasCleanupDayUnit) == nasCleanupDayNames {
+		if cleanupDayModeOfStream(u.StreamID, u) == nasCleanupDayNames {
 			receipts = nil
 			for i := len(u.Receipts) - 1; i >= 0; i-- {
 				if u.Receipts[i].Outcome != nasCleanupDayRefused {
