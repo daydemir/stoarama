@@ -92,6 +92,7 @@ const (
 	// nasCleanupDaySwapClientBlock: only nasSwapDayClientVersion checks a swap
 	// permit's covers on the NAS before any unlink. The unit is left unchanged.
 	nasCleanupDaySwapClientBlock = "keep-20 swap unit needs the swap-day NAS client release"
+	nasCleanupDaySwapWindowBlock = "keep-20 swap coverage and the permit window disagree; retry"
 )
 
 type nasCleanupDayOutcome string
@@ -1527,6 +1528,14 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 				return
 			}
 			continue
+		}
+		// The check read the window again. A swap is decided by its covers, and
+		// they must agree with the window this permit carries: if the window
+		// moved between the two reads, nothing is permitted now (the unit stays
+		// as it is), so no release ever gets in-window raw without covers.
+		if swap := len(covers) > 0; swap != cleanupDaySwap(permitWindow, unit) || (swap && req.ClientVersion != nasSwapDayClientVersion) {
+			util.WriteError(w, 409, nasCleanupDaySwapWindowBlock)
+			return
 		}
 		committed, err := cleanupDayCommittedBytes(ctx, tx, permit.PlanID, unitID)
 		if err != nil {

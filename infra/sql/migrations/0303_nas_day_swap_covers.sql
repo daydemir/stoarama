@@ -30,5 +30,5 @@ RETURNS TABLE(clip_id bigint, output_id bigint, relative_path text, size_bytes b
   AND NOT EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
   AND NOT EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids)))
  SELECT c.id clip_id,v.id output_id,'joined/'||v.nas_relative_path relative_path,v.size_bytes
- FROM unnest(clips) c(id) JOIN v ON c.id=ANY(v.source_clip_ids)
+ FROM v CROSS JOIN LATERAL unnest(v.source_clip_ids) s(id) JOIN unnest(clips) c(id) ON c.id=s.id
 $$;
