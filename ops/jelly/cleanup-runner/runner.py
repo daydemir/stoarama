@@ -74,11 +74,18 @@ TRIAL_MAX_UNITS = 5
 TRIAL_MAX_BYTES = 10 * 10**9
 DAY_PLAN_DIR = re.compile(r'k(?:day|swap)-([0-9]{8}-[0-9]{6})-s([0-9]+)')
 SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried after this; stitched copies land continuously.
-# A running day plan with no live permit and no unit change for this long holds
-# units the server will not permit now (a halted swap lane, a swap whose re-check
-# keeps retrying, a lane check): it is closed, its never-permitted units are
-# replanned, and its stream sits out picks for SWAP_RECHECK_SEC.
+# A running day plan whose every unit is never permitted or deleted, with no
+# change for this long, holds units the server will not permit now (a halted swap
+# lane, a swap whose re-check keeps retrying, a lane check): it is closed, its
+# never-permitted units are replanned, and swap passes pause for SWAP_RECHECK_SEC
+# so the other lanes get the next picks. A plan with any other permitted unit
+# (partial, in flight, refused) is never closed this way.
 DAY_STALL_SEC = 1800
+
+
+def day_settled(plan):
+    """Every unit was never permitted or finished deleting: closing loses no receipt or halt."""
+    return all(u['attempt'] == 0 or u['state'] == 'deleted' for u in plan['units'])
 AWS = Path.home() / 'aws-cli' / 'aws'
 RESTORE_SAMPLE = 20
 # Bound the entire sample, not just reads which produce output.
@@ -2115,12 +2122,11 @@ class Runner:
         # a stream whose swap pass found none within SWAP_RECHECK_SEC, then walks
         # every lane as before.
         idle = self.__dict__.setdefault('swap_idle', {})
-        stalled = self.__dict__.setdefault('day_stalled', {})
         now = time.monotonic()
-        streams = {sid for sid in streams if now - stalled.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC}
+        paused = now - self.__dict__.get('swap_paused_at', -SWAP_RECHECK_SEC) < SWAP_RECHECK_SEC
         waiting = self.swap_waiting()
         passes = [(sid, True) for sid in sorted(streams)
-                  if sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
+                  if not paused and sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
         for sid, swap in passes + [(sid, False) for sid in sorted(streams)]:
             if self.stopped():
                 return None
@@ -2224,11 +2230,11 @@ class Runner:
                 self.day_finish(p)
                 return
             progress = [(u['state'], u['attempt'], len(u.get('receipts') or [])) for u in p['units']]
-            if progress != seen or any(u['permit_live'] for u in p['units']):
+            if progress != seen or not day_settled(p):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
-                self.__dict__.setdefault('day_stalled', {})[p['units'][0]['stream_id']] = time.monotonic()
-                self.day_finish(p)
+                self.swap_paused_at = time.monotonic()
+                self.day_finish(p, stalled=True)
                 return
             active = self.active()
             require(not active['plans'] and active['batches'] == 0 and active['day_plans'] in ([], [pid]),
@@ -2236,7 +2242,7 @@ class Runner:
             self.save('day_running', day_deleted_files=p['deleted_media_files'], day_deleted_bytes=p['deleted_media_bytes'])
             time.sleep(60)
 
-    def day_finish(self, p):
+    def day_finish(self, p, stalled=False):
         """Pause, let live permits expire with their receipts, then close."""
         pid, state = p['id'], day_state(p, utcnow())
         if p['mode'] == 'enabled':
@@ -2252,6 +2258,8 @@ class Runner:
         require(p['plan_sha256'] == self.status.get('started_day_plan_sha256', p['plan_sha256']), 'day plan digest differs')
         state = day_state(p, utcnow())
         require(state != 'anomaly', 'NAS client refused a permitted directory-day; owner review required')
+        # A unit permitted between the stall read and the pause must have finished.
+        require(not stalled or day_settled(p), 'a stalled day plan has a permitted unit without a deleted receipt; owner review required')
         excluded = dict(self.status.get(DAY_EXCLUSIONS) or {})
         if state == 'absent':
             # The NAS differs from the catalogue for this stream: its day lane

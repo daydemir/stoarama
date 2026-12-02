@@ -2481,9 +2481,31 @@ class DayLoopTests(unittest.TestCase):
                 r.Runner.day_monitor(job, 77)
             self.assertIn('day-plans/77/close', job.events)
             self.assertEqual(job.day['mode'], 'retired')
-            sid = job.day['units'][0]['stream_id']
-            self.assertIn(sid, job.day_stalled)
+            self.assertTrue(hasattr(job, 'swap_paused_at'))
             self.assertIsNone(job.status['current_day_plan'])
+
+    def test_a_stalled_plan_with_a_permitted_unit_is_never_closed_by_the_stall(self):
+        for unit in (dict(state='pending', attempt=1), dict(state='permitted', attempt=1), dict(state='refused', attempt=1)):
+            with self.subTest(**unit), tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), \
+                    patch.object(r.time, 'sleep', side_effect=[None] * 20 + [StopIteration]):
+                job = FakeDayRunner(root)
+                job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+                job.day['units'][0].update(unit, permit_live=False)
+                clock = iter(range(0, 100000, 600))
+                with patch.object(r, 'day_state', return_value='running'), \
+                        patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                    with self.assertRaises(StopIteration):
+                        r.Runner.day_monitor(job, 77)
+                self.assertNotIn('day-plans/77/close', job.events)
+        # A unit permitted between the stall read and the pause stops the close.
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            p = copy.deepcopy(job.day)
+            job.day['units'][0].update(state='pending', attempt=1)
+            with self.assertRaisesRegex(r.Halt, 'stalled day plan'):
+                r.Runner.day_finish(job, p, stalled=True)
+            self.assertNotIn('day-plans/77/close', job.events)
 
     def test_an_absent_refusal_beside_a_partial_unit_stops(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
