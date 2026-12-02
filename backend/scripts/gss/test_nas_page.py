@@ -1,6 +1,8 @@
 """End to end: a page is published only when the NAS server serves every file, and its downloader fetches from the NAS."""
 import functools
 import gzip
+import os
+import shutil
 import hashlib
 import http.server
 import json
@@ -103,6 +105,35 @@ class NASPageTests(unittest.TestCase):
             self.assertIn('2 outputs complete; 0 unavailable or failed', run.stdout)
         for entry in self.files.values():
             self.assertEqual(hashlib.sha256((destination / entry['path']).read_bytes()).hexdigest(), entry['sha256'])
+
+    @unittest.skipUnless(shutil.which('node'), 'renders the page script with node')
+    def test_the_pages_one_line_command_downloads_and_verifies(self):
+        self.assertEqual(self.build(), 0)
+        site = self.root / 'site'
+        static, page = serve(functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site)))
+        self.addCleanup(static.server_close)
+        self.addCleanup(static.shutdown)
+        render = r"""
+const fs = require('fs'), html = fs.readFileSync(process.argv[1], 'utf8'), cells = [];
+const data = html.match(/<script type="application\/json" id="delivery">([\s\S]*?)<\/script>/)[1];
+const js = html.match(/<script>\n([\s\S]*?)<\/script>/)[1];
+global.location = {href: process.argv[2] + '/index.html'};
+global.navigator = {};
+global.document = {getElementById: () => ({textContent: data}), createElement: () => ({}),
+  querySelectorAll: () => [{dataset: {stream: '444'}, append: code => cells.push(code.textContent)}]};
+eval(js);
+process.stdout.write(cells[0]);
+"""
+        command = subprocess.run(['node', '-e', render, str(site / 'index.html'), page], capture_output=True, text=True, check=True).stdout
+        self.assertTrue(command.startswith('python3 -c '), command)
+        work = self.root / 'researcher'
+        work.mkdir()
+        env = dict(os.environ, PATH=os.path.dirname(sys.executable) + os.pathsep + os.environ['PATH'])
+        run = subprocess.run(command, shell=True, cwd=work, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        for entry in self.files.values():
+            self.assertEqual(hashlib.sha256((work / 'dataset' / entry['path']).read_bytes()).hexdigest(), entry['sha256'])
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ['dataset'])  # no temp file left or needed
 
     def test_refuses_to_publish_unless_every_file_is_served(self):
         missing = self.files['2']['path']

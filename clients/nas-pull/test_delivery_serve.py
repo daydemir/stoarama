@@ -172,6 +172,33 @@ class ServerTests(DeliveryServeTestCase):
         self.assertEqual(response.status, 200)
         self.assertLess(received, len(big) // 2)
 
+    def test_off_closes_open_connections_mid_chunk(self):
+        big = os.urandom(32 * 1024 * 1024)
+        (self.clips / "joined/big.mp4").write_bytes(big)
+        sha = hashlib.sha256(big).hexdigest()
+        self.delivery.files = dict(self.delivery.files, **{"big.mp4": pull.DeliveryFile("joined/big.mp4", len(big), sha)})
+        self.before = snapshot(self.clips)
+        with mock.patch.object(pull, "DELIVERY_SEND_CHUNK", len(big)):  # one chunk: only closing the socket can cut it
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request("GET", "/v1/%s/big.mp4" % sha)
+            response = connection.getresponse()
+            received = len(response.read(1024 * 1024))
+            self.delivery.refuse()
+            self.delivery.serve_until = pull.time.monotonic() + 600
+            started = pull.time.monotonic()
+            try:
+                while True:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    pull.time.sleep(0.01)  # a slow reader
+            except (http.client.IncompleteRead, ConnectionError) as short:
+                received += len(getattr(short, "partial", b""))
+            connection.close()
+        self.assertLess(received, len(big) // 2)
+        self.assertLess(pull.time.monotonic() - started, 5)
+
     def test_a_stalled_receiver_times_out(self):
         self.assertEqual(pull.DeliveryRequestHandler.timeout, pull.DELIVERY_SOCKET_TIMEOUT_SEC)
         big = os.urandom(32 * 1024 * 1024)
@@ -309,13 +336,17 @@ class MemoryTunnelLinuxTests(unittest.TestCase):
             self.assertEqual(process.stdout.read(), b"from-memory\n")
         self.assertEqual(process.wait(10), 0)
 
-    def test_stale_tunnel_is_stopped_and_reaped_and_nothing_else(self):
-        # Two commands keep the memory-run shell itself alive as the parent of sleep.
+    def test_stale_tunnel_without_an_owner_is_stopped_and_reaped_and_nothing_else(self):
+        # As after a self-update: our child, but no Popen object owns it. Two commands keep the
+        # memory-run shell itself alive as the parent of sleep.
         binary = pull.memory_file(pull.FRPC_MEMORY_NAME, Path("/bin/sh").read_bytes())
         try:
-            tunnel = subprocess.Popen([pull.PROC_FD % binary, "-c", "sleep 20; :"], pass_fds=(binary,))
+            os.set_inheritable(binary, True)
+            path = pull.PROC_FD % binary
+            pid = os.posix_spawn(path, [path, "-c", "sleep 20; :"], dict(os.environ))
         finally:
             os.close(binary)
+        tunnel = SimpleNamespace(pid=pid)
         bystander = subprocess.Popen(["sleep", "30"])
         self.addCleanup(bystander.wait)
         self.addCleanup(bystander.kill)
@@ -359,7 +390,7 @@ class LoopTests(DeliveryServeTestCase):
 
         stop.wait = wait
         patches = [mock.patch.object(pull, "request_json", side_effect=[settings] if isinstance(settings, dict) else settings),
-                   mock.patch.object(pull, "fetch_delivery_map", return_value=mapped or self.map_body(self.entry())),
+                   mock.patch.object(pull, "fetch_delivery_map", **({"side_effect": mapped} if isinstance(mapped, list) else {"return_value": mapped or self.map_body(self.entry())})),
                    mock.patch.object(pull, "log", side_effect=lambda level, message: logs.append((level, message))),
                    mock.patch.object(pull, "DELIVERY_SERVE_PORT", 0)]
         if frpc is not None:
@@ -407,6 +438,21 @@ class LoopTests(DeliveryServeTestCase):
         self.assertIn(TOKEN, memory["stoarama-frpc-config"].decode())
         self.assertEqual(snapshot(self.root), before)  # no file in clips or state was added, removed or changed
         self.assertFalse(any(TOKEN in message for _, message in logs))
+
+    def test_a_map_that_cannot_refresh_expires(self):
+        states, seen = [], []
+        real_state = pull.DeliveryState
+
+        def state(output_dir):
+            states.append(real_state(output_dir))
+            return states[-1]
+
+        with mock.patch.object(pull, "DeliveryState", side_effect=state), mock.patch.object(pull, "DELIVERY_MAP_REFRESH_SEC", 0), \
+                mock.patch.object(pull, "DELIVERY_MAP_MAX_AGE_SEC", -1):
+            logs = self.run_loop([{"mode": "check"}] * 2, mapped=[self.map_body(self.entry()), RuntimeError("map down")], polls=2,
+                                 on_wait=lambda poll: seen.append(len(states[0].files)))
+        self.assertEqual(seen, [1, 0])
+        self.assertIn(("ERROR", "delivery-serve map older than -1 s: serving nothing until a refresh succeeds"), logs)
 
     def test_switching_off_closes_the_server_even_when_the_stale_scan_fails(self):
         events, servers, started = [], [], []

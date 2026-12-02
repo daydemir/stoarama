@@ -53719,9 +53719,10 @@ class DeliveryServeMode(Enum):
 DELIVERY_SERVE_POLL_SEC = 120
 DELIVERY_SERVE_CONFIRM_SEC = 600  # serving stops when the switch goes unconfirmed this long
 DELIVERY_MAP_REFRESH_SEC = 3600
+DELIVERY_MAP_MAX_AGE_SEC = 2 * DELIVERY_MAP_REFRESH_SEC  # past this, failed refreshes serve nothing
 DELIVERY_MAP_READ_LIMIT = 64 * 1024 * 1024
 DELIVERY_SEND_CHUNK = 8 * 1024 * 1024  # each chunk rechecks the switch, so off cuts transfers in flight
-DELIVERY_SOCKET_TIMEOUT_SEC = 60  # a stalled receiver cannot hold a chunk open longer
+DELIVERY_SOCKET_TIMEOUT_SEC = 60  # idle limit for a connection's reads and writes
 DELIVERY_SERVE_PORT = 18787
 DELIVERY_RELAY_REMOTE_PORT = 8080
 DELIVERY_URL = re.compile(r"/v1/([0-9a-f]{64})/([^?#]+)(?:\?[^#]*)?")
@@ -53848,10 +53849,27 @@ class DeliveryState:
         self.files = {}
         self.serve_until = 0.0
         self.epoch = 0
+        self.connections = set()
+        self.lock = threading.Lock()
+
+    def track(self, connection):
+        with self.lock:
+            self.connections.add(connection)
+
+    def untrack(self, connection):
+        with self.lock:
+            self.connections.discard(connection)
 
     def refuse(self):
-        self.serve_until = 0.0
-        self.epoch += 1
+        with self.lock:
+            self.serve_until = 0.0
+            self.epoch += 1
+            connections = list(self.connections)
+        for connection in connections:  # cut transfers mid-chunk, however slowly the receiver reads
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed
 
     def serving(self, epoch):
         return epoch == self.epoch and time.monotonic() < self.serve_until
@@ -53883,6 +53901,16 @@ class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
+
+    def setup(self):
+        super().setup()
+        self.server.delivery.track(self.connection)
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.server.delivery.untrack(self.connection)
 
     def empty(self, status, headers=()):
         self.send_response(status)
@@ -54160,6 +54188,9 @@ def delivery_serve_loop(cfg, stop_event):
                     log("INFO", "delivery-serve mode=%s generation=%s %s" % (mode.value, generation, " ".join("%s=%d" % item for item in report.items())))
                 except Exception as exc:
                     log("WARN", "delivery-serve map refresh failed: %s" % exc)
+                    if mapped_at is not None and time.monotonic() - mapped_at > DELIVERY_MAP_MAX_AGE_SEC:
+                        serve.state.files, mapped_at = {}, None
+                        log("ERROR", "delivery-serve map older than %d s: serving nothing until a refresh succeeds" % DELIVERY_MAP_MAX_AGE_SEC)
             try:
                 if mode is DeliveryServeMode.SERVE:
                     serve.start(relay)

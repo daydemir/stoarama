@@ -83,17 +83,25 @@ plan, so the relay keeps a public IP that only CloudFront can reach. Sources:
 relay token) live only in in-memory files (`memfd`), and frpc runs from them. No path under `/state`
 or `/clips` is created, changed or removed.
 
-**What "stop" means.** Switching to `off` or `check`, or 10 minutes without a confirmed switch, makes
-the NAS refuse new requests and cut every transfer in flight within one 8 MiB chunk, even if frpc
-could not be killed and even if serving resumes before that chunk returns. A receiver that stalls
-holds a chunk at most 60 seconds. `off` and `check` also kill frpc. Neither stops CloudFront from
+**Deletes, anywhere.** Nothing in this feature deletes on the NAS, in R2 or in the database. Off the
+NAS:
+- The page build removes nothing. A failed write leaves its `.nas-page-*` staging folder for inspection.
+- The researcher's one-liner runs the hash-checked downloader in memory, with no temp file.
+- The downloader itself, shared with today's page, finishes each file on the researcher's machine by
+  linking its verified partial to the final name and removing that partial.
+
+**What "stop" means.** Switching to `off` or `check` makes the NAS refuse new requests and close
+every open download connection at once, even if frpc could not be killed. Ten minutes without a
+confirmed switch does the same at the next poll. Until then the server refuses new requests and stops
+each transfer at its next 8 MiB chunk. `off` and `check` also kill frpc. Neither stops CloudFront from
 delivering bytes it has already fetched or cached: revoking those takes a CloudFront invalidation.
 
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`
 or `serve`. `check` makes the NAS fetch the map and report what is present, and serve nothing.
 `off` stops the server and the tunnel within one poll (2 minutes). Once the switch has gone unconfirmed
 for 10 minutes, the server itself answers 503 to every request, however long the loop is blocked.
-The map refreshes hourly. A leftover frpc from an earlier client image (a self-update execs in
+The map refreshes hourly. If refreshes keep failing for two hours, the NAS serves nothing until one
+succeeds. A leftover frpc from an earlier client image (a self-update execs in
 place, and the client is the container's PID 1) is still the client's child. On every `off` or
 `check` poll, and before each tunnel start, the client stops and reaps any child running the memory
 frpc. It never signals a process that is not its own child, so a reused pid can't be hit. The scan runs
