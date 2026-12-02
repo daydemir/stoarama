@@ -16,6 +16,7 @@ import hmac
 import html
 import http.client
 import http.cookies
+import http.server
 import io
 import json
 import math
@@ -70,8 +71,18 @@ LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
 # the stitched outputs holding its clips. Only this release reads covers, and it
 # unlinks nothing unless every cover is on the NAS at its exact size.
 SWAP_DAY_CLIENT_VERSION = "r2-copy-v8-swap-day"
-# Both releases verify a day permit against its own live keep window.
-NAS_LIVE_WINDOW_DAY_VERSIONS = frozenset((LIVE_WINDOW_DAY_CLIENT_VERSION, SWAP_DAY_CLIENT_VERSION))
+# The floor-1tb release is the swap-day release with a 1 TB R2 copy floor
+# (Deniz, 2026-12-02); everything else is exactly swap-day's.
+FLOOR_1TB_CLIENT_VERSION = "r2-copy-v8-floor-1tb"
+# The served-copy release is the floor-1tb release that also copies `served`
+# items: files the live GSS delivery serves with no catalogue route to the NAS,
+# written to joined/<batch>/<served path> (Deniz, 2026-12-02: the NAS must hold
+# every served file before the website moves). Everything else is floor-1tb's.
+SERVED_COPY_CLIENT_VERSION = "r2-copy-v8-served-copy"
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION,))
+NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION, SERVED_COPY_CLIENT_VERSION))
+# These releases verify a day permit against its own live keep window.
+NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
@@ -323,7 +334,7 @@ DIAGNOSTIC_MAX_DEPTH = 32
 DIAGNOSTIC_TRUNCATED = " [TRUNCATED]"
 CLIENT_LOG_UPLOAD_SEC = 300
 CLIENT_LOG_LEVELS = ("WARN", "WARNING", "ERROR", "CRITICAL")
-CLIENT_LOG_TOPICS = re.compile(r"cleanup|replay|lease|quarantin|V85|stitch|R2 fast copy", re.IGNORECASE)
+CLIENT_LOG_TOPICS = re.compile(r"cleanup|replay|lease|quarantin|V85|stitch|R2 fast copy|delivery-serve", re.IGNORECASE)
 # Keep normalization and redaction rules in sync with server_nas_client_logs.go;
 # both suites load testdata/nas_diagnostic_redaction.json.
 # Scan each name token only from its start. The marker lookahead and the
@@ -19721,7 +19732,7 @@ def cleanup_day_refusal(permit, pins, now):
 
 def cleanup_day_swap(permit):
     """A keep-20 swap: a permit with covers, which only the swap-day release reads."""
-    return CLIENT_VERSION == SWAP_DAY_CLIENT_VERSION and permit.get("covers") is not None
+    return CLIENT_VERSION in NAS_SWAP_DAY_VERSIONS and permit.get("covers") is not None
 
 
 def cleanup_day_cover_refusal(root, covers):
@@ -19973,7 +19984,7 @@ def cleanup_day_valid_scope(permit):
     """dir mode carries no entries; names mode carries plain media/sidecar names with sizes.
     The swap-day release also takes covers, only on a names-mode permit."""
     mode, entries = permit.get("mode"), permit.get("entries")
-    if CLIENT_VERSION == SWAP_DAY_CLIENT_VERSION and "covers" in permit:
+    if CLIENT_VERSION in NAS_SWAP_DAY_VERSIONS and "covers" in permit:
         covers = permit["covers"]
         if not (mode == CleanupDayMode.NAMES.value and isinstance(covers, list) and covers
                 and all(map(cleanup_day_valid_cover, covers))):
@@ -53703,6 +53714,524 @@ def mark_capacity_blocked_audit_healthy(cfg, runtime, storage_checked, audit_rep
     return True
 
 
+# Serving GSS delivery from the NAS (docs/NAS_DELIVERY_SERVE.md). Read and
+# download only: the API holds the one switch (off/check/serve), the relay
+# settings and the delivery-name -> NAS-path map. A URL is looked up in that map
+# and never joined into a filesystem path; the server answers GET and HEAD on
+# loopback only and opens files read-only; frpc forwards that one port to SCL's
+# relay. Nothing here writes, renames or deletes under the clips root.
+class DeliveryServeMode(Enum):
+    OFF = "off"
+    CHECK = "check"
+    SERVE = "serve"
+
+
+DELIVERY_SERVE_POLL_SEC = 120
+DELIVERY_SERVE_CONFIRM_SEC = 600  # serving stops when the switch goes unconfirmed this long
+DELIVERY_MAP_REFRESH_SEC = 3600
+DELIVERY_MAP_MAX_AGE_SEC = 2 * DELIVERY_MAP_REFRESH_SEC  # past this, failed refreshes serve nothing
+DELIVERY_MAP_READ_LIMIT = 64 * 1024 * 1024
+DELIVERY_SEND_CHUNK = 8 * 1024 * 1024  # each chunk rechecks the switch, so off cuts transfers in flight
+DELIVERY_SOCKET_TIMEOUT_SEC = 60  # idle limit for a connection's reads and writes
+DELIVERY_WATCH_SEC = 5  # the deadline watchdog's period
+DELIVERY_SERVE_PORT = 18787
+DELIVERY_RELAY_REMOTE_PORT = 8080
+DELIVERY_URL = re.compile(r"/v1/([0-9a-f]{64})/([^?#]+)(?:\?[^#]*)?")
+DELIVERY_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
+DELIVERY_RELAY_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+DELIVERY_RELAY_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{16,256}")  # nothing TOML or frp's config template would interpret
+FRPC_VERSION = "0.71.1"
+FRPC_ARCHIVE_URL = "https://github.com/fatedier/frp/releases/download/v0.71.1/frp_0.71.1_linux_amd64.tar.gz"
+FRPC_ARCHIVE_SHA256 = "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803"
+FRPC_BINARY_SHA256 = "35c6054d4549bbcf2f02875543895fd9e44c2aae2925f61cd8ff5a693703c28b"
+FRPC_ARCHIVE_LIMIT = 64 * 1024 * 1024
+FRPC_MEMORY_NAME = "stoarama-frpc"  # unversioned, so a later pin still finds an older stale tunnel
+FRPC_EXE = "/memfd:%s (deleted)" % FRPC_MEMORY_NAME  # how /proc/<pid>/exe names an frpc run from memory
+PROC_FD = "/proc/self/fd/%d"
+
+
+class DeliveryFile(NamedTuple):
+    nas_path: str
+    size_bytes: int
+    sha256: str
+
+
+def delivery_serve_settings(body):
+    """(mode, relay) from the API switch; relay is (addr, token) only when serving."""
+    mode = DeliveryServeMode(body["mode"])
+    if mode is not DeliveryServeMode.SERVE:
+        return mode, None
+    addr, token = body["relay"]["addr"], body["relay"]["token"]
+    host, _, port = str(addr).rpartition(":")
+    if not DELIVERY_RELAY_HOST.fullmatch(host) or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError("invalid delivery relay address")
+    if not isinstance(token, str) or not DELIVERY_RELAY_TOKEN.fullmatch(token):
+        raise ValueError("invalid delivery relay token")
+    return mode, (addr, token)
+
+
+def delivery_nas_path_valid(path):
+    return (isinstance(path, str) and 0 < len(path) <= 4096 and not path.startswith("/")
+            and "\\" not in path and "\0" not in path and posixpath.normpath(path) == path
+            and path != ".." and not path.startswith("../"))
+
+
+def delivery_map(output_dir, body):
+    """(generation, {delivery path: DeliveryFile}, report): served files on the NAS by path and size."""
+    generation = body["generation"]
+    if not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{32}", generation):
+        raise ValueError("invalid delivery generation")
+    files, seen = {}, set()
+    report = {"served": 0, "present": 0, "missing": 0, "unmapped": 0, "present_bytes": 0, "missing_bytes": 0}
+    for entry in body["files"]:
+        path, sha, size, candidates = entry["path"], entry["sha256"], entry["size_bytes"], entry["nas_paths"]
+        if (not isinstance(path, str) or not path or path in seen or not isinstance(sha, str)
+                or not re.fullmatch("[0-9a-f]{64}", sha) or type(size) is not int or size <= 0
+                or not isinstance(candidates, list) or not all(delivery_nas_path_valid(c) for c in candidates)):
+            raise ValueError("invalid delivery map entry")
+        seen.add(path)
+        report["served"] += 1
+        found = None
+        for candidate in candidates:
+            # The same link-refusing open the server uses, so both count the same files.
+            try:
+                os.close(open_delivery_file(output_dir, DeliveryFile(candidate, size, sha)))
+            except OSError:
+                continue
+            found = candidate
+            break
+        if found is None:
+            report["missing"] += 1
+            report["missing_bytes"] += size
+            report["unmapped"] += not candidates
+            continue
+        files[path] = DeliveryFile(found, size, sha)
+        report["present"] += 1
+        report["present_bytes"] += size
+    return generation, files, report
+
+
+def open_delivery_file(output_dir, entry):
+    """A read-only descriptor for entry's file, opened one component at a time without following any link."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    directory = os.open(output_dir, flags | os.O_DIRECTORY)
+    try:
+        *parents, name = entry.nas_path.split("/")
+        for part in parents:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        descriptor = os.open(name, flags | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    info = os.fstat(descriptor)
+    if not stat_module.S_ISREG(info.st_mode) or info.st_size != entry.size_bytes:
+        os.close(descriptor)
+        raise FileNotFoundError(entry.nas_path)
+    return descriptor
+
+
+def delivery_range(header, size):
+    """(status, start, end) for at most one byte range; a range this cannot read whole serves the full file."""
+    match = DELIVERY_RANGE.fullmatch((header or "").strip())
+    if match is None or match[1] == match[2] == "":
+        return 200, 0, size - 1
+    if match[1] == "":
+        suffix = int(match[2])
+        return (206, max(0, size - suffix), size - 1) if suffix else (416, 0, 0)
+    start = int(match[1])
+    if start >= size:
+        return 416, 0, 0
+    end = int(match[2]) if match[2] else size - 1
+    if end < start:
+        return 200, 0, size - 1
+    return 206, start, min(end, size - 1)
+
+
+class DeliveryState:
+    """The served map; the switch loop replaces files whole, request threads only read it.
+
+    serve_until is the monotonic deadline of the last serve confirmation: past
+    it every request gets 503, however long the switch loop is blocked. epoch
+    changes on every refusal, so a transfer begun before an off is cut even
+    if serving resumes before its current chunk returns."""
+    def __init__(self, output_dir):
+        self.output_dir = output_dir
+        self.files = {}
+        self.serve_until = 0.0
+        self.epoch = 0
+        self.connections = set()
+        self.lock = threading.Lock()
+
+    def track(self, connection):
+        with self.lock:
+            self.connections.add(connection)
+
+    def untrack(self, connection):
+        with self.lock:
+            self.connections.discard(connection)
+
+    def confirm(self, until):
+        with self.lock:
+            self.serve_until = until
+
+    def refuse(self):
+        with self.lock:
+            self.refuse_locked()
+
+    def refuse_locked(self):
+        # Under the lock: a handler untracks before its socket closes, so no descriptor here can be reused.
+        self.serve_until = 0.0
+        self.epoch += 1
+        for connection in self.connections:  # cut transfers mid-chunk, however slowly the receiver reads
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already shut down
+
+    def watch(self, stop):
+        """Refuse once the serve deadline passes, even while the switch loop is blocked."""
+        while not stop.wait(DELIVERY_WATCH_SEC):
+            with self.lock:  # checked with confirm's lock, so a fresh confirmation is never refused
+                if self.serve_until and time.monotonic() >= self.serve_until:
+                    self.refuse_locked()
+
+    def serving(self, epoch):
+        return epoch == self.epoch and time.monotonic() < self.serve_until
+
+
+def send_range(connection, source, offset, remaining, serving):
+    """Send source bytes [offset, offset + remaining) in chunks while serving() holds; False when cut."""
+    while remaining:
+        if not serving():
+            return False
+        sent = connection.sendfile(source, offset, min(remaining, DELIVERY_SEND_CHUNK))
+        if sent == 0:
+            raise ConnectionError("delivery file ended early")
+        offset, remaining = offset + sent, remaining - sent
+    return True
+
+
+class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = DELIVERY_SOCKET_TIMEOUT_SEC
+    server_version = "stoarama-nas-delivery"
+    sys_version = ""
+
+    def __getattr__(self, name):
+        # Every method other than GET and HEAD, known or not, is refused before any disk access.
+        if name.startswith("do_"):
+            return self.refuse
+        raise AttributeError(name)
+
+    def log_message(self, format, *args):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.server.delivery.track(self.connection)
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.server.delivery.untrack(self.connection)
+
+    def empty(self, status, headers=()):
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def refuse(self):
+        self.empty(405, (("Allow", "GET, HEAD"),))
+
+    def do_HEAD(self):
+        self.answer(False)
+
+    def do_GET(self):
+        self.answer(True)
+
+    def lookup(self):
+        match = DELIVERY_URL.fullmatch(self.path)
+        if match is None:
+            return None
+        try:
+            name = urllib.parse.unquote(match[2], errors="strict")
+        except UnicodeDecodeError:
+            return None
+        entry = self.server.delivery.files.get(name)
+        return entry if entry is not None and entry.sha256 == match[1] else None
+
+    def answer(self, body):
+        delivery = self.server.delivery
+        epoch = delivery.epoch
+        if not delivery.serving(epoch):
+            return self.empty(503)
+        entry = self.lookup()
+        if entry is None:
+            return self.empty(404)
+        try:
+            descriptor = open_delivery_file(self.server.delivery.output_dir, entry)
+        except OSError:
+            return self.empty(404)
+        with os.fdopen(descriptor, "rb") as source:
+            status, start, end = delivery_range(self.headers.get("Range"), entry.size_bytes)
+            if status == 416:
+                return self.empty(416, (("Content-Range", "bytes */%d" % entry.size_bytes),))
+            self.send_response(status)
+            self.send_header("Content-Type", "video/mp4" if entry.nas_path.endswith(".mp4") else "application/octet-stream")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", '"%s"' % entry.sha256)
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            if status == 206:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, entry.size_bytes))
+            self.end_headers()
+            if body:
+                self.wfile.flush()
+                if not send_range(self.connection, source, start, end - start + 1, lambda: delivery.serving(epoch)):
+                    self.close_connection = True  # switched off or unconfirmed mid-transfer: cut it short
+
+
+class DeliveryServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, delivery, port):
+        self.delivery = delivery
+        super().__init__(("127.0.0.1", port), DeliveryRequestHandler)
+
+    def handle_error(self, request, client_address):
+        pass  # a download the researcher cancels is not a client error
+
+
+def frpc_binary():
+    """The pinned frpc's bytes, fetched and checked by the archive's and the binary's sha256."""
+    with urllib.request.urlopen(FRPC_ARCHIVE_URL, timeout=HTTP_TIMEOUT_SEC) as response:
+        archive = response.read(FRPC_ARCHIVE_LIMIT + 1)
+    if len(archive) > FRPC_ARCHIVE_LIMIT or hashlib.sha256(archive).hexdigest() != FRPC_ARCHIVE_SHA256:
+        raise RuntimeError("frpc archive checksum mismatch")
+    import tarfile
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+        data = bundle.extractfile(bundle.getmember("frp_%s_linux_amd64/frpc" % FRPC_VERSION)).read()
+    if hashlib.sha256(data).hexdigest() != FRPC_BINARY_SHA256:
+        raise RuntimeError("frpc binary checksum mismatch")
+    return data
+
+
+def memory_file(name, data):
+    """A read-only descriptor of an in-memory file (memfd) holding data. Nothing is written to any disk."""
+    writable = os.memfd_create(name)
+    try:
+        with open(writable, "wb", closefd=False) as output:
+            output.write(data)
+        # Exec may refuse a file still open for writing, so hand out a read-only reopen.
+        return os.open(PROC_FD % writable, os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(writable)
+
+
+def frpc_process(binary, config):
+    """Run frpc from in-memory files; the child inherits both descriptors at the same numbers."""
+    return subprocess.Popen([PROC_FD % binary, "-c", PROC_FD % config], pass_fds=(binary, config),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def frpc_config(relay):
+    host, _, port = relay[0].rpartition(":")
+    return "\n".join((
+        "serverAddr = %s" % json.dumps(host),
+        "serverPort = %d" % int(port),
+        "loginFailExit = false",
+        'auth.method = "token"',
+        "auth.token = %s" % json.dumps(relay[1]),
+        "transport.tls.enable = true",
+        'log.to = "console"',
+        'log.level = "warn"',
+        "",
+        "[[proxies]]",
+        'name = "gss-delivery"',
+        'type = "tcp"',
+        'localIP = "127.0.0.1"',
+        "localPort = %d" % DELIVERY_SERVE_PORT,
+        "remotePort = %d" % DELIVERY_RELAY_REMOTE_PORT,
+        "",
+    )).encode("ascii")
+
+
+def proc_parent(pid):
+    with open("/proc/%d/stat" % pid, "rb") as stat:
+        return int(stat.read().rsplit(b")", 1)[1].split()[1])
+
+
+def stop_child(pid):
+    """SIGTERM a child of this process, then reap it (SIGKILL after 10 seconds)."""
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    while os.waitpid(pid, os.WNOHANG)[0] == 0:
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return
+        time.sleep(0.1)
+
+
+def stop_stale_frpc():
+    """Stop and reap any memory-run frpc that is our child but not our current tunnel.
+
+    The client is the container's PID 1 and self-updates by execve in place, so an frpc an
+    earlier image started is still our child. A child's pid cannot be reused until it is
+    reaped, and this process reaps no child it did not start, so the pid matched here is that
+    frpc until stop_child reaps it. Processes that are not our children are never signalled.
+    Callers stop their own tunnel first, so every match is stale.
+    """
+    try:
+        names = os.listdir("/proc")
+    except FileNotFoundError:
+        return
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            stale = proc_parent(pid) == os.getpid() and os.readlink("/proc/%d/exe" % pid) == FRPC_EXE
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited (or a zombie) during the scan
+        if stale:
+            stop_child(pid)
+
+
+class DeliveryServe:
+    """The read-only server and the frpc tunnel; only the switch loop calls this."""
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.state = DeliveryState(cfg.output_dir)
+        self.server = None
+        self.tunnel = None
+        self.relay = None
+        self.binary = None  # read-only memfd of the verified frpc, fetched once per process
+
+    def start(self, relay):
+        if self.server is not None and self.tunnel is not None and self.tunnel.poll() is None and relay == self.relay:
+            return
+        self.stop_tunnel()
+        stop_stale_frpc()  # before the server opens, so no earlier tunnel ever reaches it
+        if self.server is None:
+            self.server = DeliveryServer(self.state, DELIVERY_SERVE_PORT)
+            threading.Thread(target=self.server.serve_forever, daemon=True, name="nas-delivery-server").start()
+        if self.binary is None:
+            self.binary = memory_file(FRPC_MEMORY_NAME, frpc_binary())
+        CLIENT_LOG_RING.add_secrets([relay[1]])
+        config = memory_file("stoarama-frpc-config", frpc_config(relay))
+        try:
+            self.tunnel = frpc_process(self.binary, config)
+        finally:
+            os.close(config)  # frpc holds its own copy
+        self.relay = relay
+        threading.Thread(target=self.relay_tunnel_log, args=(self.tunnel, relay[1]), daemon=True, name="nas-delivery-frpc-log").start()
+
+    @staticmethod
+    def relay_tunnel_log(process, token):
+        # Redact before log() prints: stdout is not covered by the ring's redaction.
+        with process.stdout:
+            for line in process.stdout:
+                log("WARN", "delivery-serve frpc: %s" % line.decode("utf-8", "replace").replace(token, "[REDACTED]").strip()[:500])
+
+    def stop_tunnel(self):
+        # Keep the reference until the tunnel is reaped: dropping it would let Popen's own
+        # cleanup reap the pid at any time, racing the stale scan. If this raises, callers
+        # skip the stale scan and never open the server, and the next poll retries.
+        if self.tunnel is None:
+            return
+        self.tunnel.terminate()
+        try:
+            self.tunnel.wait(10)
+        except subprocess.TimeoutExpired:
+            self.tunnel.kill()
+            self.tunnel.wait()
+        self.tunnel = None
+        self.relay = None
+
+    def stop(self):
+        self.state.refuse()
+        try:
+            self.stop_tunnel()
+            stop_stale_frpc()
+        finally:  # the server closes even when tunnel cleanup fails
+            server, self.server = self.server, None
+            if server is not None:
+                try:
+                    server.shutdown()
+                finally:
+                    server.server_close()
+
+
+def fetch_delivery_map(cfg):
+    request = urllib.request.Request(cfg.api_base + "/account/connections/delivery-serve/map", headers={
+        "Authorization": "Bearer " + cfg.api_key, "User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        raw = response.read(DELIVERY_MAP_READ_LIMIT + 1)
+        if response.headers.get("Content-Encoding") == "gzip":
+            inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            raw = inflater.decompress(raw, DELIVERY_MAP_READ_LIMIT + 1)
+            if inflater.unconsumed_tail:
+                raw += b"\0"
+    if len(raw) > DELIVERY_MAP_READ_LIMIT:
+        raise RuntimeError("delivery map exceeds its bound")
+    return json.loads(raw)
+
+
+def delivery_serve_loop(cfg, stop_event):
+    """Follow the API switch: off stops everything; check refreshes and reports the map; serve also serves it."""
+    serve = DeliveryServe(cfg)
+    mode, relay, confirmed_at, mapped_at = DeliveryServeMode.OFF, None, time.monotonic(), None
+    watching = threading.Event()
+    threading.Thread(target=serve.state.watch, args=(watching,), daemon=True, name="nas-delivery-deadline").start()
+    try:
+        while not stop_event.is_set():
+            try:
+                mode, relay = delivery_serve_settings(request_json(cfg, "GET", "/account/connections/delivery-serve"))
+                confirmed_at = time.monotonic()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:  # an API without this switch: off
+                    mode, relay, confirmed_at = DeliveryServeMode.OFF, None, time.monotonic()
+                else:
+                    log("WARN", "delivery-serve switch unavailable: HTTP %d" % exc.code)
+            except Exception as exc:
+                log("WARN", "delivery-serve switch unavailable: %s" % exc)
+            if time.monotonic() - confirmed_at > DELIVERY_SERVE_CONFIRM_SEC:
+                mode, relay = DeliveryServeMode.OFF, None
+            if mode is DeliveryServeMode.SERVE:
+                serve.state.confirm(confirmed_at + DELIVERY_SERVE_CONFIRM_SEC)
+            else:
+                serve.state.refuse()
+            if mode is DeliveryServeMode.OFF:
+                serve.state.files, mapped_at = {}, None
+            elif mapped_at is None or time.monotonic() - mapped_at >= DELIVERY_MAP_REFRESH_SEC:
+                try:
+                    generation, serve.state.files, report = delivery_map(cfg.output_dir, fetch_delivery_map(cfg))
+                    mapped_at = time.monotonic()
+                    log("INFO", "delivery-serve mode=%s generation=%s %s" % (mode.value, generation, " ".join("%s=%d" % item for item in report.items())))
+                except Exception as exc:
+                    log("WARN", "delivery-serve map refresh failed: %s" % exc)
+                    if mapped_at is not None and time.monotonic() - mapped_at > DELIVERY_MAP_MAX_AGE_SEC:
+                        serve.state.files, mapped_at = {}, None
+                        log("ERROR", "delivery-serve map older than %d s: serving nothing until a refresh succeeds" % DELIVERY_MAP_MAX_AGE_SEC)
+            try:
+                if mode is DeliveryServeMode.SERVE:
+                    serve.start(relay)
+                else:
+                    serve.stop()
+            except Exception as exc:  # retried next poll; the 503 deadline still bounds serving
+                log("ERROR", "delivery-serve %s failed: %s" % (mode.value, exc))
+            stop_event.wait(DELIVERY_SERVE_POLL_SEC)
+    finally:
+        watching.set()
+        serve.stop()
+
+
 def run(cfg):
     CLIENT_LOG_RING.configure(cfg)
     cfg.validate()
@@ -53789,6 +54318,8 @@ def run(cfg):
         # Daemon thread: a self-update or shutdown may cut a probe short; the
         # API sweeps any unreported probe objects after their target expires.
         threading.Thread(target=upload_probe_loop, args=(cfg, runtime, stop_event), daemon=True).start()
+        # Off unless the API switch says check or serve (docs/NAS_DELIVERY_SERVE.md).
+        threading.Thread(target=delivery_serve_loop, args=(cfg, stop_event), daemon=True, name="nas-delivery-serve").start()
     self_update_failed = False
     benchmark_worker = None
     if not cfg.dry_run:
@@ -54385,7 +54916,9 @@ def copy_r2_manifest(cfg, filename, expected_sha, max_bytes):
 
 # Server-issued R2 keep28 copies. This worker is intentionally independent of
 # the raw delivery cursor: it neither releases clips nor retires R2 objects.
-R2_COPY_FLOOR = 2_000_000_000_000
+# The client's hard free-space minimum; the server's floor_bytes (NASR2CopyFloor)
+# gates every lease and checkpoint above it (Deniz, 2026-12-02: 1 TB).
+R2_COPY_FLOOR = 1_000_000_000_000
 # Each signed range is buffered for identity validation before it reaches disk.
 # One worker may own a control child and a short-lived range child at once.
 R2_COPY_RANGE = 1024 * 1024
@@ -54988,6 +55521,20 @@ def r2_copy_remove_private(parent, private, final, guard, *, sync_parent=True):
         os.fsync(parent)
 
 
+def served_copy_batch(key, sha256):
+    """The NAS batch of a served R2 key that binds its SHA-256, else None.
+
+    joined/<batch>/objects/<sha>.mp4 keeps its batch; experimental/<lane>/...
+    ending in <sha>.mp4 or <sha>/<name>.mp4 uses its lane. Mirrors the
+    server's nasR2ServedCopyBatch."""
+    parts = key.split("/") if isinstance(key, str) else []
+    n = len(parts)
+    bound = ((n == 4 and parts[0] == JOINED_ROOT and parts[2] == "objects" and parts[3] == sha256 + ".mp4")
+             or (n >= 4 and parts[0] == "experimental" and parts[-1].endswith(".mp4")
+                 and (parts[-1] == sha256 + ".mp4" or parts[-2] == sha256)))
+    return parts[1] if bound and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", parts[1]) else None
+
+
 def valid_r2_copy_task(task):
     if not isinstance(task, dict) or type(task.get("id")) is not int or task["id"] <= 0:
         raise ValueError("invalid copy task")
@@ -54995,7 +55542,8 @@ def valid_r2_copy_task(task):
         raise ValueError("invalid copy token/policy")
     r2_copy_work_mode(task)
     item, clip = task["item"], task["clip"]
-    delivery = item.get("kind") in ("collated", "joined")
+    delivery = item.get("kind") in ("collated", "joined") or (
+        item.get("kind") == "served" and CLIENT_VERSION in NAS_SERVED_COPY_VERSIONS)
     if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS):
         raise ValueError("unsupported copy custody kind")
     if delivery:
@@ -55005,7 +55553,12 @@ def valid_r2_copy_task(task):
         if not relative.startswith("joined/"):
             raise ValueError("unbound delivery copy output")
         relative = relative.removeprefix("joined/")
-        if item["kind"] == "collated":
+        if item["kind"] == "served":
+            batch, sep, tail = relative.partition("/")
+            if not sep or batch != served_copy_batch(item["object_key"], item["sha256"]):
+                raise ValueError("unbound served copy output")
+            valid_joined_relative_path(tail, ".mp4")
+        elif item["kind"] == "collated":
             valid_collated_relative_path(relative)
         else:
             batch, sep, tail = relative.partition("/")
@@ -55014,7 +55567,8 @@ def valid_r2_copy_task(task):
             valid_joined_relative_path(tail, ".mp4")
             if not item["object_key"].startswith("joined/" + batch + "/objects/"):
                 raise ValueError("unbound legacy delivery key")
-        if not item["object_key"].startswith("joined/") or not item["object_key"].endswith("/objects/" + item["sha256"] + ".mp4"):
+        if item["kind"] != "served" and (not item["object_key"].startswith("joined/")
+                                         or not item["object_key"].endswith("/objects/" + item["sha256"] + ".mp4")):
             raise ValueError("unbound delivery copy key")
     if item["kind"] == "stitch_output" and (not re.fullmatch(
             r"[^/]+_V85r_keep28/[1-9][0-9]*/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-00-00Z/run-[0-9]{3}-[0-9a-f]{64}\.mp4",
@@ -55516,6 +56070,8 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
 def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread):
     tasks = [valid_r2_copy_task(task) for task in response["tasks"]]
     supported = ("raw", "collated", "joined") if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS else ("raw",)
+    if CLIENT_VERSION in NAS_SERVED_COPY_VERSIONS:
+        supported += ("served",)
     if (len(tasks) > 64 or any(task["item"]["kind"] not in supported for task in tasks) or
             len({task["id"] for task in tasks}) != len(tasks)):
         raise R2CopyHold("invalid copy batch")

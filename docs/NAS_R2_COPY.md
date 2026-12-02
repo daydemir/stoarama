@@ -73,7 +73,8 @@ grant. R2 URLs remain reusable until expiry; trusted-client single use is not a
 defense against deliberate hostile replay. Historical daily ledger rows are
 preserved but are neither read nor updated by grant admission.
 
-Mounted-root, host/cgroup memory and load checks, the **2 TB runtime free floor**
+Mounted-root, host/cgroup memory and load checks, the **runtime free floor**
+(`NASR2CopyFloor`, 1 TB while keep-20 copies; see [Copy floor](#copy-floor))
 and shared storage reservations remain. Four bounded HTTP buffers require extra
 memory headroom. 256 KiB disk chunks remain cancellable. A reservation includes
 its range plus an aggregate concurrency guard; other downloads share the same
@@ -268,7 +269,7 @@ C=6.465899440735 TB conservative raw copy-or-verify ceiling, and R=2 TB floor:
    preserve stitching OFF. Capture timestamped copy logs (downloaded bytes vs
    verified files), queue states, free space and cleanup confirmed-byte/file totals.
    Compare cleanup permit timings/deletion rate with baseline; resolve contention
-   before calling throughput proven. Do not lower the 2 TB floor.
+   before calling throughput proven. Change the floor only as [Copy floor](#copy-floor) says.
 6. Calculate copied GB/day from new bytes over elapsed wall time, verified files
    separately, then project remaining raw completion from measured physical
    download and verification rates plus space/cleanup availability. A separate
@@ -406,7 +407,23 @@ The permit carries `covers` (`joined/` path and size of each covering output)
 and is issued only to `r2-copy-v8-swap-day`, which refuses the whole unit
 unless every cover is a regular, non-symlink file of exactly that size before
 any unlink. Another release's permit attempt is answered 409 and leaves the unit
-unchanged. Units outside the window are unchanged.
+unchanged. Units outside the window are unchanged. `r2-copy-v8-floor-1tb` is the
+same release with a 1 TB client floor and takes swaps too.
+
+## Copy floor
+
+Owner (Deniz, 2026-12-02), asked whether to lower the NAS copy free-space floor
+from 2 TB to 1 TB while keep-20 copies: "~1 TB more room right away. Raised back
+to 2 TB once keep-20 is done."
+
+- The server's `NASR2CopyFloor` (server_nas_r2_copy.go) gates every lease,
+  checkpoint and fast-copy completion, collated keep-20 delivery and
+  `stoaramactl finish` math, and is sent to the NAS as `floor_bytes`. It is
+  **1 TB** now.
+- The NAS client's `R2_COPY_FLOOR` is its own hard minimum. Releases up to
+  `r2-copy-v8-swap-day` hold 2 TB; `r2-copy-v8-floor-1tb` and later hold 1 TB.
+- **Restore:** once keep-20 is fully on the NAS, set `NASR2CopyFloor` back to
+  2 TB and deploy the API. That is a server-only change; no client release.
 
 ## Copy-v3 upgrade (controller only)
 

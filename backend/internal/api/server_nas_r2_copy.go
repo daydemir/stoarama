@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	NASR2CopyFloor      int64 = 2_000_000_000_000
+	NASR2CopyFloor      int64 = 1_000_000_000_000
 	NASR2CopyWorkers          = 4
 	NASR2CopyRangeBytes int64 = 16 << 20
 	NASR2CopyMaxFile    int64 = 64 << 30
@@ -120,9 +120,12 @@ func nasR2CopyReadyError(w http.ResponseWriter, err error) {
 type NASR2CopyKind string
 
 const (
-	NASR2CopyRaw          NASR2CopyKind = "raw"
-	NASR2CopyCollated     NASR2CopyKind = "collated"
-	NASR2CopyJoined       NASR2CopyKind = "joined"
+	NASR2CopyRaw      NASR2CopyKind = "raw"
+	NASR2CopyCollated NASR2CopyKind = "collated"
+	NASR2CopyJoined   NASR2CopyKind = "joined"
+	// A file the live GSS delivery serves that has no usable catalogue route to
+	// the NAS (server_nas_r2_served_copy.go).
+	NASR2CopyServed       NASR2CopyKind = "served"
 	NASR2CopyStitchOutput NASR2CopyKind = "stitch_output"
 )
 
@@ -198,7 +201,20 @@ func (e *NASR2CopySourceReadError) Error() string { return e.Err.Error() }
 func (e *NASR2CopySourceReadError) Unwrap() error { return e.Err }
 
 func LoadNASR2CopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) (json.RawMessage, error) {
-	if err := ValidateNASR2CopyItemInAuthority(ctx, tx, i); err != nil {
+	windows, err := Keep20AuthorityWindows(ctx, tx)
+	if err != nil {
+		return nil, &NASR2CopySourceReadError{Err: err}
+	}
+	return LoadNASR2CopySourceInWindows(ctx, tx, i, windows)
+}
+
+// LoadNASR2CopySourceInWindows is LoadNASR2CopySource against the window map
+// the caller read from the authority (Keep20AuthorityWindows) inside the same
+// transaction. A lease or result batch reads the authority once, not twice per
+// item: two reads per item made a 32-item grant miss the 1.5 s control budget.
+// An unreadable authority is a read error, never a changed source.
+func LoadNASR2CopySourceInWindows(ctx context.Context, tx pgx.Tx, i NASR2CopyItem, windows map[int64]Keep28Window) (json.RawMessage, error) {
+	if err := ValidateNASR2CopyItemWithWindows(i, windows); err != nil {
 		return nil, errors.Join(errNASR2CopySourceIdentity, err)
 	}
 	if i.Kind == NASR2CopyStitchOutput {
@@ -209,10 +225,6 @@ func LoadNASR2CopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) (json.
 			"relative_path": i.RelativePath, "sha256": i.SHA256, "size_bytes": i.SizeBytes})
 	}
 	if nasR2DeliveryCopyKind(i.Kind) {
-		windows, err := Keep20AuthorityWindows(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
 		return loadNASR2DeliveryCopySource(ctx, tx, i, windows[i.StreamID].Timezone)
 	}
 	source, err := loadNASRedownloadSource(ctx, tx.QueryRow, i.SourceID, 47)
@@ -221,10 +233,6 @@ func LoadNASR2CopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem) (json.
 			return nil, fmt.Errorf("%w: copy source unavailable", errNASR2CopySourceIdentity)
 		}
 		return nil, &NASR2CopySourceReadError{Err: err}
-	}
-	windows, err := Keep20AuthorityWindows(ctx, tx)
-	if err != nil {
-		return nil, err
 	}
 	w, ok := windows[source.streamID]
 	if !ok || source.streamID != i.StreamID || source.bucket != i.Bucket || source.key != i.ObjectKey || source.sha != i.SHA256 ||
