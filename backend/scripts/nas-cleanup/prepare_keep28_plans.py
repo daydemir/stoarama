@@ -143,7 +143,13 @@ EXIT_READ_FAILED = 4
 EXIT_ADMISSION_REJECTED = 5
 # Mirrors the runner's SHORT_READ_RETRY_DELAYS (120 s) for an unconfirmed day admission.
 ADMISSION_RETRY_DELAYS = (5, 10, 20, 30, 30, 25, None)
+# Three tries for an idempotent read (a service GET or read-only SQL) that failed in transport.
+READ_RETRY_DELAYS = (5, 15, None)
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+# A request whose answer never arrived: URLError, a reset, IncompleteRead, and socket.timeout,
+# which on the runner's Python 3.9 is an OSError but not yet a TimeoutError.
+TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
+SQL_STATEMENT_TIMEOUT = 'statement timeout'
 
 
 class AdmissionRejected(RuntimeError):
@@ -250,22 +256,30 @@ def transient_sql_failure(stderr):
     if codes - connection - {'57014'} or 'PANIC' in stderr:
         return None  # Any other reported condition, or any PANIC, must stop.
     if codes == {'57014'}:
-        return 'statement timeout'
+        return SQL_STATEMENT_TIMEOUT
     if codes or any(x in stderr for x in ('connection to server', 'server closed the connection', 'SSL SYSCALL')):
         return 'database connection or transaction unavailable'
     return None
 
 
 def query(sql, psql):
-    try:
-        p = subprocess.run([psql, '-XqAt', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose'], input=('BEGIN READ ONLY;' + sql + ';ROLLBACK;').encode(),
-                           env=pg_env(), capture_output=True, timeout=330)
-    except subprocess.TimeoutExpired:
-        raise ReadFailed('read-only catalogue query timed out') from None
-    if p.returncode:
+    """A read-only query, retried on a dropped connection. A statement timeout is not retried:
+    it names a query to fix, not a network blip."""
+    for delay in READ_RETRY_DELAYS:
+        try:
+            p = subprocess.run([psql, '-XqAt', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose'], input=('BEGIN READ ONLY;' + sql + ';ROLLBACK;').encode(),
+                               env=pg_env(), capture_output=True, timeout=330)
+        except subprocess.TimeoutExpired:
+            raise ReadFailed('read-only catalogue query timed out') from None
+        if not p.returncode:
+            return json.loads(p.stdout)
         error = p.stderr.decode(errors='replace')
-        raise (ReadFailed if transient_sql_failure(error) else RuntimeError)('read-only catalogue query failed: ' + error[:400])
-    return json.loads(p.stdout)
+        reason = transient_sql_failure(error)
+        if reason is None:
+            raise RuntimeError('read-only catalogue query failed: ' + error[:400])
+        if delay is None or reason == SQL_STATEMENT_TIMEOUT:
+            raise ReadFailed('read-only catalogue query failed: ' + error[:400])
+        time.sleep(delay)
 
 
 def candidates(policy, streams, bucket, psql, scope_cache=None):
@@ -473,8 +487,7 @@ def day_gss_held(api, clips):
                 or any(type(c) is not int or c not in set(clips) for c in held)):
             raise RuntimeError('day GSS pre-filter response is invalid')
         return set(held)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError,
-            http.client.IncompleteRead, OSError, RuntimeError, KeyError, TypeError, ValueError):
+    except (*TRANSPORT_ERRORS, RuntimeError, KeyError, TypeError, ValueError):
         return set(clips)
 
 
@@ -493,8 +506,7 @@ def day_ke_held(api, clips):
                 or any(type(c) is not int or c not in set(clips) for c in held)):
             raise RuntimeError('day KE pre-filter response is invalid')
         return set(held)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError,
-            http.client.IncompleteRead, OSError, RuntimeError, KeyError, TypeError, ValueError):
+    except (*TRANSPORT_ERRORS, RuntimeError, KeyError, TypeError, ValueError):
         return set(clips)
 
 
@@ -717,7 +729,7 @@ def day_pilot_balance(api):
     """The server's authoritative 0280 pilot balance: (remaining units, remaining
     bytes). The preparer sizes its day selection from it, min()ed with its own
     --max-units/--max-bytes; it never counts claimed work itself."""
-    body = service(api, 'GET', 'day-pilot')
+    body = service_get(api, 'day-pilot')
     try:
         units, byte_count = body['remaining_units'], body['remaining_bytes']
     except (KeyError, TypeError, AttributeError):
@@ -748,7 +760,7 @@ def day_admit(api, plan, psql):
             if exc.code != 409 and exc.code not in TRANSIENT_HTTP:
                 raise RuntimeError('day plan admission refused for %s: HTTP %d' % (plan['label'], exc.code)) from None
             refusal = exc if exc.code == 409 else None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+        except TRANSPORT_ERRORS:
             pass
         try:
             pid = day_admitted(plan, psql)
@@ -848,7 +860,7 @@ def day_main(a, policy):
             with (out / 'admission-rejected.json').open('x') as f:
                 json.dump(evidence, f); f.flush(); os.fsync(f.fileno())
             return EXIT_ADMISSION_REJECTED
-        detail = service(a.api, 'GET', 'day-plans/' + str(pid))
+        detail = service_get(a.api, 'day-plans/' + str(pid))
         validate_day_admission(plan, {'id': pid, 'plan_sha256': plan['plan_sha256']}, detail)
         summary['receipts'].append({'id': pid, 'label': plan['label'], 'stream_id': plan['units'][0]['stream_id'],
                                     'plan_sha256': plan['plan_sha256'], 'units': len(plan['units']),
@@ -880,6 +892,20 @@ def service(api, method, path, body=None):
         return json.loads(response.read(64 << 20))
 
 
+def service_get(api, path):
+    """An idempotent service GET, retried on a transport failure or a transient HTTP status."""
+    for delay in READ_RETRY_DELAYS:
+        try:
+            return service(api, 'GET', path)
+        except urllib.error.HTTPError as exc:
+            if delay is None or exc.code not in TRANSIENT_HTTP:
+                raise
+        except TRANSPORT_ERRORS:
+            if delay is None:
+                raise
+        time.sleep(delay)
+
+
 def submit(api, label, rows, receipts, rejected, atomic=False):
     try:
         result = service(api, 'POST', 'plans', {'label': label, 'items': [{'kind': r['kind'], 'source_id': r['source_id']} for r in rows]})
@@ -897,7 +923,7 @@ def submit(api, label, rows, receipts, rejected, atomic=False):
         submit(api, label + 'a', rows[:mid], receipts, rejected, atomic=atomic)
         submit(api, label + 'b', rows[mid:], receipts, rejected, atomic=atomic)
         return
-    detail = service(api, 'GET', 'plans/' + str(result['id']))
+    detail = service_get(api, 'plans/' + str(result['id']))
     validate_admission(result, detail, label, rows)
     receipts.append({'id': result['id'], 'label': label, 'stream_id': rows[0]['stream_id'], 'plan_sha256': result['plan_sha256'], 'items': len(rows), 'bytes': sum(r['size_bytes'] for r in rows), 'master_deletion_enabled': detail['master_deletion_enabled']})
     print(json.dumps({'phase': 'plan_admitted_dry_run', **receipts[-1]}), flush=True)
