@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	NASR2CopyFloor      int64 = 2_000_000_000_000
+	NASR2CopyFloor      int64 = 1_000_000_000_000
 	NASR2CopyWorkers          = 4
 	NASR2CopyRangeBytes int64 = 16 << 20
 	NASR2CopyMaxFile    int64 = 64 << 30

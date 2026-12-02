@@ -70,8 +70,12 @@ LIVE_WINDOW_DAY_CLIENT_VERSION = "r2-copy-v8-live-window-day"
 # the stitched outputs holding its clips. Only this release reads covers, and it
 # unlinks nothing unless every cover is on the NAS at its exact size.
 SWAP_DAY_CLIENT_VERSION = "r2-copy-v8-swap-day"
-# Both releases verify a day permit against its own live keep window.
-NAS_LIVE_WINDOW_DAY_VERSIONS = frozenset((LIVE_WINDOW_DAY_CLIENT_VERSION, SWAP_DAY_CLIENT_VERSION))
+# The floor-1tb release is the swap-day release with a 1 TB R2 copy floor
+# (Deniz, 2026-12-02); everything else is exactly swap-day's.
+FLOOR_1TB_CLIENT_VERSION = "r2-copy-v8-floor-1tb"
+NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION))
+# These releases verify a day permit against its own live keep window.
+NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
 NAS_VERIFICATION_ONLY_VERSION = "r2-copy-v8-inventory-verify-only"
 NAS_DELIVERY_COPY_VERSION = "r2-copy-v8-delivery-copy"
@@ -19721,7 +19725,7 @@ def cleanup_day_refusal(permit, pins, now):
 
 def cleanup_day_swap(permit):
     """A keep-20 swap: a permit with covers, which only the swap-day release reads."""
-    return CLIENT_VERSION == SWAP_DAY_CLIENT_VERSION and permit.get("covers") is not None
+    return CLIENT_VERSION in NAS_SWAP_DAY_VERSIONS and permit.get("covers") is not None
 
 
 def cleanup_day_cover_refusal(root, covers):
@@ -19973,7 +19977,7 @@ def cleanup_day_valid_scope(permit):
     """dir mode carries no entries; names mode carries plain media/sidecar names with sizes.
     The swap-day release also takes covers, only on a names-mode permit."""
     mode, entries = permit.get("mode"), permit.get("entries")
-    if CLIENT_VERSION == SWAP_DAY_CLIENT_VERSION and "covers" in permit:
+    if CLIENT_VERSION in NAS_SWAP_DAY_VERSIONS and "covers" in permit:
         covers = permit["covers"]
         if not (mode == CleanupDayMode.NAMES.value and isinstance(covers, list) and covers
                 and all(map(cleanup_day_valid_cover, covers))):
@@ -54385,7 +54389,9 @@ def copy_r2_manifest(cfg, filename, expected_sha, max_bytes):
 
 # Server-issued R2 keep28 copies. This worker is intentionally independent of
 # the raw delivery cursor: it neither releases clips nor retires R2 objects.
-R2_COPY_FLOOR = 2_000_000_000_000
+# The client's hard free-space minimum; the server's floor_bytes (NASR2CopyFloor)
+# gates every lease and checkpoint above it (Deniz, 2026-12-02: 1 TB).
+R2_COPY_FLOOR = 1_000_000_000_000
 # Each signed range is buffered for identity validation before it reaches disk.
 # One worker may own a control child and a short-lived range child at once.
 R2_COPY_RANGE = 1024 * 1024
