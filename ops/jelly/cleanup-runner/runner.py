@@ -2133,9 +2133,13 @@ class Runner:
         stalled = self.status.get('day_stalled') or {}
         streams = {sid for sid in streams if time.time() - stalled.get(str(sid), 0) >= SWAP_RECHECK_SEC}
         waiting = self.swap_waiting()
-        passes = [(sid, True) for sid in sorted(streams)
+        # Round robin from the stream after the last one admitted (saved across
+        # restarts): however many streams stall, every stream gets its turn.
+        last = self.status.get('day_last_stream') or 0
+        order = sorted(streams, key=lambda sid: (sid <= last, sid))
+        passes = [(sid, True) for sid in order
                   if not paused and sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
-        for sid, swap in passes + [(sid, False) for sid in sorted(streams)]:
+        for sid, swap in passes + [(sid, False) for sid in order]:
             if self.stopped():
                 return None
             if not self.stream_ready(sid, DAY_EXCLUSIONS):
@@ -2151,6 +2155,7 @@ class Runner:
             receipts = json.loads((out / 'summary.json').read_text())['receipts']
             if receipts:
                 require(len(receipts) == 1, 'preparer admitted more than one day plan')
+                self.save(self.status.get('phase', 'day_dry_run'), day_last_stream=sid)
                 return receipts[0]['id']
             if swap:
                 idle[sid] = time.monotonic()

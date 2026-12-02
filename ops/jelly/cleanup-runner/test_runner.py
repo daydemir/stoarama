@@ -2545,6 +2545,21 @@ class DayLoopTests(unittest.TestCase):
             r.Runner.day_pick(job)
             self.assertTrue(any('--swap-only' in a for a in calls))
             self.assertFalse(any('--no-swaps' in a for a in calls))
+            # Round robin: the walk starts after the last stream admitted.
+            walk = []
+            job.swap_waiting = lambda: set()
+            job.prepare_stream = lambda sid, args, exclusions: walk.append(sid) or False
+            windows, job.windows = job.windows, dict.fromkeys([3, 5, 9], 'UTC')
+            ids = [3, 5, 9]
+            job.status['day_last_stream'] = ids[0]
+            r.Runner.day_pick(job)
+            self.assertEqual(walk, ids[1:] + ids[:1])
+            job.status['day_last_stream'] = 5
+            walk.clear()
+            r.Runner.day_pick(job)
+            self.assertEqual(walk, [9, 3, 5])
+            job.windows = windows
+            job.swap_waiting = lambda: set(job.windows)
             # A stalled stream sits out picks for SWAP_RECHECK_SEC; the others go on.
             calls.clear()
             streams = []
