@@ -402,8 +402,11 @@ in-flight hour: it deletes each hour's scratch once its result is recorded or
 its lease has expired.
 
 The unit stops after five failed starts in an hour rather than restarting
-forever. Rolly's dead-man (`ops/rolly/finish-deadman`, `--durham-stitch`)
-alerts whenever the unit is not `active/running`.
+forever. Workers retry transient errors in-process, so the process exits only
+on a pin, credential, state or unexpected error, and a tripped limit stays
+`failed` until an operator runs `systemctl reset-failed` and starts it. Rolly's
+dead-man (`ops/rolly/finish-deadman`, `--durham-stitch`) alerts whenever the
+unit is not `active/running`.
 
 The API grants staged output leases to connection 13 on
 `r2-copy-v7-certified-stitch` while both `NAS_STITCH_ENABLED` and

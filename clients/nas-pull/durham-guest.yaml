@@ -18,18 +18,15 @@ provision:
   # Lima runs this as root on every start.
   - mode: system
     script: |
-      #!/bin/sh
-      set -eu
+      #!/bin/bash
+      set -euo pipefail
       # The v85r bundle pins every library ffmpeg and ffprobe load, so any
       # package upgrade stops the worker. Only a reviewed repin changes them.
       systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service
       systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service \
         apt-daily-upgrade.service unattended-upgrades.service
-      if [ -e /usr/bin/ffmpeg ]; then
-        owners=$(ldd /usr/bin/ffmpeg /usr/bin/ffprobe | awk '$2 == "=>" {print $3}' | sort -u |
-          xargs readlink -e | xargs dpkg -S | cut -d: -f1 | sort -u)
-        test -n "$owners"
-        apt-mark hold ffmpeg $owners
-      fi
+      owners=$(ldd /usr/bin/ffmpeg /usr/bin/ffprobe | awk '$2 == "=>" {print $3}' | sort -u |
+        xargs readlink -e | xargs dpkg -S | cut -d: -f1 | sort -u)
+      apt-mark hold ffmpeg $owners
       # Rollout and pilot workspaces live only here; every start begins without one.
       rm -rf /var/lib/stoarama-rollout
