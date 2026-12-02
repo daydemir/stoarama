@@ -118,6 +118,8 @@ def capability(c, r: dict, expires: int) -> dict:
     """One presign request -> {method, url, headers}. Every write is create-only; every read names its ETag."""
     op = r['op']
     if op == 'source':
+        if r['key'].startswith('joined/'):
+            raise SystemExit(f'a source is a raw clip, not an output: {r["key"]}')
         return c.presigned('GET', r['key'], {'if-match': f'"{r["etag"]}"'}, expires)
     if op == 'create':
         return c.presigned('PUT', r['key'], create_headers(r['key'], r['size'], r['sha256'], r['content_type']), expires)

@@ -45,19 +45,28 @@ class PinTests(unittest.TestCase):
 
 
 class ScreenTests(unittest.TestCase):
-    def test_join_only_on_nominated_continuous_matching_media(self):
-        verdicts = ('continuous', 'overlap', 'jump', 'low_motion', None, 'something_new')
-        for nominated, verdict, media in itertools.product((True, False), verdicts, (True, False)):
+    VERDICTS = ('continuous', 'overlap', 'jump', 'low_motion', None, 'something_new')
+
+    def test_pooled_rule_joins_every_nominated_verdict_but_overlap_and_unknown(self):
+        self.assertIs(e5.RULE, e5.JoinRule.POOLED)
+        for nominated, verdict, media in itertools.product((True, False), self.VERDICTS, (True, False)):
             joined = e5.screen(nominated, verdict, media) is None
+            self.assertEqual(joined, nominated and verdict in ('continuous', 'jump', 'low_motion') and media,
+                             (nominated, verdict, media))
+
+    def test_continuous_only_rule(self):
+        for nominated, verdict, media in itertools.product((True, False), self.VERDICTS, (True, False)):
+            joined = e5.screen(nominated, verdict, media, e5.JoinRule.CONTINUOUS_ONLY) is None
             self.assertEqual(joined, nominated and verdict == 'continuous' and media, (nominated, verdict, media))
 
-    def test_media_comparison_never_widens_a_seam_e5_did_not_nominate_continuous(self):
-        """Whatever the media comparison says, only a nominated `continuous` seam can join."""
-        for nominated, verdict in itertools.product((True, False), ('overlap', 'jump', 'low_motion', None, 'x')):
-            for media in (True, False):
-                self.assertIsNotNone(e5.screen(nominated, verdict, media))
-        self.assertIsNotNone(e5.screen(False, 'continuous', True))
-        self.assertEqual(e5.screen(True, 'continuous', False), 'media_mismatch')
+    def test_media_comparison_never_widens_a_seam_e5_did_not_nominate(self):
+        """Under every rule, the media comparison can only refuse: no nomination, overlap or unknown never joins."""
+        for rule, media in itertools.product(e5.JoinRule, (True, False)):
+            for verdict in self.VERDICTS:
+                self.assertIsNotNone(e5.screen(False, verdict, media, rule))
+            for verdict in ('overlap', None, 'x'):
+                self.assertIsNotNone(e5.screen(True, verdict, media, rule))
+            self.assertEqual(e5.screen(True, 'continuous', False, rule), 'media_mismatch')
 
     def test_trailing_zero_avcc_is_the_same_decoder_configuration(self):
         long, short = avcc(SPS, PPS, b'\x00'), avcc(SPS, PPS)
@@ -117,15 +126,15 @@ class DecideTests(unittest.TestCase):
             seams = e5.decide(CJ, FakeClassifier(nominate), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
         return seams, calls
 
-    def test_only_metadata_clean_seams_reach_e5_and_only_continuous_nominations_join(self):
+    def test_only_metadata_clean_seams_reach_e5_and_overlap_or_unknown_never_join(self):
         clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_005), clip(4, 240_000_005),
-                 clip(5, 300_000_005)]
-        verdicts = {100: 'continuous', 101: 'jump', 103: 'continuous', 104: 'overlap'}
+                 clip(5, 300_000_005), clip(6, 360_000_005)]
+        verdicts = {100: 'continuous', 101: 'jump', 103: 'continuous', 104: 'overlap', 105: 'mystery'}
         seams, calls = self.run_decide(clips, verdicts, nominate=lambda cid: True)
         self.assertEqual([s['refused_by'] for s in seams],
-                         [None, 'jump_disagreement', 'db_gap_nonzero', None, 'overlap_never_widened'])
+                         [None, None, 'db_gap_nonzero', None, 'overlap_never_widened', 'unknown_verdict:mystery'])
         self.assertNotIn((102, 103), calls)  # a forced split is never measured
-        self.assertEqual(e5.groups([c['clip_id'] for c in clips], seams), [[100, 101], [102], [103, 104], [105]])
+        self.assertEqual(e5.groups([c['clip_id'] for c in clips], seams), [[100, 101, 102], [103, 104], [105], [106]])
 
     def test_media_mismatch_and_missing_nomination_split(self):
         clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000)]
@@ -508,9 +517,6 @@ class R2Tests(unittest.TestCase):
             self.assertNotIn('DELETE', (Path(__file__).parent / name).read_text())
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class PresignTests(unittest.TestCase):
     def test_aws_sigv4_presigned_reference_vector(self):
@@ -566,19 +572,30 @@ class WorkerTests(unittest.TestCase):
                                    create=self.cap(op='create', key=key, size=len(body), sha256=sha, content_type='video/mp4'),
                                    readback=self.cap(op='readback', key=key, etag=md5))
 
-    def test_stage_proves_every_r2_guard_and_reads_back(self):
-        key, sha, md5, part = self.part(os.urandom(70_000))
-        probe = os.urandom(64)
-        probe_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(probe).hexdigest()}.bin'
-        part['guards'] = dict(probe_hex=probe.hex(), stale_readback=self.cap(op='readback', key=key, etag='0' * 32),
-                              probe_create=self.cap(op='create', key=probe_key, size=64, sha256=hashlib.sha256(probe).hexdigest(),
-                                                    content_type='application/octet-stream'))
-        s = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
-        self.assertEqual(s['guards'], dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=412, stale_if_match=412))
-        self.assertEqual((s['created'], s['readback']), (True, dict(size_bytes=70_000, sha256=sha, etag=md5)))
-        self.assertEqual(set(FakeR2.store), {key})  # the wrong-bytes probe stored nothing
-        self.assertEqual(dict(ke_archive.GUARD_EXPECTED, probe_stored=False),
-                         dict(s['guards'], probe_stored=probe_key in FakeR2.store))
+    def guard_req(self, fresh, fixed, fixed_key, create_fixed):
+        fresh_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(fresh).hexdigest()}.bin'
+        md5 = hashlib.md5(fixed).hexdigest()
+        create = lambda b, k: self.cap(op='create', key=k, size=64, sha256=hashlib.sha256(b).hexdigest(),
+                                       content_type='application/octet-stream')
+        return fresh_key, dict(fresh_hex=fresh.hex(), fresh_create=create(fresh, fresh_key), fixed_hex=fixed.hex(),
+                               fixed_create=create(fixed, fixed_key), create_fixed=create_fixed,
+                               fixed_stale=self.cap(op='readback', key=fixed_key, etag='0' * 32),
+                               fixed_readback=self.cap(op='readback', key=fixed_key, etag=md5))
+
+    def test_guard_proof_touches_only_64_byte_probes_and_stores_one_object_ever(self):
+        fixed = os.urandom(64)
+        fixed_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(fixed).hexdigest()}.bin'
+        fresh_key, req = self.guard_req(os.urandom(64), fixed, fixed_key, True)
+        g = worker.cmd_guard(req)
+        self.assertEqual(g['guards'], dict(probe_wrong_bytes=400, missing_if_none_match=403, create_fixed=200,
+                                           second_put=412, stale_if_match=412))
+        self.assertEqual(g['readback']['sha256'], hashlib.sha256(fixed).hexdigest())
+        for _ in range(2):  # every later run: the same refusals, nothing new stored
+            fresh_key, req = self.guard_req(os.urandom(64), fixed, fixed_key, False)
+            self.assertEqual(worker.cmd_guard(req)['guards'], dict(probe_wrong_bytes=400, missing_if_none_match=403,
+                                                                  second_put=412, stale_if_match=412))
+        self.assertEqual(set(FakeR2.store), {fixed_key})
+        self.assertTrue(all(len(b) == 64 for b in (o['body'] for o in FakeR2.store.values())))
 
     def test_a_second_stage_of_the_same_bytes_is_refused_by_r2_and_still_verified(self):
         key, sha, md5, part = self.part(b'part bytes')
@@ -635,38 +652,87 @@ class CloudControllerTests(unittest.TestCase):
                dict(prev_clip_id=2, next_clip_id=3, verdict='continuous', nominal_join=True, frame_match=dict(score=0.9)),
                dict(prev_clip_id=3, next_clip_id=4, verdict='continuous', nominal_join=False, frame_match=dict(score=0.7))]
         cloud = [dict(mac[0], verdict='continuous', frame_match=dict(score=0.51)), dict(mac[1], verdict='overlap'), dict(mac[2])]
-        r = ke_archive.compare(mac, cloud)
-        self.assertEqual((r['to_join'], r['to_split'], r['verdict_differs'], r['metrics_differ']), (1, 1, 2, 1))
+        r = ke_archive.compare(mac, cloud)  # pooled rule: jump joins, overlap does not
+        self.assertEqual((r['to_join'], r['to_split'], r['verdict_differs'], r['metrics_differ']), (0, 1, 2, 1))
+        r = ke_archive.compare([dict(mac[0], verdict='overlap')], cloud[:1])
+        self.assertEqual((r['to_join'], r['to_split']), (1, 0))
 
     def test_a_guard_that_r2_did_not_enforce_halts(self):
-        body = b'part'
-        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
-        key = f'{r2.PREFIX}objects/{sha}.mp4'
-        head = dict(size_bytes=4, etag=md5, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode(), metadata_sha256=sha)
-        staged = dict(sha256=sha, created=True, readback=dict(size_bytes=4, sha256=sha, etag=md5),
-                      guards=dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=200, stale_if_match=412))
-        p = dict(file='part-1.mp4', size_bytes=4, sha256=sha, md5=md5)
+        d = Path(tempfile.mkdtemp())
+        probe = os.urandom(64)
+        sha, md5 = hashlib.sha256(probe).hexdigest(), hashlib.md5(probe).hexdigest()
+        fixed_head = dict(size_bytes=64, etag=md5, metadata_sha256=sha, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode())
+        (d / 'guard-probe.json').write_text(json.dumps(dict(hex=probe.hex(), key='k', md5=md5)))
+        good = dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=412, stale_if_match=412)
+        reply = lambda guards: (lambda *a, **k: dict(guards=guards, readback=dict(size_bytes=64, sha256=sha, etag=md5)))
+        with mock.patch.object(ke_archive, 'GUARD_PROBE', d / 'guard-probe.json'), \
+                mock.patch.object(ke_archive, 'GUARD_LOG', d / 'log.jsonl'), \
+                mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'jelly_head', lambda k: fixed_head if k == 'k' else None):
+            with mock.patch.object(ke_archive, 'worker_call', reply(good)):
+                self.assertTrue(ke_archive.prove_guards('h', create_fixed=False)['ok'])
+            with mock.patch.object(ke_archive, 'worker_call', reply(dict(good, second_put=200))):
+                with self.assertRaises(ke_archive.Halt):
+                    ke_archive.prove_guards('h', create_fixed=False)
+            with self.assertRaises(SystemExit):  # the fixed probe is created once, never again
+                ke_archive.prove_guards('h', create_fixed=True)
+        self.assertEqual([json.loads(x)['ok'] for x in (d / 'log.jsonl').read_text().splitlines()], [True, False])
+
+    def test_a_failed_cleanup_never_masks_a_halt(self):
+        calls = []
+
+        def call(host, cmd, req, timeout=0):
+            calls.append(cmd)
+            if cmd == 'build':
+                return dict(seams=[], groups=[], parts=[], tools=dict.fromkeys(ke_archive.INSTRUMENT, 'x'), seconds={})
+            raise ke_archive.Transient('clean failed')
+        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
         with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
-                mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(staged=[staged])), \
-                mock.patch.object(ke_archive, 'jelly_head', lambda k: head if k == key else None):
+                mock.patch.object(ke_archive, 'worker_call', call), \
+                mock.patch.object(ke_archive, 'finish', mock.Mock(side_effect=ke_archive.Halt('guard'))):
             with self.assertRaises(ke_archive.Halt):
-                ke_archive.stage_remote('h', dict(unit_id='u'), p, key, ke_archive.GuardOnce())
-            guard = ke_archive.GuardOnce()
-            guard.take()  # later parts of the run skip the guard probes
-            self.assertEqual(ke_archive.stage_remote('h', dict(unit_id='u'), p, key, guard)['created'], True)
+                ke_archive.process_cloud('h', unit, 'rev', None, dict.fromkeys(ke_archive.INSTRUMENT, 'x'))
+        self.assertEqual(calls, ['build', 'clean'])
+
+    def test_a_worker_whose_instrument_differs_from_parity_halts(self):
+        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
+        tools = dict.fromkeys(ke_archive.INSTRUMENT, 'x')
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call',
+                                  lambda h, cmd, req, timeout=0: dict(seams=[], groups=[], parts=[], seconds={},
+                                                                      tools=dict(tools, ffmpeg_sha256='other')) if cmd == 'build' else {}):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.process_cloud('h', unit, 'rev', None, tools)
 
     def test_a_stored_identity_that_differs_halts(self):
         body = b'part'
         sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
-        staged = dict(sha256=sha, created=True, readback=dict(size_bytes=4, sha256=sha, etag=md5), guards=None)
-        guard = ke_archive.GuardOnce()
-        guard.take()
+        staged = dict(sha256=sha, created=True, readback=dict(size_bytes=4, sha256=sha, etag=md5))
         with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
                 mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(staged=[staged])), \
                 mock.patch.object(ke_archive, 'jelly_head', lambda k: dict(size_bytes=4, etag='x', checksum_sha256='y', metadata_sha256=sha)):
             with self.assertRaises(ke_archive.Halt):
                 ke_archive.stage_remote('h', dict(unit_id='u'), dict(file='p', size_bytes=4, sha256=sha, md5=md5),
-                                        f'{r2.PREFIX}objects/{sha}.mp4', guard)
+                                        f'{r2.PREFIX}objects/{sha}.mp4')
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(failure='readback_mismatch')):
+            with self.assertRaises(ke_archive.Halt):  # a contradiction is never retried as a hiccup
+                ke_archive.stage_remote('h', dict(unit_id='u'), dict(file='p', size_bytes=4, sha256=sha, md5=md5),
+                                        f'{r2.PREFIX}objects/{sha}.mp4')
+
+    def test_the_journal_names_an_object_before_its_upload_starts(self):
+        unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,
+                    clips=[clip(0, 0), clip(1, 60_000_000)])
+        part = dict(members=[100, 101], verify=dict(ok=True), size_bytes=10, sha256='a' * 64, md5='b' * 32)
+        d = Path(tempfile.mkdtemp())
+
+        def dies(p, key):
+            self.assertEqual(json.loads((d / 'o.jsonl').read_text())['state'], 'putting')
+            raise ke_archive.Transient('network')
+        with mock.patch.object(ke_archive, 'OBJECTS', d / 'o.jsonl'), mock.patch.object(ke_archive, 'HALT', d / 'HALT'), \
+                mock.patch.object(ke_archive, 'still_eligible', lambda u: True):
+            with self.assertRaises(ke_archive.Transient):
+                ke_archive.finish(unit, [], [[100, 101]], [part], dies, 'rev', {}, {})
 
     def test_a_part_over_one_put_is_refused_and_its_clips_stay_raw(self):
         unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,
@@ -678,3 +744,6 @@ class CloudControllerTests(unittest.TestCase):
             path = ke_archive.finish(unit, [], [[100, 101]], [big], mock.Mock(side_effect=AssertionError('staged')), 'rev', {}, {})
         r = json.loads(path.read_text())
         self.assertEqual((r['status'], r['parts'][0]['refused_by'], r['staged_bytes']), ('partial', 'over_single_put_limit', 0))
+
+if __name__ == '__main__':
+    unittest.main()

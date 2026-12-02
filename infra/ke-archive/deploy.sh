@@ -13,7 +13,7 @@ unpack="set -eu
   ln -sfn \"\$dir\" \$HOME/ke-archive/release
   echo \"\$(hostname -s): \$(cat \$HOME/ke-archive/release/REVISION)\""
 sunny=sunny@sunnys-mac-mini
-droplet='ssh -i ~/.ssh/ke-stitch-20261202 -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
+droplet='ssh -i ~/.ssh/ke-stitch-20261202 -o BatchMode=yes -o StrictHostKeyChecking=yes'
 for host in $sunny jelly@jellys-mac-mini; do
   # shellcheck disable=SC2086
   git archive --format=tar "$commit" $paths | ssh -o BatchMode=yes "$host" "$unpack"

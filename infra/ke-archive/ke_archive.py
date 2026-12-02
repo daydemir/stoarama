@@ -72,17 +72,25 @@ SOURCE_TTL_S = 3600  # fetches start within minutes of minting
 PUT_TTL_S = 3600
 HALT = STATE / 'HALT'
 GUARD_EXPECTED = dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=412, stale_if_match=412,
-                      probe_stored=False)
+                      fresh_stored=False, fixed_identity=True, fixed_readback=True)
+GUARD_PROBE = STATE / 'guard-probe.json'  # the one fixed guard-probe object (64 random bytes), created once
+GUARD_LOG = STATE / 'guard-proofs.jsonl'  # every guard proof: worker, probe keys, statuses
+PARITY = STATE / 'parity'
+DRY = STATE / 'dry'  # build-only receipts: never indexed, never decide anything
+KNOWN_DROPLETS = str(Path.home() / '.ssh/known_hosts')  # droplet host keys, pinned by the controller
 UNIT_WORKERS = 2  # one unit downloads while another uploads; the home WAN is the limit
 STATE_LOCK = threading.Lock()  # receipts index and lineage cache
 JOIN_AUTHORITY = {
-    'rule': 'E5 nomination AND frame_match verdict continuous AND equal media; every other seam splits',
+    'rule': f'E5 nomination AND verdict in {sorted(e5.JOIN_VERDICTS[e5.RULE])} AND equal media; overlap, unknown, '
+            'no nomination and every metadata-gated seam split',
+    'join_rule': e5.RULE.value,
+    'ruling': 'controller ruling (b), 2026-12-02: join per the pooled E5 rule as measured',
     'source': 'PLAN.md line 337; Deniz verbatim "Stitch anyway"',
     'scope': 'KE archive only; not delivery, not Best-14',
     'measurement': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/README.md section 3',
-    # "accept continuous only": 0/7 skips joined (cp95 34.8%), 14/14 controls (cp95 lower 80.7%).
-    'rule_per_join_upper_pct': 0.0926,
     'pooled_per_join_upper_pct': 0.067476,
+    # The same table's "accept continuous only" row, kept for comparison with ruling (a).
+    'continuous_only_per_join_upper_pct': 0.0926,
     'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
                    'control_join_cp95_lower_pct': 90.2999},
     'per_stream_rate_measured': False,
@@ -367,14 +375,17 @@ def part_proof(unit, members, seams, obj, verification, release, tools) -> dict:
         verify=verification, explicit_non_actions=NON_ACTIONS)
 
 
-def write_receipt(unit: dict, body: dict) -> Path:
-    path = RECEIPTS / str(unit['recording_id']) / f'{unit["unit_id"]}.json'
+def write_receipt(unit: dict, body: dict, dry: Path | None = None) -> Path:
+    """The unit's receipt. A dry (build-only) receipt goes under `dry` and is never indexed, so it decides nothing."""
+    path = (dry or RECEIPTS) / str(unit['recording_id']) / f'{unit["unit_id"]}.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'x') as f:
         json.dump(dict(schema='stoarama.ke-archive.unit-receipt.v1', unit=unit, **body), f, indent=1, sort_keys=True)
         f.write('\n')
         f.flush()
         os.fsync(f.fileno())
+    if dry:
+        return path
     row = dict(unit_id=unit['unit_id'], recording_id=unit['recording_id'], status=body['status'],
                clip_ids=[c['clip_id'] for c in unit['clips']], input_bytes=unit['input_bytes'],
                staged_bytes=body['staged_bytes'], parts=sum(p['built'] for p in body['parts']),
@@ -396,12 +407,27 @@ def refused_receipt(unit: dict, reason: str, release: str, started: float) -> Pa
                                     staged_bytes=0, seconds=round(time.time() - started), release=release))
 
 
-def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: str, tools: dict, seconds: dict):
+def journal(row: dict) -> None:
+    """Every object upload, intent first: an object whose proof never landed is always findable here."""
+    with STATE_LOCK, OBJECTS.open('a') as f:
+        f.write(json.dumps(row) + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: str, tools: dict, seconds: dict,
+           dry: Path | None = None):
     """Re-check admission, stage every proved part with its proof, write the receipt. None: replan next cycle.
 
     built: [{members, verify, size_bytes, sha256, md5, ...}]; stage_part(part, key) stages the media
-    create-only with a full read-back and returns its verified identity.
+    create-only with a full read-back and returns its verified identity. With `dry`, nothing is
+    staged and the unindexed receipt records what would have been.
     """
+    if dry:
+        return write_receipt(unit, dict(status='built', seams=seams, groups=gs, singletons=[g[0] for g in gs if len(g) == 1],
+                                        parts=[dict(p, built=p['verify']['ok'] and p['size_bytes'] <= r2.MAX_PUT,
+                                                    staged=False) for p in built],
+                                        staged_bytes=0, seconds=seconds, release=release, tools=tools), dry)
     if not still_eligible(unit):
         return None
     by_id = {c['clip_id']: c for c in unit['clips']}
@@ -415,9 +441,11 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
         key = f'{r2.PREFIX}objects/{p["sha256"]}.mp4'
         obj = dict(bucket=r2.BUCKET, key=key, size_bytes=p['size_bytes'], sha256=p['sha256'], md5_etag=p['md5'],
                    content_type='video/mp4', checksum_sha256_b64=base64.b64encode(bytes.fromhex(p['sha256'])).decode())
+        if HALT.exists():
+            raise Halt('HALT appeared while this unit was running')
+        journal(dict(state='putting', unit_id=unit['unit_id'], key=key, sha256=p['sha256'], clip_ids=p['members']))
         media = stage_part(p, key)
-        with STATE_LOCK, OBJECTS.open('a') as f:
-            f.write(json.dumps(dict(unit_id=unit['unit_id'], key=key, sha256=p['sha256'], clip_ids=p['members'])) + '\n')
+        journal(dict(state='staged', unit_id=unit['unit_id'], key=key, sha256=p['sha256']))
         with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
             json.dump(part_proof(unit, [by_id[i] for i in p['members']], seams, obj, p['verify'], release, tools), f,
                       indent=1, sort_keys=True)
@@ -462,7 +490,7 @@ class Halt(Exception):
 
 def droplet_ssh(host: str, remote: str) -> list:
     return ['ssh', '-i', DROPLET_KEY, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20',
-            '-o', 'StrictHostKeyChecking=accept-new', f'root@{host}', remote]
+            '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={KNOWN_DROPLETS}', f'root@{host}', remote]
 
 
 def worker_call(host: str, cmd: str, req: dict, timeout: int = 7200) -> dict:
@@ -492,51 +520,83 @@ def jelly_head(key: str) -> dict | None:
     return json.loads(p.stdout)
 
 
-class GuardOnce:
-    """The first staged part of a run also proves that R2 enforces every signed condition."""
-
-    def __init__(self):
-        self.lock, self.pending = threading.Lock(), True
-
-    def take(self) -> bool:
-        with self.lock:
-            pending, self.pending = self.pending, False
-            return pending
+def guard_probe() -> tuple:
+    """(64 random bytes, their guard-probe key, its create request): never under objects/ or proofs/."""
+    probe = os.urandom(64)
+    sha = hashlib.sha256(probe).hexdigest()
+    key = f'{r2.PREFIX}guard-probe/{sha}.bin'
+    return probe, key, dict(op='create', key=key, size=len(probe), sha256=sha, content_type='application/octet-stream')
 
 
-def stage_remote(host: str, unit: dict, p: dict, key: str, guard: GuardOnce) -> dict:
+def prove_guards(host: str, create_fixed: bool) -> dict:
+    """R2 enforces every signed condition, proved from `host` on guard-probe objects only; Halt otherwise.
+
+    The fixed probe is created once (`guard --create-fixed`, the canary) and is the only object
+    this ever stores. Each run then proves the refusals again before any unit starts.
+    """
+    if create_fixed == GUARD_PROBE.exists():
+        raise SystemExit(f'{GUARD_PROBE} ' + ('already exists' if create_fixed else 'is missing: run guard --create-fixed'))
+    if create_fixed:
+        probe, key, req = guard_probe()
+        GUARD_PROBE.write_text(json.dumps(dict(hex=probe.hex(), key=key, md5=hashlib.md5(probe).hexdigest())) + '\n')
+    fixed = json.loads(GUARD_PROBE.read_text())
+    fixed_bytes = bytes.fromhex(fixed['hex'])
+    fresh, fresh_key, fresh_req = guard_probe()
+    caps = presign([fresh_req, dict(guard_probe_request(fixed_bytes, fixed['key'])),
+                    dict(op='readback', key=fixed['key'], etag='0' * 32),
+                    dict(op='readback', key=fixed['key'], etag=fixed['md5'])], PUT_TTL_S)
+    r = worker_call(host, 'guard', dict(fresh_hex=fresh.hex(), fresh_create=caps[0], fixed_hex=fixed['hex'],
+                                        fixed_create=caps[1], fixed_stale=caps[2], fixed_readback=caps[3],
+                                        create_fixed=create_fixed))
+    if 'failure' in r:
+        raise Halt(f'guard proof on {host}: {r["failure"]}')
+    sha = hashlib.sha256(fixed_bytes).hexdigest()
+    found = dict(r['guards'], fresh_stored=jelly_head(fresh_key) is not None,
+                 fixed_identity=jelly_head(fixed['key']) == dict(size_bytes=64, etag=fixed['md5'], metadata_sha256=sha,
+                                                                 checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode()),
+                 fixed_readback=r['readback'] == dict(size_bytes=64, sha256=sha, etag=fixed['md5']))
+    want = dict(GUARD_EXPECTED, **({'create_fixed': 200} if create_fixed else {}))
+    record = dict(at=datetime.datetime.now(datetime.timezone.utc).isoformat(), worker=host, fixed_key=fixed['key'],
+                  fresh_key=fresh_key, found=found, ok=found == want)
+    with STATE_LOCK, GUARD_LOG.open('a') as f:
+        f.write(json.dumps(record) + '\n')
+    if found != want:
+        raise Halt(f'R2 guard proof failed from {host}: {found} != {want}')
+    return record
+
+
+def guard_probe_request(probe: bytes, key: str) -> dict:
+    return dict(op='create', key=key, size=len(probe), sha256=hashlib.sha256(probe).hexdigest(),
+                content_type='application/octet-stream')
+
+
+# Worker failures that contradict a guarantee rather than a network hiccup: they halt.
+CONTRADICTIONS = ('part_identity', 'readback_mismatch')
+
+
+def stage_remote(host: str, unit: dict, p: dict, key: str) -> dict:
     """Create-only PUT and full read-back on the droplet, then Jelly's own HEAD of the stored identity."""
     want = dict(size_bytes=p['size_bytes'], etag=p['md5'], checksum_sha256=base64.b64encode(bytes.fromhex(p['sha256'])).decode(),
                 metadata_sha256=p['sha256'])
-    reqs = [dict(op='create', key=key, size=p['size_bytes'], sha256=p['sha256'], content_type='video/mp4'),
-            dict(op='readback', key=key, etag=p['md5'])]
-    proving = guard.take()
-    if proving:
-        probe = os.urandom(64)
-        probe_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(probe).hexdigest()}.bin'
-        reqs += [dict(op='create', key=probe_key, size=len(probe), sha256=hashlib.sha256(probe).hexdigest(),
-                      content_type='application/octet-stream'),
-                 dict(op='readback', key=key, etag='0' * 32)]
-    caps = presign(reqs, PUT_TTL_S)
-    part = dict(file=p['file'], size_bytes=p['size_bytes'], sha256=p['sha256'], create=caps[0], readback=caps[1],
-                guards=dict(probe_hex=probe.hex(), probe_create=caps[2], stale_readback=caps[3]) if proving else None)
+    caps = presign([dict(op='create', key=key, size=p['size_bytes'], sha256=p['sha256'], content_type='video/mp4'),
+                    dict(op='readback', key=key, etag=p['md5'])], PUT_TTL_S)
+    part = dict(file=p['file'], size_bytes=p['size_bytes'], sha256=p['sha256'], create=caps[0], readback=caps[1])
     r = worker_call(host, 'stage', dict(unit_id=unit['unit_id'], parts=[part]))
     if 'failure' in r:
-        raise Transient(f'stage {key} on {host}: {r["failure"]}')
+        f = r['failure']
+        if f in CONTRADICTIONS or f.startswith(('put_http_', 'readback_http_')):
+            raise Halt(f'stage {key} on {host}: {f}')
+        raise Transient(f'stage {key} on {host}: {f}')
     s = r['staged'][0]
     head = jelly_head(key)
     if head != want or s['readback'] != dict(size_bytes=p['size_bytes'], sha256=p['sha256'], etag=p['md5']):
         raise Halt(f'{key}: stored identity {head} / read-back {s["readback"]} differs from {want}')
-    if proving:
-        found = dict(s['guards'], probe_stored=jelly_head(probe_key) is not None)
-        if found != GUARD_EXPECTED:
-            raise Halt(f'R2 guard proof failed on {key}: {found} != {GUARD_EXPECTED}')
     return dict(key=key, size_bytes=head['size_bytes'], sha256=p['sha256'], etag=head['etag'],
                 checksum_sha256=head['checksum_sha256'], metadata_sha256=head['metadata_sha256'], created=s['created'],
-                guards=s['guards'], verified_by=f'droplet {host} streamed full GET + Jelly HEAD')
+                verified_by=f'droplet {host} streamed full GET + Jelly HEAD')
 
 
-def process_cloud(host: str, unit: dict, release: str, guard: GuardOnce) -> Path | None:
+def process_cloud(host: str, unit: dict, release: str, dry: Path | None, parity_tools: dict | None) -> Path | None:
     started = time.time()
     if not unit['candidate_seams']:
         return raw_receipt(unit, release)
@@ -544,13 +604,23 @@ def process_cloud(host: str, unit: dict, release: str, guard: GuardOnce) -> Path
     try:
         r = worker_call(host, 'build', dict(unit=unit, sources={str(c['clip_id']): cap for c, cap in zip(unit['clips'], caps)}))
         if r.get('failure') in worker.SOURCE_REFUSALS:
-            return refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started)
-        if 'failure' in r:
+            result = refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started)
+        elif 'failure' in r:
             raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} {r.get("detail", "")}')
-        return finish(unit, r['seams'], r['groups'], r['parts'], lambda p, key: stage_remote(host, unit, p, key, guard),
-                      release, dict(r['tools'], worker=host), dict(r['seconds'], worker_call=round(time.time() - started)))
-    finally:
-        worker_call(host, 'clean', dict(unit_id=unit['unit_id']))
+        else:
+            if parity_tools is not None and instrument(r['tools']) != parity_tools:
+                raise Halt(f'{host} built with {instrument(r["tools"])}, parity passed with {parity_tools}')
+            result = finish(unit, r['seams'], r['groups'], r['parts'], lambda p, key: stage_remote(host, unit, p, key),
+                            release, dict(r['tools'], worker=host),
+                            dict(r['seconds'], worker_call=round(time.time() - started)), dry)
+    except BaseException:
+        try:  # the original failure stands; a failed cleanup only leaves scratch on the droplet
+            worker_call(host, 'clean', dict(unit_id=unit['unit_id']))
+        except Exception as e:  # noqa: BLE001
+            print(f'{unit["unit_id"]}: cleanup on {host} failed too: {type(e).__name__}', flush=True)
+        raise
+    worker_call(host, 'clean', dict(unit_id=unit['unit_id']))
+    return result
 
 
 # ---- CLI -------------------------------------------------------------------------
@@ -582,8 +652,17 @@ def cmd_run(a) -> int:
     release = (pins.ROOT / 'REVISION').read_text().strip()
     if pins.mismatches():
         raise SystemExit('pinned shipped code differs: ' + ', '.join(pins.mismatches()))
+    dry = DRY / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) if a.build_only else None
+    if a.build_only and not a.worker:
+        raise SystemExit('--build-only is for droplet workers')
     if a.worker:
-        guard = GuardOnce()
+        parity = {h: None if dry else passed_parity(h) for h in a.worker}
+        try:
+            for h in a.worker if not dry else ():
+                prove_guards(h, create_fixed=False)
+        except Halt as e:
+            halt(str(e))
+            return 2
         hosts = queue.Queue()
         for h in a.worker * UNITS_PER_DROPLET:
             hosts.put(h)
@@ -591,7 +670,7 @@ def cmd_run(a) -> int:
         def run_unit(unit):
             host = hosts.get()
             try:
-                return process_cloud(host, unit, release, guard)
+                return process_cloud(host, unit, release, dry, parity[host])
             finally:
                 hosts.put(host)
         slots = len(a.worker) * UNITS_PER_DROPLET
@@ -608,7 +687,7 @@ def cmd_run(a) -> int:
     units = ordered(plan(a.recordings), a.recordings, a.order)
     joinable = [u for u in units if u['candidate_seams']][:a.units]
     print(f'plan: {len(units)} units, {sum(u["candidate_seams"] > 0 for u in units)} with joinable seams', flush=True)
-    for unit in units:
+    for unit in units if not dry else ():
         if not unit['candidate_seams']:
             raw_receipt(unit, release)  # nothing to transfer
     stop = threading.Event()
@@ -635,9 +714,28 @@ def cmd_run(a) -> int:
     return 2 if HALT.exists() else 75 if stop.is_set() else 0
 
 
+INSTRUMENT = ('platform', 'ffmpeg_sha256', 'ffprobe_sha256', 'e5win_sha256', 'revision')
+
+
+def instrument(tools: dict) -> dict:
+    """What makes a worker's E5 the instrument parity measured: binaries, platform and code revision."""
+    return {k: tools[k] for k in INSTRUMENT}
+
+
+def passed_parity(host: str) -> dict:
+    """The instrument of the latest parity report for `host`; staging refuses without a passing one."""
+    reports = sorted(PARITY.glob(f'{host}-*.json'))
+    if not reports:
+        raise SystemExit(f'no parity report for {host}: run parity --worker {host} first')
+    r = json.loads(reports[-1].read_text())
+    if not r['passed']:
+        raise SystemExit(f'latest parity for {host} failed: {reports[-1]}')
+    return instrument(r['tools'])
+
+
 def join_eligible(d: dict) -> bool:
     """What E5 contributes to a join under this pipeline's rule (media equality is checked separately)."""
-    return bool(d['nominal_join']) and d['verdict'] == 'continuous'
+    return bool(d['nominal_join']) and d['verdict'] in e5.JOIN_VERDICTS[e5.RULE]
 
 
 def compare(mac: list, cloud: list) -> dict:
@@ -674,13 +772,28 @@ def cmd_parity(a) -> int:
                                              sources={str(c['clip_id']): cap for c, cap in zip(clips, caps)}))
     if 'failure' in r:
         raise SystemExit(f'parity on {a.worker}: {r}')
-    report = dict(compare(mac, r['decisions']), worker=a.worker, tools=r['tools'], sources=sorted(glob.glob(PARITY_SOURCES)))
-    out = STATE / 'parity' / f'{a.worker}-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}.json'
+    if not mac:
+        raise SystemExit('no Mac decisions to compare')
+    c = compare(mac, r['decisions'])
+    report = dict(c, worker=a.worker, tools=r['tools'], sources=sorted(glob.glob(PARITY_SOURCES)), join_rule=e5.RULE.value,
+                  passed=c['seams'] == len(mac) > 0 and c['to_join'] == c['verdict_differs'] == c['nomination_differs'] == 0)
+    out = PARITY / f'{a.worker}-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}.json'
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(report, indent=1, sort_keys=True) + '\n')
     print(json.dumps({k: v for k, v in report.items() if k != 'rows'}, indent=1))
     print(f'report: {out}')
-    return 1 if report['to_join'] else 0
+    return 0 if report['passed'] else 1
+
+
+def cmd_guard(a) -> int:
+    """Prove R2's guards from a worker on guard-probe objects; --create-fixed makes the one fixed probe (canary)."""
+    lock = exclusive()  # noqa: F841
+    try:
+        print(json.dumps(prove_guards(a.worker, a.create_fixed), indent=1))
+    except Halt as e:
+        halt(str(e))
+        return 2
+    return 0
 
 
 def cmd_plan(a) -> int:
@@ -748,7 +861,13 @@ def main(argv=None) -> int:
     scope(p)
     p.add_argument('--worker', action='append', default=[], metavar='HOST',
                    help='droplet worker (repeatable); none runs the home path on this machine')
+    p.add_argument('--build-only', action='store_true',
+                   help='fetch, decide, build and prove on the workers; stage nothing, receipts under dry/ only')
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser('guard')
+    p.add_argument('--worker', required=True, metavar='HOST')
+    p.add_argument('--create-fixed', action='store_true', help='create the one fixed guard-probe object (canary)')
+    p.set_defaults(fn=cmd_guard)
     p = sub.add_parser('parity')
     p.add_argument('--worker', required=True, metavar='HOST')
     p.set_defaults(fn=cmd_parity)

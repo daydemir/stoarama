@@ -26,11 +26,11 @@ file per local hour comes out, and real gaps stay separate files.
    clips are not catalog-adjacent, have a DB gap, change capture job or lease,
    or skip a capture sequence. Otherwise the shipped E5 chain runs unchanged:
    `cmd/e5win` window, showinfo keyframe flags, then
-   `classifier85_reject_only_v2.decision`. A seam joins only on a nomination
-   with verdict `continuous` and equal media parameters. Overlap, jump,
-   low-motion, unknown and error all stay split. Measured per-join upper bound
-   for this rule: 0.0926% (`false-join-e5-20261130` README section 3; E5 pooled
-   is 0.067476%). Every proof records both.
+   `classifier85_reject_only_v2.decision`. Under ruling (b), the pooled E5
+   rule as measured (0.067476%, `false-join-e5-20261130` README), a seam joins
+   on a nomination with verdict `continuous`, `jump` or `low_motion` and equal
+   media parameters. Overlap, unknown verdicts and errors stay split. Every proof
+   records the rule and both measured bounds (continuous-only is 0.0926%).
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
@@ -75,7 +75,11 @@ Sunny stays the controller. It plans, re-checks admission, writes receipts and
 proofs, and takes no batch slot. The media work runs on DigitalOcean droplets
 in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
 
-1. Jelly's `r2.py presign` mints one capability per object: a SigV4 query-signed
+1. Joins follow ruling (b), relayed 2026-12-02: the pooled E5 rule as measured
+   (0.067476%). A nominated seam joins on `continuous`, `jump` or `low_motion`.
+   Overlap and unknown verdicts, no nomination, unequal media and every
+   metadata-gated seam stay split. `e5.JoinRule.CONTINUOUS_ONLY` is ruling (a).
+2. Jelly's `r2.py presign` mints one capability per object: a SigV4 query-signed
    URL plus the headers the worker must send. Lifetime is at most an hour.
    - `source` is an exact GET with `If-Match` on the catalog ETag.
    - `create` is a PUT of one `objects/<sha256>.mp4` key, with `If-None-Match: *`,
@@ -83,32 +87,45 @@ in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
    - `readback` is an exact GET of a staged key.
    This goes through the Python signer, not the Go `PresignPutCreateOnlyRequest`,
    whose writer admission INSERTs a database row.
-2. Capabilities travel from Jelly to Sunny on ssh stdout and from Sunny to the
+3. Capabilities travel from Jelly to Sunny on ssh stdout and from Sunny to the
    worker on ssh stdin, never in argv, logs, receipts or proofs. Worker replies
    carry fixed failure codes. A reply that still contains a URL or signature is
    replaced by `url_leak`.
-3. `worker.py build` fetches each clip at its catalog size and SHA-256. It then
+4. `worker.py build` fetches each clip at its catalog size and SHA-256. It then
    runs the same pinned E5 chain, builder and proof as the home path
    (`worker.build_unit`) and returns seams, groups and part identities.
-4. After `still_eligible`, `worker.py stage` PUTs each part (at most one PUT,
+5. After `still_eligible`, `worker.py stage` PUTs each part (at most one PUT,
    4.995 GiB; a larger part is refused and its clips stay raw). It then reads the
    part back in full, and Sunny checks Jelly's own HEAD against size, MD5 ETag
    and checksum. The proof goes up through the Jelly relay, as in the home path.
-5. The first part of every run also proves the R2 guards against real R2:
-   - a wrong body against a signed checksum is refused (400), tried on a
-     `guard-probe/` key so that a failure could never land under `objects/`;
-   - a request missing the signed `If-None-Match` is refused (403);
-   - a second create is refused (412);
-   - a stale `If-Match` is refused (412).
-   Any other answer, or any identity mismatch, writes `~/ke-archive/HALT`. No
-   run starts again until a person reviews it and removes that file.
+6. R2's guards are proved against real R2 using 64-byte `guard-probe/` objects
+   only, never a part:
+   - `guard --create-fixed` (the canary) creates the one fixed probe object;
+   - every cloud run first proves again, from each worker, that a fresh probe key
+     refuses a body that differs from its signed checksum (400) and a request
+     missing the signed `If-None-Match` (403), and is still absent afterwards;
+   - it also proves that the fixed probe refuses a second create (412) and a stale
+     `If-Match` (412), and reads back exactly.
+
+   Every proof is logged in `~/ke-archive/guard-proofs.jsonl` with its keys. Any
+   other answer, an identity mismatch, or a worker contradiction
+   (`readback_mismatch`, an HTTP refusal of a create or read-back) writes
+   `~/ke-archive/HALT`. No run starts again until a person reviews it and removes
+   that file. Each upload is journaled (`putting`, then `staged`) in
+   `~/ke-archive/staged-objects.jsonl` before its proof, so an orphan is always
+   findable.
+7. `run --build-only` does everything except stage. Its receipts go under
+   `~/ke-archive/dry/` and are never indexed, so they decide nothing.
 
 The droplet E5 runs the linux build of the same `e5win` source (`build-e5win.sh`,
 pinned in `pins.py`) on the pinned FFmpeg N-126239, not on the Mac toolchain E5
 was measured with. Before any droplet output is staged, `ke_archive.py parity
 --worker IP` reruns E5, deciding only, on every seam the hand-built units decided
-on the Mac, and fails on any seam the Mac would not join that the droplet would.
-Every proof and receipt records the FFmpeg, ffprobe and e5win hashes it ran with.
+on the Mac. It passes only when every verdict and nomination agrees. `run
+--worker` refuses to start without a passing report for each worker, and halts if
+a worker's FFmpeg, ffprobe, e5win, platform or code revision differs from that
+report. Every proof and receipt records the hashes it ran with. Droplet host keys
+are pinned (`StrictHostKeyChecking=yes`).
 
 ## Deploy and run
 

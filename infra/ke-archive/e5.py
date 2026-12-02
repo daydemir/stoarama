@@ -19,6 +19,7 @@ nominated a `continuous` seam, so it can never widen any other seam.
 """
 from __future__ import annotations
 
+import enum
 import json
 import os
 import shutil
@@ -26,7 +27,15 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-JOIN_VERDICT = 'continuous'
+class JoinRule(enum.Enum):
+    """Which E5 frame verdicts a nominated seam may join on. Overlap and unknown verdicts never join."""
+    POOLED = 'pooled'  # ruling (b), 2026-12-02: E5 as measured, pooled per-join upper 0.067476%
+    CONTINUOUS_ONLY = 'continuous_only'  # (a): measured 0.0926% for this rule
+
+
+JOIN_VERDICTS = {JoinRule.POOLED: frozenset({'continuous', 'jump', 'low_motion'}),
+                 JoinRule.CONTINUOUS_ONLY: frozenset({'continuous'})}
+RULE = JoinRule.POOLED  # the controller's relayed ruling (b), as staged by the 428 unit
 REFUSED_VERDICTS = {
     'overlap': 'overlap_never_widened',
     'jump': 'jump_disagreement',
@@ -50,11 +59,11 @@ def forced_split(prev: dict, nxt: dict) -> str | None:
     return None
 
 
-def screen(nominated: bool, verdict, media_match: bool) -> str | None:
+def screen(nominated: bool, verdict, media_match: bool, rule: JoinRule = RULE) -> str | None:
     """PLAN.md 337 on classifier evidence: the refusal reason, or None for a join."""
     if not nominated:
         return 'no_nomination'
-    if verdict != JOIN_VERDICT:
+    if verdict not in JOIN_VERDICTS[rule]:
         return REFUSED_VERDICTS.get(verdict, f'unknown_verdict:{verdict}')
     if not media_match:
         return 'media_mismatch'

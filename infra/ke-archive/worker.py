@@ -8,9 +8,10 @@ Runs on a droplet beside R2. Reads one JSON request on stdin, prints one JSON re
           decide every seam with the pinned E5 chain, build and prove each multi-clip group.
           The unit's work dir stays for stage. Reply: {seams, groups, parts, tools}.
   decide  {clips, pairs, sources}   parity only: E5 on exactly these clip pairs, nothing built.
-  stage   {unit_id, parts: [{file, size_bytes, sha256, create, readback, guards}]}
-          one create-only PUT per part, then a full streamed GET read-back. `guards`, on the
-          first part of a run, also proves that R2 enforces the signed conditions.
+  stage   {unit_id, parts: [{file, size_bytes, sha256, create, readback}]}
+          one create-only PUT per part, then a full streamed GET read-back.
+  guard   {fresh_hex, fresh_create, fixed_hex, fixed_create, fixed_stale, fixed_readback, create_fixed}
+          the R2 guard proof on 64-byte guard-probe/ objects only; see cmd_guard.
   clean   {unit_id}
 
 A capability is {method, url, headers}, minted on Jelly. URLs arrive on stdin only and never
@@ -230,13 +231,24 @@ def readback(cap: dict) -> dict:
         raise Failure('readback_network') from None
 
 
-def prove_guards_before(g: dict, create: dict, path: str) -> dict:
-    """R2 must refuse a body that differs from its signed checksum, and a request missing a signed header."""
-    wrong = bytearray(bytes.fromhex(g['probe_hex']))
+def cmd_guard(req: dict) -> dict:
+    """The R2 guards, proved on 64-byte guard-probe objects only.
+
+    A fresh probe key must refuse a body that differs from its signed checksum and a
+    request missing its signed If-None-Match (both then absent, as Jelly's HEAD checks).
+    The one fixed probe object, created once by the canary, must refuse a second create
+    and a stale If-Match, and read back exactly.
+    """
+    fresh, fixed = bytes.fromhex(req['fresh_hex']), bytes.fromhex(req['fixed_hex'])
+    wrong = bytearray(fresh)
     wrong[0] ^= 0xFF
-    without = {k: v for k, v in create['headers'].items() if k != 'if-none-match'}
-    return dict(probe_wrong_bytes=status_of(g['probe_create'], bytes(wrong)),
-                missing_if_none_match=put(create, path, without))
+    without = {k: v for k, v in req['fresh_create']['headers'].items() if k != 'if-none-match'}
+    found = dict(probe_wrong_bytes=status_of(req['fresh_create'], bytes(wrong)),
+                 missing_if_none_match=status_of(req['fresh_create'], fresh, without))
+    if req['create_fixed']:
+        found['create_fixed'] = status_of(req['fixed_create'], fixed)
+    found.update(second_put=status_of(req['fixed_create'], fixed), stale_if_match=status_of(req['fixed_stale']))
+    return dict(guards=found, readback=readback(req['fixed_readback']))
 
 
 def cmd_stage(req: dict) -> dict:
@@ -247,16 +259,13 @@ def cmd_stage(req: dict) -> dict:
         ident = file_identity(path)
         if (ident['size_bytes'], ident['sha256']) != (p['size_bytes'], p['sha256']):
             raise Failure('part_identity')
-        guards = prove_guards_before(p['guards'], p['create'], path) if p.get('guards') else None
         status = put(p['create'], path)
         if status not in (200, 412):
             raise Failure(f'put_http_{status}')
-        if guards is not None:
-            guards.update(second_put=put(p['create'], path), stale_if_match=status_of(p['guards']['stale_readback']))
         back = readback(p['readback'])
         if (back['size_bytes'], back['sha256']) != (p['size_bytes'], p['sha256']):
             raise Failure('readback_mismatch')
-        out.append(dict(sha256=p['sha256'], created=status == 200, readback=back, guards=guards))
+        out.append(dict(sha256=p['sha256'], created=status == 200, readback=back))
     return dict(staged=out)
 
 
@@ -267,7 +276,7 @@ def cmd_clean(req: dict) -> dict:
     return dict(cleaned=req['unit_id'])
 
 
-COMMANDS = dict(build=cmd_build, decide=cmd_decide, stage=cmd_stage, clean=cmd_clean)
+COMMANDS = dict(build=cmd_build, decide=cmd_decide, stage=cmd_stage, guard=cmd_guard, clean=cmd_clean)
 
 
 def main(argv: list) -> int:
