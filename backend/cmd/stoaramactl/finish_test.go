@@ -178,8 +178,8 @@ func TestFinishCleanupUsesFreshSpaceAndKnownOwnership(t *testing.T) {
 		name, sql, reason string
 		want              bool
 	}{
-		{"low", `UPDATE connections SET nas_storage_free_bytes=2299999999999,nas_storage_reported_at=now()`, "nas_headroom_below_threshold", true},
-		{"boundary", `UPDATE connections SET nas_storage_free_bytes=2300000000000,nas_storage_reported_at=now()`, "nas_headroom_sufficient", false},
+		{"low", `UPDATE connections SET nas_storage_free_bytes=1299999999999,nas_storage_reported_at=now()`, "nas_headroom_below_threshold", true},
+		{"boundary", `UPDATE connections SET nas_storage_free_bytes=1300000000000,nas_storage_reported_at=now()`, "nas_headroom_sufficient", false},
 		{"belowfloor", `UPDATE connections SET nas_storage_free_bytes=1,nas_storage_reported_at=now()`, "nas_headroom_below_threshold", true},
 		{"stale", `UPDATE connections SET nas_storage_free_bytes=1,nas_storage_reported_at=now()-interval '11 minutes'`, "nas_space_heartbeat_stale", false},
 		{"future", `UPDATE connections SET nas_storage_free_bytes=1,nas_storage_reported_at=now()+interval '1 minute'`, "nas_space_heartbeat_stale", false},
@@ -335,7 +335,7 @@ func TestFinishLateTierReservesAdmissionAndTerminalWindow(t *testing.T) {
 	pool, safety, copy := finishFixture(t, 3)
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=60000000000;
- UPDATE connections SET nas_storage_free_bytes=2300000000000,nas_storage_reported_at=now()-interval '1 minute';
+ UPDATE connections SET nas_storage_free_bytes=1300000000000,nas_storage_reported_at=now()-interval '1 minute';
  INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,completion,committed_bytes,updated_at)
  SELECT 13,'raw',id,repeat('a',64),repeat('b',64),jsonb_build_object('size_bytes',size),state,completion,committed,CASE WHEN id IN(103,104) THEN now()-interval '4 minutes' ELSE now() END
  FROM (VALUES(100,60000000000::bigint,'pending','',0::bigint),(101,60000000000,'leased','',0),(102,40000000000,'verified','downloaded',40000000000),(103,60000000000,'verified','verified_in_place',60000000000),(104,60000000000,'blocked','',0)) v(id,size,state,completion,committed);`)
@@ -358,14 +358,14 @@ func TestFinishLateTierReservesAdmissionAndTerminalWindow(t *testing.T) {
 	if status.ImportedItems != 0 {
 		t.Fatal("forgot downloads since heartbeat")
 	}
-	if _, err = pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=2180000000000,nas_storage_reported_at=now()`); err != nil {
+	if _, err = pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=1180000000000,nas_storage_reported_at=now()`); err != nil {
 		t.Fatal(err)
 	}
 	status = finishRun(t, pool, safety, copy)
 	if !status.CleanupShouldRun || status.LateTierHold != finishLateSpaceLow || status.ImportedItems != 0 {
 		t.Fatalf("low-space valve: %+v", status)
 	}
-	if _, err = pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=2500000000000,nas_storage_reported_at=now()`); err != nil {
+	if _, err = pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=1500000000000,nas_storage_reported_at=now()`); err != nil {
 		t.Fatal(err)
 	}
 	status = finishRun(t, pool, safety, copy)
@@ -398,7 +398,7 @@ func TestFinishLateTierRetainsAmbiguousTerminalDebits(t *testing.T) {
 		t.Run(completion, func(t *testing.T) {
 			pool, safety, copy := finishFixture(t, 1)
 			ctx := context.Background()
-			if _, err := pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=60000000000;UPDATE connections SET nas_storage_free_bytes=2300000000000,nas_storage_reported_at=now()`); err != nil {
+			if _, err := pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=60000000000;UPDATE connections SET nas_storage_free_bytes=1300000000000,nas_storage_reported_at=now()`); err != nil {
 				t.Fatal(err)
 			}
 			// Downloads can precede receipt of a cached free-space sample. A failed
@@ -453,7 +453,7 @@ func TestFinishBufferedV5BudgetUsesChallengeNotReceipt(t *testing.T) {
 	// The240GB write at t65 is185s old and no longer reserved. Receipt is50s old,
 	// but matched challenge issuance is190s old, so this genuine v5 sample is held.
 	if _, err := pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=60000000000;
- UPDATE connections SET nas_storage_free_bytes=2500000000000,nas_storage_reported_at=clock_timestamp()-interval '50 seconds',nas_storage_budget_at=clock_timestamp()-interval '190 seconds';
+ UPDATE connections SET nas_storage_free_bytes=1500000000000,nas_storage_reported_at=clock_timestamp()-interval '50 seconds',nas_storage_budget_at=clock_timestamp()-interval '190 seconds';
  INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,updated_at) SELECT 13,'raw',id,repeat('a',64),repeat('b',64),'{"size_bytes":60000000000}','verified',clock_timestamp()-interval '185 seconds' FROM generate_series(100,103) id`); err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +502,7 @@ func TestFinishDelayedLegacyTimelinesNeedNewV5Storage(t *testing.T) {
 			if _, err := pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=60000000000`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=2500000000000,nas_storage_reported_at=clock_timestamp()-$1::bigint*interval '1 second',nas_storage_client_version=''`, int64(frame.receiptAge/time.Second)); err != nil {
+			if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=1500000000000,nas_storage_reported_at=clock_timestamp()-$1::bigint*interval '1 second',nas_storage_client_version=''`, int64(frame.receiptAge/time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := pool.Exec(ctx, `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,updated_at) SELECT 13,'raw',id,repeat('a',64),repeat('b',64),'{"size_bytes":60000000000}','verified',clock_timestamp()-$1::bigint*interval '1 second' FROM generate_series(100,103) id`, int64(frame.terminalAge/time.Second)); err != nil {
@@ -521,7 +521,7 @@ func TestFinishDelayedLegacyTimelinesNeedNewV5Storage(t *testing.T) {
 			// The real v5 producer samples after assembly: its new sample includes the
 			// 240GB write. The handler binding test proves only a real v5 storage update
 			// with a fresh matched challenge can assign this version; omission never promotes it.
-			if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=2260000000000,nas_storage_reported_at=clock_timestamp(),nas_storage_client_version=$1,nas_storage_budget_at=clock_timestamp()`, api.NASStorageBudgetClientVersion); err != nil {
+			if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=1260000000000,nas_storage_reported_at=clock_timestamp(),nas_storage_client_version=$1,nas_storage_budget_at=clock_timestamp()`, api.NASStorageBudgetClientVersion); err != nil {
 				t.Fatal(err)
 			}
 			status = finishRun(t, pool, safety, copy)
@@ -571,7 +571,7 @@ func TestFinishCleanupRequiresProofNotDisplayReceipt(t *testing.T) {
 	} {
 		t.Run(frame.name, func(t *testing.T) {
 			pool, safety, copy := finishFixture(t, 1)
-			if _, err := pool.Exec(context.Background(), `UPDATE connections SET nas_storage_free_bytes=2260000000000,nas_storage_reported_at=clock_timestamp(),`+frame.mutation); err != nil {
+			if _, err := pool.Exec(context.Background(), `UPDATE connections SET nas_storage_free_bytes=1260000000000,nas_storage_reported_at=clock_timestamp(),`+frame.mutation); err != nil {
 				t.Fatal(err)
 			}
 			status := finishRun(t, pool, safety, copy)
@@ -585,14 +585,14 @@ func TestFinishCleanupRequiresProofNotDisplayReceipt(t *testing.T) {
 func TestFinishV6BudgetKeepsProofAndLateTierGates(t *testing.T) {
 	pool, safety, copy := finishFixture(t, 1)
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_client_version='r2-copy-v6',nas_storage_budget_at=now(),nas_storage_free_bytes=2260000000000,nas_storage_reported_at=now()`); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_client_version='r2-copy-v6',nas_storage_budget_at=now(),nas_storage_free_bytes=1260000000000,nas_storage_reported_at=now()`); err != nil {
 		t.Fatal(err)
 	}
 	status := finishRun(t, pool, safety, copy)
 	if status.NASSpaceClientVersion != api.NASR2CopyPagedClientVersion || !status.CleanupShouldRun || status.CleanupReason != "nas_headroom_below_threshold" {
 		t.Fatalf("valid v6 proof rejected: %+v", status)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=2500000000000,nas_storage_reported_at=now(),nas_storage_budget_at=now()`); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_free_bytes=1500000000000,nas_storage_reported_at=now(),nas_storage_budget_at=now()`); err != nil {
 		t.Fatal(err)
 	}
 	status = finishRun(t, pool, safety, copy)
