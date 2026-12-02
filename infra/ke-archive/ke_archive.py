@@ -21,6 +21,7 @@ import base64
 import bisect
 import csv
 import datetime
+import enum
 import glob
 import hashlib
 import fcntl
@@ -88,6 +89,28 @@ JOIN_AUTHORITY = {
 }
 NON_ACTIONS = ['no DB write or registration', 'no K v4 row', 'no NAS change', 'no raw retirement or delete',
                'no credential movement', 'single clips not uploaded']
+
+
+class Order(enum.Enum):
+    LARGEST = 'largest'  # recordings by joinable input bytes, most first
+    GIVEN = 'given'  # recordings in the order listed
+
+
+def ordered(units: list, recordings: tuple, order: Order) -> list:
+    """The units of `recordings` only, one recording after another in `order`, each in time order."""
+    chosen = [u for u in units if u['recording_id'] in recordings]
+    joinable = {rid: sum(u['input_bytes'] for u in chosen if u['recording_id'] == rid and u['candidate_seams'])
+                for rid in recordings}
+    rank = ({rid: i for i, rid in enumerate(recordings)} if order is Order.GIVEN
+            else {rid: i for i, rid in enumerate(sorted(recordings, key=lambda r: -joinable[r]))})
+    return sorted(chosen, key=lambda u: (rank[u['recording_id']], u['clips'][0]['start_us']))
+
+
+def recording_list(text: str) -> tuple:
+    ids = tuple(int(x) for x in text.split(','))
+    if not ids or set(ids) - set(RECORDINGS) or len(set(ids)) != len(ids):
+        raise argparse.ArgumentTypeError(f'recordings must be distinct members of {RECORDINGS}')
+    return ids
 
 
 class Transient(Exception):
@@ -423,10 +446,10 @@ def process(cj, classifier, unit: dict, release: str) -> Path | None:
         except Refused as e:
             return refused_receipt(unit, str(e), release, started)
         fetched = time.time()
-        seams, gs, built = worker.build_unit(cj, classifier, str(E5WIN), clips, paths, work)
+        seams, gs, built, seconds = worker.build_unit(cj, classifier, str(E5WIN), clips, paths, work)
         parts = [dict(members=g, verify=v, path=out, **worker.file_identity(out)) for g, out, v in built]
         return finish(unit, seams, gs, parts, lambda p, key: stage(key, p['path'], 'video/mp4'), release,
-                      worker.tools(cj), dict(fetch=round(fetched - started), build=round(time.time() - fetched)))
+                      worker.tools(cj), dict(seconds, fetch=round(fetched - started)))
     finally:
         shutil.rmtree(work)
 
@@ -525,7 +548,7 @@ def process_cloud(host: str, unit: dict, release: str, guard: GuardOnce) -> Path
         if 'failure' in r:
             raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} {r.get("detail", "")}')
         return finish(unit, r['seams'], r['groups'], r['parts'], lambda p, key: stage_remote(host, unit, p, key, guard),
-                      release, r['tools'], dict(build=round(time.time() - started)))
+                      release, dict(r['tools'], worker=host), dict(r['seconds'], worker_call=round(time.time() - started)))
     finally:
         worker_call(host, 'clean', dict(unit_id=unit['unit_id']))
 
@@ -582,7 +605,7 @@ def cmd_run(a) -> int:
                 raise Transient('storage check failed')
             return process(cj, classifier, unit, release)
         slots = UNIT_WORKERS
-    units = [u for u in plan() if not a.recording or u['recording_id'] == a.recording]
+    units = ordered(plan(a.recordings), a.recordings, a.order)
     joinable = [u for u in units if u['candidate_seams']][:a.units]
     print(f'plan: {len(units)} units, {sum(u["candidate_seams"] > 0 for u in units)} with joinable seams', flush=True)
     for unit in units:
@@ -661,7 +684,7 @@ def cmd_parity(a) -> int:
 
 
 def cmd_plan(a) -> int:
-    units = plan()
+    units = ordered(plan(a.recordings), a.recordings, a.order)
     by = {}
     for u in units:
         s = by.setdefault(u['recording_id'], [0, 0, 0, 0])
@@ -672,11 +695,26 @@ def cmd_plan(a) -> int:
     if a.json:
         json.dump(units, sys.stdout)
         return 0
-    print('recording\tunits\tclips\tTB\tjoinable_TB')
-    for rid in RECORDINGS:
-        s = by.get(rid, [0, 0, 0, 0])
-        print(f'{rid}\t{s[0]}\t{s[1]}\t{s[2] / 1e12:.3f}\t{s[3] / 1e12:.3f}')
+    print('recording\tunits\tclips\tTB\tjoinable_TB\tcumulative_joinable_TB')
+    total = 0
+    for rid in dict.fromkeys(u['recording_id'] for u in units):
+        s = by[rid]
+        total += s[3]
+        print(f'{rid}\t{s[0]}\t{s[1]}\t{s[2] / 1e12:.3f}\t{s[3] / 1e12:.3f}\t{total / 1e12:.3f}')
     return 0
+
+
+STAGES = ('fetch', 'e5', 'build', 'payload', 'decode', 'stage')
+
+
+def throughput(receipts: list) -> dict:
+    """GB of unit input per hour of each worker stage, over receipts that built anything."""
+    worked = [r for r in receipts if isinstance(r['seconds'], dict)]
+    gb = sum(r['unit']['input_bytes'] for r in worked) / 1e9
+    secs = {k: sum(r['seconds'].get(k, 0) for r in worked) for k in STAGES}
+    return dict(units=len(worked), input_gb=round(gb, 3), stage_seconds=secs,
+                gb_per_stage_hour={k: round(gb / (v / 3600), 2) if v else None for k, v in secs.items()},
+                gb_per_serial_hour=round(gb / (sum(secs.values()) / 3600), 2) if sum(secs.values()) else None)
 
 
 def cmd_status(a) -> int:
@@ -684,7 +722,8 @@ def cmd_status(a) -> int:
     status = {}
     for r in rows:
         status[r['status']] = status.get(r['status'], 0) + 1
-    print(json.dumps(dict(units=len(rows), clips=sum(len(r['clip_ids']) for r in rows),
+    receipts = [json.loads(Path(r['receipt']).read_text()) for r in rows if r['status'] in ('staged', 'partial')]
+    print(json.dumps(dict(throughput=throughput(receipts), units=len(rows), clips=sum(len(r['clip_ids']) for r in rows),
                           input_bytes=sum(r['input_bytes'] for r in rows),
                           staged_bytes=sum(r['staged_bytes'] for r in rows), parts=sum(r['parts'] for r in rows),
                           refused_parts=sum(r['refused_parts'] for r in rows),
@@ -695,12 +734,18 @@ def cmd_status(a) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
+    def scope(p):
+        p.add_argument('--recordings', type=recording_list, default=RECORDINGS, metavar='ID,ID,...',
+                       help='a subset of the 15 clockless KE recordings (default: all)')
+        p.add_argument('--order', type=Order, choices=list(Order), default=Order.LARGEST,
+                       help='largest: most joinable bytes first; given: as listed')
     p = sub.add_parser('plan')
     p.add_argument('--json', action='store_true')
+    scope(p)
     p.set_defaults(fn=cmd_plan)
     p = sub.add_parser('run')
     p.add_argument('--units', type=int, required=True, help='stop after this many units with joinable seams')
-    p.add_argument('--recording', type=int, choices=RECORDINGS)
+    scope(p)
     p.add_argument('--worker', action='append', default=[], metavar='HOST',
                    help='droplet worker (repeatable); none runs the home path on this machine')
     p.set_defaults(fn=cmd_run)

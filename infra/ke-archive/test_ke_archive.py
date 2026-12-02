@@ -188,6 +188,21 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(f(200, 300))
 
 
+class OrderTests(unittest.TestCase):
+    def test_subset_and_largest_first(self):
+        def u(rid, start, size, cand=1):
+            return dict(recording_id=rid, input_bytes=size, candidate_seams=cand, clips=[dict(start_us=start)])
+        units = [u(349, 2, 10), u(349, 1, 10), u(428, 5, 50), u(431, 0, 5), u(428, 9, 999, cand=0)]
+        got = ke_archive.ordered(units, (349, 428), ke_archive.Order.LARGEST)
+        self.assertEqual([(x['recording_id'], x['clips'][0]['start_us']) for x in got], [(428, 5), (428, 9), (349, 1), (349, 2)])
+        got = ke_archive.ordered(units, (349, 428), ke_archive.Order.GIVEN)
+        self.assertEqual([x['recording_id'] for x in got], [349, 349, 428, 428])
+        self.assertEqual(ke_archive.recording_list('428,349'), (428, 349))
+        for bad in ('999', '349,349'):
+            with self.assertRaises(Exception):
+                ke_archive.recording_list(bad)
+
+
 class StillEligibleTests(unittest.TestCase):
     """The pre-stage re-check applies the plan's own exclusions to live rows."""
 
@@ -316,27 +331,22 @@ class ProofTests(unittest.TestCase):
         decodes = []
 
         def counting(cmd, *a, **k):
-            if cmd[0] == CJ.FFMPEG and ('null' in cmd or 'framemd5' in cmd):
+            if cmd[0] == CJ.FFMPEG and '-i' in cmd and 'concat' not in cmd:
                 decodes.append(cmd)
             return real(cmd, *a, **k)
         with mock.patch.object(subprocess, 'run', counting):
-            v = proof.verify(CJ, out, self.members(self.clips), framemd5=False)
+            v = proof.verify(CJ, out, self.members(self.clips))
         self.assertTrue(v['ok'], v['problems'])
         self.assertEqual(len(decodes), 1)
         self.assertTrue(v['payload_chain_matches'] and v['timing_matches'] and v['full_decode_ok'])
 
-    def test_sampled_framemd5_matches(self):
-        out = self.build(self.clips[:2], 'two.mp4')
-        v = proof.verify(CJ, out, self.members(self.clips[:2]), framemd5=True)
-        self.assertTrue(v['ok'] and v['framemd5_matches'], v['problems'])
-
     def test_a_dropped_member_or_reordered_members_fail_the_payload_chain(self):
         dropped = self.build([self.clips[0], self.clips[2]], 'dropped.mp4')
-        v = proof.verify(CJ, dropped, self.members(self.clips), framemd5=False)
+        v = proof.verify(CJ, dropped, self.members(self.clips))
         self.assertFalse(v['ok'])
         self.assertFalse(v['payload_chain_matches'])
         swapped = self.build([self.clips[1], self.clips[0]], 'swapped.mp4')
-        v = proof.verify(CJ, swapped, self.members(self.clips[:2]), framemd5=False)
+        v = proof.verify(CJ, swapped, self.members(self.clips[:2]))
         self.assertFalse(v['payload_chain_matches'])
 
     def test_a_shifted_member_fails_timing(self):

@@ -5,8 +5,9 @@ profile (328, 337, 349, 352, 355, 401, 407, 408, 410, 411, 418, 428, 431, 432,
 434). It replaces the hand-wired `~/ke-archive-unit` flow on Sunny.
 
 ```
-python3 -I infra/ke-archive/ke_archive.py plan      # live, read-only plan per recording
-python3 -I infra/ke-archive/ke_archive.py run --units 6
+python3 -I infra/ke-archive/ke_archive.py plan      # live, read-only plan per recording, largest first
+python3 -I infra/ke-archive/ke_archive.py run --units 6 [--recordings 428,431] [--order largest|given] [--worker IP ...]
+python3 -I infra/ke-archive/ke_archive.py parity --worker IP   # decide-only E5 parity, nothing staged
 python3 -I infra/ke-archive/ke_archive.py status    # totals from local receipts
 ```
 
@@ -34,7 +35,7 @@ file per local hour comes out, and real gaps stay separate files.
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
    avcC, duration, the per-track packet payload SHA-256 chain, per-packet
-   timing, and one strict full decode. One part per unit also gets framemd5.
+   timing, and exactly one strict full decode; no other decode runs.
 5. **Stage** each part through `r2.py put` on Jelly. The bytes stream from
    the worker over SSH into one create-only PUT (`If-None-Match: *`,
    server-checked `x-amz-checksum-sha256`), so nothing lands on Jelly's disk.

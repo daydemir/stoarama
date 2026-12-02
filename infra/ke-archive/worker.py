@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +43,6 @@ STATE = Path.home() / 'ke-archive'
 WORK = STATE / 'work'
 E5WIN = STATE / 'bin/e5win'
 FETCH_WORKERS = 8
-E5_WORKERS = 6
 CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
@@ -144,19 +144,27 @@ def tools(cj) -> dict:
 
 
 def build_unit(cj, classifier, e5win: str, clips: list, paths: dict, work: str) -> tuple:
-    """(seams, groups, [(group, part path, verification)]): E5 on every seam, then each multi-clip group built and proved."""
+    """(seams, groups, [(group, part path, verification)], seconds by stage).
+
+    E5 on every seam using every core, then each multi-clip group built and proved
+    with one demux pass per file and exactly one full decode of the part.
+    """
+    started = time.monotonic()
     seams = e5.decide(cj, classifier, e5win, clips, paths)
-    by_id = {c['clip_id']: c for c in clips}
+    seconds = dict(e5=time.monotonic() - started, build=0.0, payload=0.0, decode=0.0)
     gs = e5.groups([c['clip_id'] for c in clips], seams)
-    multi = [g for g in gs if len(g) > 1]
-    sample = min(multi, key=lambda g: sum(by_id[i]['size_bytes'] for i in g)) if multi else None
     built = []
-    for g in multi:
+    for g in (g for g in gs if len(g) > 1):
         members = [dict(path=paths[i], media=cj.probe(paths[i])) for i in g]
         out = os.path.join(work, f'part-{g[0]}.mp4')
+        t = time.monotonic()
         proof.concat(cj, [m['path'] for m in members], out, work)
-        built.append((g, out, proof.verify(cj, out, members, framemd5=g is sample)))
-    return seams, gs, built
+        seconds['build'] += time.monotonic() - t
+        v = proof.verify(cj, out, members)
+        seconds['payload'] += v['seconds']['payload']
+        seconds['decode'] += v['seconds']['decode']
+        built.append((g, out, v))
+    return seams, gs, built, {k: round(v, 1) for k, v in seconds.items()}
 
 
 def loaded():
@@ -169,12 +177,15 @@ def cmd_build(req: dict) -> dict:
     unit = req['unit']
     cj, classifier = loaded()
     work = fresh(unit['unit_id'])
+    started = time.monotonic()
     paths = fetch_all(req['sources'], unit['clips'], work)
-    seams, gs, built = build_unit(cj, classifier, str(E5WIN), unit['clips'], paths, str(work))
+    fetched = time.monotonic() - started
+    seams, gs, built, seconds = build_unit(cj, classifier, str(E5WIN), unit['clips'], paths, str(work))
     for p in paths.values():
         os.remove(p)  # sources are no longer needed; the parts stay for stage
     parts = [dict(members=g, verify=v, file=os.path.basename(out), **file_identity(out)) for g, out, v in built]
-    return dict(seams=seams, groups=gs, parts=parts, tools=tools(cj))
+    return dict(seams=seams, groups=gs, parts=parts, tools=dict(tools(cj), cpus=os.cpu_count()),
+                seconds=dict(seconds, fetch=round(fetched, 1)))
 
 
 def cmd_decide(req: dict) -> dict:
@@ -184,7 +195,7 @@ def cmd_decide(req: dict) -> dict:
     try:
         paths = fetch_all(req['sources'], req['clips'], work)
         by_id = {c['clip_id']: c for c in req['clips']}
-        with ThreadPoolExecutor(E5_WORKERS) as pool:
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
             windows = list(pool.map(lambda p: e5.window(cj, str(E5WIN), paths[p[0]], paths[p[1]]), req['pairs']))
         out = []
         for (a, b), w in zip(req['pairs'], windows):

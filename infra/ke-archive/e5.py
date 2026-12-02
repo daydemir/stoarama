@@ -129,7 +129,7 @@ class Classifier:
             return self.module.decision(row, *self.vetoes)
 
 
-def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers: int = 4) -> list:
+def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers: int = os.cpu_count()) -> list:
     """One decision per adjacent pair of `clips` (a planned unit, in catalog order)."""
     seams = [dict(idx=i, prev_clip_id=a['clip_id'], next_clip_id=b['clip_id'],
                   db_gap_us=b['start_us'] - a['end_us'], forced=forced_split(a, b))

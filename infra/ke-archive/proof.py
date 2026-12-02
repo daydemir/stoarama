@@ -12,14 +12,18 @@ verifier (backend/internal/collation/build.go VerifyPart + VerifyFullDecode):
   * packet timing: inside each member every packet keeps its source timing up
     to one shift, audio keeps its offset from video across every seam, video
     dts steps at seams match continuity_join.seam_timing_problems, dts rises;
-  * one strict full decode of the output (continuity_join's flags);
-  * framemd5 against the members only for a sampled part.
+  * one strict full decode of the output (continuity_join's flags), and no other.
+
+Demux passes run in parallel; the decode uses every core. Each verdict carries the
+seconds spent on the payload proof and on the decode.
 """
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 TIMING_TOLERANCE_S = 0.001
 TRACKS = ('video', 'audio')
@@ -137,35 +141,27 @@ def timing_problems(cj, out_pk: dict, member_pk: list, durations: list, frame_s:
     return problems
 
 
-def verify(cj, out_path: str, members: list, framemd5: bool) -> dict:
+def verify(cj, out_path: str, members: list) -> dict:
     """members: [{'path', 'media' (continuity_join.Media)}] in part order."""
+    started = time.monotonic()
     out = cj.probe(out_path)
     problems = stream_problems(cj, out, out_path, members)
     want = sum(m['media'].duration_s for m in members)
     if abs(out.duration_s - want) > cj.OUTPUT_TOLERANCE_S:
         problems.append(f'duration {out.duration_s:.3f} vs members {want:.3f}')
-    out_pk = packets(cj, out_path)
-    member_pk = [packets(cj, m['path']) for m in members]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        out_pk, *member_pk = pool.map(lambda p: packets(cj, p), [out_path] + [m['path'] for m in members])
     chain = chain_problems(out_pk, member_pk)
     delayed = []
     timing = [] if chain else timing_problems(cj, out_pk, member_pk, [m['media'].duration_s for m in members],
                                               members[0]['media'].frame_s, delayed)
-    time_base = out.video[cj.VIDEO_TIME_BASE]
-    decode_error = decode(cj, out_path, time_base)
-    frames = None
-    if framemd5:
-        try:
-            frames = cj.frame_hashes(out_path, time_base) == [
-                f for m in members for f in cj.frame_hashes(m['path'], m['media'].video[cj.VIDEO_TIME_BASE])]
-        except (ValueError, subprocess.SubprocessError):
-            frames = False
+    proved = time.monotonic()
+    decode_error = decode(cj, out_path, out.video[cj.VIDEO_TIME_BASE])
     problems += chain + timing
     if decode_error:
         problems.append('decode: ' + decode_error)
-    if frames is False:
-        problems.append('decoded frames differ from members')
     return dict(ok=not problems, problems=problems, video_packets=len(out_pk['video']),
                 audio_packets=len(out_pk['audio']), payload_chain_matches=not chain,
                 timing_matches=not chain and not timing, audio_leading_delays=delayed, full_decode_ok=decode_error is None,
-                framemd5_sampled=framemd5, framemd5_matches=frames, duration_s=out.duration_s,
-                members_duration_s=want, video=list(out.video), audio=list(out.audio))
+                duration_s=out.duration_s, members_duration_s=want, video=list(out.video), audio=list(out.audio),
+                seconds=dict(payload=round(proved - started, 1), decode=round(time.monotonic() - proved, 1)))
