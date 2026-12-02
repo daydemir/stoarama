@@ -20,7 +20,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -140,7 +139,7 @@ button{font:inherit;font-size:13px;padding:3px 10px;margin-top:4px;cursor:pointe
 (()=>{'use strict';const d=JSON.parse(document.getElementById('delivery').textContent),base=new URL('.',location.href).href.replace(/\\/$/,''),quote=s=>"'"+s.replaceAll("'","'\\"'\\"'")+"'";
 const command=id=>{const args=['--stream',String(id),'--scope','available','--jobs','4','--destination','./dataset','--server',base,'--files-base',d.files_base];
 const code='import sys,urllib.request,hashlib\\nif sys.version_info < (3,9): raise SystemExit("Python 3.9+ required")\\nb=urllib.request.urlopen(urllib.request.Request('+JSON.stringify(base+'/download.py')+',headers={"User-Agent":'+JSON.stringify(d.user_agent)+'}),timeout=90).read(1048577)\\nif len(b)>1048576 or hashlib.sha256(b).hexdigest()!='+JSON.stringify(d.script_sha256)+': raise SystemExit("Download tool verification failed")\\nsys.argv=["download.py"]+'+JSON.stringify(args)+'\\nexec(compile(b,"download.py","exec"),{"__name__":"__main__"})';
-return 'python3 -c '+quote('exec('+JSON.stringify(code)+')')};
+return 'python3 -I -c '+quote('exec('+JSON.stringify(code)+')')};
 for(const cell of document.querySelectorAll('[data-stream]')){const text=command(Number(cell.dataset.stream)),code=document.createElement('code'),copy=document.createElement('button');
 code.textContent=text;copy.textContent='Copy';copy.onclick=()=>navigator.clipboard.writeText(text).then(()=>{copy.textContent='Copied';setTimeout(()=>copy.textContent='Copy',1500)});cell.append(code,copy)}})();
 </script></body></html>
@@ -165,23 +164,23 @@ def render_index(generation, files, files_base, script_sha256):
 def write_page(out, generation, files, files_base, manifests):
     script = DOWNLOAD_SCRIPT.read_bytes()
     script_sha256 = hashlib.sha256(script).hexdigest()
-    # The gate already passed. A write error leaves this staging folder for inspection; nothing is removed.
-    staging = Path(tempfile.mkdtemp(prefix='.nas-page-', dir=out.parent))
-    (staging / 'manifests').mkdir()
+    # The gate already passed. Written in place, summary.json last; a write error leaves the folder for
+    # inspection. Nothing is renamed over or removed.
+    os.mkdir(out)  # fails rather than reuse anything created during the gate
+    (out / 'manifests').mkdir()
     for stream, raw in manifests.items():
-        (staging / 'manifests' / ('%d.json' % stream)).write_bytes(raw)
-    (staging / 'download.py').write_bytes(script)
-    with open(staging / 'files.tsv', 'w', encoding='utf-8', newline='\n') as tsv:
+        (out / 'manifests' / ('%d.json' % stream)).write_bytes(raw)
+    (out / 'download.py').write_bytes(script)
+    with open(out / 'files.tsv', 'w', encoding='utf-8', newline='\n') as tsv:
         tsv.write('path\tsize_bytes\tsha256\turl\n')
         for entry in sorted(files.values(), key=lambda e: e['path']):
             tsv.write('%s\t%d\t%s\t%s\n' % (entry['path'], entry['size_bytes'], entry['sha256'], file_url(files_base, entry)))
-    (staging / 'index.html').write_text(render_index(generation, files, files_base, script_sha256), encoding='utf-8')
+    (out / 'index.html').write_text(render_index(generation, files, files_base, script_sha256), encoding='utf-8')
     summary = {'generation': generation, 'files_base': files_base, 'files': len(files),
                'bytes': sum(e['size_bytes'] for e in files.values()), 'streams': len(manifests),
                'download_script_sha256': script_sha256, 'gate': 'every file served with exact size and sha256'}
-    (staging / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    os.chmod(staging, 0o755)
-    os.rename(staging, out)
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    os.chmod(out, 0o755)
     return summary
 
 

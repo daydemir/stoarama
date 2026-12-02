@@ -407,6 +407,13 @@ class LoopTests(DeliveryServeTestCase):
             logs = self.run_loop({"mode": "off"})
         self.assertEqual(logs, [])
 
+    def test_the_loop_runs_the_deadline_watchdog_for_its_lifetime(self):
+        calls = []
+        with mock.patch.object(pull.DeliveryState, "watch", autospec=True, side_effect=lambda state, stop: calls.append(stop)):
+            self.run_loop({"mode": "off"})
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].is_set())  # stopped when the loop ends
+
     def test_missing_switch_endpoint_is_off(self):
         error = urllib.error.HTTPError("u", 404, "not found", {}, None)
         with mock.patch.object(pull, "delivery_map", side_effect=AssertionError("mapped while off")):
@@ -453,6 +460,20 @@ class LoopTests(DeliveryServeTestCase):
                                  on_wait=lambda poll: seen.append(len(states[0].files)))
         self.assertEqual(seen, [1, 0])
         self.assertIn(("ERROR", "delivery-serve map older than -1 s: serving nothing until a refresh succeeds"), logs)
+
+    def test_a_failed_refresh_within_the_max_age_keeps_the_map(self):
+        states, seen = [], []
+        real_state = pull.DeliveryState
+
+        def state(output_dir):
+            states.append(real_state(output_dir))
+            return states[-1]
+
+        with mock.patch.object(pull, "DeliveryState", side_effect=state), mock.patch.object(pull, "DELIVERY_MAP_REFRESH_SEC", 0):
+            logs = self.run_loop([{"mode": "check"}] * 2, mapped=[self.map_body(self.entry()), RuntimeError("map down")], polls=2,
+                                 on_wait=lambda poll: seen.append(len(states[0].files)))
+        self.assertEqual(seen, [1, 1])
+        self.assertFalse([message for level, message in logs if level == "ERROR"])
 
     def test_switching_off_closes_the_server_even_when_the_stale_scan_fails(self):
         events, servers, started = [], [], []
@@ -520,6 +541,21 @@ class SendRangeTests(unittest.TestCase):
         with mock.patch.object(pull, "DELIVERY_SEND_CHUNK", 1000):
             self.assertFalse(pull.send_range(connection, None, 0, 5000, lambda: next(answers)))
         self.assertEqual(connection.calls, [(0, 1000), (1000, 1000)])
+
+    def test_the_watchdog_cuts_connections_when_the_deadline_passes(self):
+        state = pull.DeliveryState(Path("."))
+        connection = mock.Mock()
+        state.track(connection)
+        state.serve_until = pull.time.monotonic() + 0.2
+        stop = threading.Event()
+        with mock.patch.object(pull, "DELIVERY_WATCH_SEC", 0.05):
+            watcher = threading.Thread(target=state.watch, args=(stop,))
+            watcher.start()
+            pull.time.sleep(0.6)
+            stop.set()
+            watcher.join(5)
+        connection.shutdown.assert_called_once_with(pull.socket.SHUT_RDWR)
+        self.assertEqual(state.serve_until, 0.0)
 
     def test_off_changes_the_epoch(self):
         state = pull.DeliveryState(Path("."))

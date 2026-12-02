@@ -85,7 +85,8 @@ or `/clips` is created, changed or removed.
 
 **Deletes, anywhere.** Nothing in this feature deletes on the NAS, in R2 or in the database. Off the
 NAS:
-- The page build removes nothing. A failed write leaves its `.nas-page-*` staging folder for inspection.
+- The page build removes nothing. It creates the output folder only after the gate passes and writes
+  into it, with `summary.json` last; a failed write leaves the folder for inspection.
 - The researcher's one-liner runs the hash-checked downloader in memory, with no temp file.
 - The downloader itself, shared with today's page, finishes each file on the researcher's machine by
   linking its verified partial to the final name and removing that partial.
@@ -99,9 +100,9 @@ delivering bytes it has already fetched or cached: revoking those takes a CloudF
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`
 or `serve`. `check` makes the NAS fetch the map and report what is present, and serve nothing.
 `off` stops the server and the tunnel within one poll (2 minutes). Once the switch has gone unconfirmed
-for 10 minutes, the server itself answers 503 to every request, however long the loop is blocked.
-The map refreshes hourly. If refreshes keep failing for two hours, the NAS serves nothing until one
-succeeds. A leftover frpc from an earlier client image (a self-update execs in
+for 10 minutes, a watchdog thread closes every connection and the server answers 503, however long
+the loop is blocked. The map refreshes hourly. Once it is two hours old with refreshes still failing
+(about an hour of failures), the NAS serves nothing until a refresh succeeds. A leftover frpc from an earlier client image (a self-update execs in
 place, and the client is the container's PID 1) is still the client's child. On every `off` or
 `check` poll, and before each tunnel start, the client stops and reaps any child running the memory
 frpc. It never signals a process that is not its own child, so a reused pid can't be hit. The scan runs

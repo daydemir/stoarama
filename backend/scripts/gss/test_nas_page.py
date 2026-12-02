@@ -125,7 +125,7 @@ eval(js);
 process.stdout.write(cells[0]);
 """
         command = subprocess.run(['node', '-e', render, str(site / 'index.html'), page], capture_output=True, text=True, check=True).stdout
-        self.assertTrue(command.startswith('python3 -c '), command)
+        self.assertTrue(command.startswith('python3 -I -c '), command)
         work = self.root / 'researcher'
         work.mkdir()
         env = dict(os.environ, PATH=os.path.dirname(sys.executable) + os.pathsep + os.environ['PATH'])

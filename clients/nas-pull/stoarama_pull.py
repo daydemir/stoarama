@@ -53733,6 +53733,7 @@ DELIVERY_MAP_MAX_AGE_SEC = 2 * DELIVERY_MAP_REFRESH_SEC  # past this, failed ref
 DELIVERY_MAP_READ_LIMIT = 64 * 1024 * 1024
 DELIVERY_SEND_CHUNK = 8 * 1024 * 1024  # each chunk rechecks the switch, so off cuts transfers in flight
 DELIVERY_SOCKET_TIMEOUT_SEC = 60  # idle limit for a connection's reads and writes
+DELIVERY_WATCH_SEC = 5  # the deadline watchdog's period
 DELIVERY_SERVE_PORT = 18787
 DELIVERY_RELAY_REMOTE_PORT = 8080
 DELIVERY_URL = re.compile(r"/v1/([0-9a-f]{64})/([^?#]+)(?:\?[^#]*)?")
@@ -53871,15 +53872,21 @@ class DeliveryState:
             self.connections.discard(connection)
 
     def refuse(self):
+        # Under the lock: a handler untracks before its socket closes, so no descriptor here can be reused.
         with self.lock:
             self.serve_until = 0.0
             self.epoch += 1
-            connections = list(self.connections)
-        for connection in connections:  # cut transfers mid-chunk, however slowly the receiver reads
-            try:
-                connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # already closed
+            for connection in self.connections:  # cut transfers mid-chunk, however slowly the receiver reads
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # already shut down
+
+    def watch(self, stop):
+        """Refuse once the serve deadline passes, even while the switch loop is blocked."""
+        while not stop.wait(DELIVERY_WATCH_SEC):
+            if self.serve_until and time.monotonic() >= self.serve_until:
+                self.refuse()
 
     def serving(self, epoch):
         return epoch == self.epoch and time.monotonic() < self.serve_until
@@ -54140,6 +54147,7 @@ class DeliveryServe:
         self.relay = None
 
     def stop(self):
+        self.state.refuse()
         try:
             self.stop_tunnel()
             stop_stale_frpc()
@@ -54171,6 +54179,8 @@ def delivery_serve_loop(cfg, stop_event):
     """Follow the API switch: off stops everything; check refreshes and reports the map; serve also serves it."""
     serve = DeliveryServe(cfg)
     mode, relay, confirmed_at, mapped_at = DeliveryServeMode.OFF, None, time.monotonic(), None
+    watching = threading.Event()
+    threading.Thread(target=serve.state.watch, args=(watching,), daemon=True, name="nas-delivery-deadline").start()
     try:
         while not stop_event.is_set():
             try:
@@ -54210,6 +54220,7 @@ def delivery_serve_loop(cfg, stop_event):
                 log("ERROR", "delivery-serve %s failed: %s" % (mode.value, exc))
             stop_event.wait(DELIVERY_SERVE_POLL_SEC)
     finally:
+        watching.set()
         serve.stop()
 
 
