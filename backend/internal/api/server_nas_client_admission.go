@@ -102,6 +102,14 @@ const nasInventoryScratchClientVersion = "r2-copy-v8-inventory-scratch"
 // are charged for work that client cannot independently confirm.
 const nasLiveWindowDayClientVersion = "r2-copy-v8-live-window-day"
 
+// The swap-day release is the live-window day release that also takes a raw
+// keep-20 day as a swap (owner, Dec 1: keep-20 on the NAS should be stitched,
+// "we dont need both"): a names-mode permit whose covers list the stitched
+// (collated) outputs holding the named raw clips. It refuses the whole unit
+// unless every cover is on the NAS at its exact size. Only this release takes
+// covers; every other capability is exactly live-window-day's.
+const nasSwapDayClientVersion = "r2-copy-v8-swap-day"
+
 // Receipt-only releases keep read/copy eligibility.
 const nasInstalledReceiptClientVersion = "r2-copy-v8-inventory-receipt"
 const nasVerificationOnlyClientVersion = "r2-copy-v8-inventory-verify-only"
@@ -110,9 +118,9 @@ const nasDeliveryFastCopyClientVersion = "r2-copy-v8-delivery-copy"
 
 // nasDeliveryCopyVersion reports the releases that copy registered collated and
 // joined delivery media: the delivery-copy release and the live-window day
-// release that supersedes it on connection 13.
+// releases that supersede it on connection 13.
 func nasDeliveryCopyVersion(version string) bool {
-	return version == nasDeliveryFastCopyClientVersion || version == nasLiveWindowDayClientVersion
+	return version == nasDeliveryFastCopyClientVersion || nasDayVerifiesLiveWindow[version]
 }
 
 func nasReceiptOnlyCopyVersion(version string) bool {
@@ -120,22 +128,22 @@ func nasReceiptOnlyCopyVersion(version string) bool {
 }
 
 // Only these releases lease stream-day inventories.
-var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasInventoryScratchClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasDeliveryFastCopyClientVersion}
+var nasDayInventoryVersions = []string{nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasInventoryScratchClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasDeliveryFastCopyClientVersion}
 
 // These releases receive day permits with a mode.
-var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
+var nasCleanupDayModeVersions = []string{nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion}
 
 // Only these releases receive Keep Everything day permits (names mode).
-var nasCleanupDayKEVersions = []string{nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
+var nasCleanupDayKEVersions = []string{nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion}
 
-var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
+var nasFastCopyVersions = []string{nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion}
 
 // Only these releases receive day-directory permits.
-var nasCleanupDayVersions = []string{nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
+var nasCleanupDayVersions = []string{nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion}
 
 // nasDayVerifiesLiveWindow reports whether a release verifies a day permit
 // against the permit's own live keep window instead of its embedded frozen pin.
-var nasDayVerifiesLiveWindow = map[string]bool{nasLiveWindowDayClientVersion: true}
+var nasDayVerifiesLiveWindow = map[string]bool{nasLiveWindowDayClientVersion: true, nasSwapDayClientVersion: true}
 
 // nasDayNeedsMatchingPin reports whether a release still verifies a day permit
 // against its embedded frozen pin. Such a release is only issued a permit whose
@@ -154,7 +162,7 @@ func nasFastCopyLine(version string) bool {
 // pre-existing copy-version evidence list, minus the inventory-scratch label.
 // It must keep every label that already qualified, including the live-window
 // day release; excluding scratch is the only intended change.
-var nasCleanupRecoveryNameSizeVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion}
+var nasCleanupRecoveryNameSizeVersions = []string{nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion}
 
 func nasCleanupRecoveryNameSizeLine(version string) bool {
 	return slices.Contains(nasCleanupRecoveryNameSizeVersions, version)
@@ -168,7 +176,7 @@ func nasR2FastCopyLine(version string) bool {
 // These releases have raw-copy authority only.
 func nasLowMemoryRawCopyOnly(version string) bool {
 	switch version {
-	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion:
+	case nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion:
 		return true
 	default:
 		return nasReceiptOnlyCopyVersion(version)
@@ -181,7 +189,7 @@ func nasCopySupportsVersion(version string) bool {
 	switch version {
 	case nasCleanupCertifiedStitchVersion, NASR2CopyPagedClientVersion, nasCleanupR2CopyDiagnosticsClientVersion, nasCleanupR2CopyProgressClientVersion, nasCleanupR2CopyClientVersion, "v85r-nas-proof-v1", nasCleanupProofClientVersion,
 		nasCleanupR2CopyControlClientVersion, nasCleanupItemTruthClientVersion, nasCleanupFreshPermitClientVersion,
-		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion:
+		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasInventoryScratchClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion:
 		return true
 	default:
 		return nasReceiptOnlyCopyVersion(version)

@@ -393,6 +393,21 @@ and otherwise refuses the unit *without charging pilot bytes*. The live-window
 release `r2-copy-v8-live-window-day` reads the permit's own
 `keep_start_at`/`keep_end_at` and is not gated.
 
+#### Keep-20 swap (`r2-copy-v8-swap-day`)
+
+Owner (Deniz, Dec 1): keep-20 on the NAS should be stitched, "we dont need
+both". A raw day unit inside or adjacent to a stream's live keep window is
+admissible only as a names-mode swap: every named raw clip is a source of a
+collated output that `nas_cleanup_day_swap_covers` (0302) proves on the NAS - a
+joined ACK or a verified delivery receipt at its exact path and size, never
+reserved by per-file cleanup or named by a collated day unit, and unheld. Every
+raw-clip hold still applies to the named clips; unnamed clips of the day stay.
+The permit carries `covers` (`joined/` path and size of each covering output)
+and is issued only to `r2-copy-v8-swap-day`, which refuses the whole unit
+unless every cover is a regular, non-symlink file of exactly that size before
+any unlink. Another release's permit attempt is answered 409 and leaves the unit
+unchanged. Units outside the window are unchanged.
+
 ## Copy-v3 upgrade (controller only)
 
 The exact r2-copy-v3 label supports bulk/grouped cleanup, execution-only polling,

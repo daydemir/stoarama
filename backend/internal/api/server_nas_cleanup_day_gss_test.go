@@ -146,7 +146,7 @@ func TestNASCleanupDayGSSReleasedWhenTheLiveOutputIsPresent(t *testing.T) {
 	bucket.put(out.key, out.body)
 
 	u := dayGSSUnit("2026-09-12", []int64{1}, 100)
-	entries, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{Phase: "permit", UnitID: 99})
+	entries, _, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{Phase: "permit", UnitID: 99})
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("a present live output did not release the clip: %v %v", entries, err)
 	}
@@ -244,7 +244,7 @@ func TestNASCleanupDayGSSHeldOnEveryUnprovenOutput(t *testing.T) {
 	}
 	// The unit itself is refused while any output is unproven.
 	delete(bucket.objects, key)
-	if _, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), nasCleanupDayGSSBlock) {
+	if _, _, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), nasCleanupDayGSSBlock) {
 		t.Fatalf("an unproven output did not refuse the unit: %v", err)
 	}
 }
@@ -1009,7 +1009,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
  VALUES(31,47,1,'ke','https://storage.example.test','* * * * *','Asia/Seoul','paused',78,now())`)
 	// A Keep Everything plaza day is refused outright.
 	keDir := dayPlazaDir(dayFixtureKE, dayDate("2026-10-10"))
-	if _, err := cleanupDayCheck(ctx, pool, nasCleanupDayUnit{RelativeDir: keDir, LocalDate: "2026-10-10", StreamID: 78, Files: 1, Bytes: 1},
+	if _, _, err := cleanupDayCheck(ctx, pool, nasCleanupDayUnit{RelativeDir: keDir, LocalDate: "2026-10-10", StreamID: 78, Files: 1, Bytes: 1},
 		store, cleanupDayGSSProof{}); err == nil {
 		t.Fatal("a Keep Everything unit qualified")
 	}
@@ -1026,7 +1026,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	out := dayGSSOutput{generation: live, key: "datasets/global-street-scores-delivery/47/assets/" + strings.Repeat("b", 64) + "/manifest", body: []byte{1}}
 	dayGSSSeed(t, exec, live, "", map[string][]int64{live: {1}}, map[string][]dayGSSOutput{live: {out}})
 	u := dayGSSUnit("2026-09-12", []int64{1}, 100)
-	entries, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{})
+	entries, _, err := cleanupDayCheck(ctx, pool, u, store, cleanupDayGSSProof{})
 	if err == nil || !strings.Contains(err.Error(), "R2") {
 		// The output is missing from the bucket: the proof holds the clip.
 		t.Fatalf("a missing live output did not hold the unit: %v", err)

@@ -318,7 +318,7 @@ finally:
 func TestNASStorageBindingV8FastCopyMigration(t *testing.T) {
 	s, pool := storageHeartbeatFixture(t)
 	ctx := context.Background()
-	for _, name := range []string{"0237_nas_storage_v8_cleanup_binding.sql", "0238_nas_storage_v8_keep20_cleanup_binding.sql", "0239_nas_storage_v8_fast_copy_binding.sql", "0246_nas_storage_v8_tunable_copy_binding.sql", "0250_nas_storage_v8_tunable_day_binding.sql", "0254_nas_storage_v8_tunable_modes_binding.sql", "0257_nas_storage_v8_ke_day_binding.sql", "0264_nas_storage_v8_output_restore_binding.sql", "0270_nas_storage_v8_inventory_binding.sql", "0274_nas_installed_receipt_copy_binding.sql", "0278_nas_verification_only_copy_binding.sql", "0295_nas_inventory_scratch_storage_binding.sql"} {
+	for _, name := range []string{"0237_nas_storage_v8_cleanup_binding.sql", "0238_nas_storage_v8_keep20_cleanup_binding.sql", "0239_nas_storage_v8_fast_copy_binding.sql", "0246_nas_storage_v8_tunable_copy_binding.sql", "0250_nas_storage_v8_tunable_day_binding.sql", "0254_nas_storage_v8_tunable_modes_binding.sql", "0257_nas_storage_v8_ke_day_binding.sql", "0264_nas_storage_v8_output_restore_binding.sql", "0270_nas_storage_v8_inventory_binding.sql", "0274_nas_installed_receipt_copy_binding.sql", "0278_nas_verification_only_copy_binding.sql", "0295_nas_inventory_scratch_storage_binding.sql", "0301_nas_swap_day_storage_binding.sql"} {
 		body, err := os.ReadFile("../../../infra/sql/migrations/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -328,17 +328,17 @@ func TestNASStorageBindingV8FastCopyMigration(t *testing.T) {
 		}
 	}
 	for _, version := range []string{"r2-copy-v5", NASR2CopyPagedClientVersion, nasCleanupCertifiedStitchVersion,
-		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion} {
+		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion} {
 		if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_client_version=$1,nas_storage_budget_at=now() WHERE id=13`, version); err != nil {
 			t.Fatalf("binding refused %q: %v", version, err)
 		}
 	}
-	for _, unreviewed := range []string{nasTunableDayClientVersion + "-extra", nasOutputRestoreClientVersion + "-extra", nasDayInventoryClientVersion + "-extra", nasInstalledReceiptClientVersion + "-extra", nasVerificationOnlyClientVersion + "-extra", nasLiveWindowDayClientVersion + "-extra"} {
+	for _, unreviewed := range []string{nasTunableDayClientVersion + "-extra", nasOutputRestoreClientVersion + "-extra", nasDayInventoryClientVersion + "-extra", nasInstalledReceiptClientVersion + "-extra", nasVerificationOnlyClientVersion + "-extra", nasLiveWindowDayClientVersion + "-extra", nasSwapDayClientVersion + "-extra"} {
 		if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_client_version=$1 WHERE id=13`, unreviewed); err == nil {
 			t.Fatalf("binding accepted an unreviewed literal %q", unreviewed)
 		}
 	}
-	for _, version := range []string{nasTunableDayClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion} {
+	for _, version := range []string{nasTunableDayClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion} {
 		nonce := storageHeartbeat(t, s, version, storageSample(""))
 		issued := storageObservation(t, pool).issued
 		storageHeartbeat(t, s, version, storageSample(nonce))

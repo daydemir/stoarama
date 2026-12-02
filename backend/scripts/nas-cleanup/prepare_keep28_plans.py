@@ -410,8 +410,10 @@ def day_digest(units):
 
 def day_stream_rows(w, psql):
     """Every catalogued clip of one stream: path, bounds, held flag, present NAS size (-1 if absent), id,
-    when the NAS last reported it, and whether it is a source of a live or rollback GSS generation (whose
-    outputs only a live R2 HEAD can release); the units a live or deleted day plan already claimed; whether
+    when the NAS last reported it, whether it is a source of a live or rollback GSS generation (whose
+    outputs only a live R2 HEAD can release), and for a NAS-present clip near the live keep window whether
+    a stitched copy verifiably stays on the NAS (0302 nas_cleanup_day_swap_covers, the server's swap rule);
+    the units a live or deleted day plan already claimed; whether
     a complete GSS roster (0280) and a completed Best-14 ledger load (0287) are loaded; the stream's live
     keep window from the served ledger authority (0290: first-3 .. last+3 inclusive); and whether a
     completed KE survivor load (0286) exists. The pilot's balance is the server's (day_pilot_balance), not
@@ -420,9 +422,12 @@ def day_stream_rows(w, psql):
     return query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   nas_cleanup_day_clip_held_base(c.id,""" + ke + """),coalesce(f.size_bytes,-1),c.id,
   (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
-  EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)))),'[]')
+  EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)),
+  f.size_bytes IS NOT NULL AND c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days'
+   AND EXISTS(SELECT 1 FROM nas_cleanup_day_swap_covers(c.id)))),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  LEFT JOIN nas_cleanup_day_window(""" + str(sid) + """) w ON true
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
  'collated',(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
   (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
@@ -559,9 +564,13 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
 
     `gss_held` is the server's live R2 proof of which clips a live or rollback stitched output does not
     cover; None (no proof taken) holds every live or rollback source, and any clip it names refuses its unit.
-    (units, excluded)."""
+
+    A raw day inside or adjacent to keep 20 is a swap (owner, Dec 1: keep-20 on the NAS should be stitched,
+    "we dont need both"): a names-mode unit naming only the NAS-present, unheld clips whose stitched copy
+    verifiably stays on the NAS; every other clip of the day stays. A day with nothing coverable is skipped.
+    (units, excluded); excluded also counts the swap days' NAS-present, unheld clips no stitched copy covers."""
     sid, ke = w['stream_id'], w['keep_everything']
-    excluded = {'files': 0, 'bytes': 0}
+    excluded = {'files': 0, 'bytes': 0, 'uncovered_files': 0, 'uncovered_bytes': 0}
     if not facts['keep_gss_loaded']:
         raise SystemExit('a complete GSS roster is not loaded: run stoaramactl nas-gss-source-holds load --roster FILE --generations FILE')
     if ke and not facts.get('ke_survivors_loaded'):
@@ -591,7 +600,8 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
     gss_held = None if gss_held is None else set(gss_held)
     ke_held = None if ke_held is None else set(ke_held)
     groups, refused = defaultdict(list), set()
-    for path, a, b, held, size, cid, seen, gss_live in facts['clips']:
+    covered = set()
+    for path, a, b, held, size, cid, seen, gss_live, cover in facts['clips']:
         directory, name = path.rsplit('/', 1) if '/' in path else ('', path)
         if not (DAY_PLAZA_DIR.fullmatch(directory) or DAY_FLAT_DIR.fullmatch(directory)) or folders.get(folder_key(directory)) != sid:
             continue
@@ -609,6 +619,20 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         if ke and size >= 0 and (ke_held is None or cid in ke_held):
             held = True
         groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen))
+        if cover:
+            covered.add(cid)
+    # Swaps: raw days inside or adjacent to the window, naming only covered, unheld, NAS-present clips.
+    swaps = []
+    for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0])):
+        if (day_outside(zone, start, end, date) or directory in refused or directory in held_dirs
+                or (directory, date.isoformat()) in claimed):
+            continue
+        present = [c for c in clips if c[3] >= 0 and not c[2] and c[1] > c[0]]
+        named = [c for c in present if c[4] in covered]
+        excluded['uncovered_files'] += len(present) - len(named)
+        excluded['uncovered_bytes'] += sum(c[3] for c in present) - sum(c[3] for c in named)
+        if named:
+            swaps.append(((directory, date), named))
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
                         or not any(c[3] >= 0 for c in clips) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
@@ -636,15 +660,15 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
                          or not any(o[3] >= 0 for o in outs) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
                          or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in outs))]
     units = []
-    for (directory, date), clips in eligible:
+    for (directory, date), clips in eligible + swaps:
         present = sorted((c for c in clips if c[3] >= 0), key=lambda c: c[5])
         if not present:
             continue
         unit = {'relative_dir': directory, 'local_date': date.isoformat(), 'stream_id': sid,
                 'files': len(present), 'bytes': sum(c[3] for c in present)}
-        # A Keep Everything unit is names mode whatever its layout, exactly as
-        # cleanupDayModeOf and the NAS client require.
-        if ke or DAY_FLAT_DIR.fullmatch(directory) or DAY_COLLATED_DIR.fullmatch(directory):
+        # A Keep Everything unit and a swap are names mode whatever their layout,
+        # exactly as cleanupDayModeOf and the NAS client require.
+        if ke or not day_outside(zone, start, end, date) or DAY_FLAT_DIR.fullmatch(directory) or DAY_COLLATED_DIR.fullmatch(directory):
             unit['names'] = [{'name': c[5], 'size_bytes': c[3]} for c in present]
         units.append(unit)
     return units, excluded
@@ -653,7 +677,8 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
 def redundancy_counts(excluded):
     """The day_units exclusion counts under their summary names (all zero when there is nothing to exclude)."""
     get = lambda k: excluded.get(k, 0)
-    return {'excluded_files': get('files'), 'excluded_bytes': get('bytes')}
+    return {'excluded_files': get('files'), 'excluded_bytes': get('bytes'),
+            'swap_uncovered_files': get('uncovered_files'), 'swap_uncovered_bytes': get('uncovered_bytes')}
 
 
 def day_plans(units, prefix, max_units):

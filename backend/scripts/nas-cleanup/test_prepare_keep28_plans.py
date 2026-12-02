@@ -287,10 +287,10 @@ def plaza(date, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9'):
 
 
 def clip(date, size=10, held=False, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9', cid=0,
-         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False):
+         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False, covered=False):
     start = k.datetime.datetime.combine(date, k.datetime.time(10, 30), k.zoneinfo.ZoneInfo(zone))
     end = start + k.datetime.timedelta(minutes=1)
-    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live]
+    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live, covered]
 
 
 SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78 is Keep Everything.
@@ -362,6 +362,32 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual([(u['files'], u['bytes']) for u in units], [(1, 100)])
         self.assertEqual(self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, held=True, present=False)])), [])
 
+    def test_a_keep20_day_is_a_swap_of_its_covered_clips(self):
+        # Owner (Dec 1): keep-20 on the NAS should be stitched, "we dont need both".
+        inside, best14, out = self.d(2026, 9, 20), self.d(2026, 10, 1), self.d(2026, 9, 12)
+        facts = self.facts(clip(inside, 10, cid=1, covered=True), clip(inside, 20, hhmmss='113000', cid=2, covered=True),
+                           clip(inside, 30, hhmmss='123000', cid=3),  # no stitched copy on the NAS: stays
+                           clip(inside, 40, hhmmss='133000', cid=4, covered=True, held=True),  # held: stays
+                           clip(inside, -1, hhmmss='143000', cid=5, covered=True),  # not on the NAS
+                           clip(self.d(2026, 9, 21), 50, cid=6),  # nothing coverable: no unit
+                           clip(best14, 60, cid=7, covered=True),  # a Best-14 day swaps too
+                           clip(out, 5, cid=8, covered=True))  # outside: an ordinary directory-mode unit
+        units, excluded = k.day_units(self.policy[3], self.folders, facts)
+        self.assertEqual([(u['local_date'], u['files'], u['bytes'], [n['size_bytes'] for n in u.get('names', ())]) for u in units],
+                         [('2026-09-12', 1, 5, []), ('2026-09-20', 2, 30, [10, 20]), ('2026-10-01', 1, 60, [60])])
+        counts = k.redundancy_counts(excluded)
+        self.assertEqual((counts['swap_uncovered_files'], counts['swap_uncovered_bytes']), (2, 80))  # clips 3 and 6
+        # The digest keeps its format: the unit line, then its names.
+        text = k.day_digest([units[1]])
+        self.assertEqual(text, k.hashlib.sha256(('%s\npolicy %s\nunit 3 2026-09-20 2 30 %s\nname 10 %s\nname 20 %s\n' % (
+            k.DAY_DIGEST_TAG, k.POLICY_SHA, units[1]['relative_dir'], units[1]['names'][0]['name'],
+            units[1]['names'][1]['name'])).encode()).hexdigest())
+        # A delivery path hold in the directory, or a claimed day, is never a swap.
+        self.assertEqual([u['local_date'] for u in k.day_units(self.policy[3], self.folders, self.facts(
+            *facts['clips'], held_dirs=[units[1]['relative_dir']]))[0]], ['2026-09-12', '2026-10-01'])
+        self.assertEqual([u['local_date'] for u in k.day_units(self.policy[3], self.folders, self.facts(
+            *facts['clips'], claimed=[(units[1]['relative_dir'], '2026-09-20', 'deleted', None, '')]))[0]], ['2026-09-12', '2026-10-01'])
+
     def test_a_flat_directory_names_its_exact_media(self):
         # A flat recordings/<id> directory holds every day of its recording, so the
         # unit is names mode and lists exactly the inventoried media of its day.
@@ -369,7 +395,7 @@ class DayPlanTests(unittest.TestCase):
         start = k.datetime.datetime(2026, 9, 12, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         flat_clip = lambda stamp, size: [flat + '/%d.mp4' % int(stamp.timestamp()), stamp.isoformat(),
                                          (stamp + k.datetime.timedelta(minutes=1)).isoformat(), False, size, 0,
-                                         '2026-11-01T00:00:00+00:00', False]
+                                         '2026-11-01T00:00:00+00:00', False, False]
         a = start + k.datetime.timedelta(hours=1)
         b = k.datetime.datetime(2026, 9, 11, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         facts = self.facts(flat_clip(start, 10), flat_clip(a, 20), flat_clip(b, 5))

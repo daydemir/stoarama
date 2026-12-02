@@ -215,7 +215,7 @@ func TestNASCleanupDayKEHappyPathIsCoveredAndLive(t *testing.T) {
 	f.bucket.put(out.key, out.body)
 
 	u := f.keUnit(11, 12)
-	entries, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "permit", UnitID: 99})
+	entries, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "permit", UnitID: 99})
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("a covered KE unit was refused: %v %v", entries, err)
 	}
@@ -254,7 +254,7 @@ func TestNASCleanupDayKERefusesWithoutASurvivor(t *testing.T) {
 	f.keCatalogue(t, covered)
 	f.keSurvivors(t, covered)
 	f.bucket.put(covered.key, covered.body)
-	_, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayKEProof{Phase: "enable", UnitID: 98})
+	_, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayKEProof{Phase: "enable", UnitID: 98})
 	if err == nil || !strings.Contains(err.Error(), nasCleanupKECoverBlock) || !strings.Contains(err.Error(), "12") {
 		t.Fatalf("an uncovered KE clip qualified: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestNASCleanupDayKERefusesAPartialCover(t *testing.T) {
 	f.keCatalogue(t, partial)
 	f.keSurvivors(t, partial)
 	f.bucket.put(partial.key, partial.body)
-	if _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayKEProof{}); err == nil ||
+	if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayKEProof{}); err == nil ||
 		!strings.Contains(err.Error(), nasCleanupKECoverBlock) {
 		t.Fatalf("a partial cover qualified: %v", err)
 	}
@@ -392,11 +392,11 @@ func TestNASCleanupDayKEPermitRefusedWhenTheCoverVanishes(t *testing.T) {
 	f.keSurvivors(t, out)
 	f.bucket.put(out.key, out.body)
 	u := f.keUnit(11)
-	if _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "enable", PlanID: 5, UnitID: 96}); err != nil {
+	if _, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "enable", PlanID: 5, UnitID: 96}); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
 	delete(f.bucket.objects, out.key)
-	if _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "permit", PlanID: 5, UnitID: 96}); err == nil ||
+	if _, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "permit", PlanID: 5, UnitID: 96}); err == nil ||
 		!strings.Contains(err.Error(), nasCleanupKECoverBlock) {
 		t.Fatalf("a vanished cover was still permitted: %v", err)
 	}
@@ -431,7 +431,7 @@ func TestNASCleanupDayKEInsideKeep20Stays(t *testing.T) {
 	f := dayKEReady(t)
 	ctx := context.Background()
 	for _, day := range []string{"2026-09-01", "2026-09-13"} {
-		if _, err := cleanupDayCheck(ctx, f.pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureKE, dayDate(day)),
+		if _, _, err := cleanupDayCheck(ctx, f.pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureKE, dayDate(day)),
 			LocalDate: day, StreamID: 78}, f.store, cleanupDayKEProof{}); err == nil {
 			t.Errorf("KE day %s inside the pinned window qualified", day)
 		}
@@ -464,7 +464,7 @@ func TestNASCleanupDayBest14LedgerIsAuthoritative(t *testing.T) {
 	// Under the owner's rule keep-20 IS best-14 plus three days each end, so a
 	// ledger day is now inside the live window: the day lane refuses it there,
 	// which is the same refusal reached one step earlier.
-	if _, err := cleanupDayCheck(ctx, f.pool, nonKE, f.store, cleanupDayGSSProof{}); err == nil ||
+	if _, _, err := cleanupDayCheck(ctx, f.pool, nonKE, f.store, cleanupDayGSSProof{}); err == nil ||
 		!strings.Contains(err.Error(), "live keep window") {
 		t.Fatalf("non-KE ledger day qualified: %v", err)
 	}

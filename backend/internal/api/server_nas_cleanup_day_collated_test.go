@@ -44,7 +44,7 @@ func TestNASCleanupDayCollatedUnitIsExactNames(t *testing.T) {
 	if files, size, err := dayCheck(ctx, pool, unit); err != nil || files != 1 || size != 100 {
 		t.Fatalf("collated day: %d files %d bytes %v", files, size, err)
 	}
-	if mode := cleanupDayModeOfStream(3, unit); mode != nasCleanupDayNames {
+	if mode := cleanupDayModeOfStream(3, nasCleanupDayStatusUnit{nasCleanupDayUnit: unit}); mode != nasCleanupDayNames {
 		t.Fatalf("collated day mode %q, want names", mode)
 	}
 	for label, bad := range map[string]nasCleanupDayUnit{
