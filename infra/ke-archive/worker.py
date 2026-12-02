@@ -169,7 +169,7 @@ def tools(cj) -> dict:
     version = subprocess.run([cj.FFMPEG, '-version'], capture_output=True, text=True).stdout.splitlines()[0]
     return dict(platform=f'{platform.system()}-{platform.machine()}', ffmpeg_version=version,
                 ffmpeg_sha256=sha256_of(cj.FFMPEG), ffprobe_sha256=sha256_of(cj.FFPROBE),
-                e5win_sha256=pins.sha256_file(E5WIN), revision=(pins.ROOT / 'REVISION').read_text().strip())
+                e5win_sha256=pins.sha256_file(E5WIN), e5_sha256=pins.sha256_file(e5.__file__), revision=(pins.ROOT / 'REVISION').read_text().strip())
 
 
 def build_unit(cj, classifier, e5win: str, clips: list, paths: dict, work: str) -> tuple:

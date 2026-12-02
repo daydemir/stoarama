@@ -117,10 +117,10 @@ class MeasuredRuleTests(unittest.TestCase):
             cj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in ct)
             return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
         self.assertEqual(bound(ALL), ke_archive.JOIN_AUTHORITY['approved_per_join_upper_pct'])
-        self.assertEqual(bound(lambda v: v != 'overlap'), ke_archive.JOIN_AUTHORITY['rule_per_join_upper_pct'])
-        self.assertLessEqual(ke_archive.JOIN_AUTHORITY['rule_per_join_upper_pct'],
-                             ke_archive.JOIN_AUTHORITY['approved_per_join_upper_pct'])
         self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], pins.sha256_file(e5.__file__))
+
+
+TOOLS = dict(dict.fromkeys(ke_archive.INSTRUMENT, 'x'), e5_sha256=ke_archive.JOIN_AUTHORITY['rule_source_sha256'])
 
 
 def ALL(verdict):
@@ -152,7 +152,7 @@ def clip(i, start, end=None, job=7, lease='l', seq=None, index=None):
     return dict(clip_id=100 + i, catalog_index=i if index is None else index, start_us=start, end_us=end or start + 60_000_000,
                 recording_job_id=job, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
                 sha256='%064x' % i, size_bytes=1000 + i, audio_present=False, object_key=f'k/{i}', etag='%032x' % i,
-                start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
+                nominal_s=60.0, start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
 
 
 class ForcedSplitTests(unittest.TestCase):
@@ -168,6 +168,42 @@ class ForcedSplitTests(unittest.TestCase):
         self.assertEqual(e5.forced_split(clip(0, 0, job=0), clip(1, 60_000_000, job=0)), 'capture_identity_missing')
 
 
+def vpk(cid, seconds=60, fps=30):
+    """Shipped-probe video packets of a clean clip: a keyframe every second, payloads unique to `cid`."""
+    return [(1 / fps, f'{cid}-{k}', k % fps == 0) for k in range(seconds * fps)]
+
+
+class ShippedHoldTests(unittest.TestCase):
+    def hold(self, prev=None, nxt=None, pp=None, np_=None):
+        return e5.shipped_hold(prev or clip(0, 0), nxt or clip(1, 60_000_000), vpk(100) if pp is None else pp,
+                               vpk(101) if np_ is None else np_)
+
+    def test_a_clean_seam_passes(self):
+        self.assertIsNone(self.hold())
+        self.assertIsNone(self.hold(prev=dict(clip(0, 0, end=50_000_000), nominal_s=0.0), pp=vpk(100, 50)))  # nominal unknown
+
+    def test_replay_as_probe_go_detects_it(self):
+        a = vpk(100)
+        b = vpk(101)
+        self.assertEqual(self.hold(pp=a, np_=[a[60]] + b[1:]), 'packet_replay')  # B's first packet repeats A
+        self.assertEqual(self.hold(pp=a, np_=b[:10] + [a[30]] + b[11:]), 'packet_replay')  # a repeated keyframe
+        self.assertEqual(self.hold(pp=a, np_=b[:10] + a[31:34] + b[13:]), 'packet_replay')  # 3 in a row
+        self.assertIsNone(self.hold(pp=a, np_=b[:10] + a[31:33] + b[12:]))  # 2 static P-frames can repeat
+        self.assertIsNone(self.hold(pp=a, np_=b[:600] + a[31:34] + b[603:]))  # past the 600-packet scan
+
+    def test_the_metadata_gate_after_identity(self):
+        self.assertEqual(self.hold(prev=clip(0, 0, end=57_000_000), pp=vpk(100, 57)), 'prev_clip_cut_short')
+        self.assertIsNone(self.hold(prev=clip(0, 0, end=58_000_000), pp=vpk(100, 58)))  # within the 2 s slack
+        self.assertEqual(self.hold(pp=vpk(100, 59)), 'content_span_mismatch')
+        self.assertIsNone(self.hold(pp=vpk(100)[:-1]))  # a frame short is inside the 2-frame slack
+        self.assertEqual(self.hold(pp=vpk(100)[:-3]), 'content_span_mismatch')
+        self.assertEqual(self.hold(pp=[(3.0, 'a', True), (3.0, 'b', False)]), 'unknown_frame_duration')
+
+    def test_unplayable_media_never_joins(self):
+        self.assertEqual(self.hold(pp=None or []), 'unplayable')
+        self.assertEqual(self.hold(np_=[(d, h, False) for d, h, _ in vpk(101)]), 'unplayable')  # no leading keyframe
+
+
 class FakeClassifier:
     def __init__(self, nominate):
         self.nominate = nominate
@@ -177,17 +213,29 @@ class FakeClassifier:
 
 
 class DecideTests(unittest.TestCase):
-    def run_decide(self, clips, verdicts, nominate, profiles=None):
+    def run_decide(self, clips, verdicts, nominate, profiles=None, packets=None):
         calls = []
+        packets = packets or {}
 
         def window(cj, e5win, p, n):
             calls.append((p, n))
             return dict(match=dict(verdict=verdicts[p]))
         profiles = profiles or {}
         with mock.patch.object(e5, 'window', window), \
-                mock.patch.object(e5, 'media_profile', lambda cj, p: profiles.get(p, ('same',))):
+                mock.patch.object(e5, 'media_profile', lambda cj, p: profiles.get(p, ('same',))), \
+                mock.patch.object(e5, 'video_packets', lambda cj, p: packets.get(p) or vpk(p)):
             seams = e5.decide(CJ, FakeClassifier(nominate), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
         return seams, calls
+
+    def test_a_seam_the_shipped_collation_disputes_never_joins_whatever_e5_says(self):
+        short = [clip(0, 0, end=50_000_000), clip(1, 50_000_000)]
+        seams, _ = self.run_decide(short, {100: 'continuous'}, nominate=lambda cid: True, packets={100: vpk(100, 50)})
+        self.assertEqual((seams[0]['refused_by'], seams[0]['join'], seams[0]['nominal_join']), ('prev_clip_cut_short', False, True))
+        replay = [clip(0, 0), clip(1, 60_000_000)]
+        seams, _ = self.run_decide(replay, {100: 'jump'}, nominate=lambda cid: True, packets={101: vpk(100)})
+        self.assertEqual((seams[0]['refused_by'], seams[0]['join']), ('packet_replay', False))
+        seams, _ = self.run_decide(replay, {100: 'jump'}, nominate=lambda cid: True)
+        self.assertEqual((seams[0]['refused_by'], seams[0]['join']), (None, True))
 
     def test_only_metadata_clean_seams_reach_e5_and_overlap_or_unknown_never_join(self):
         clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_005), clip(4, 240_000_005),
@@ -208,6 +256,7 @@ class DecideTests(unittest.TestCase):
     def test_missing_window_splits(self):
         clips = [clip(0, 0), clip(1, 60_000_000)]
         with mock.patch.object(e5, 'window', lambda *a: dict(decode_error='x')), \
+                mock.patch.object(e5, 'video_packets', lambda cj, p: vpk(p)), \
                 mock.patch.object(e5, 'media_profile', lambda cj, p: ('same',)):
             seams = e5.decide(CJ, FakeClassifier(lambda c: True), 'e5win', clips, {100: 'a', 101: 'b'})
         self.assertEqual(seams[0]['refused_by'], 'window_unavailable')
@@ -285,7 +334,7 @@ class StillEligibleTests(unittest.TestCase):
             return [dict(id=str(c['clip_id']), recording_id=str(c['recording_id']), recording_job_id=str(c['recording_job_id']),
                          capture_sequence=str(c['capture_sequence']), lease=c['lease'], object_key=c['object_key'],
                          etag='"' + c['etag'] + '"', size_bytes=str(c['size_bytes']), sha256=c['sha256'],
-                         audio_present='t' if c['audio_present'] else 'f', start_us=str(c['start_us']),
+                         audio_present='t' if c['audio_present'] else 'f', nominal_s=str(c['nominal_s']), start_us=str(c['start_us']),
                          end_us=str(c['end_us']), unpurged='t', retired='f') for c in clips]
         return sql
 
@@ -759,25 +808,36 @@ class CloudControllerTests(unittest.TestCase):
         def call(host, cmd, req, timeout=0):
             calls.append(cmd)
             if cmd == 'build':
-                return dict(seams=[], groups=[], parts=[], tools=dict.fromkeys(ke_archive.INSTRUMENT, 'x'), seconds={})
+                return dict(seams=[], groups=[], parts=[], tools=TOOLS, seconds={})
             raise ke_archive.Transient('clean failed')
         unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
         with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
                 mock.patch.object(ke_archive, 'worker_call', call), \
                 mock.patch.object(ke_archive, 'finish', mock.Mock(side_effect=ke_archive.Halt('guard'))):
             with self.assertRaises(ke_archive.Halt):
-                ke_archive.process_cloud('h', unit, 'rev', None, dict.fromkeys(ke_archive.INSTRUMENT, 'x'))
+                ke_archive.process_cloud('h', unit, 'rev', None, ke_archive.instrument(TOOLS))
         self.assertEqual(calls, ['build', 'clean'])
 
-    def test_a_worker_whose_instrument_differs_from_parity_halts(self):
+    def built_with(self, tools, parity):
         unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
-        tools = dict.fromkeys(ke_archive.INSTRUMENT, 'x')
+        finish = mock.Mock(return_value=None)
         with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'finish', finish), \
                 mock.patch.object(ke_archive, 'worker_call',
                                   lambda h, cmd, req, timeout=0: dict(seams=[], groups=[], parts=[], seconds={},
-                                                                      tools=dict(tools, ffmpeg_sha256='other')) if cmd == 'build' else {}):
+                                                                      tools=tools) if cmd == 'build' else {}):
+            ke_archive.process_cloud('h', unit, 'rev', None, parity)
+        return finish.called
+
+    def test_a_worker_whose_instrument_differs_from_parity_halts(self):
+        self.assertTrue(self.built_with(TOOLS, ke_archive.instrument(TOOLS)))
+        with self.assertRaises(ke_archive.Halt):
+            self.built_with(dict(TOOLS, ffmpeg_sha256='other'), ke_archive.instrument(TOOLS))
+
+    def test_a_worker_deciding_with_another_rule_than_the_proofs_name_halts(self):
+        for parity in (ke_archive.instrument(TOOLS), None):  # build-only too
             with self.assertRaises(ke_archive.Halt):
-                ke_archive.process_cloud('h', unit, 'rev', None, tools)
+                self.built_with(dict(TOOLS, e5_sha256='0' * 64), parity)
 
     def test_a_stored_identity_that_differs_halts(self):
         body = b'part'

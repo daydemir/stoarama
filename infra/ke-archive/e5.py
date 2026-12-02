@@ -11,8 +11,15 @@ join = the classifier's nomination, pooled per-join upper 0.067476%) with PLAN.m
 337's split applied: an `overlap` or unknown verdict never joins. A seam joins only
 when every test passes: the metadata gate (catalog adjacent, zero DB gap, one
 capture job and lease, consecutive capture sequence), an E5 nomination, a verdict
-in JOIN_VERDICTS, and equal media parameters. Everything here can only refuse a
-seam the measured rule joined; nothing joins a seam it did not.
+in JOIN_VERDICTS, equal media parameters, and none of the shipped collation's own
+split reasons (`shipped_hold`). Everything here can only refuse a seam the
+measured rule joined; nothing joins a seam it did not.
+
+The classifier's `reason` input is `frame_jump`, exactly as the measurement fed it
+for every seam of these no-clock streams (runcls.py:115; only the 49 clocked real
+skips carried a shipped reason). The shipped reasons that the frozen classifier
+would hold (prev_clip_cut_short, content_span_mismatch, packet_replay) are applied
+here as refusals instead, so a seam the shipped collation disputes stays split.
 
 Media parameters compare the parsed avcC decoder configuration (continuity_join's
 `parse_avcc`, which ignores trailing_zero_8bits only), not the raw extradata
@@ -31,9 +38,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 # Ruling (b), 2026-12-02: the measured rule minus PLAN 337's overlap/unknown split. On the
 # measurement's labelled set (testdata/e5-measured-labelled.tsv) this joins exactly the
-# measured joins without the 23 overlap ones; by README section 3's method its own bound
-# is 88/385 skips, 37/37 controls: 0.062078% per join, inside the approved 0.067476%.
+# measured joins without the 23 overlap ones. The only bound recorded is the approved one.
 JOIN_VERDICTS = frozenset({'continuous', 'jump', 'low_motion'})
+# backend/internal/collation: probe.go replayScanPackets, seam.go SeamPolicy defaults.
+REPLAY_SCAN_PACKETS = 600
+SHORT_CLIP_SLACK_S = 2
+SPAN_FRAME_SLACK = 2
 
 
 def forced_split(prev: dict, nxt: dict) -> str | None:
@@ -49,6 +59,45 @@ def forced_split(prev: dict, nxt: dict) -> str | None:
         return 'capture_identity_changed'
     if nxt['capture_sequence'] != prev['capture_sequence'] + 1:
         return 'capture_sequence_gap'
+    return None
+
+
+def video_packets(cj, path) -> list:
+    """[(duration_s, sha256, key)] of the first video stream in demux order: the shipped Probe's view."""
+    p = subprocess.run([cj.FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_data_hash', 'sha256',
+                        '-show_entries', 'packet=duration_time,data_hash,flags', '-of', 'json', path],
+                       capture_output=True, text=True, timeout=1800, check=True)
+    return [(float(k['duration_time']), k['data_hash'], 'K' in k['flags']) for k in json.loads(p.stdout).get('packets', [])]
+
+
+def replay_overlap(a: list, b: list) -> bool:
+    """probe.go ReplayOverlap: b's first packet, a keyframe, or 3 consecutive packets byte-identical to a's."""
+    seen, run = {h for _, h, _ in a}, 0
+    for j, (_, h, key) in enumerate(b[:REPLAY_SCAN_PACKETS]):
+        if h not in seen:
+            run = 0
+            continue
+        run += 1
+        if j == 0 or key or run >= 3:
+            return True
+    return False
+
+
+def shipped_hold(prev: dict, nxt: dict, pp: list | None, np_: list | None) -> str | None:
+    """The shipped collation's split reasons forced_split cannot see (hour.go ReplayOverlap, seam.go
+    MetadataGate after the identity checks), in its order; None when the shipped gate passes the seam."""
+    if not (pp and np_ and len(pp) > 1 < len(np_) and pp[0][2] and np_[0][2]):
+        return 'unplayable'
+    if replay_overlap(pp, np_):
+        return 'packet_replay'
+    if prev['nominal_s'] > 0 and (prev['end_us'] - prev['start_us']) / 1e6 < prev['nominal_s'] - SHORT_CLIP_SLACK_S:
+        return 'prev_clip_cut_short'
+    frame = max(sorted(d for d, _, _ in pk)[len(pk) // 2] for pk in (pp, np_))
+    if not 0 < frame <= 2:
+        return 'unknown_frame_duration'
+    for c, pk in ((prev, pp), (nxt, np_)):
+        if abs(sum(d for d, _, _ in pk) - (c['end_us'] - c['start_us']) / 1e6) > SPAN_FRAME_SLACK * frame:
+            return 'content_span_mismatch'
     return None
 
 
@@ -148,6 +197,12 @@ def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers:
         except (ValueError, KeyError, IndexError, subprocess.SubprocessError) as e:
             return cid, ('unreadable', type(e).__name__)
 
+    def packets(cid):
+        try:
+            return cid, video_packets(cj, paths[cid])
+        except (ValueError, KeyError, subprocess.SubprocessError):
+            return cid, None
+
     def evidence(s):
         try:
             return window(cj, e5win, paths[s['prev_clip_id']], paths[s['next_clip_id']])
@@ -156,6 +211,7 @@ def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers:
 
     with ThreadPoolExecutor(workers) as pool:
         profiles = dict(pool.map(profile, profiled))
+        vpk = dict(pool.map(packets, profiled))
         windows = list(pool.map(evidence, live))
 
     for s, w in zip(live, windows):
@@ -173,7 +229,8 @@ def decide(cj, classifier: Classifier, e5win, clips: list, paths: dict, workers:
             continue
         nominated = bool(d.get('nomination'))
         media_match = profiles[prev['clip_id']] == profiles[nxt['clip_id']] and profiles[prev['clip_id']][0] != 'unreadable'
-        refused = screen(nominated, match.get('verdict'), media_match)
+        refused = shipped_hold(prev, nxt, vpk[prev['clip_id']], vpk[nxt['clip_id']]) or \
+            screen(nominated, match.get('verdict'), media_match)
         s.update(verdict=match.get('verdict'), frame_match=match, nominal_join=nominated, status=d.get('status'),
                  baselineK=bool(d.get('baselineK_nomination')), source_integrity=d.get('source_integrity_status'),
                  media_match=media_match, refused_by=refused, join=refused is None)

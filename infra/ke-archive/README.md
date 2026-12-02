@@ -30,10 +30,13 @@ file per local hour comes out, and real gaps stay separate files.
    measured rule (`false-join-e5-20261130/scripts/runcls.py:84`, join = nomination,
    approved at 0.067476%) with PLAN.md 337's split. A nominated seam joins on
    `continuous`, `jump` or `low_motion` with equal media. Overlap, unknown
-   verdicts and errors stay split. On the measurement's 461 labelled seams
-   (`testdata/e5-measured-labelled.tsv`), that is exactly the measured joins less
-   the 23 overlap ones. By the README §3 method its own bound is 0.062078%. Every
-   proof records the rule's source SHA-256 and both figures.
+   verdicts and errors stay split, and so does any seam the shipped collation
+   itself would split (`shipped_hold`: packet replay, previous clip cut short,
+   content span off the catalog span, unknown frame duration, unplayable). On the
+   measurement's 461 labelled seams (`testdata/e5-measured-labelled.tsv`), that is
+   exactly the measured joins less the 23 overlap ones. Every proof records the
+   rule's source SHA-256 and the approved 0.067476%, and a worker whose `e5.py`
+   differs from that SHA-256 halts the run.
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed

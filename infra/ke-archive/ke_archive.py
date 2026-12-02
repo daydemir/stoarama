@@ -6,9 +6,9 @@
   ke_archive.py status            totals from the local receipts
 
 Scope is PLAN.md 337 only: the 15 KE recordings without a usable clock profile,
-where the shipped E5 classifier is the join authority (archive-only; this rule's
-measured per-join upper bound is 0.0926%, E5 pooled 0.067476%) and every
-disputed, unknown, overlap or jump seam stays split. Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
+where the shipped E5 classifier is the join authority (archive-only; ruling (b):
+the measured rule, pooled per-join upper 0.067476%, under PLAN 337's split) and
+every disputed, unknown or overlap seam stays split. Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
 
 Safety: the database is read through Jelly's read-only sqlro.py. R2 is reached
 only through r2.py on Jelly (create-only under joined/ke-no-clock-e5-20261130/,
@@ -82,7 +82,8 @@ UNIT_WORKERS = 2  # one unit downloads while another uploads; the home WAN is th
 STATE_LOCK = threading.Lock()  # receipts index and lineage cache
 JOIN_AUTHORITY = {
     'rule': f'the measured E5 rule (join = classifier nomination) with PLAN.md 337 split: verdict in '
-            f'{sorted(e5.JOIN_VERDICTS)} AND equal media AND the metadata gate; overlap, unknown and everything else split',
+            f'{sorted(e5.JOIN_VERDICTS)} AND equal media AND the metadata gate AND no shipped collation split reason; '
+            f'overlap, unknown and everything else split',
     'rule_source': 'infra/ke-archive/e5.py screen()',
     'rule_source_sha256': pins.sha256_file(Path(e5.__file__)),
     'measured_rule': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/scripts/runcls.py:84 '
@@ -91,9 +92,6 @@ JOIN_AUTHORITY = {
     'source': 'PLAN.md line 337 (November 30, clockless KE archive exception); Deniz verbatim "Stitch anyway"',
     'scope': 'KE archive only; not delivery, not Best-14',
     'approved_per_join_upper_pct': 0.067476,
-    # README section 3's method (skips and controls conditioned on the kept verdicts) for this rule:
-    # skips 88/385 joined (CP95 upper 26.6571%), controls 37/37 (CP95 lower 92.2225%).
-    'rule_per_join_upper_pct': 0.062078,
     'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
                    'control_join_cp95_lower_pct': 90.2999},
     'per_stream_rate_measured': False,
@@ -240,12 +238,12 @@ def plan_recording(rec: dict, clips: list, outputs: list, members: set, decided:
 
 CLIPS_SQL = """SELECT c.id, c.recording_id, c.recording_job_id, c.capture_sequence,
  encode(sha256(convert_to(c.capture_lease_token::text,'UTF8')),'hex') AS lease,
- c.object_key, c.etag, c.size_bytes, c.sha256, c.audio_present,
+ c.object_key, c.etag, c.size_bytes, c.sha256, c.audio_present, coalesce(r.clip_duration_sec, 0)::float8 AS nominal_s,
  (extract(epoch from c.clip_start_at)*1000000)::bigint AS start_us,
  (extract(epoch from c.clip_end_at)*1000000)::bigint AS end_us,
  c.purged_at IS NULL AS unpurged,
  EXISTS (SELECT 1 FROM r2_object_retirements t WHERE t.kind='raw' AND t.source_id=c.id) AS retired
-FROM recording_clips c WHERE {where} ORDER BY c.clip_start_at, c.id;"""
+FROM recording_clips c JOIN recordings r ON r.id = c.recording_id WHERE {where} ORDER BY c.clip_start_at, c.id;"""
 
 OUTPUTS_SQL = """SELECT h.recording_id, (extract(epoch from o.start_at)*1000000)::bigint AS start_us,
  (extract(epoch from o.end_at)*1000000)::bigint AS end_us, array_to_string(o.source_clip_ids,' ') AS ids
@@ -262,7 +260,7 @@ def clip_row(r: dict) -> dict:
     return dict(clip_id=int(r['id']), recording_id=int(r['recording_id']), recording_job_id=opt_int(r['recording_job_id']),
                 capture_sequence=opt_int(r['capture_sequence']), lease=r['lease'], object_key=r['object_key'],
                 etag=r['etag'].strip('"'), size_bytes=int(r['size_bytes']), sha256=r['sha256'],
-                audio_present=r['audio_present'] == 't', start_us=int(r['start_us']), end_us=int(r['end_us']),
+                audio_present=r['audio_present'] == 't', nominal_s=float(r['nominal_s']), start_us=int(r['start_us']), end_us=int(r['end_us']),
                 unpurged=r['unpurged'] == 't', retired=r['retired'] == 't')
 
 
@@ -613,8 +611,9 @@ def process_cloud(host: str, unit: dict, release: str, dry: Path | None, parity_
         if r.get('failure') in worker.SOURCE_REFUSALS:
             result = refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started)
         elif 'failure' in r:
-            raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} {r.get("detail", "")}')
+            raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} clip {r.get("clip_id")} {r.get("detail", "")}')
         else:
+            rule_identity(r['tools'])
             if parity_tools is not None and instrument(r['tools']) != parity_tools:
                 raise Halt(f'{host} built with {instrument(r["tools"])}, parity passed with {parity_tools}')
             result = finish(unit, r['seams'], r['groups'], r['parts'], lambda p, key: stage_remote(host, unit, p, key),
@@ -730,6 +729,12 @@ def instrument(tools: dict) -> dict:
     return {k: tools[k] for k in INSTRUMENT}
 
 
+def rule_identity(tools: dict) -> None:
+    """The worker's deciding e5.py must be the rule every proof names."""
+    if tools['e5_sha256'] != JOIN_AUTHORITY['rule_source_sha256']:
+        raise Halt(f'worker decided with e5.py {tools["e5_sha256"]}, proofs name {JOIN_AUTHORITY["rule_source_sha256"]}')
+
+
 def passed_parity(host: str) -> dict:
     """The instrument of the latest parity report for `host`; staging refuses without a passing one."""
     reports = sorted(PARITY.glob(f'{host}-*.json'))
@@ -780,6 +785,7 @@ def cmd_parity(a) -> int:
                                              sources={str(c['clip_id']): cap for c, cap in zip(clips, caps)}))
     if 'failure' in r:
         raise SystemExit(f'parity on {a.worker}: {r}')
+    rule_identity(r['tools'])
     if not mac:
         raise SystemExit('no Mac decisions to compare')
     c = compare(mac, r['decisions'])
