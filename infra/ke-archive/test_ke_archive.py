@@ -1,0 +1,478 @@
+"""Offline tests for the KE archive pipeline. FFmpeg builds real media; R2 is a local fake."""
+import datetime
+import hashlib
+import http.server
+import io
+import itertools
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e5  # noqa: E402
+import ke_archive  # noqa: E402
+import pins  # noqa: E402
+import proof  # noqa: E402
+import r2  # noqa: E402
+
+CJ, RUNNER = pins.load()
+
+
+def avcc(sps: bytes, pps: bytes, pps_padding: bytes = b'') -> bytes:
+    """An AVCDecoderConfigurationRecord with one SPS and one PPS (Main profile)."""
+    p = pps + pps_padding
+    return (bytes([1, 77, 0, 30, 0xFF, 0xE1]) + len(sps).to_bytes(2, 'big') + sps +
+            bytes([1]) + len(p).to_bytes(2, 'big') + p)
+
+
+SPS = bytes([0x67, 0x4D, 0x00, 0x1E, 0x9A, 0x66, 0x02, 0x80, 0x2D, 0xD8, 0x08, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x19])
+PPS = bytes([0x68, 0xEE, 0x3C, 0x80])
+VIDEO = ('h264', 'Main', '1920', '1080', 'yuv420p', '25/1', '1/90000', 'SHA256:raw-differs')
+
+
+class PinTests(unittest.TestCase):
+    def test_shipped_code_matches_the_measured_hashes(self):
+        self.assertEqual(pins.mismatches(), [])
+
+
+class ScreenTests(unittest.TestCase):
+    def test_join_only_on_nominated_continuous_matching_media(self):
+        verdicts = ('continuous', 'overlap', 'jump', 'low_motion', None, 'something_new')
+        for nominated, verdict, media in itertools.product((True, False), verdicts, (True, False)):
+            joined = e5.screen(nominated, verdict, media) is None
+            self.assertEqual(joined, nominated and verdict == 'continuous' and media, (nominated, verdict, media))
+
+    def test_media_comparison_never_widens_a_seam_e5_did_not_nominate_continuous(self):
+        """Whatever the media comparison says, only a nominated `continuous` seam can join."""
+        for nominated, verdict in itertools.product((True, False), ('overlap', 'jump', 'low_motion', None, 'x')):
+            for media in (True, False):
+                self.assertIsNotNone(e5.screen(nominated, verdict, media))
+        self.assertIsNotNone(e5.screen(False, 'continuous', True))
+        self.assertEqual(e5.screen(True, 'continuous', False), 'media_mismatch')
+
+    def test_trailing_zero_avcc_is_the_same_decoder_configuration(self):
+        long, short = avcc(SPS, PPS, b'\x00'), avcc(SPS, PPS)
+        self.assertEqual(len(long), len(short) + 1)  # the 36 -> 35 byte case
+        a = e5.media_key(VIDEO, (), CJ.parse_avcc(long))
+        b = e5.media_key(VIDEO, (), CJ.parse_avcc(short))
+        self.assertEqual(a, b)
+
+    def test_a_different_sps_is_still_a_media_mismatch(self):
+        other = SPS[:-1] + bytes([0x1A])
+        self.assertNotEqual(e5.media_key(VIDEO, (), CJ.parse_avcc(avcc(SPS, PPS))),
+                            e5.media_key(VIDEO, (), CJ.parse_avcc(avcc(other, PPS))))
+
+    def test_audio_parameters_are_compared(self):
+        k = CJ.parse_avcc(avcc(SPS, PPS))
+        self.assertNotEqual(e5.media_key(VIDEO, ('aac', '48000'), k), e5.media_key(VIDEO, ('aac', '44100'), k))
+
+
+def clip(i, start, end=None, job=7, lease='l', seq=None, index=None):
+    return dict(clip_id=100 + i, catalog_index=i if index is None else index, start_us=start, end_us=end or start + 60_000_000,
+                recording_job_id=job, lease=lease, capture_sequence=i if seq is None else seq, recording_id=349,
+                sha256='%064x' % i, size_bytes=1000 + i, audio_present=False, object_key=f'k/{i}', etag='%032x' % i,
+                start_utc='2026-01-01T00:00:00Z', end_utc='2026-01-01T00:01:00Z')
+
+
+class ForcedSplitTests(unittest.TestCase):
+    def test_metadata_gate(self):
+        a = clip(0, 0)
+        self.assertIsNone(e5.forced_split(a, clip(1, 60_000_000)))
+        self.assertEqual(e5.forced_split(a, clip(2, 60_000_000, index=2)), 'not_catalog_adjacent')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_001)), 'db_gap_nonzero')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, lease='m')), 'capture_identity_changed')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, job=8)), 'capture_identity_changed')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, seq=5)), 'capture_sequence_gap')
+        self.assertEqual(e5.forced_split(a, clip(1, 60_000_000, lease='')), 'capture_identity_missing')
+        self.assertEqual(e5.forced_split(clip(0, 0, job=0), clip(1, 60_000_000, job=0)), 'capture_identity_missing')
+
+
+class FakeClassifier:
+    def __init__(self, nominate):
+        self.nominate = nominate
+
+    def decide(self, row):
+        return dict(nomination=self.nominate(row['source_bindings'][0]['clip_id']), status='RESEARCH_x')
+
+
+class DecideTests(unittest.TestCase):
+    def run_decide(self, clips, verdicts, nominate, profiles=None):
+        calls = []
+
+        def window(cj, e5win, p, n):
+            calls.append((p, n))
+            return dict(match=dict(verdict=verdicts[p]))
+        profiles = profiles or {}
+        with mock.patch.object(e5, 'window', window), \
+                mock.patch.object(e5, 'media_profile', lambda cj, p: profiles.get(p, ('same',))):
+            seams = e5.decide(CJ, FakeClassifier(nominate), 'e5win', clips, {c['clip_id']: c['clip_id'] for c in clips})
+        return seams, calls
+
+    def test_only_metadata_clean_seams_reach_e5_and_only_continuous_nominations_join(self):
+        clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000), clip(3, 180_000_005), clip(4, 240_000_005),
+                 clip(5, 300_000_005)]
+        verdicts = {100: 'continuous', 101: 'jump', 103: 'continuous', 104: 'overlap'}
+        seams, calls = self.run_decide(clips, verdicts, nominate=lambda cid: True)
+        self.assertEqual([s['refused_by'] for s in seams],
+                         [None, 'jump_disagreement', 'db_gap_nonzero', None, 'overlap_never_widened'])
+        self.assertNotIn((102, 103), calls)  # a forced split is never measured
+        self.assertEqual(e5.groups([c['clip_id'] for c in clips], seams), [[100, 101], [102], [103, 104], [105]])
+
+    def test_media_mismatch_and_missing_nomination_split(self):
+        clips = [clip(0, 0), clip(1, 60_000_000), clip(2, 120_000_000)]
+        seams, _ = self.run_decide(clips, {100: 'continuous', 101: 'continuous'}, nominate=lambda cid: cid != 101,
+                                   profiles={101: ('other',)})
+        self.assertEqual([s['refused_by'] for s in seams], ['media_mismatch', 'no_nomination'])
+
+    def test_missing_window_splits(self):
+        clips = [clip(0, 0), clip(1, 60_000_000)]
+        with mock.patch.object(e5, 'window', lambda *a: dict(decode_error='x')), \
+                mock.patch.object(e5, 'media_profile', lambda cj, p: ('same',)):
+            seams = e5.decide(CJ, FakeClassifier(lambda c: True), 'e5win', clips, {100: 'a', 101: 'b'})
+        self.assertEqual(seams[0]['refused_by'], 'window_unavailable')
+        self.assertFalse(seams[0]['join'])
+
+
+class PlanTests(unittest.TestCase):
+    REC = dict(id=349, stream_id=17239, timezone='Asia/Tokyo')
+    # 2026-07-29 11:58:00 Tokyo
+    T0 = int(datetime.datetime(2026, 7, 29, 2, 58, tzinfo=datetime.timezone.utc).timestamp() * 1e6)
+    LATER = T0 + 30 * 24 * 3600 * 1_000_000
+
+    def rows(self, n):
+        rows = []
+        for i in range(n):
+            c = clip(i, self.T0 + i * 60_000_000)
+            for k in ('catalog_index', 'recording_id', 'start_utc', 'end_utc'):
+                del c[k]
+            rows.append(dict(c, unpurged=True, retired=False))
+        return rows
+
+    def test_units_are_local_hours_and_exclude_covered_purged_retired_and_decided(self):
+        rows = self.rows(8)  # 11:58 .. 12:05 Tokyo
+        rows[3]['retired'] = True
+        rows[5]['unpurged'] = False
+        outputs = [(rows[6]['start_us'] + 1, rows[6]['end_us'] - 1)]
+        units = ke_archive.plan_recording(self.REC, rows, outputs, members={100}, decided={107}, now_us=self.LATER)
+        self.assertEqual([u['local_hour'] for u in units], ['2026-07-29T11+0900', '2026-07-29T12+0900'])
+        self.assertEqual([[c['clip_id'] for c in u['clips']] for u in units], [[101], [102, 104]])
+        self.assertEqual([u['candidate_seams'] for u in units], [0, 0])  # 102 -> 104 skips a catalog clip
+
+    def test_hour_boundary_is_a_split_and_contiguous_clips_are_candidates(self):
+        units = ke_archive.plan_recording(self.REC, self.rows(6), [], set(), set(), self.LATER)
+        self.assertEqual([len(u['clips']) for u in units], [2, 4])
+        self.assertEqual([u['candidate_seams'] for u in units], [1, 3])
+
+    def test_an_hour_is_planned_only_after_it_closes_and_its_grace_passes(self):
+        rows = self.rows(6)  # 11:58 .. 12:03 Tokyo; the 11 o'clock hour ends at T0 + 2 min
+        closes_11 = self.T0 + 2 * 60_000_000 + ke_archive.HOUR_GRACE_US
+        hours = lambda now: [u['local_hour'] for u in ke_archive.plan_recording(self.REC, rows, [], set(), set(), now)]
+        self.assertEqual(hours(closes_11 - 1), [])
+        self.assertEqual(hours(closes_11), ['2026-07-29T11+0900'])
+        self.assertEqual(hours(closes_11 + 3600 * 1_000_000), ['2026-07-29T11+0900', '2026-07-29T12+0900'])
+
+    def test_time_coverage(self):
+        f = ke_archive.covered_in_time([(0, 10), (100, 200), (50, 60)])
+        self.assertTrue(f(5, 7))
+        self.assertTrue(f(190, 300))
+        self.assertFalse(f(10, 50))
+        self.assertFalse(f(200, 300))
+
+
+class StillEligibleTests(unittest.TestCase):
+    """The pre-stage re-check applies the plan's own exclusions to live rows."""
+
+    def live(self, clips, outputs=()):
+        def sql(q):
+            if 'recording_collation_outputs' in q:
+                return [dict(recording_id='349', start_us=str(s), end_us=str(e), ids=ids) for s, e, ids in outputs]
+            return [dict(id=str(c['clip_id']), recording_job_id=str(c['recording_job_id']),
+                         capture_sequence=str(c['capture_sequence']), lease=c['lease'], object_key=c['object_key'],
+                         etag='"' + c['etag'] + '"', size_bytes=str(c['size_bytes']), sha256=c['sha256'],
+                         audio_present='t' if c['audio_present'] else 'f', start_us=str(c['start_us']),
+                         end_us=str(c['end_us']), unpurged='t', retired='f') for c in clips]
+        return sql
+
+    def check(self, unit, sql, claimed=(), staged=()):
+        with mock.patch.object(ke_archive, 'sql', sql), \
+                mock.patch.object(ke_archive, 'decided_ids', lambda: set(claimed)), \
+                mock.patch.object(ke_archive, 'staged_lineage', lambda: {i: 'k' for i in staged}):
+            return ke_archive.still_eligible(unit)
+
+    def setUp(self):
+        cs = [dict(clip(i, i * 60_000_000), unpurged=True, retired=False) for i in range(3)]
+        self.unit = dict(unit_id='u', recording_id=349, clips=cs)
+
+    def test_unchanged_rows_pass(self):
+        self.assertTrue(self.check(self.unit, self.live(self.unit['clips'])))
+
+    def test_a_new_output_covering_a_clip_in_time_refuses(self):
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips'], [(60_000_001, 60_000_002, '')])))
+
+    def test_a_new_output_naming_a_clip_refuses(self):
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips'], [(10**15, 10**15 + 1, '101')])))
+
+    def test_a_clip_claimed_by_a_hand_built_unit_or_staged_refuses(self):
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips']), claimed=[102]))
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips']), staged=[100]))
+
+    def test_a_changed_or_missing_row_refuses(self):
+        changed = [dict(c) for c in self.unit['clips']]
+        changed[1]['sha256'] = 'f' * 64
+        self.assertFalse(self.check(self.unit, self.live(changed)))
+        self.assertFalse(self.check(self.unit, self.live(self.unit['clips'][:2])))
+
+
+class R2EnvTests(unittest.TestCase):
+    def test_r2_py_gets_only_the_four_r2_variables(self):
+        d = Path(tempfile.mkdtemp())
+        (d / 'render.env').write_text('R2_ACCOUNT_ID=a\nR2_ACCESS_KEY_ID=b\nR2_SECRET_ACCESS_KEY=c\nR2_BUCKET=stoarama\n'
+                                      'R2_REGION=auto\nDATABASE_URL=postgres://secret\nOTHER_TOKEN=x\n')
+        (d / 'show.py').write_text('import os, sys; print(sorted(k for k in os.environ if k.startswith(("R2_", "DATABASE", "OTHER"))), sys.argv[1:])')
+        with mock.patch.object(ke_archive, 'JELLY_ENV', str(d / 'render.env')), \
+                mock.patch.object(ke_archive, 'JELLY_R2', str(d / 'show.py')):
+            remote = ke_archive.r2_cmd('get', "k'ey", 'etag')[-1]
+        out = subprocess.run(['/bin/sh', '-c', remote], capture_output=True, text=True, check=True).stdout
+        want = ['R2_ACCESS_KEY_ID', 'R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_SECRET_ACCESS_KEY'], ['get', "k'ey", 'etag']
+        self.assertEqual(out.strip(), ' '.join(map(str, want)))
+
+
+class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.patches = [mock.patch.object(ke_archive, 'RECEIPTS', Path(d)),
+                        mock.patch.object(ke_archive, 'INDEX', Path(d) / 'index.jsonl')]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def unit(self, n, candidate=True):
+        cs = [clip(i, i * 60_000_000) for i in range(n)]
+        return dict(unit_id=f'349-u{n}', recording_id=349, stream_id=17239, timezone='Asia/Tokyo', local_hour='h',
+                    clips=cs, candidate_seams=n - 1 if candidate else 0, input_bytes=sum(c['size_bytes'] for c in cs))
+
+    def test_a_unit_without_joinable_seams_is_recorded_raw_without_any_transfer(self):
+        with mock.patch.object(ke_archive, 'fetch', side_effect=AssertionError('fetched')):
+            path = ke_archive.process(CJ, None, self.unit(3, candidate=False), 'rev')
+        r = json.loads(path.read_text())
+        self.assertEqual((r['status'], r['singletons'], r['staged_bytes']), ('raw', [100, 101, 102], 0))
+        self.assertEqual(ke_archive.decided_ids() - set(), {100, 101, 102})
+
+    def test_single_clips_are_never_uploaded(self):
+        unit = self.unit(3)
+
+        def split_all(cj, classifier, e5win, clips, paths):
+            return [dict(idx=i, prev_clip_id=a['clip_id'], next_clip_id=b['clip_id'], join=False, refused_by='jump_disagreement')
+                    for i, (a, b) in enumerate(zip(clips, clips[1:]))]
+        with mock.patch.object(ke_archive, 'fetch', lambda c, p: Path(p).write_bytes(b'x')), \
+                mock.patch.object(e5, 'decide', split_all), \
+                mock.patch.object(ke_archive, 'still_eligible', lambda u: True), \
+                mock.patch.object(ke_archive, 'stage', side_effect=AssertionError('uploaded a single clip')):
+            path = ke_archive.process(CJ, None, unit, 'rev')
+        r = json.loads(path.read_text())
+        self.assertEqual((r['status'], r['parts'], r['singletons']), ('staged', [], [100, 101, 102]))
+
+
+def ffmpeg(*args):
+    subprocess.run([CJ.FFMPEG, '-v', 'error', '-nostdin', '-y', *args], check=True)
+
+
+class ProofTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.clips = []
+        for i in range(3):
+            p = os.path.join(cls.dir, f'c{i}.mp4')
+            ffmpeg('-f', 'lavfi', '-i', f'testsrc2=size=320x240:rate=25:duration=2', '-f', 'lavfi', '-i',
+                   f'sine=frequency={300 + 100 * i}:sample_rate=48000:duration=2', '-c:v', 'libx264', '-x264-params', 'repeat-headers=1', '-g', '25',
+                   '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', p)
+            cls.clips.append(p)
+
+    def members(self, paths):
+        return [dict(path=p, media=CJ.probe(p)) for p in paths]
+
+    def build(self, paths, name):
+        out = os.path.join(self.dir, name)
+        proof.concat(CJ, paths, out, self.dir)
+        return out
+
+    def test_true_concat_passes_with_exactly_one_full_decode(self):
+        out = self.build(self.clips, 'good.mp4')
+        real = subprocess.run
+        decodes = []
+
+        def counting(cmd, *a, **k):
+            if cmd[0] == CJ.FFMPEG and ('null' in cmd or 'framemd5' in cmd):
+                decodes.append(cmd)
+            return real(cmd, *a, **k)
+        with mock.patch.object(subprocess, 'run', counting):
+            v = proof.verify(CJ, out, self.members(self.clips), framemd5=False)
+        self.assertTrue(v['ok'], v['problems'])
+        self.assertEqual(len(decodes), 1)
+        self.assertTrue(v['payload_chain_matches'] and v['timing_matches'] and v['full_decode_ok'])
+
+    def test_sampled_framemd5_matches(self):
+        out = self.build(self.clips[:2], 'two.mp4')
+        v = proof.verify(CJ, out, self.members(self.clips[:2]), framemd5=True)
+        self.assertTrue(v['ok'] and v['framemd5_matches'], v['problems'])
+
+    def test_a_dropped_member_or_reordered_members_fail_the_payload_chain(self):
+        dropped = self.build([self.clips[0], self.clips[2]], 'dropped.mp4')
+        v = proof.verify(CJ, dropped, self.members(self.clips), framemd5=False)
+        self.assertFalse(v['ok'])
+        self.assertFalse(v['payload_chain_matches'])
+        swapped = self.build([self.clips[1], self.clips[0]], 'swapped.mp4')
+        v = proof.verify(CJ, swapped, self.members(self.clips[:2]), framemd5=False)
+        self.assertFalse(v['payload_chain_matches'])
+
+    def test_a_shifted_member_fails_timing(self):
+        member_pk = [proof.packets(CJ, p) for p in self.clips]
+        out_pk = proof.packets(CJ, self.build(self.clips, 'timing.mp4'))
+        durations = [CJ.probe(p).duration_s for p in self.clips]
+        delayed = []
+        self.assertEqual(proof.timing_problems(CJ, out_pk, member_pk, durations, 0.04, delayed), [])
+        self.assertTrue(all(i > 0 and j == 0 and 0 < d < 0.0214 for i, j, d in delayed), delayed)
+        late = {t: list(v) for t, v in out_pk.items()}
+        k = len(member_pk[0]['video']) + 3
+        late['video'][k] = (late['video'][k][0] + 0.02,) + late['video'][k][1:]
+        self.assertTrue(proof.timing_problems(CJ, late, member_pk, durations, 0.04))
+
+
+class FakeR2(http.server.BaseHTTPRequestHandler):
+    store = {}
+    puts = []
+
+    def log_message(self, *a):
+        pass
+
+    def key(self):
+        return self.path.split('?')[0][len('/stoarama/'):]
+
+    def do_HEAD(self):
+        obj = self.store.get(self.key())
+        if not obj:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        for h, v in obj['headers'].items():
+            self.send_header(h, v)
+        self.send_header('Content-Length', str(len(obj['body'])))
+        self.end_headers()
+
+    def do_GET(self):
+        obj = self.store.get(self.key())
+        if not obj or self.headers.get('if-match', obj['headers']['ETag']) != obj['headers']['ETag']:
+            self.send_response(404 if not obj else 412)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header('ETag', obj['headers']['ETag'])
+        self.send_header('Content-Length', str(len(obj['body'])))
+        self.end_headers()
+        self.wfile.write(obj['body'])
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers['content-length']))
+        if len(body) != int(self.headers['content-length']):
+            return  # the client abandoned the body: nothing is stored
+        self.puts.append(dict(self.headers))
+        assert self.headers['authorization'].startswith('AWS4-HMAC-SHA256 Credential=AK/')
+        if self.key() in self.store and self.headers.get('if-none-match') == '*':
+            self.send_response(412)
+            self.end_headers()
+            return
+        self.store[self.key()] = dict(body=body, headers={
+            'ETag': '"%s"' % hashlib.md5(body).hexdigest(),
+            'x-amz-checksum-sha256': self.headers['x-amz-checksum-sha256'],
+            'x-amz-meta-sha256': self.headers['x-amz-meta-sha256']})
+        self.send_response(200)
+        self.end_headers()
+
+
+class R2Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeR2)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.client = r2.Client(f'http://127.0.0.1:{cls.server.server_port}', 'AK', 'SK')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        FakeR2.store.clear()
+        FakeR2.puts.clear()
+
+    def put(self, body, key=None):
+        sha = hashlib.sha256(body).hexdigest()
+        key = key or f'{r2.PREFIX}objects/{sha}.mp4'
+        return self.client.put_create_only(key, len(body), sha, hashlib.md5(body).hexdigest(), 'video/mp4', io.BytesIO(body))
+
+    def test_aws_sigv4_reference_vector(self):
+        h = r2.sign('GET', 'examplebucket.s3.amazonaws.com', '/test.txt', {},
+                    {'range': 'bytes=0-9', 'x-amz-content-sha256': hashlib.sha256(b'').hexdigest()},
+                    'AKIAIOSFODNN7EXAMPLE', 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'us-east-1',
+                    datetime.datetime(2013, 5, 24, tzinfo=datetime.timezone.utc))
+        self.assertTrue(h['authorization'].endswith(
+            'Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41'), h['authorization'])
+
+    def test_streamed_create_only_put_then_full_readback(self):
+        body = os.urandom(3 * r2.CHUNK + 17)
+        got = self.put(body)
+        self.assertTrue(got['created'])
+        self.assertEqual((got['size_bytes'], got['sha256']), (len(body), hashlib.sha256(body).hexdigest()))
+        put = FakeR2.puts[0]
+        self.assertEqual(put['if-none-match'], '*')
+        self.assertEqual(put['content-length'], str(len(body)))
+        self.assertNotIn('transfer-encoding', {k.lower() for k in put})
+
+    def test_an_identical_existing_object_is_reused_and_never_rewritten(self):
+        body = b'part'
+        self.put(body)
+        again = self.put(body)
+        self.assertFalse(again['created'])
+        self.assertEqual(len(FakeR2.puts), 1)
+
+    def test_an_existing_object_with_other_bytes_refuses(self):
+        body = b'part'
+        sha = hashlib.sha256(body).hexdigest()
+        FakeR2.store[f'{r2.PREFIX}objects/{sha}.mp4'] = dict(body=b'other', headers={
+            'ETag': '"%s"' % hashlib.md5(b'other').hexdigest(), 'x-amz-checksum-sha256': 'x', 'x-amz-meta-sha256': 'x'})
+        with self.assertRaises(SystemExit):
+            self.put(body)
+        self.assertEqual(FakeR2.puts, [])
+
+    def test_writes_outside_the_staging_prefix_or_misnamed_refuse(self):
+        with self.assertRaises(SystemExit):
+            self.put(b'x', key='managed/acct-47/raw.mp4')
+        with self.assertRaises(SystemExit):
+            self.put(b'x', key=f'{r2.PREFIX}objects/{"0" * 64}.mp4')
+        self.assertEqual(FakeR2.puts, [])
+
+    def test_a_short_stream_is_not_accepted(self):
+        body = b'abcdef'
+        sha = hashlib.sha256(body).hexdigest()
+        with self.assertRaises(Exception):
+            self.client.put_create_only(f'{r2.PREFIX}objects/{sha}.mp4', len(body), sha,
+                                        hashlib.md5(body).hexdigest(), 'video/mp4', io.BytesIO(body[:3]))
+        self.assertNotIn(f'{r2.PREFIX}objects/{sha}.mp4', FakeR2.store)
+
+    def test_no_delete_exists(self):
+        for name in ('r2.py', 'ke_archive.py'):
+            self.assertNotIn('DELETE', (Path(__file__).parent / name).read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()
