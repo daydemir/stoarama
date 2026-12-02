@@ -109,6 +109,9 @@ const (
 	// complete (a database, network or R2 read failed). Nothing is permitted or
 	// recorded; the unit stays pending and retries.
 	nasCleanupDaySwapRetryBlock = "keep-20 swap permit-time re-check did not complete; retry"
+	// nasCleanupDaySwapSkipMax bounds the swap units one permit request skips
+	// (each a few indexed reads under the lane lock).
+	nasCleanupDaySwapSkipMax = 500
 )
 
 type nasCleanupDayOutcome string
@@ -1525,10 +1528,17 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 	// Swap units this request skips: every swap while the swap lane is halted,
 	// and every swap after one whose re-check did not complete (swapRetry). A
 	// skipped unit stays as it is and costs no check, so the units behind it
-	// (collated, KE) still get their turn; at most 25 units are checked.
+	// (collated, KE) still get their turn. At most 25 units are checked and
+	// nasCleanupDaySwapSkipMax skipped. A halt is only ever recorded by a
+	// request that then returns, so one read serves the whole request.
+	var swapHalted *int64
+	if err = tx.QueryRow(ctx, `SELECT nas_cleanup_day_swap_halted($1)`, cid).Scan(&swapHalted); err != nil {
+		util.WriteError(w, 500, "day cleanup swap halt check unavailable")
+		return
+	}
 	deferred := []int64{}
 	swapRetry := false
-	for checks := 25; checks > 0; {
+	for checks := 25; checks > 0 && len(deferred) < nasCleanupDaySwapSkipMax; {
 		// Checked before every unit, so a resumed unit this loop just refused
 		// halts the lane in the same request (its refusal is committed).
 		var halted int64
@@ -1612,16 +1622,9 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// While the swap lane is halted (until an audited lift, stoaramactl
 		// nas-day-swap-halt), no swap unit is permitted; other units go on.
 		swapUnit := cleanupDaySwap(permitWindow, unit)
-		if swapUnit {
-			var halt *int64
-			if err = tx.QueryRow(ctx, `SELECT nas_cleanup_day_swap_halted($1)`, cid).Scan(&halt); err != nil {
-				util.WriteError(w, 500, "day cleanup swap halt check unavailable")
-				return
-			}
-			if halt != nil || swapRetry {
-				deferred = append(deferred, unitID)
-				continue
-			}
+		if swapUnit && (swapHalted != nil || swapRetry) {
+			deferred = append(deferred, unitID)
+			continue
 		}
 		checks--
 		// A swap's re-check runs under a savepoint: one that could not complete

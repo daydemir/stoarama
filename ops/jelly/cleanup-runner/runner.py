@@ -473,11 +473,13 @@ def day_absent(u):
 
 def day_state(plan, now):
     units = plan['units']
-    refused = [u for u in units if u['state'] == 'client_refused']
-    if refused:
-        # The NAS client disagreed with a server permit: an anomaly, unless
-        # every refusal is only an absent directory or name (nothing to delete).
-        return 'absent' if all(day_absent(u) for u in refused) else 'anomaly'
+    if any(u['state'] == 'client_refused' for u in units):
+        # The NAS client disagreed with a server permit: an anomaly, unless every
+        # unit ever permitted either finished deleting or was refused only for an
+        # absent directory or name (nothing to delete). A partial, in-flight or
+        # otherwise refused unit beside it keeps the anomaly.
+        return 'absent' if all(day_absent(u) if u['state'] == 'client_refused' else u['attempt'] == 0 or u['state'] == 'deleted'
+                               for u in units) else 'anomaly'
     if plan['mode'] == 'retired' or all(u['state'] in DAY_TERMINAL for u in units):
         return 'done'
     if plan['mode'] == 'paused':
@@ -2235,6 +2237,16 @@ class Runner:
         require(p['plan_sha256'] == self.status.get('started_day_plan_sha256', p['plan_sha256']), 'day plan digest differs')
         state = day_state(p, utcnow())
         require(state != 'anomaly', 'NAS client refused a permitted directory-day; owner review required')
+        excluded = dict(self.status.get(DAY_EXCLUSIONS) or {})
+        if state == 'absent':
+            # The NAS differs from the catalogue for this stream: its day lane
+            # stays out until an operator reconciles it; every other lane runs.
+            # Saved before the close, so a restart finds it with the plan.
+            sid = p['units'][0]['stream_id']
+            refusal = next(u['refusal'] for u in p['units'] if u['state'] == 'client_refused')
+            excluded[str(sid)] = {'stream_id': sid, 'label': p['label'], 'plan_id': pid,
+                                  'reason': refusal[:2048], 'client_refused': True}
+            self.save(self.status.get('phase', 'day_running'), **{DAY_EXCLUSIONS: excluded})
         if p['mode'] != 'retired':
             closed = self.day_control(pid, 'close', {'plan_sha256': p['plan_sha256'],
                                       'reason': 'Day cleanup %s; never-permitted directory-days are replanned.' % state}, 'retired')
@@ -2242,17 +2254,8 @@ class Runner:
         final = self.day_plan(pid)
         require(final['mode'] == 'retired' and day_state(final, utcnow()) == ('absent' if state == 'absent' else 'done'),
                 'closed day plan differs; owner review required')
-        excluded = dict(self.status.get(DAY_EXCLUSIONS) or {})
-        if state == 'absent':
-            # The NAS differs from the catalogue for this stream: its day lane
-            # stays out until an operator reconciles it; every other lane runs.
-            sid = final['units'][0]['stream_id']
-            refusal = next(u['refusal'] for u in final['units'] if u['state'] == 'client_refused')
-            excluded[str(sid)] = {'stream_id': sid, 'label': final['label'], 'plan_id': pid,
-                                  'reason': refusal[:2048], 'client_refused': True}
         self.save('day_batch_complete', current_day_plan=None, started_day_plan_sha256=None,
-                  day_deleted_files=final['deleted_media_files'], day_deleted_bytes=final['deleted_media_bytes'],
-                  **{DAY_EXCLUSIONS: excluded})
+                  day_deleted_files=final['deleted_media_files'], day_deleted_bytes=final['deleted_media_bytes'])
         if state == 'absent':
             self.alert('Day plan %d: the NAS client found a permitted directory or name absent; stream %d is out of the day lane'
                        % (pid, final['units'][0]['stream_id']))
@@ -2280,7 +2283,9 @@ class Runner:
             require(self.status.get('started_day_plan_sha256') == p['plan_sha256'], 'saved enabled day plan is unhealthy; owner review required')
             self.day_monitor(pid)
             return
-        elif pid and self.day_plan(pid)['mode'] == 'paused':
+        elif pid and self.day_plan(pid)['mode'] in ('paused', 'retired'):
+            # A plan this runner paused or closed before a restart is finished
+            # (closed, its exclusion recorded), never picked again.
             self.day_finish(self.day_plan(pid))
         self.check_delivery()
         while not self.stopped():

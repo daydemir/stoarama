@@ -2472,6 +2472,39 @@ class DayLoopTests(unittest.TestCase):
                         self.assertNotIn('day-plans/77/close', job.events)
                         self.assertNotIn(sid, job.status.get(r.DAY_EXCLUSIONS) or {})
 
+    def test_an_absent_refusal_beside_a_partial_unit_stops(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            absent = dict(job.day['units'][0], state='client_refused', attempt=1, refusal='permitted directory is absent', receipts=[
+                dict(attempt=1, outcome='refused', media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
+                     remaining_files=0, refusal='permitted directory is absent', client_version='v')])
+            partial = dict(job.day['units'][0], state='pending', attempt=1, refusal='', receipts=[
+                dict(attempt=1, outcome='partial', media_files=1, media_bytes=5, sidecar_files=0, sidecar_bytes=0,
+                     remaining_files=1, refusal='', client_version='v')])
+            self.assertEqual(r.day_state(dict(job.day, units=[absent]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, partial]), NOW), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='deleted')]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='permitted')]), NOW), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, attempt=0, receipts=[])]), NOW), 'absent')
+
+    def test_a_restart_after_an_absent_close_keeps_the_exclusion(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.alert = lambda subject: job.events.append('alert')
+            job.day['units'][0].update(state='client_refused', attempt=1, refusal='permitted directory is absent', receipts=[
+                dict(attempt=1, outcome='refused', media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
+                     remaining_files=0, refusal='permitted directory is absent', client_version='v')])
+            # Crashed after the close, before the final save: the plan is retired
+            # and still current.
+            job.day['mode'] = 'retired'
+            job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'])
+            job.day_picks = []
+            job.run_day()
+            sid = str(job.day['units'][0]['stream_id'])
+            self.assertEqual(job.status[r.DAY_EXCLUSIONS][sid]['client_refused'], True)
+            self.assertIsNone(job.status['current_day_plan'])
+            self.assertNotIn('day-plans/77/close', job.events)
+
     def test_per_file_run_refuses_open_day_ownership(self):
         with tempfile.TemporaryDirectory() as root:
             job = FakeRunner(root)
