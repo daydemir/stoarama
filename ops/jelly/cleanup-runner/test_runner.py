@@ -2481,6 +2481,15 @@ class DayLoopTests(unittest.TestCase):
                 r.Runner.day_monitor(job, 77)
             self.assertIn('day-plans/77/close', job.events)
             self.assertEqual(job.day['mode'], 'retired')
+            # The fixture's unit is no swap: a stalled non-swap plan pauses no swaps.
+            self.assertNotIn('day_stalled', job.status)
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.day_swap = lambda u: True
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            clock = iter(range(0, 100000, 600))
+            with patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                r.Runner.day_monitor(job, 77)
             self.assertGreater(job.status['day_stalled'][str(job.day['units'][0]['stream_id'])], 0)
             self.assertIsNone(job.status['current_day_plan'])
 

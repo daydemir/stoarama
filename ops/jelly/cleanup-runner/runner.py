@@ -77,9 +77,9 @@ SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried af
 # A running day plan with no unfinished permitted unit and no change for this
 # long holds units the server will not permit now (a halted swap lane, a swap
 # whose re-check keeps retrying, a lane check): it is closed, its never-permitted
-# units are replanned, and that stream's swaps pause for SWAP_RECHECK_SEC (saved
-# across restarts): its swap pass is skipped and its full walk plans no swaps, so
-# its collated and KE units still run.
+# units are replanned. When it left a swap open, that stream's swaps pause for
+# SWAP_RECHECK_SEC (saved across restarts): its swap pass is skipped and its full
+# walk plans no swaps, so its collated and KE units still run.
 DAY_STALL_SEC = 1800
 # The server's refusal of a swap at its permit-time re-check (0306): it halts the
 # swap lane only, durably, whatever happens to its plan.
@@ -2244,9 +2244,11 @@ class Runner:
             if progress != seen or any(day_unfinished(u) for u in p['units']):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
-                # Saved, so a restart keeps the stream's swap pause.
-                stalled = dict(self.status.get('day_stalled') or {}, **{str(p['units'][0]['stream_id']): time.time()})
-                self.save(self.status.get('phase', 'day_running'), day_stalled=stalled)
+                # Only a swap left open pauses the stream's swaps (saved, so a restart
+                # keeps it); a stalled collated or KE plan leaves its swaps running.
+                if any(u['state'] != 'deleted' and self.day_swap(u) for u in p['units']):
+                    stalled = dict(self.status.get('day_stalled') or {}, **{str(p['units'][0]['stream_id']): time.time()})
+                    self.save(self.status.get('phase', 'day_running'), day_stalled=stalled)
                 self.day_finish(p)
                 return
             active = self.active()
