@@ -158,6 +158,11 @@ class Keep28PlanTests(unittest.TestCase):
              patch.object(k.time, 'sleep') as sleep, self.assertRaises(k.ReadFailed):
             k.query('SELECT 1', 'psql')
         self.assertEqual((run.call_count, sleep.call_count), (1, 0))  # A statement timeout names a query to fix.
+        mixed = k.subprocess.CompletedProcess([], 1, b'', b'ERROR:  57014: canceling statement\nFATAL:  57P01: terminating connection')
+        with patch('subprocess.run', return_value=mixed) as run, patch.object(k, 'pg_env', return_value={}), \
+             patch.object(k.time, 'sleep') as sleep, self.assertRaises(k.ReadFailed):
+            k.query('SELECT 1', 'psql')
+        self.assertEqual((run.call_count, sleep.call_count), (1, 0))
         with patch('subprocess.run', return_value=corrupt), patch.object(k, 'pg_env', return_value={}):
             with self.assertRaisesRegex(RuntimeError, 'query failed') as caught:
                 k.query('SELECT 1', 'psql')

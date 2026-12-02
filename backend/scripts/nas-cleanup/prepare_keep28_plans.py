@@ -255,7 +255,7 @@ def transient_sql_failure(stderr):
     connection = {c for c in codes if c.startswith('08') or c in {'53300', '57P01', '57P02', '57P03', '40001', '40P01', '55P03'}}
     if codes - connection - {'57014'} or 'PANIC' in stderr:
         return None  # Any other reported condition, or any PANIC, must stop.
-    if codes == {'57014'}:
+    if '57014' in codes:
         return SQL_STATEMENT_TIMEOUT
     if codes or any(x in stderr for x in ('connection to server', 'server closed the connection', 'SSL SYSCALL')):
         return 'database connection or transaction unavailable'
