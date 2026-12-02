@@ -317,7 +317,7 @@ def main():
   raise
  generation=m.get('generation')
  if generation:
-  print('Dataset generation '+generation+'. To resume this exact export, add --generation '+generation,flush=True)
+  if not FILES_BASE:print('Dataset generation '+generation+'. To resume this exact export, add --generation '+generation,flush=True)
   DELIVERY_GENERATION=generation  # only public manifests carry one
  # Small receipt manifest enables later audit; media is never archived/duplicated.
  receipt=root/('stitching-'+str(scope)+'-reviewed'+('-week'+str(a.week) if a.week else '')+'.manifest.json')

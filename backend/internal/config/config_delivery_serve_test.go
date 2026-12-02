@@ -21,6 +21,7 @@ func TestNASDeliveryServeDefaultsOffAndServeNeedsRelay(t *testing.T) {
 	for _, bad := range []struct{ mode, addr, token string }{
 		{"on", "relay.example.org:7000", "relay-token-0123456789"},
 		{"serve", "relay.example.org", "relay-token-0123456789"},
+		{"serve", "relay.example.org:70000", "relay-token-0123456789"},
 		{"serve", "relay.example.org:7000", "short"},
 		{"serve", "relay.example.org:7000", "relay-token-01234567\"89"},
 	} {

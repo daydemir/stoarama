@@ -93,6 +93,8 @@ def probe(files_base, entry):
     for attempt in range(3):
         try:
             with OPENER.open(request, timeout=60) as response:
+                if response.status != 200:
+                    return 'HTTP %d' % response.status
                 if response.headers.get('Content-Length') != str(entry['size_bytes']):
                     return 'size %s' % response.headers.get('Content-Length')
                 if response.headers.get('ETag') != '"%s"' % entry['sha256']:

@@ -54,19 +54,19 @@ type nasDeliveryQuerier interface {
 }
 
 // NASDeliveryServeMap names, for each served file, every NAS path the copy
-// pipeline, collation or a joined batch recorded for its R2 object. Sorted by
-// delivery path.
+// pipeline or collation recorded for its exact R2 object. Sorted by delivery path.
 func NASDeliveryServeMap(ctx context.Context, db nasDeliveryQuerier, connectionID int64, served []NASDeliveryServed) ([]NASDeliveryFile, error) {
-	keys := make([]string, len(served))
+	keys, shas, sizes := make([]string, len(served)), make([]string, len(served)), make([]int64, len(served))
 	for i, f := range served {
-		keys[i] = f.Key
+		keys[i], shas[i], sizes[i] = f.Key, f.SHA256, f.SizeBytes
 	}
-	rows, err := db.Query(ctx, `WITH k(key) AS (SELECT DISTINCT unnest($2::text[]))
+	// A path counts only where the copy queue or collation recorded this exact
+	// object: same key, sha256 and size.
+	rows, err := db.Query(ctx, `WITH k(key, sha, size) AS (SELECT * FROM unnest($2::text[], $3::text[], $4::bigint[]))
 SELECT key, p FROM (
- SELECT i.item->>'object_key' AS key, i.item->>'relative_path' AS p FROM nas_r2_copy_items i JOIN k ON k.key=i.item->>'object_key' WHERE i.connection_id=$1
- UNION SELECT o.object_key, 'joined/'||o.nas_relative_path FROM recording_collation_outputs o JOIN k ON k.key=o.object_key
- UNION SELECT a.object_key, 'joined/'||a.batch_id||'/'||a.relative_path FROM recording_joined_artifacts a JOIN k ON k.key=a.object_key WHERE a.connection_id=$1
-) c WHERE p IS NOT NULL ORDER BY key, p`, connectionID, keys)
+ SELECT k.key, i.item->>'relative_path' AS p FROM nas_r2_copy_items i JOIN k ON k.key=i.item->>'object_key' AND k.sha=i.item->>'sha256' AND k.size::text=i.item->>'size_bytes' WHERE i.connection_id=$1
+ UNION SELECT k.key, 'joined/'||o.nas_relative_path FROM recording_collation_outputs o JOIN k ON k.key=o.object_key AND k.sha=o.sha256 AND k.size=o.size_bytes
+) c WHERE p IS NOT NULL ORDER BY key, p`, connectionID, keys, shas, sizes)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +105,7 @@ func (s *Server) handleAccountConnectionDeliveryServe(w http.ResponseWriter, r *
 	if resp.Mode == config.NASDeliveryServeServe {
 		resp.Relay = &nasDeliveryRelay{Addr: s.cfg.NASDeliveryRelayAddr, Token: s.cfg.NASDeliveryRelayToken}
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	util.WriteJSON(w, http.StatusOK, resp)
 }
 

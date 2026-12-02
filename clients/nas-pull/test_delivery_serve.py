@@ -116,6 +116,7 @@ class ServerTests(DeliveryServeTestCase):
         super().setUp()
         self.delivery = pull.DeliveryState(self.clips)
         _, self.delivery.files, _ = pull.delivery_map(self.clips, self.map_body(self.entry()))
+        self.delivery.serve_until = pull.time.monotonic() + 600
         self.server = pull.DeliveryServer(self.delivery, port=0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -163,6 +164,17 @@ class ServerTests(DeliveryServeTestCase):
             response, data = self.request("GET", path)
             self.assertEqual((response.status, data), (404, b""), path)
 
+    def test_unconfirmed_switch_serves_nothing(self):
+        self.delivery.serve_until = pull.time.monotonic()
+        self.assertEqual(self.request("GET", self.url)[0].status, 503)
+
+    def test_fifo_is_refused_without_blocking(self):
+        fifo = self.clips / "joined/pipe.mp4"
+        pull.os.mkfifo(fifo)
+        self.before = snapshot(self.clips)
+        self.delivery.files = dict(self.delivery.files, **{"a/b/c/pipe.mp4": pull.DeliveryFile("joined/pipe.mp4", 0, self.sha)})
+        self.assertEqual(self.request("GET", "/v1/%s/a/b/c/pipe.mp4" % self.sha)[0].status, 404)
+
     def test_every_other_method_is_refused(self):
         for method in ("PUT", "POST", "DELETE", "PATCH", "OPTIONS", "MKCOL", "MOVE", "COPY", "PROPFIND", "TRACE"):
             response, data = self.request(method, self.url)
@@ -188,6 +200,27 @@ class ServerTests(DeliveryServeTestCase):
             grow.write(b"x")
         self.before = snapshot(self.clips)
         self.assertEqual(self.request("GET", self.url)[0].status, 404)
+
+
+class StaleTunnelTests(DeliveryServeTestCase):
+    def test_stops_only_processes_run_from_the_state_frp_dir(self):
+        links = {"/proc/7/exe": str(self.state / "frp/frpc-0.70.0"), "/proc/8/exe": "/usr/bin/python3",
+                 "/proc/9/exe": str(self.state / "frpx/frpc")}
+        with mock.patch.object(pull.os, "listdir", return_value=["7", "8", "9", "self"]), \
+                mock.patch.object(pull.os, "readlink", side_effect=lambda p: links[p]), \
+                mock.patch.object(pull.os, "kill") as kill:
+            pull.stop_stale_frpc(self.cfg)
+        kill.assert_called_once_with(7, pull.signal.SIGTERM)
+
+    def test_state_files_replace_links_instead_of_writing_through_them(self):
+        (self.state / "frp").mkdir()
+        outside = self.root / "outside.txt"
+        outside.write_text("keep")
+        (self.state / "frp/frpc.toml").symlink_to(outside)
+        pull.write_delivery_state_file(self.state / "frp/frpc.toml", b"new", 0o600)
+        self.assertEqual(outside.read_text(), "keep")
+        self.assertEqual((self.state / "frp/frpc.toml").read_bytes(), b"new")
+        self.assertFalse((self.state / "frp/frpc.toml").is_symlink())
 
 
 class LoopTests(DeliveryServeTestCase):
@@ -247,7 +280,7 @@ class LoopTests(DeliveryServeTestCase):
         config = (self.state / "frp/frpc.toml")
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
         self.assertIn(TOKEN, config.read_text())
-        self.assertEqual((self.state / "frp/frpc.pid").read_text(), str(started[0].pid))
+        self.assertEqual(sorted(p.name for p in (self.state / "frp").iterdir()), ["frpc.toml"])
         self.assertFalse(any(TOKEN in message for _, message in logs))
 
 

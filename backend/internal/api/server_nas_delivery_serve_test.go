@@ -75,15 +75,16 @@ func TestNASDeliveryServeMapNamesEveryRecordedNASPath(t *testing.T) {
 		admin.Close()
 	})
 	if _, err = pool.Exec(ctx, `CREATE TABLE nas_r2_copy_items(connection_id bigint, kind text, item jsonb);
-CREATE TABLE recording_collation_outputs(object_key text, nas_relative_path text);
-CREATE TABLE recording_joined_artifacts(connection_id bigint, object_key text, batch_id text, relative_path text);
+CREATE TABLE recording_collation_outputs(object_key text, nas_relative_path text, sha256 text, size_bytes bigint);
 INSERT INTO nas_r2_copy_items VALUES
- (13,'collated','{"object_key":"k1","relative_path":"joined/x/k1.mp4"}'),
- (13,'served','{"object_key":"k1","relative_path":"joined/a/k1.mp4"}'),
- (14,'served','{"object_key":"k1","relative_path":"joined/other.mp4"}'),
- (13,'served','{"object_key":"k2","relative_path":"../escape.mp4"}');
-INSERT INTO recording_collation_outputs VALUES('k1','x/k1.mp4'),('k3',NULL);
-INSERT INTO recording_joined_artifacts VALUES(13,'k2','b1','y/k2.mp4'),(14,'k3','b2','z.mp4');`); err != nil {
+ (13,'collated','{"object_key":"k1","sha256":"a","size_bytes":1,"relative_path":"joined/x/k1.mp4"}'),
+ (13,'served','{"object_key":"k1","sha256":"a","size_bytes":1,"relative_path":"joined/a/k1.mp4"}'),
+ (14,'served','{"object_key":"k1","sha256":"a","size_bytes":1,"relative_path":"joined/other.mp4"}'),
+ (13,'served','{"object_key":"k1","sha256":"z","size_bytes":1,"relative_path":"joined/wrong-sha.mp4"}'),
+ (13,'served','{"object_key":"k1","sha256":"a","size_bytes":9,"relative_path":"joined/wrong-size.mp4"}'),
+ (13,'served','{"object_key":"k2","sha256":"b","size_bytes":2,"relative_path":"../escape.mp4"}'),
+ (13,'served','{"object_key":"k2","sha256":"b","size_bytes":2,"relative_path":"joined/b1/y/k2.mp4"}');
+INSERT INTO recording_collation_outputs VALUES('k1','x/k1.mp4','a',1),('k3',NULL,'c',3),('k3','z/k3.mp4','c',4);`); err != nil {
 		t.Fatal(err)
 	}
 	served := []NASDeliveryServed{

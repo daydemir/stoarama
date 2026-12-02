@@ -68,9 +68,10 @@ plan, so the relay keeps a public IP that only CloudFront can reach. Sources:
    delete code.
 2. **No path from the URL ever reaches the filesystem.** A URL is `/v1/<sha256>/<delivery path>`.
    The server looks that string up in the name map and refuses anything not in it. The map comes from
-   the API: delivery path → existing NAS path, size, sha256. The NAS path must be relative, without
-   `..`, and stay inside `/clips` after resolving. It is opened with `O_NOFOLLOW`, and its size must
-   match. Traversal is impossible by construction.
+   the API: delivery path → NAS paths where the copy queue or collation recorded that exact object
+   (same R2 key, sha256 and size). The NAS path must be relative, without
+   `..`, and stay inside `/clips` after resolving. It is opened one directory at a time with `O_NOFOLLOW`, so no component may be a link. It must be a
+   regular file of the exact size. Traversal is impossible by construction.
 3. **Loopback only.** The server binds 127.0.0.1 inside the container, and docker-compose still
    publishes no ports. Only the local frpc reaches it.
 4. **The tunnel forwards one TCP port and nothing else.** frps can open connections to that one
@@ -80,8 +81,11 @@ plan, so the relay keeps a public IP that only CloudFront can reach. Sources:
 
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`
 or `serve`. `check` makes the NAS fetch the map and report what is present, and serve nothing.
-`off` stops the server and the tunnel within one poll (2 minutes). Serving also stops when the switch
-can't be confirmed for 10 minutes. The map refreshes hourly.
+`off` stops the server and the tunnel within one poll (2 minutes). Once the switch has gone unconfirmed
+for 10 minutes, the server itself answers 503 to every request, however long the loop is blocked.
+The map refreshes hourly. A leftover frpc from an earlier client process (a self-update execs in
+place) is found by its executable under `/state/frp/` and stopped. frpc output is redacted
+before it is printed.
 
 ### Why no hard-link `delivery/` folder (changed from the consult's plan)
 

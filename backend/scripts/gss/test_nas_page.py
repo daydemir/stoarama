@@ -69,6 +69,7 @@ class NASPageTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.delivery = pull.DeliveryState(clips)
         _, self.delivery.files, _ = pull.delivery_map(clips, {'generation': GENERATION, 'files': mapped})
+        self.delivery.serve_until = pull.time.monotonic() + 600
         nas = pull.DeliveryServer(self.delivery, 0)
         threading.Thread(target=nas.serve_forever, daemon=True).start()
         self.addCleanup(nas.server_close)

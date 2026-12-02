@@ -53795,12 +53795,18 @@ def delivery_map(output_dir, body):
 
 
 def open_delivery_file(output_dir, entry):
-    """A read-only descriptor for entry's file; refused if any path component is a link or the size changed."""
-    root = os.path.realpath(output_dir)
-    target = os.path.join(root, entry.nas_path)
-    if os.path.realpath(target) != target:
-        raise FileNotFoundError(entry.nas_path)
-    descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    """A read-only descriptor for entry's file, opened one component at a time without following any link."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    directory = os.open(output_dir, flags | os.O_DIRECTORY)
+    try:
+        *parents, name = entry.nas_path.split("/")
+        for part in parents:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        descriptor = os.open(name, flags | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
     info = os.fstat(descriptor)
     if not stat_module.S_ISREG(info.st_mode) or info.st_size != entry.size_bytes:
         os.close(descriptor)
@@ -53826,10 +53832,14 @@ def delivery_range(header, size):
 
 
 class DeliveryState:
-    """The served map; the switch loop replaces files whole, request threads only read it."""
+    """The served map; the switch loop replaces files whole, request threads only read it.
+
+    serve_until is the monotonic deadline of the last serve confirmation: past
+    it every request gets 503, however long the switch loop is blocked."""
     def __init__(self, output_dir):
         self.output_dir = output_dir
         self.files = {}
+        self.serve_until = 0.0
 
 
 class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -53874,6 +53884,8 @@ class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
         return entry if entry is not None and entry.sha256 == match[1] else None
 
     def answer(self, body):
+        if time.monotonic() >= self.server.delivery.serve_until:
+            return self.empty(503)
         entry = self.lookup()
         if entry is None:
             return self.empty(404)
@@ -53931,13 +53943,15 @@ def frpc_binary(cfg):
 
 
 def write_delivery_state_file(path, data, mode):
-    temporary = path.with_name(path.name + ".new")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
+    """Write a fresh exclusive temporary beside path, then rename it over path (never writes through a link)."""
+    if not stat_module.S_ISDIR(os.lstat(path.parent).st_mode):
+        raise RuntimeError("delivery state directory is not a directory")
+    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
     with os.fdopen(descriptor, "wb") as output:
         output.write(data)
         output.flush()
+        os.fchmod(output.fileno(), mode)
         os.fsync(output.fileno())
-    os.chmod(temporary, mode)
     os.replace(temporary, path)
 
 
@@ -53964,14 +53978,19 @@ def frpc_config(relay):
 
 
 def stop_stale_frpc(cfg):
-    """Stop an frpc a previous client process left running (a self-update execs in place)."""
+    """Stop any frpc an earlier client process left running (a self-update execs in place): any process run from the state frp dir."""
+    frp = str(cfg.state_dir / "frp") + "/"
     try:
-        pid = int((cfg.state_dir / "frp" / "frpc.pid").read_text(encoding="ascii"))
-        exe = os.readlink("/proc/%d/exe" % pid)
-    except (FileNotFoundError, ProcessLookupError, ValueError):
+        pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    except FileNotFoundError:
         return
-    if Path(exe).name == "frpc-" + FRPC_VERSION:
-        os.kill(pid, signal.SIGTERM)
+    for pid in pids:
+        try:
+            exe = os.readlink("/proc/%d/exe" % pid)
+        except OSError:
+            continue
+        if exe.startswith(frp) and pid != os.getpid():
+            os.kill(pid, signal.SIGTERM)
 
 
 class DeliveryServe:
@@ -53990,6 +54009,7 @@ class DeliveryServe:
         if self.tunnel is not None and self.tunnel.poll() is None and relay == self.relay:
             return
         self.stop_tunnel()
+        stop_stale_frpc(self.cfg)
         (self.cfg.state_dir / "frp").mkdir(mode=0o700, exist_ok=True)
         binary = frpc_binary(self.cfg)
         CLIENT_LOG_RING.add_secrets([relay[1]])
@@ -53997,15 +54017,15 @@ class DeliveryServe:
         write_delivery_state_file(config, frpc_config(relay), 0o600)
         self.tunnel = subprocess.Popen([str(binary), "-c", str(config)], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        write_delivery_state_file(self.cfg.state_dir / "frp" / "frpc.pid", str(self.tunnel.pid).encode("ascii"), 0o600)
         self.relay = relay
-        threading.Thread(target=self.relay_tunnel_log, args=(self.tunnel,), daemon=True, name="nas-delivery-frpc-log").start()
+        threading.Thread(target=self.relay_tunnel_log, args=(self.tunnel, relay[1]), daemon=True, name="nas-delivery-frpc-log").start()
 
     @staticmethod
-    def relay_tunnel_log(process):
+    def relay_tunnel_log(process, token):
+        # Redact before log() prints: stdout is not covered by the ring's redaction.
         with process.stdout:
             for line in process.stdout:
-                log("WARN", "delivery-serve frpc: %s" % line.decode("utf-8", "replace").strip()[:500])
+                log("WARN", "delivery-serve frpc: %s" % line.decode("utf-8", "replace").replace(token, "[REDACTED]").strip()[:500])
 
     def stop_tunnel(self):
         if self.tunnel is None:
@@ -54061,6 +54081,7 @@ def delivery_serve_loop(cfg, stop_event):
                 log("WARN", "delivery-serve switch unavailable: %s" % exc)
             if time.monotonic() - confirmed_at > DELIVERY_SERVE_CONFIRM_SEC:
                 mode, relay = DeliveryServeMode.OFF, None
+            serve.state.serve_until = confirmed_at + DELIVERY_SERVE_CONFIRM_SEC if mode is DeliveryServeMode.SERVE else 0.0
             if mode is DeliveryServeMode.OFF:
                 serve.stop()
                 serve.state.files, mapped_at = {}, None

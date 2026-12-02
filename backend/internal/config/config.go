@@ -1107,7 +1107,7 @@ func nasDeliveryServeEnv() (NASDeliveryServeMode, string, string, error) {
 	}
 	addr := strings.TrimSpace(os.Getenv("NAS_DELIVERY_RELAY_ADDR"))
 	token := strings.TrimSpace(os.Getenv("NAS_DELIVERY_RELAY_TOKEN"))
-	if !nasDeliveryRelayAddr.MatchString(addr) {
+	if port, _ := strconv.Atoi(addr[strings.LastIndex(addr, ":")+1:]); !nasDeliveryRelayAddr.MatchString(addr) || port > 65535 {
 		return "", "", "", fmt.Errorf("NAS_DELIVERY_RELAY_ADDR must be host:port when serving")
 	}
 	if len(token) < 16 || len(token) > 256 || strings.IndexFunc(token, func(r rune) bool { return r < '!' || r > '~' || r == '"' || r == '\\' }) >= 0 {
