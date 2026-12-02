@@ -2440,6 +2440,38 @@ class DayLoopTests(unittest.TestCase):
                 refused(77)
             self.assertNotIn('day-plans/77/close', job.events)
 
+    def test_an_absent_refusal_retires_the_plan_and_excludes_the_stream(self):
+        for refusal, absent in (('permitted directory is absent', True),
+                                ("permitted name 'a.mp4' is absent", True),
+                                ("permitted name 'a.mp4' is not the inventoried 5-byte regular file", False),
+                                ("stitched cover 'joined/x.mp4' is unavailable: FileNotFoundError", False),
+                                ('permitted directory is absent; and more', False)):
+            for attempt, media in ((1, 0), (2, 0), (1, 3)):
+                with self.subTest(refusal=refusal, attempt=attempt, media=media), tempfile.TemporaryDirectory() as root, \
+                        patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+                    job = FakeDayRunner(root)
+                    job.alert = lambda subject: job.events.append('alert')
+                    def refused(pid):
+                        job.day['units'][0].update(state='client_refused', attempt=attempt, refusal=refusal, receipts=[
+                            dict(attempt=attempt, outcome='refused', media_files=media, media_bytes=media, sidecar_files=0,
+                                 sidecar_bytes=0, remaining_files=0, refusal=refusal, client_version='v')])
+                        r.Runner.day_monitor(job, pid)
+                    job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=1)).isoformat())
+                    sid = str(job.day['units'][0]['stream_id'])
+                    if absent and attempt == 1 and media == 0:
+                        refused(77)
+                        self.assertIn('day-plans/77/close', job.events)
+                        self.assertIn('alert', job.events)
+                        self.assertEqual(job.day['mode'], 'retired')
+                        self.assertEqual(job.status[r.DAY_EXCLUSIONS][sid]['client_refused'], True)
+                        self.assertIsNone(job.status['current_day_plan'])
+                        self.assertFalse(job.stream_ready(int(sid), r.DAY_EXCLUSIONS))
+                    else:
+                        with self.assertRaisesRegex(r.Halt, 'refused a permitted directory-day'):
+                            refused(77)
+                        self.assertNotIn('day-plans/77/close', job.events)
+                        self.assertNotIn(sid, job.status.get(r.DAY_EXCLUSIONS) or {})
+
     def test_per_file_run_refuses_open_day_ownership(self):
         with tempfile.TemporaryDirectory() as root:
             job = FakeRunner(root)

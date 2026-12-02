@@ -456,10 +456,28 @@ def day_verify(plan, windows, timezones, keep_everything, best14, folders, catal
     return plan['bytes']
 
 
+# The NAS client's refusals (clients/nas-pull cleanup_day_unlink and
+# cleanup_day_select) that say only that the permitted directory, or one
+# permitted name, is not on the NAS. A refusal unlinks nothing.
+DAY_ABSENT_REFUSAL = re.compile(r'''permitted directory is absent|permitted name (?:'[^'\\]*'|"[^"\\]*") is absent''')
+
+
+def day_absent(u):
+    """A unit the NAS client refused on its first and only attempt solely because the
+    permitted directory or a permitted name is absent, with nothing unlinked."""
+    receipts = u.get('receipts') or []
+    return (u['attempt'] == 1 and DAY_ABSENT_REFUSAL.fullmatch(u.get('refusal') or '') is not None
+            and len(receipts) == 1 and receipts[0].get('outcome') == 'refused'
+            and all(receipts[0].get(k) == 0 for k in ('media_files', 'media_bytes', 'sidecar_files', 'sidecar_bytes')))
+
+
 def day_state(plan, now):
     units = plan['units']
-    if any(u['state'] == 'client_refused' for u in units):
-        return 'anomaly'  # The NAS client disagreed with a server permit.
+    refused = [u for u in units if u['state'] == 'client_refused']
+    if refused:
+        # The NAS client disagreed with a server permit: an anomaly, unless
+        # every refusal is only an absent directory or name (nothing to delete).
+        return 'absent' if all(day_absent(u) for u in refused) else 'anomaly'
     if plan['mode'] == 'retired' or all(u['state'] in DAY_TERMINAL for u in units):
         return 'done'
     if plan['mode'] == 'paused':
@@ -725,7 +743,8 @@ class Runner:
                     and (status['last_error'] is None or isinstance(status['last_error'], str))
                     and all(isinstance(status.get(key, {}), dict)
                             and all(re.fullmatch('[1-9][0-9]*', k) and isinstance(v, dict)
-                                    and v.get('http_status') == 409 and v.get('stream_id') == int(k)
+                                    and (v.get('http_status') == 409 or key == DAY_EXCLUSIONS and v.get('client_refused') is True)
+                                    and v.get('stream_id') == int(k)
                                     and isinstance(v.get('reason'), str) and len(v['reason']) <= 2048
                                     and isinstance(v.get('label'), str)
                                     for k, v in status.get(key, {}).items())
@@ -2214,15 +2233,29 @@ class Runner:
             require(time.monotonic() < deadline, 'day permits did not drain; owner reconciliation needed')
             time.sleep(30)
         require(p['plan_sha256'] == self.status.get('started_day_plan_sha256', p['plan_sha256']), 'day plan digest differs')
-        require(day_state(p, utcnow()) != 'anomaly', 'NAS client refused a permitted directory-day; owner review required')
+        state = day_state(p, utcnow())
+        require(state != 'anomaly', 'NAS client refused a permitted directory-day; owner review required')
         if p['mode'] != 'retired':
             closed = self.day_control(pid, 'close', {'plan_sha256': p['plan_sha256'],
                                       'reason': 'Day cleanup %s; never-permitted directory-days are replanned.' % state}, 'retired')
             require(closed['id'] == pid and closed['mode'] == 'retired', 'day close was not confirmed')
         final = self.day_plan(pid)
-        require(final['mode'] == 'retired' and day_state(final, utcnow()) == 'done', 'closed day plan differs; owner review required')
+        require(final['mode'] == 'retired' and day_state(final, utcnow()) == ('absent' if state == 'absent' else 'done'),
+                'closed day plan differs; owner review required')
+        excluded = dict(self.status.get(DAY_EXCLUSIONS) or {})
+        if state == 'absent':
+            # The NAS differs from the catalogue for this stream: its day lane
+            # stays out until an operator reconciles it; every other lane runs.
+            sid = final['units'][0]['stream_id']
+            refusal = next(u['refusal'] for u in final['units'] if u['state'] == 'client_refused')
+            excluded[str(sid)] = {'stream_id': sid, 'label': final['label'], 'plan_id': pid,
+                                  'reason': refusal[:2048], 'client_refused': True}
         self.save('day_batch_complete', current_day_plan=None, started_day_plan_sha256=None,
-                  day_deleted_files=final['deleted_media_files'], day_deleted_bytes=final['deleted_media_bytes'])
+                  day_deleted_files=final['deleted_media_files'], day_deleted_bytes=final['deleted_media_bytes'],
+                  **{DAY_EXCLUSIONS: excluded})
+        if state == 'absent':
+            self.alert('Day plan %d: the NAS client found a permitted directory or name absent; stream %d is out of the day lane'
+                       % (pid, final['units'][0]['stream_id']))
 
     def run_day(self):
         """Verify a day plan without enabling; pause/drain any legacy active plan.
