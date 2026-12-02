@@ -137,8 +137,17 @@ COMMIT`)
 	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || err.Error() != nasCleanupDaySwapNamesBlock {
 		t.Fatalf("a duplicated catalogue path stood in for a missing name: %v", err)
 	}
-	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM nas_inventory_files WHERE clip_id=4; DELETE FROM recording_clips WHERE id=4;
-UPDATE nas_inventory_files SET state='present' WHERE clip_id=2; COMMIT`)
+	// A second catalogued clip at an approved path, itself not on the NAS:
+	// still ambiguous, so the unit refuses.
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; UPDATE nas_inventory_files SET state='present' WHERE clip_id=2;
+UPDATE nas_inventory_files SET state='missing' WHERE clip_id=4; COMMIT`)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || err.Error() != nasCleanupDaySwapNamesBlock {
+		t.Fatalf("a catalogued path shared with a clip off the NAS qualified: %v", err)
+	}
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM nas_inventory_files WHERE clip_id=4; DELETE FROM recording_clips WHERE id=4; COMMIT`)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err != nil {
+		t.Fatalf("fixture: the unit should qualify again: %v", err)
+	}
 	// A verified delivery receipt at the output's exact path and size is NAS
 	// presence too; one at another size is not.
 	receipt := func(size int64) {
@@ -321,8 +330,11 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
 		t.Fatalf("a retired plan lifted the swap halt: %d %s", w.Code, w.Body)
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM nas_cleanup_day_swap_halts`); err == nil {
-		t.Fatal("a swap halt was deleted")
+	for _, del := range []string{`DELETE FROM nas_cleanup_day_swap_halts`,
+		`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM nas_cleanup_day_swap_halts; COMMIT`} {
+		if _, err := pool.Exec(ctx, del); err == nil {
+			t.Fatalf("a swap halt was deleted: %s", del)
+		}
 	}
 }
 

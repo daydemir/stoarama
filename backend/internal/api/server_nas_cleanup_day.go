@@ -673,6 +673,9 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	}
 	var files []present
 	var dated []int64
+	// A swap's catalogued rows per approved name, whatever their NAS inventory
+	// state: a name two catalogued clips share is ambiguous and never leaves.
+	nameRows := map[string]int{}
 	for rows.Next() {
 		var id int64
 		var p string
@@ -699,6 +702,7 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		if _, ok := named[path.Base(p)]; swap && !ok {
 			continue
 		}
+		nameRows[path.Base(p)]++
 		if a == nil || b == nil || !b.After(*a) || !swap && a.Before(w.end) && b.After(w.start) {
 			return nil, nil, errors.New("catalogued clip intersects the pinned keep window")
 		}
@@ -786,21 +790,22 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	if !swap {
 		return entries, nil, nil
 	}
-	// A swap deletes exactly its approved names: each name approved once and
-	// matched by exactly one catalogued clip, present at its named size, which is
-	// its catalogued size. Any name missing, resized, ambiguous or not the
-	// catalogued clip refuses the whole unit; at permit time that is the
-	// first-mismatch halt.
-	matches := map[string]int{}
+	// A swap deletes exactly its approved names: each name approved once, the
+	// path of exactly one catalogued clip (whatever the inventory says of any
+	// other), and that clip present at its named size, which is its catalogued
+	// size. Any name missing, resized, ambiguous or not the catalogued clip
+	// refuses the whole unit; at permit time that is the first-mismatch halt.
+	onNAS := map[string]bool{}
 	for _, f := range files {
 		if size, ok := named[f.media.Name]; ok {
 			if size != f.media.SizeBytes || size != f.catalogued {
 				return nil, nil, errors.New(nasCleanupDaySwapNamesBlock)
 			}
-			matches[f.media.Name]++
+			onNAS[f.media.Name] = true
 		}
 	}
-	if len(named) != len(u.Names) || len(matches) != len(named) || slices.ContainsFunc(slices.Collect(maps.Values(matches)), func(n int) bool { return n != 1 }) {
+	if len(named) != len(u.Names) || len(onNAS) != len(named) || len(nameRows) != len(named) ||
+		slices.ContainsFunc(slices.Collect(maps.Values(nameRows)), func(n int) bool { return n != 1 }) {
 		return nil, nil, errors.New(nasCleanupDaySwapNamesBlock)
 	}
 	// A swap's named raw clips leave only against their stitched copies on the

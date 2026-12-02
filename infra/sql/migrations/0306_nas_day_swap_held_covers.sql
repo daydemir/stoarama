@@ -143,3 +143,6 @@ CREATE TRIGGER nas_cleanup_day_swap_halts_immutable BEFORE UPDATE OR DELETE ON n
  FOR EACH ROW EXECUTE FUNCTION guard_nas_cleanup_day_swap_halt();
 CREATE TRIGGER nas_cleanup_day_swap_halts_no_truncate BEFORE TRUNCATE ON nas_cleanup_day_swap_halts
  FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_day_swap_halt();
+-- Like 0289: a replica-role session does not bypass the append-only guard.
+ALTER TABLE nas_cleanup_day_swap_halts ENABLE ALWAYS TRIGGER nas_cleanup_day_swap_halts_immutable;
+ALTER TABLE nas_cleanup_day_swap_halts ENABLE ALWAYS TRIGGER nas_cleanup_day_swap_halts_no_truncate;
