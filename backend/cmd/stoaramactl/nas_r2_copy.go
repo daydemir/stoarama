@@ -430,7 +430,7 @@ func queueNASR2Copy(ctx context.Context, pool nasCopyDB, h nasCopyHeader, manife
 
 func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	if len(args) == 0 {
-		log.Fatal("nas-r2-copy plan|queue|status|activate-keep20")
+		log.Fatal("nas-r2-copy plan|queue|status|refresh-priority|activate-keep20")
 	}
 	fs := flag.NewFlagSet("nas-r2-copy", flag.ExitOnError)
 	input := fs.String("input", "", "source copy.jsonl[.gz] or batch")
@@ -464,6 +464,17 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		log.Fatal("copy database unavailable")
 	}
 	defer pool.Close()
+	if args[0] == "refresh-priority" {
+		if !*apply || fs.NFlag() != 1 {
+			log.Fatal("refresh-priority requires --apply")
+		}
+		var added int64
+		if err := pool.QueryRow(ctx, "SELECT nas_copy_refresh_served()").Scan(&added); err != nil {
+			log.Fatal("served copy priority refresh failed: ", err)
+		}
+		fmt.Printf("served_copy_preferences_added=%d\n", added)
+		return
+	}
 	if args[0] == "activate-keep20" {
 		if !*apply || !r2RetireLowerHex64(*sha) {
 			log.Fatal("activate-keep20 requires --apply and the reviewed policy --sha256")
@@ -507,7 +518,7 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		return
 	}
 	if args[0] != "queue" {
-		log.Fatal("nas-r2-copy plan|queue|status|activate-keep20")
+		log.Fatal("nas-r2-copy plan|queue|status|refresh-priority|activate-keep20")
 	}
 	// A queued batch is validated against the same live keep window authority
 	// the planner read, so an in-window day queues and a day the served ledger

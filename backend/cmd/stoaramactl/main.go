@@ -284,6 +284,7 @@ func usage() {
 	  stoaramactl do-spend check [--dry-run]
 	  stoaramactl finish tick --safety FILE --copy-status FILE --status FILE
   stoaramactl nas-r2-copy plan --input copy.jsonl.gz --sha256 SHA --out DIR
+  stoaramactl nas-r2-copy refresh-priority --apply
   stoaramactl nas-r2-copy queue --input raw-NNNN.jsonl --sha256 SHA [--apply] | status
   stoaramactl nas-r2-copy activate-keep20 --sha256 SHA --apply
   stoaramactl nas-restore request (--clip-ids 1,2 | --hour-record-id N | --recording-id N --from TIME --to TIME | --output-ids-file FILE) [--test-prefix --label L --max-bytes N --limit N --dry-run --json]
