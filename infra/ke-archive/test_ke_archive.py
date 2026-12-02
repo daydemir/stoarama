@@ -858,6 +858,31 @@ class WorkerTests(unittest.TestCase):
             worker.fetch(cap, dict(clip, size_bytes=4000), str(self.work / 'never.mp4'))
         self.assertEqual(e.exception.code, 'source_identity')
 
+    def test_a_range_answered_whole_or_from_another_byte_is_refused_not_appended(self):
+        body = b'z' * 3000
+        etag = hashlib.md5(body).hexdigest()
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        cap = self.cap(op='source', key='raw/r.mp4', etag=etag)
+        real = worker.send
+        for status, crange in ((200, None), (206, 'bytes 0-2999/3000')):
+            def send(cap, body=None, headers=None, status=status, crange=crange):
+                r = real(cap, body, headers)
+                if headers:  # the resumed request: answer it whole, or from byte 0
+                    r.status, r.getheader = status, lambda name, default=None: crange or default
+                return r
+            FakeR2.store['raw/r.mp4'] = dict(body=body, headers={'ETag': f'"{etag}"'}, cuts=[1000])
+            with mock.patch.object(worker, 'send', send), self.assertRaises(worker.Failure) as e:
+                worker.fetch(cap, clip, str(self.work / 'r.mp4'))
+            self.assertEqual(e.exception.code, f'source_http_{status}')
+
+    def test_the_home_path_retries_a_dropped_read_and_refuses_only_wrong_bytes(self):
+        body = b'w' * 3000
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest(), object_key='k', etag='e')
+        for sent, exc in ((body[:1000], ke_archive.Transient), (b'v' * 3000, ke_archive.Refused)):
+            cmd = [sys.executable, '-c', f'import sys; sys.stdout.buffer.write({sent!r})']
+            with mock.patch.object(ke_archive, 'r2_cmd', lambda *a: cmd), self.assertRaises(exc):
+                ke_archive.fetch(clip, str(self.work / f'home-{exc.__name__}.mp4'))
+
     def test_fetch_accepts_only_the_catalog_identity(self):
         body = b'clip bytes'
         FakeR2.store['raw/c.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})

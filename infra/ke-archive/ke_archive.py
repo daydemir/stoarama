@@ -333,6 +333,8 @@ def fetch(clip: dict, path: str) -> None:
         raise Refused(f'source {clip["clip_id"]} absent or changed: {err.strip()[:200]}')
     if rc:
         raise Transient(f'fetch {clip["clip_id"]}: exit {rc} {err.strip()[:200]}')
+    if n < clip['size_bytes']:  # R2 dropped a cold read mid-body: retried next cycle, never a refusal
+        raise Transient(f'fetch {clip["clip_id"]}: {n} of {clip["size_bytes"]} bytes')
     if (n, h.hexdigest()) != (clip['size_bytes'], clip['sha256']):
         raise Refused(f'source {clip["clip_id"]} differs from its catalog identity')
 
@@ -509,8 +511,11 @@ def droplet_ssh(host: str, remote: str) -> list:
 
 def worker_call(host: str, cmd: str, req: dict, timeout: int = 7200) -> dict:
     """One worker command; the request (with its capabilities) goes on stdin only."""
-    p = subprocess.run(droplet_ssh(host, DROPLET_WORKER + cmd), input=json.dumps(req), capture_output=True, text=True,
-                       timeout=timeout)
+    try:
+        p = subprocess.run(droplet_ssh(host, DROPLET_WORKER + cmd), input=json.dumps(req), capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Transient(f'worker {host} {cmd}: no reply in {timeout} s') from None
     if p.returncode:
         raise Transient(f'worker {host} {cmd}: exit {p.returncode} {worker.SIGNATURE.sub("X-Amz-<redacted>", p.stderr.strip()[-300:])}')
     return json.loads(p.stdout)
