@@ -104,7 +104,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		// in nasR2DeliveryLeaseKinds order: the served files the website needs
 		// first, then registered collated and legacy joined media. Raw work
 		// remains queued and retains its original order. Each delivery branch
-		// reads the per-kind partial index (0306) in id order and the outer LIMIT
+		// reads the per-kind partial index (0307) in id order and the outer LIMIT
 		// stops before a later branch, including the raw branch's full sort,
 		// while earlier work remains: one combined ORDER BY took 2.2 s on 155k
 		// pending rows, past the lease's request deadline (Dec 2).

@@ -68,7 +68,7 @@ func validNASR2ServedCopy(i NASR2CopyItem) bool {
 
 // nasR2ServedCopySourceSQL resolves one served source by ID ($1) for the shared
 // exact-identity check in loadNASR2DeliveryCopySource. The file must still be
-// served by the live or rollback generation (nas_copy_served_generations, 0306)
+// served by the live or rollback generation (nas_copy_served_generations, 0307)
 // at the hold's exact key and size, and its source clips must belong to the
 // held recording. Anything else has changed and blocks the queue row.
 const nasR2ServedCopySourceSQL = `SELECT h.recording_id,r.stream_id,h.object_key,
