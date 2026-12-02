@@ -90,8 +90,12 @@ func cleanupDayCollatedCheck(ctx context.Context, q cleanupDayQuerier, u nasClea
 		return nil, err
 	}
 	var held bool
+	// Delivery holds (with their source holds) and the permanent incident
+	// roster (0202: incident outputs and incident source clips) keep the day.
 	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) i JOIN recording_collation_outputs o ON o.id=i
- WHERE delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes))`, ids).Scan(&held); err != nil {
+ WHERE delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
+  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
+  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids)))`, ids).Scan(&held); err != nil {
 		return nil, err
 	}
 	if held {

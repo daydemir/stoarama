@@ -425,10 +425,15 @@ def day_stream_rows(w, psql):
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
  'collated',(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
-  delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes),o.size_bytes,o.id)),'[]')
+  (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
+  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
+  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids))),o.size_bytes,o.id,
+  EXISTS(SELECT 1 FROM recording_collation_output_acks a
+   WHERE a.output_id=o.id AND a.connection_id=13 AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes)
+  AND o.id NOT IN (SELECT (p.manifest->(i.ordinal-1)->>'source_id')::bigint FROM nas_cleanup_items i JOIN nas_cleanup_plans p ON p.id=i.plan_id
+   WHERE i.state IN ('delete_issued','deleted','unverified') AND p.manifest->(i.ordinal-1)->>'kind'='collated'))),'[]')
   FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id JOIN recordings r ON r.id=h.recording_id
-  WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND EXISTS(SELECT 1 FROM recording_collation_output_acks a
-   WHERE a.output_id=o.id AND a.connection_id=13 AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes)),
+  WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """),
  'claimed',(SELECT coalesce(json_agg(json_build_array(u.relative_dir,u.local_date::text,u.state,u.names,u.updated_at)),'[]') FROM nas_cleanup_day_units u
   WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
@@ -610,7 +615,10 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
     # their catalogued path and size are named; the client refuses the whole
     # unit on the first absent or resized name.
     collated, collated_refused = defaultdict(list), set()
-    for path, a, b, held, size, oid in facts.get('collated') or ():
+    # Holds are read across every catalogued output of the day (as the server
+    # does); only outputs the NAS acknowledged at their path and size, and that
+    # no per-file cleanup already removed, are named.
+    for path, a, b, held, size, oid, present in facts.get('collated') or ():
         directory, name = path.rsplit('/', 1)
         m = DAY_COLLATED_DIR.fullmatch(directory)
         if not m or folders.get(m[1]) != sid:
@@ -619,10 +627,10 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None):
         if date is None:
             collated_refused.add(directory)
             continue
-        collated[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, oid, name, None))
+        collated[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size if present else -1, oid, name, None))
     eligible += [((directory, date), outs) for (directory, date), outs in sorted(collated.items(), key=lambda g: (g[0][1], g[0][0]))
                  if not (directory in collated_refused or directory in held_dirs or (directory, date.isoformat()) in claimed
-                         or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
+                         or not any(o[3] >= 0 for o in outs) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
                          or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in outs))]
     units = []
     for (directory, date), clips in eligible:
