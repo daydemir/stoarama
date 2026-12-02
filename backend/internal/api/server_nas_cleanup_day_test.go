@@ -530,7 +530,7 @@ sys.path.insert(0, "../../scripts/nas-cleanup")
 import prepare_keep28_plans as k
 w = k.load_policy(k.POLICY_PATH)[3]
 if sys.argv[1] == "sql":
-    k.query = lambda sql, psql: print(sql, end="\0") or {}
+    k.query = lambda sql, psql: print(sql, end="\0") or {"swap_halted": False}
     k.day_stream_rows(w, "psql")
 else:
     results = json.load(sys.stdin)

@@ -332,10 +332,11 @@ def plaza(date, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9'):
 
 
 def clip(date, size=10, held=False, hhmmss='103000', folder='99991_asia_japan_tokyo_shinjuku9', cid=0,
-         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False):
+         zone='Asia/Tokyo', seen='2026-11-01T00:00:00+00:00', gss_live=False, swap_held=None):
     start = k.datetime.datetime.combine(date, k.datetime.time(10, 30), k.zoneinfo.ZoneInfo(zone))
     end = start + k.datetime.timedelta(minutes=1)
-    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live]
+    return [plaza(date, hhmmss, folder), start.isoformat(), end.isoformat(), held, size, cid, seen, gss_live,
+            held if swap_held is None else swap_held]
 
 
 SEOUL = '04_Asia_South_Korea_Seoul_Daechi_Station_Intersection'  # Stream 78 is Keep Everything.
@@ -432,6 +433,13 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual(text, k.hashlib.sha256(('%s\npolicy %s\nunit 3 2026-09-20 2 30 %s\nname 10 %s\nname 20 %s\n' % (
             k.DAY_DIGEST_TAG, k.POLICY_SHA, units[1]['relative_dir'], units[1]['names'][0]['name'],
             units[1]['names'][1]['name'])).encode()).hexdigest())
+        # A swap names a clip by its own hold (0306), every other unit by the base
+        # hold: a GSS source whose stitched copies all stay on the NAS swaps, and a
+        # clip the swap hold keeps stays even when the base hold would release it.
+        sw = self.facts(clip(inside, 10, cid=1, held=True, swap_held=False), clip(inside, 20, hhmmss='113000', cid=2, swap_held=True),
+                        clip(out, 5, cid=8, held=True, swap_held=False), swap_covered=[1, 2, 8])
+        self.assertEqual([(u['local_date'], [n['size_bytes'] for n in u.get('names', ())]) for u in k.day_units(self.policy[3], self.folders, sw)[0]],
+                         [('2026-09-20', [10])])
         # A delivery path hold in the directory, or a claimed day, is never a swap.
         self.assertEqual([u['local_date'] for u in k.day_units(self.policy[3], self.folders, self.facts(
             *facts['clips'], swap_covered=facts['swap_covered'], held_dirs=[units[1]['relative_dir']]))[0]], ['2026-10-01', '2026-09-12'])
@@ -443,20 +451,37 @@ class DayPlanTests(unittest.TestCase):
         # A swap pass is cheap: the per-clip hold reads run only near the window
         # (any other clip reads as held), and no collated output is read.
         sql = []
-        with patch.object(k, 'query', side_effect=lambda q, psql: sql.append(q) or {}):
-            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True), {'swap_covered': {}})
+        with patch.object(k, 'query', side_effect=lambda q, psql: sql.append(q) or {'swap_halted': False}):
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True)['swap_covered'], {'swap_halted': False})
             k.day_stream_rows(self.policy[3], 'psql')
         swap, swap_covers, full, full_covers = sql
+        self.assertIn("'swap_halted',nas_cleanup_day_swap_halted(13) IS NOT NULL", full)
+        # A halted swap lane (0306) reads no coverage and plans no swap.
+        halted = []
+        with patch.object(k, 'query', side_effect=lambda q, psql: halted.append(q) or {'swap_halted': True}):
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True)['swap_covered'], [])
+        self.assertEqual(len(halted), 1)
+        # Swaps the runner paused after a stalled plan (--no-swaps): no coverage read either.
+        paused = []
+        with patch.object(k, 'query', side_effect=lambda q, psql: paused.append(q) or {'swap_halted': False}):
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', False, True)['swap_covered'], [])
+        self.assertEqual(len(paused), 1)
         # Coverage is its own statement, with its own statement timeout.
         self.assertEqual(swap_covers, full_covers)
         self.assertIn('nas_cleanup_day_swap_covers', swap_covers)
         self.assertNotIn('nas_cleanup_day_swap_covers', swap + full)
         self.assertIn("'collated','[]'::json", swap)
         self.assertNotIn('recording_collation_hours', swap)
-        self.assertIn("CASE WHEN c.clip_start_at<(SELECT end_at FROM nas_cleanup_day_window(3))+interval '3 days'", swap)
-        self.assertIn('THEN nas_cleanup_day_clip_held_base(c.id,false) ELSE true END', swap)
-        self.assertIn('THEN EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id)) ELSE false END', swap)
-        self.assertNotIn('CASE WHEN', full)
+        # Every clip carries its swap hold (0306), read only near the window.
+        swap_held = "CASE WHEN c.clip_start_at<(SELECT end_at FROM nas_cleanup_day_window(3))+interval '3 days'"
+        for q in (swap, full):
+            self.assertIn(swap_held, q)
+            self.assertIn('THEN nas_cleanup_day_swap_clip_held(c.id,false) ELSE true END', q)
+        # A swap pass reads no base hold or GSS source: every clip is held for any other unit.
+        self.assertNotIn('nas_cleanup_day_clip_held_base', swap)
+        self.assertNotIn('nas_cleanup_day_gss_live', swap)
+        self.assertIn('nas_cleanup_day_clip_held_base(c.id,false)', full)
+        self.assertIn('EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))', full)
         self.assertIn('recording_collation_hours', full)
 
 
@@ -467,7 +492,7 @@ class DayPlanTests(unittest.TestCase):
         start = k.datetime.datetime(2026, 9, 12, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         flat_clip = lambda stamp, size: [flat + '/%d.mp4' % int(stamp.timestamp()), stamp.isoformat(),
                                          (stamp + k.datetime.timedelta(minutes=1)).isoformat(), False, size, 0,
-                                         '2026-11-01T00:00:00+00:00', False]
+                                         '2026-11-01T00:00:00+00:00', False, True]
         a = start + k.datetime.timedelta(hours=1)
         b = k.datetime.datetime(2026, 9, 11, 10, 30, tzinfo=k.zoneinfo.ZoneInfo('Asia/Tokyo'))
         facts = self.facts(flat_clip(start, 10), flat_clip(a, 20), flat_clip(b, 5))
@@ -624,7 +649,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
     def test_day_main_adopts_and_records_the_receipt(self):
         detail = dict(id=11, label=self.plan['label'], plan_sha256=self.plan['plan_sha256'], mode='dry_run', policy_sha256=k.POLICY_SHA,
                       files=2, bytes=300, units=[dict(u, state='pending', receipts=[]) for u in self.plan['units']])
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[293], psql='psql', swap_only=False, summary_only=False, max_plans=1,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[293], psql='psql', swap_only=False, no_swaps=False, summary_only=False, max_plans=1,
                             label_prefix='kday-x', submit=True, api='https://example.invalid', r2prune=None, bucket='stoarama')
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
              patch.object(k, 'day_stream_rows', return_value={}), \
@@ -642,7 +667,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
         # larger ceiling, so the server balance wins for units and the flags'
         # 100 bytes bound still caps bytes. A unit too large for what is left is
         # skipped, not a stop.
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % (i + 1), 'stream_id': 9, 'files': 1, 'bytes': n,
                   'names': [{'name': 'p.mp4', 'size_bytes': n}]} for i, n in enumerate((1, 90, 10, 20, 30))]
@@ -663,7 +688,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
 
     def test_the_preparers_own_bound_is_an_additional_min(self):
         # The server has plenty left; --max-units/--max-bytes stay the ceiling.
-        a = SimpleNamespace(max_units=2, max_bytes=50, out=None, stream=[9], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=2, max_bytes=50, out=None, stream=[9], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x%d' % n, 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
                  for n in range(1, 5)]
@@ -681,7 +706,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
     def test_a_drained_server_balance_prepares_nothing(self):
         # Either side of the balance at zero means the pilot is spent: the run
         # lists what it may and admits no unit, never inventing its own numbers.
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[9], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama')
         units = [{'relative_dir': 'a/x', 'local_date': '2026-09-01', 'stream_id': 9, 'files': 1, 'bytes': 10}]
         facts = dict(clips=[], claimed=[], held_dirs=[], keep20_active=True, keep_gss_loaded=True)
@@ -705,7 +730,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
                 k.day_pilot_balance('https://example.invalid')
 
     def test_day_main_prepares_only_requested_lanes_under_the_trial_bound(self):
-        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', swap_only=False, summary_only=True, max_plans=0,
+        a = SimpleNamespace(max_units=5, max_bytes=10e9, out=None, stream=[], psql='psql', swap_only=False, no_swaps=False, summary_only=True, max_plans=0,
                             label_prefix='kday-x', submit=False, api='https://example.invalid', r2prune=None, bucket='stoarama',
                             ke_day=False)
         policy = {5: {'keep_everything': True}, 9: {'keep_everything': False}, 6: {'keep_everything': False}}
@@ -713,7 +738,7 @@ class DayAdmissionReconcileTests(unittest.TestCase):
         units = [{'relative_dir': 'a/x', 'local_date': '2026-09-%02d' % n, 'stream_id': 9, 'files': 1, 'bytes': 10}
                  for n in range(1, 9)]
         with tempfile.TemporaryDirectory() as out, patch.object(k, 'load_folders', return_value={}), \
-             patch.object(k, 'day_stream_rows', side_effect=lambda w, psql, swap_only: w), patch('builtins.print'), \
+             patch.object(k, 'day_stream_rows', side_effect=lambda w, psql, swap_only, no_swaps: w), patch('builtins.print'), \
              patch.object(k, 'day_pilot_balance', return_value=(5, 10e9)), \
              patch.object(k, 'day_units', side_effect=lambda w, f, facts, gss_held=None, ke_held=None, swap_only=False: seen.append(facts) or (units, {'files': 0, 'bytes': 0})):
             a.out = out

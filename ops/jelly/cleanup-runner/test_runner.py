@@ -2286,8 +2286,8 @@ class DayLoopTests(unittest.TestCase):
             self.assertEqual(reads, [('GET', 'day-pilot')])
 
     def test_day_pick_runs_keep20_swaps_ahead_of_every_other_lane(self):
-        # Owner (Dec 2): swaps go first. Each stream gets a swap-only pass, then
-        # the full walk; a stream whose swap pass found none is skipped for an hour.
+        # Owner (Dec 2): swaps go first. Streams go round robin; each gets a swap-only
+        # pass, then its full walk; a stream whose swap pass found none skips it for an hour.
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
             job.windows = {3: job.windows[3], 5: job.windows[3]}
@@ -2300,7 +2300,7 @@ class DayLoopTests(unittest.TestCase):
                 return True
             with patch.object(job, 'prepare_stream', side_effect=prepare), patch.object(r.time, 'monotonic', return_value=10**6):
                 self.assertEqual(r.Runner.day_pick(job), 9)
-                self.assertEqual(calls, [(3, True, 'kswap'), (5, True, 'kswap')])
+                self.assertEqual(calls, [(3, True, 'kswap'), (3, False, 'kday'), (5, True, 'kswap')])
                 calls.clear()
                 job.windows = {3: job.windows[3]}
                 self.assertIsNone(r.Runner.day_pick(job))
@@ -2359,7 +2359,7 @@ class DayLoopTests(unittest.TestCase):
     def test_a_running_keep_everything_plan_is_monitored_on_its_own_lane(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
             job = FakeDayRunner(root)
-            plan = dict(units=[dict(stream_id=78)], ke_day_deletion_enabled=True, day_deletion_enabled=False,
+            plan = dict(units=[dict(stream_id=78, state='pending', attempt=0, receipts=[], permit_live=False)], ke_day_deletion_enabled=True, day_deletion_enabled=False,
                         deleted_media_files=0, deleted_media_bytes=0)
             job.day_plan = lambda pid: plan
             job.day_finish = lambda p: (_ for _ in ()).throw(AssertionError('finished a running KE plan'))
@@ -2438,6 +2438,190 @@ class DayLoopTests(unittest.TestCase):
             job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=1)).isoformat())
             with self.assertRaisesRegex(r.Halt, 'refused a permitted directory-day'):
                 refused(77)
+            self.assertNotIn('day-plans/77/close', job.events)
+
+    def test_an_absent_refusal_retires_the_plan_and_excludes_the_stream(self):
+        for refusal, absent in (('permitted directory is absent', True),
+                                ("permitted name 'a.mp4' is absent", True),
+                                ("permitted name 'a.mp4' is not the inventoried 5-byte regular file", False),
+                                ("stitched cover 'joined/x.mp4' is unavailable: FileNotFoundError", False),
+                                ('permitted directory is absent; and more', False)):
+            for attempt, media in ((1, 0), (2, 0), (1, 3)):
+                with self.subTest(refusal=refusal, attempt=attempt, media=media), tempfile.TemporaryDirectory() as root, \
+                        patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+                    job = FakeDayRunner(root)
+                    job.alert = lambda subject: job.events.append('alert')
+                    def refused(pid):
+                        job.day['units'][0].update(state='client_refused', attempt=attempt, refusal=refusal, receipts=[
+                            dict(attempt=attempt, outcome='refused', media_files=media, media_bytes=media, sidecar_files=0,
+                                 sidecar_bytes=0, remaining_files=0, refusal=refusal, client_version='v')])
+                        r.Runner.day_monitor(job, pid)
+                    job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=1)).isoformat())
+                    sid = str(job.day['units'][0]['stream_id'])
+                    if absent and attempt == 1 and media == 0:
+                        refused(77)
+                        self.assertIn('day-plans/77/close', job.events)
+                        self.assertIn('alert', job.events)
+                        self.assertEqual(job.day['mode'], 'retired')
+                        self.assertEqual(job.status[r.DAY_EXCLUSIONS][sid]['client_refused'], True)
+                        self.assertIsNone(job.status['current_day_plan'])
+                        self.assertFalse(job.stream_ready(int(sid), r.DAY_EXCLUSIONS))
+                    else:
+                        with self.assertRaisesRegex(r.Halt, 'refused a permitted directory-day'):
+                            refused(77)
+                        self.assertNotIn('day-plans/77/close', job.events)
+                        self.assertNotIn(sid, job.status.get(r.DAY_EXCLUSIONS) or {})
+
+    def test_a_plan_with_nothing_permitted_for_the_stall_time_is_closed(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            clock = iter(range(0, 100000, 600))
+            with patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                r.Runner.day_monitor(job, 77)
+            self.assertIn('day-plans/77/close', job.events)
+            self.assertEqual(job.day['mode'], 'retired')
+            # The fixture's unit is no swap: a stalled non-swap plan pauses no swaps.
+            self.assertNotIn('day_stalled', job.status)
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.day_swap = lambda u: True
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            clock = iter(range(0, 100000, 600))
+            with patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                r.Runner.day_monitor(job, 77)
+            self.assertGreater(job.status['day_stalled'][str(job.day['units'][0]['stream_id'])], 0)
+            self.assertIsNone(job.status['current_day_plan'])
+        # A plan whose stream left the keep windows (a restart reloaded them) still closes, pausing nothing.
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.windows = {}
+            job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+            clock = iter(range(0, 100000, 600))
+            with patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                r.Runner.day_monitor(job, 77)
+            self.assertEqual(job.day['mode'], 'retired')
+            self.assertNotIn('day_stalled', job.status)
+
+    def test_a_stalled_plan_with_a_permitted_unit_is_never_closed_by_the_stall(self):
+        for unit in (dict(state='pending', attempt=1), dict(state='permitted', attempt=1), dict(state='refused', attempt=1)):
+            with self.subTest(**unit), tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), \
+                    patch.object(r.time, 'sleep', side_effect=[None] * 20 + [StopIteration]):
+                job = FakeDayRunner(root)
+                job.day.update(mode='enabled', approved_until=(NOW + timedelta(hours=20)).isoformat())
+                job.day['units'][0].update(unit, permit_live=False)
+                clock = iter(range(0, 100000, 600))
+                with patch.object(r, 'day_state', return_value='running'), \
+                        patch.object(r.time, 'monotonic', side_effect=lambda: next(clock)):
+                    with self.assertRaises(StopIteration):
+                        r.Runner.day_monitor(job, 77)
+                self.assertNotIn('day-plans/77/close', job.events)
+
+    def test_no_close_path_lifts_the_server_halt_of_an_unfinished_unit(self):
+        swap_refusal = r.DAY_SWAP_HALT_REFUSAL + 'catalogued clip is held'
+        absent = dict(state='client_refused', attempt=1, refusal='permitted directory is absent', receipts=[
+            dict(attempt=1, outcome='refused', media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
+                 remaining_files=0, refusal='permitted directory is absent', client_version='v')])
+        for unit, closes in ((dict(state='pending', attempt=1), False),      # partial receipt
+                             (dict(state='permitted', attempt=1), False),    # expired, no receipt
+                             (dict(state='refused', attempt=1, refusal='a resumed re-check failed'), False),
+                             (dict(state='refused', attempt=1, refusal=swap_refusal), True),
+                             (dict(state='deleted', attempt=1), True),
+                             (absent, True),
+                             (dict(state='pending', attempt=0), True)):
+            for mode in ('enabled', 'paused', 'retired'):
+                with self.subTest(unit=unit['state'], refusal=unit.get('refusal'), mode=mode), tempfile.TemporaryDirectory() as root, \
+                        patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+                    job = FakeDayRunner(root)
+                    job.alert = lambda subject: job.events.append('alert')
+                    job.day.update(mode=mode, approved_until=(NOW - timedelta(hours=1)).isoformat())
+                    job.day['units'][0].update(dict(refusal='', receipts=[]), **unit)
+                    job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'])
+                    if closes:
+                        r.Runner.day_finish(job, job.day_plan(77))
+                        self.assertIsNone(job.status['current_day_plan'])
+                        self.assertEqual(job.day['mode'], 'retired')
+                    else:
+                        with self.assertRaisesRegex(r.Halt, 'permitted day unit did not finish'):
+                            r.Runner.day_finish(job, job.day_plan(77))
+                        self.assertNotIn('day-plans/77/close', job.events)
+
+    def test_day_picks_go_round_robin_with_swaps_first_and_stalled_swaps_paused(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
+            job = FakeDayRunner(root)
+            calls = []
+            job.day_trial_bound = lambda: 1
+            job.trial_bound_override = lambda: (1, 1)
+            job.windows = dict.fromkeys([3, 5, 9], 'UTC')
+            job.swap_waiting = lambda: {3, 5, 9}
+            def prepare(sid, args, exclusions):
+                # Each walk runs and admits nothing.
+                calls.append((sid, '--swap-only' in args, '--no-swaps' in args))
+                out = r.Path(args[args.index('--out') + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / 'summary.json').write_text('{"receipts": []}')
+                job.swap_idle = {}
+                return True
+            job.prepare_stream = prepare
+            job.status['day_last_stream'] = 3
+            r.Runner.day_pick(job)
+            # After stream 3: 5, 9, then 3; each stream's swaps alone first, then every lane.
+            self.assertEqual(calls, [(5, True, False), (5, False, False), (9, True, False), (9, False, False),
+                                     (3, True, False), (3, False, False)])
+            # A stall pauses only that stream's swaps until its next full walk, which plans no swaps.
+            calls.clear()
+            job.status['day_stalled'] = {'9': r.time.time() - 10 * r.SWAP_RECHECK_SEC}
+            r.Runner.day_pick(job)
+            self.assertEqual(calls, [(5, True, False), (5, False, False), (9, False, True), (3, True, False), (3, False, False)])
+            self.assertEqual(job.status['day_stalled'], {})
+            # A walk that never ran (an admission 409 excludes the stream) keeps the pause.
+            calls.clear()
+            job.status['day_stalled'] = {'9': r.time.time()}
+            job.prepare_stream = lambda sid, args, exclusions: calls.append((sid, '--swap-only' in args, '--no-swaps' in args)) or False
+            r.Runner.day_pick(job)
+            self.assertIn((9, False, True), calls)
+            self.assertIn('9', job.status['day_stalled'])
+            job.prepare_stream = prepare
+            del job.status['day_stalled']
+            calls.clear()
+            job.status['day_last_stream'] = 999  # a stream that left the windows: the walk wraps
+            r.Runner.day_pick(job)
+            self.assertEqual([c[0] for c in calls], [3, 3, 5, 5, 9, 9])
+
+    def test_an_absent_refusal_beside_a_partial_unit_stops(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            absent = dict(job.day['units'][0], state='client_refused', attempt=1, refusal='permitted directory is absent', receipts=[
+                dict(attempt=1, outcome='refused', media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
+                     remaining_files=0, refusal='permitted directory is absent', client_version='v')])
+            partial = dict(job.day['units'][0], state='pending', attempt=1, refusal='', receipts=[
+                dict(attempt=1, outcome='partial', media_files=1, media_bytes=5, sidecar_files=0, sidecar_bytes=0,
+                     remaining_files=1, refusal='', client_version='v')])
+            self.assertEqual(r.day_state(dict(job.day, units=[absent]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, partial]), NOW), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='deleted')]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, state='permitted')]), NOW), 'anomaly')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(partial, attempt=0, receipts=[])]), NOW), 'absent')
+            swap = dict(partial, state='refused', receipts=[], refusal=r.DAY_SWAP_HALT_REFUSAL + 'catalogued clip is held')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, swap]), NOW), 'absent')
+            self.assertEqual(r.day_state(dict(job.day, units=[absent, dict(swap, refusal='a resumed re-check failed')]), NOW), 'anomaly')
+
+    def test_a_restart_after_an_absent_close_keeps_the_exclusion(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            job.alert = lambda subject: job.events.append('alert')
+            job.day['units'][0].update(state='client_refused', attempt=1, refusal='permitted directory is absent', receipts=[
+                dict(attempt=1, outcome='refused', media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
+                     remaining_files=0, refusal='permitted directory is absent', client_version='v')])
+            # Crashed after the close, before the final save: the plan is retired
+            # and still current.
+            job.day['mode'] = 'retired'
+            job.status.update(current_day_plan=77, started_day_plan_sha256=job.day['plan_sha256'])
+            job.day_picks = []
+            job.run_day()
+            sid = str(job.day['units'][0]['stream_id'])
+            self.assertEqual(job.status[r.DAY_EXCLUSIONS][sid]['client_refused'], True)
+            self.assertIsNone(job.status['current_day_plan'])
             self.assertNotIn('day-plans/77/close', job.events)
 
     def test_per_file_run_refuses_open_day_ownership(self):
