@@ -998,11 +998,12 @@ class CloudControllerTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         (d / 'e5win').write_bytes(b'the registered producer')
         (d / 'other').write_bytes(b'one byte off the producer')
+        (d / 'REVISION').write_text('rev\n')
         here = instruments.fingerprint(CJ.FFMPEG, CJ.FFPROBE, d / 'e5win', e5.__file__)  # this machine, registered
         registry = {DROPLET: dict(instruments.REGISTRY[DROPLET], fingerprint=here)}
         unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
         out = io.StringIO()
-        with mock.patch.dict(instruments.REGISTRY, registry, clear=True):
+        with mock.patch.dict(instruments.REGISTRY, registry, clear=True), mock.patch.object(pins, 'ROOT', d):
             with mock.patch.object(worker, 'E5WIN', d / 'e5win'):
                 self.assertEqual(worker.cmd_identify({})['instrument'], DROPLET.value)
             with mock.patch.object(worker, 'E5WIN', d / 'other'):
