@@ -14,11 +14,17 @@ import (
 // relative to the batch directory for legacy joined output. Neither route may
 // use a served display name or a digest-derived destination.
 func nasR2DeliveryCopyKind(k NASR2CopyKind) bool {
-	return k == NASR2CopyCollated || k == NASR2CopyJoined
+	return k == NASR2CopyCollated || k == NASR2CopyJoined || k == NASR2CopyServed
 }
 
 func validNASR2DeliveryCopy(i NASR2CopyItem) bool {
-	if i.SizeBytes > nasR2FastCopyMaxFile || i.Bucket == "" || !strings.HasPrefix(i.ObjectKey, "joined/") || !strings.HasSuffix(i.ObjectKey, "/objects/"+i.SHA256+".mp4") {
+	if i.SizeBytes > nasR2FastCopyMaxFile || i.Bucket == "" {
+		return false
+	}
+	if i.Kind == NASR2CopyServed {
+		return validNASR2ServedCopy(i)
+	}
+	if !strings.HasPrefix(i.ObjectKey, "joined/") || !strings.HasSuffix(i.ObjectKey, "/objects/"+i.SHA256+".mp4") {
 		return false
 	}
 	rel, ok := strings.CutPrefix(i.RelativePath, "joined/")
@@ -58,6 +64,8 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
  WHERE a.id=$1 AND a.account_id=47 AND a.connection_id=13 AND r.account_id=47 AND r.delivery='nas_pull'
  AND a.artifact_kind='media' AND h.state='sealed' AND a.published_at IS NOT NULL AND coalesce(a.etag,'')<>''
  AND a.version_id IS NOT NULL AND nas_delivery_allowed(13,'joined',a.id)`
+	case NASR2CopyServed:
+		sourceSQL = nasR2ServedCopySourceSQL
 	default:
 		return nil, errNASR2CopySourceIdentity
 	}

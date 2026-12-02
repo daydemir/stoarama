@@ -107,6 +107,32 @@ class FastCopyTests(unittest.TestCase):
         self.run_batch([task])
         self.assertEqual(self.path(task).read_bytes(), b"conflicting user's file")
 
+    def test_served_copy_binds_its_batch_and_only_the_served_release_takes_it(self):
+        task = self.task()
+        item = task["item"]
+        item.update(kind="served", relative_path="joined/stitching-confident-repairs/folder/September/Sunday/2_hour_08_part_01.mp4",
+                    object_key="experimental/stitching-confident-repairs/20261009/2/" + item["sha256"] + "/2_v799.mp4")
+        task["clip"].update(item)
+        self.patch("CLIENT_VERSION", pull.FLOOR_1TB_CLIENT_VERSION)
+        with self.assertRaises(ValueError):
+            pull.valid_r2_copy_task(task)
+        self.patch("CLIENT_VERSION", pull.SERVED_COPY_CLIENT_VERSION)
+        pull.valid_r2_copy_task(task)
+        for key, path in [("experimental/other-lane/x/" + item["sha256"] + ".mp4", item["relative_path"]),
+                          (item["object_key"], "joined/stitching-confident-repairs/../x.mp4"),
+                          ("experimental/stitching-confident-repairs/x/" + "f" * 64 + ".mp4", item["relative_path"])]:
+            bad = json.loads(json.dumps(task))
+            bad["item"].update(object_key=key, relative_path=path)
+            bad["clip"].update(bad["item"])
+            with self.assertRaises(ValueError):
+                pull.valid_r2_copy_task(bad)
+        with mock.patch.object(pull.urllib.request, "build_opener", return_value=SimpleNamespace(open=self.open)):
+            self.assertFalse(self.run_batch([task]))
+        self.assertEqual(self.path(task).read_bytes(), self.body)
+        result = self.calls[0][1]["results"][0]
+        self.assertEqual(result["completion"], "downloaded")
+        self.assertEqual(result["delivery_receipt"]["relative_path"], item["relative_path"])
+
     def test_hash_and_size_mismatches_refuse(self):
         for n, field, incorrect in [(1, "sha256", "f" * 64), (2, "size_bytes", len(self.body) - 1)]:
             task = self.task(n)

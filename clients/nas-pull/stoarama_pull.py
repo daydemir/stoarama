@@ -73,7 +73,13 @@ SWAP_DAY_CLIENT_VERSION = "r2-copy-v8-swap-day"
 # The floor-1tb release is the swap-day release with a 1 TB R2 copy floor
 # (Deniz, 2026-12-02); everything else is exactly swap-day's.
 FLOOR_1TB_CLIENT_VERSION = "r2-copy-v8-floor-1tb"
-NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION))
+# The served-copy release is the floor-1tb release that also copies `served`
+# items: files the live GSS delivery serves with no catalogue route to the NAS,
+# written to joined/<batch>/<served path> (Deniz, 2026-12-02: the NAS must hold
+# every served file before the website moves). Everything else is floor-1tb's.
+SERVED_COPY_CLIENT_VERSION = "r2-copy-v8-served-copy"
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION,))
+NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION, SERVED_COPY_CLIENT_VERSION))
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
 NAS_INSTALLED_RECEIPT_VERSION = "r2-copy-v8-inventory-receipt"
@@ -54994,6 +55000,20 @@ def r2_copy_remove_private(parent, private, final, guard, *, sync_parent=True):
         os.fsync(parent)
 
 
+def served_copy_batch(key, sha256):
+    """The NAS batch of a served R2 key that binds its SHA-256, else None.
+
+    joined/<batch>/objects/<sha>.mp4 keeps its batch; experimental/<lane>/...
+    ending in <sha>.mp4 or <sha>/<name>.mp4 uses its lane. Mirrors the
+    server's nasR2ServedCopyBatch."""
+    parts = key.split("/") if isinstance(key, str) else []
+    n = len(parts)
+    bound = ((n == 4 and parts[0] == JOINED_ROOT and parts[2] == "objects" and parts[3] == sha256 + ".mp4")
+             or (n >= 4 and parts[0] == "experimental" and parts[-1].endswith(".mp4")
+                 and (parts[-1] == sha256 + ".mp4" or parts[-2] == sha256)))
+    return parts[1] if bound and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", parts[1]) else None
+
+
 def valid_r2_copy_task(task):
     if not isinstance(task, dict) or type(task.get("id")) is not int or task["id"] <= 0:
         raise ValueError("invalid copy task")
@@ -55001,7 +55021,8 @@ def valid_r2_copy_task(task):
         raise ValueError("invalid copy token/policy")
     r2_copy_work_mode(task)
     item, clip = task["item"], task["clip"]
-    delivery = item.get("kind") in ("collated", "joined")
+    delivery = item.get("kind") in ("collated", "joined") or (
+        item.get("kind") == "served" and CLIENT_VERSION in NAS_SERVED_COPY_VERSIONS)
     if item.get("kind") not in ("raw", "stitch_output") and not (delivery and CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS):
         raise ValueError("unsupported copy custody kind")
     if delivery:
@@ -55011,7 +55032,12 @@ def valid_r2_copy_task(task):
         if not relative.startswith("joined/"):
             raise ValueError("unbound delivery copy output")
         relative = relative.removeprefix("joined/")
-        if item["kind"] == "collated":
+        if item["kind"] == "served":
+            batch, sep, tail = relative.partition("/")
+            if not sep or batch != served_copy_batch(item["object_key"], item["sha256"]):
+                raise ValueError("unbound served copy output")
+            valid_joined_relative_path(tail, ".mp4")
+        elif item["kind"] == "collated":
             valid_collated_relative_path(relative)
         else:
             batch, sep, tail = relative.partition("/")
@@ -55020,7 +55046,8 @@ def valid_r2_copy_task(task):
             valid_joined_relative_path(tail, ".mp4")
             if not item["object_key"].startswith("joined/" + batch + "/objects/"):
                 raise ValueError("unbound legacy delivery key")
-        if not item["object_key"].startswith("joined/") or not item["object_key"].endswith("/objects/" + item["sha256"] + ".mp4"):
+        if item["kind"] != "served" and (not item["object_key"].startswith("joined/")
+                                         or not item["object_key"].endswith("/objects/" + item["sha256"] + ".mp4")):
             raise ValueError("unbound delivery copy key")
     if item["kind"] == "stitch_output" and (not re.fullmatch(
             r"[^/]+_V85r_keep28/[1-9][0-9]*/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-00-00Z/run-[0-9]{3}-[0-9a-f]{64}\.mp4",
@@ -55522,6 +55549,8 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
 def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread):
     tasks = [valid_r2_copy_task(task) for task in response["tasks"]]
     supported = ("raw", "collated", "joined") if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS else ("raw",)
+    if CLIENT_VERSION in NAS_SERVED_COPY_VERSIONS:
+        supported += ("served",)
     if (len(tasks) > 64 or any(task["item"]["kind"] not in supported for task in tasks) or
             len({task["id"] for task in tasks}) != len(tasks)):
         raise R2CopyHold("invalid copy batch")

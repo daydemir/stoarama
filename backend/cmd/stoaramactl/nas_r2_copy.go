@@ -430,7 +430,7 @@ func queueNASR2Copy(ctx context.Context, pool nasCopyDB, h nasCopyHeader, manife
 
 func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	if len(args) == 0 {
-		log.Fatal("nas-r2-copy plan|queue|status|activate-keep20")
+		log.Fatal("nas-r2-copy plan|queue|queue-served|status|activate-keep20")
 	}
 	fs := flag.NewFlagSet("nas-r2-copy", flag.ExitOnError)
 	input := fs.String("input", "", "source copy.jsonl[.gz] or batch")
@@ -476,6 +476,20 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		fmt.Printf("nas_keep20_active_at=%s policy_sha256=%s\n", activated.UTC().Format(time.RFC3339Nano), *sha)
 		return
 	}
+	if args[0] == "queue-served" {
+		if cfg.R2Bucket == "" {
+			log.Fatal("served copy requires the configured R2 bucket")
+		}
+		work, cancel := context.WithTimeout(ctx, nasServedQueueDeadline)
+		sum, err := queueNASR2ServedCopy(work, pool, cfg.R2Bucket, *apply)
+		cancel()
+		_ = json.NewEncoder(os.Stdout).Encode(sum)
+		if err != nil {
+			pool.Close()
+			log.Fatal(err)
+		}
+		return
+	}
 	if args[0] == "status" {
 		if *jsonOutput {
 			status, err := loadNASCopyStatus(ctx, pool)
@@ -507,7 +521,7 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		return
 	}
 	if args[0] != "queue" {
-		log.Fatal("nas-r2-copy plan|queue|status|activate-keep20")
+		log.Fatal("nas-r2-copy plan|queue|queue-served|status|activate-keep20")
 	}
 	// A queued batch is validated against the same live keep window authority
 	// the planner read, so an in-window day queues and a day the served ledger

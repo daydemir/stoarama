@@ -10,7 +10,7 @@ import (
 
 // The live-window and swap-day releases keep the delivery-copy release's copy contract.
 func TestNASR2DeliveryFastCopyLeaseAndReceipt(t *testing.T) {
-	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion} {
+	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion} {
 		t.Run(version, func(t *testing.T) { testNASR2DeliveryFastCopy(t, version) })
 	}
 }
@@ -27,11 +27,13 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
  CREATE TABLE recording_joined_sources(id bigint PRIMARY KEY,clip_id bigint);
  CREATE TABLE recording_joined_media_sources(artifact_id bigint,source_id bigint,ordinal int);
  ALTER TABLE connections ADD COLUMN nas_storage_client_version text DEFAULT '' CHECK(nas_storage_client_version IN (''));
+ CREATE TABLE nas_cleanup_gss_roster_loads(id bigint PRIMARY KEY, live_generation text NOT NULL, rollback_generation text NOT NULL DEFAULT '');
+ CREATE TABLE nas_cleanup_gss_source_outputs(generation text, object_key text, clip_id bigint, size_bytes bigint, etag text NOT NULL DEFAULT '', PRIMARY KEY(generation,object_key,clip_id));
  `)
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql")
+	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql", "0307_nas_served_copy.sql", "0308_nas_served_copy_storage_binding.sql")
 	body := []byte("verified kept R2 footage")
 	etag := md5.Sum(body)
 	collated := raw
@@ -55,8 +57,29 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	if _, err = f.pool.Exec(f.ctx, `INSERT INTO recording_joined_artifacts VALUES($1,47,13,'legacy',1,'folder/legacy.mp4',$2,$3,$4,'media',now(),$5,'')`, legacy.SourceID, legacy.ObjectKey, legacy.SizeBytes, legacy.SHA256, hex.EncodeToString(etag[:])); err != nil {
 		t.Fatal(err)
 	}
+	// A served experimental repair with no catalogue row: the live generation
+	// serves it from the same source clip. Queued last, it leases first, and
+	// only to the served-copy release.
+	served := raw
+	served.Kind = NASR2CopyServed
+	served.ObjectKey = "experimental/stitching-confident-repairs/20261009/2/" + raw.SHA256 + "/2_repair_parts_01_02_v799.mp4"
+	served.RelativePath = "joined/stitching-confident-repairs/folder/September/Sunday/2_hour_08_part_01.mp4"
+	if _, err = f.pool.Exec(f.ctx, `WITH loads AS (INSERT INTO nas_cleanup_gss_roster_loads VALUES(1,'old',''),(2,(SELECT generation FROM gss_public_generation_pin),'') RETURNING 1),
+ src AS (INSERT INTO nas_r2_served_copy_sources(bucket,object_key) VALUES($1,$2) RETURNING 1),
+ outs AS (INSERT INTO nas_cleanup_gss_source_outputs VALUES((SELECT generation FROM gss_public_generation_pin),$2,$3,$4) RETURNING 1)
+ INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind,sha256,relative_path)
+ VALUES($1,$2,$5,$4,$6,'video_assembly',$7,'folder/September/Sunday/2_hour_08_part_01.mp4')`,
+		served.Bucket, served.ObjectKey, raw.SourceID, served.SizeBytes, hex.EncodeToString(etag[:]), served.RecordingID, served.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.pool.QueryRow(f.ctx, `SELECT id FROM nas_r2_served_copy_sources`).Scan(&served.SourceID); err != nil {
+		t.Fatal(err)
+	}
+	if path, ok := NASR2ServedCopyPath(served.ObjectKey, served.SHA256, "folder/September/Sunday/2_hour_08_part_01.mp4"); !ok || path != served.RelativePath {
+		t.Fatalf("served path %q %t", path, ok)
+	}
 	policy, _, _ := Keep28Policy()
-	for _, item := range []NASR2CopyItem{collated, legacy} {
+	for _, item := range []NASR2CopyItem{collated, legacy, served} {
 		f.bucket.put(item.ObjectKey, body)
 		tx, err := BeginNASR2CopyTx(f.ctx, f.pool)
 		if err != nil {
@@ -84,7 +107,11 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	if out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: NASR2CopyFloor}); out.Code != 409 {
 		t.Fatalf("floor: %d", out.Code)
 	}
-	for _, item := range []NASR2CopyItem{collated, legacy} {
+	order := []NASR2CopyItem{collated, legacy}
+	if version == nasServedCopyClientVersion {
+		order = []NASR2CopyItem{served, collated, legacy}
+	}
+	for _, item := range order {
 		tasks := fastCopyLease(t, f).Tasks
 		if len(tasks) != 1 || tasks[0].Item.Kind != item.Kind {
 			t.Fatalf("delivery priority: %+v", tasks)
@@ -120,5 +147,39 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	}
 	if tasks := fastCopyLease(t, f).Tasks; len(tasks) != 1 || tasks[0].Item.Kind != NASR2CopyRaw {
 		t.Fatalf("ordinary raw lost: %+v", tasks)
+	}
+	// A parked row keeps its unverified state and is never leased; it leases
+	// again once reopened.
+	var parked int64
+	if version != nasServedCopyClientVersion {
+		if err := f.pool.QueryRow(f.ctx, `SELECT nas_copy_defer(ARRAY[(SELECT id FROM nas_r2_copy_items WHERE kind='served')])`).Scan(&parked); err != nil || parked != 1 {
+			t.Fatalf("defer: %d %v", parked, err)
+		}
+		if err := f.pool.QueryRow(f.ctx, `SELECT nas_copy_reopen(ARRAY[(SELECT id FROM nas_r2_copy_items WHERE kind='served')])`).Scan(&parked); err != nil || parked != 1 {
+			t.Fatalf("reopen: %d %v", parked, err)
+		}
+	}
+}
+
+func TestNASR2ServedCopyPath(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	for key, want := range map[string]string{
+		"joined/clock-prestitch-20261127/objects/" + sha + ".mp4":                                "joined/clock-prestitch-20261127/f/M/D/x.mp4",
+		"joined/nightly-collation-v2/objects/" + sha + ".mp4":                                    "joined/nightly-collation-v2/f/M/D/x.mp4",
+		"experimental/stitching-confident-repairs/20261009/454/" + sha + "/454_x_v799.mp4":       "joined/stitching-confident-repairs/f/M/D/x.mp4",
+		"experimental/stitching-confident-repairs/20261013/CLOCK-current-parent/" + sha + ".mp4": "joined/stitching-confident-repairs/f/M/D/x.mp4",
+		"experimental/stitching-confident-repairs/CLOCK-current-mixed603/" + sha + ".mp4":        "joined/stitching-confident-repairs/f/M/D/x.mp4",
+		"joined/clock-prestitch-20261127/objects/" + strings.Repeat("b", 64) + ".mp4":            "",
+		"experimental/Lane/20261009/" + sha + ".mp4":                                             "",
+		"managed/1/" + sha + ".mp4":                                                              "",
+		"joined/x/other/" + sha + ".mp4":                                                         "",
+	} {
+		got, ok := NASR2ServedCopyPath(key, sha, "f/M/D/x.mp4")
+		if (want != "") != ok || (ok && got != want) {
+			t.Errorf("%s: %q %t, want %q", key, got, ok, want)
+		}
+	}
+	if _, ok := NASR2ServedCopyPath("joined/b/objects/"+sha+".mp4", sha, "../x.mp4"); ok {
+		t.Error("parent path admitted")
 	}
 }
