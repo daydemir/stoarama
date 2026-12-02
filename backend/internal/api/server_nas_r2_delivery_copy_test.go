@@ -26,12 +26,13 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
  CREATE TABLE recording_joined_hours(id bigint PRIMARY KEY, recording_id bigint, state text, scheduled_start_at timestamptz, scheduled_end_at timestamptz);
  CREATE TABLE recording_joined_sources(id bigint PRIMARY KEY,clip_id bigint);
  CREATE TABLE recording_joined_media_sources(artifact_id bigint,source_id bigint,ordinal int);
+ CREATE TABLE nas_cleanup_gss_source_outputs(generation text,object_key text,size_bytes bigint);
  ALTER TABLE connections ADD COLUMN nas_storage_client_version text DEFAULT '' CHECK(nas_storage_client_version IN (''));
  `)
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql")
+	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql", "0304_nas_served_copy_priority.sql")
 	body := []byte("verified kept R2 footage")
 	etag := md5.Sum(body)
 	collated := raw
@@ -84,7 +85,15 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	if out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: NASR2CopyFloor}); out.Code != 409 {
 		t.Fatalf("floor: %d", out.Code)
 	}
-	for _, item := range []NASR2CopyItem{collated, legacy} {
+	// Importing the live roster after queue admission must move its later
+	// joined row ahead of the earlier collated row without changing either ID.
+	if _, err = f.pool.Exec(f.ctx, `INSERT INTO nas_cleanup_gss_source_outputs SELECT generation,$1,$2 FROM gss_public_generation_pin`, legacy.ObjectKey, legacy.SizeBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(f.ctx, `SELECT nas_copy_refresh_served()`); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []NASR2CopyItem{legacy, collated} {
 		tasks := fastCopyLease(t, f).Tasks
 		if len(tasks) != 1 || tasks[0].Item.Kind != item.Kind {
 			t.Fatalf("delivery priority: %+v", tasks)

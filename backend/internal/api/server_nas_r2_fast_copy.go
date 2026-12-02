@@ -100,9 +100,16 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		// past the lease's request deadline, so every lease answered 503.
 		cols := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,` + etagSQL + `,` + versionSQL + `
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin
-		query = `(` + cols + ` WHERE q.connection_id=$1 AND q.kind IN ('collated','joined') AND q.work_mode='copy' AND q.state IN ('pending','leased')
- AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` ORDER BY q.id LIMIT $3)
- UNION ALL (` + cols + ` WHERE ` + nasR2FastCopyEligible + rawOrder + `) LIMIT $3`
+		delivery := cols + ` WHERE q.connection_id=$1 AND q.kind IN ('collated','joined') AND q.work_mode='copy'
+ AND q.state IN ('pending','leased') AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10)
+		// The served subset has its own partial index. Keep the ordinary delivery
+		// and raw branches lazy when the first branch fills the batch.
+		query = `WITH served AS MATERIALIZED (` + cols + ` JOIN nas_r2_copy_served_pending pr ON pr.copy_id=q.id
+ WHERE pr.generation=(SELECT generation FROM gss_public_generation_pin WHERE singleton)
+ AND q.connection_id=$1 AND q.kind IN ('joined','collated') AND q.work_mode='copy' AND q.state IN ('pending','leased')
+ AND (q.item->>'size_bytes')::bigint<=` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` ORDER BY pr.copy_id LIMIT $3)
+ SELECT * FROM served UNION ALL (` + delivery + ` AND NOT EXISTS (SELECT 1 FROM served WHERE served.id=q.id)
+ ORDER BY q.id LIMIT $3) UNION ALL (` + cols + ` WHERE ` + nasR2FastCopyEligible + rawOrder + `) LIMIT $3`
 	}
 	rows, err := s.pool.Query(ctx, query, cid, verify, limit)
 	if err != nil {
