@@ -476,7 +476,12 @@ def day_stream_rows(w, psql, swap_only=False):
    WHERE d.load_id=nas_cleanup_best14_current() AND d.stream_id=""" + str(sid) + """),
  'window',(SELECT json_build_object('timezone',timezone,'start_at',start_at,'end_at',end_at,'keep_everything',keep_everything)
    FROM nas_cleanup_day_window(""" + str(sid) + """)),
- 'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13))""", psql)
+ 'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13),
+ 'swap_halted',nas_cleanup_day_swap_halted(13) IS NOT NULL)""", psql)
+    if facts['swap_halted']:
+        # The swap lane is halted at a first mismatch (0306) until an audited lift: no coverage, no swap.
+        facts['swap_covered'] = []
+        return facts
     # Coverage is its own statement, so each read has the whole statement timeout: on the largest streams
     # the two together outran it (stream 12725, Dec 2).
     facts['swap_covered'] = query("""SELECT coalesce(json_agg(DISTINCT v.clip_id),'[]') FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id

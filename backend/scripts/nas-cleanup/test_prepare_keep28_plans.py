@@ -451,10 +451,16 @@ class DayPlanTests(unittest.TestCase):
         # A swap pass is cheap: the per-clip hold reads run only near the window
         # (any other clip reads as held), and no collated output is read.
         sql = []
-        with patch.object(k, 'query', side_effect=lambda q, psql: sql.append(q) or {}):
-            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True), {'swap_covered': {}})
+        with patch.object(k, 'query', side_effect=lambda q, psql: sql.append(q) or {'swap_halted': False}):
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True)['swap_covered'], {'swap_halted': False})
             k.day_stream_rows(self.policy[3], 'psql')
         swap, swap_covers, full, full_covers = sql
+        self.assertIn("'swap_halted',nas_cleanup_day_swap_halted(13) IS NOT NULL", full)
+        # A halted swap lane (0306) reads no coverage and plans no swap.
+        halted = []
+        with patch.object(k, 'query', side_effect=lambda q, psql: halted.append(q) or {'swap_halted': True}):
+            self.assertEqual(k.day_stream_rows(self.policy[3], 'psql', True)['swap_covered'], [])
+        self.assertEqual(len(halted), 1)
         # Coverage is its own statement, with its own statement timeout.
         self.assertEqual(swap_covers, full_covers)
         self.assertIn('nas_cleanup_day_swap_covers', swap_covers)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"path"
 	"regexp"
@@ -64,12 +65,9 @@ const (
 	nasCleanupDayHaltBlock       = "day cleanup halted at the first mismatch; reconcile the unit before any successor"
 	// nasCleanupDayLaneLockSQL serializes day permits with day receipts per connection.
 	nasCleanupDayLaneLockSQL = `SELECT pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), $1::int)`
-	// nasCleanupDayHaltSQL names the first unit that halts the connection's day
-	// lane: an attempted unit of a live plan that did not end deleted, or a keep-20
-	// swap that failed its permit-time re-check (0306), whatever its plan's mode.
+	// nasCleanupDayHaltSQL names the first unit that halts the connection's day lane.
 	nasCleanupDayHaltSQL = `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
- WHERE p.connection_id=$1 AND (p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
-  OR EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id))
+ WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
  ORDER BY u.plan_id,u.ordinal LIMIT 1`
 	nasCleanupDayPilotBlock = "day cleanup pilot bound is exhausted"
 	// nasCleanupDayInventoryBlock: a directory-mode permit deletes every dated
@@ -100,10 +98,17 @@ const (
 	// nasCleanupDaySwapNamesBlock: a swap deletes exactly its approved names,
 	// each present on the NAS at its named size, which is the catalogued size.
 	nasCleanupDaySwapNamesBlock = "keep-20 swap names a clip not present on the NAS at its named and catalogued size"
-	// nasCleanupDaySwapRecheckBlock: a swap failed its permit-time re-check. The
-	// unit is refused and recorded in nas_cleanup_day_swap_halts (0306), which
-	// halts the connection's day lane across plan expiry and replanning.
-	nasCleanupDaySwapRecheckBlock = "keep-20 swap failed its permit-time re-check; the day lane halts"
+	// nasCleanupDaySwapRecheckBlock: a swap failed its permit-time re-check on
+	// the data. The unit is refused and recorded in nas_cleanup_day_swap_halts
+	// (0306), which halts the swap lane, and only it, until an audited lift.
+	nasCleanupDaySwapRecheckBlock = "keep-20 swap failed its permit-time re-check; the swap lane halts"
+	// nasCleanupDaySwapHaltedBlock: the swap lane is halted (an unlifted
+	// nas_cleanup_day_swap_halts row); every swap unit refuses.
+	nasCleanupDaySwapHaltedBlock = "keep-20 swap lane is halted at the first mismatch; lift it with stoaramactl nas-day-swap-halt"
+	// nasCleanupDaySwapRetryBlock: the swap's permit-time re-check could not
+	// complete (a database, network or R2 read failed). Nothing is permitted or
+	// recorded; the unit stays pending and retries.
+	nasCleanupDaySwapRetryBlock = "keep-20 swap permit-time re-check did not complete; retry"
 )
 
 type nasCleanupDayOutcome string
@@ -759,15 +764,18 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// refuses the whole unit, because the owner's rule is "unknown = keep".
 	if w.KeepEverything {
 		if store == nil {
-			return nil, nil, errors.New("R2 unavailable for the Keep Everything survivor check")
+			return nil, nil, fmt.Errorf("R2 unavailable for the Keep Everything survivor check: %w", errCleanupDayUnanswered)
 		}
 		present := make([]int64, 0, len(files))
 		for _, f := range files {
 			present = append(present, f.id)
 		}
-		keHeld, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID})
+		keHeld, unanswered, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID})
 		if err != nil {
 			return nil, nil, err
+		}
+		if unanswered {
+			return nil, nil, fmt.Errorf("%s: clips %s: %w", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld), errCleanupDayUnanswered)
 		}
 		if len(keHeld) > 0 {
 			return nil, nil, fmt.Errorf("%s: clips %s", nasCleanupKECoverBlock, nasCleanupClipIDs(keHeld))
@@ -815,6 +823,21 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		return nil, nil, err
 	}
 	return entries, covers, nil
+}
+
+// errCleanupDayUnanswered marks a check R2 did not answer (no store, a HEAD that
+// failed or timed out): the clip stays held, but no data decided it.
+var errCleanupDayUnanswered = errors.New("R2 did not answer")
+
+// cleanupDayTransient reports a check error no data decided: a database error
+// (it also aborts the permit transaction, so nothing can be recorded), a
+// database or network timeout, a cancelled request, or R2 not answering. Every
+// other error is a refusal the data decided. Either way nothing is permitted.
+func cleanupDayTransient(err error) bool {
+	var pg *pgconn.PgError
+	var network net.Error
+	return errors.As(err, &pg) || pgconn.Timeout(err) || errors.As(err, &network) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, errCleanupDayUnanswered)
 }
 
 // nasCleanupClipIDs names the clips of one refusal; a day unit holds a handful.
@@ -939,8 +962,7 @@ func (s *Server) handleServiceNASCleanupDayStatus(w http.ResponseWriter, r *http
  'units',(SELECT coalesce(jsonb_agg(jsonb_build_object('unit_id',u.id,'ordinal',u.ordinal,'stream_id',u.stream_id,
    'relative_dir',u.relative_dir,'local_date',u.local_date::text,'files',u.files,'bytes',u.bytes,'names',u.names,'dropped_names',u.dropped_names,'state',u.state,
    'attempt',u.attempt,'permit_live',u.state='permitted' AND u.permit_expires_at>clock_timestamp(),
-   'refusal',u.refusal,'receipts',u.receipts,
-   'swap_halted',EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id)) ORDER BY u.ordinal),'[]') FROM nas_cleanup_day_units u WHERE u.plan_id=p.id))
+   'refusal',u.refusal,'receipts',u.receipts) ORDER BY u.ordinal),'[]') FROM nas_cleanup_day_units u WHERE u.plan_id=p.id))
  FROM nas_cleanup_day_plans p WHERE p.id=$1 AND p.account_id=47 AND p.connection_id=13`, id).Scan(&body)
 	if errors.Is(err, pgx.ErrNoRows) {
 		util.WriteError(w, 404, "day cleanup plan not found")
@@ -1569,12 +1591,34 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			util.WriteError(w, 409, nasCleanupDaySwapClientBlock)
 			return
 		}
+		// While the swap lane is halted, every swap unit refuses; other units
+		// go on.
+		if cleanupDaySwap(permitWindow, unit) {
+			var halt *int64
+			if err = tx.QueryRow(ctx, `SELECT nas_cleanup_day_swap_halted($1)`, cid).Scan(&halt); err != nil {
+				util.WriteError(w, 500, "day cleanup swap halt check unavailable")
+				return
+			}
+			if halt != nil {
+				if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`,
+					unitID, fmt.Sprintf("%s: unit %d", nasCleanupDaySwapHaltedBlock, *halt)); err != nil {
+					util.WriteError(w, 500, "day cleanup refusal failed")
+					return
+				}
+				continue
+			}
+		}
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
 		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
+		// A swap whose re-check could not complete is not a mismatch: nothing is
+		// permitted or recorded (the transaction rolls back) and it retries.
+		if err != nil && cleanupDaySwap(permitWindow, unit) && cleanupDayTransient(err) {
+			util.WriteError(w, 503, fmt.Sprintf("%s: unit %d", nasCleanupDaySwapRetryBlock, unitID))
+			return
+		}
 		if err != nil && cleanupDaySwap(permitWindow, unit) {
-			// The first mismatch: refuse the unit and halt the lane durably; the
-			// next pass of this loop reads the halt, commits and answers 409.
+			// The first mismatch: refuse the unit and halt the swap lane durably.
 			refusal := fmt.Sprintf("%s: %v", nasCleanupDaySwapRecheckBlock, err)
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, refusal); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")

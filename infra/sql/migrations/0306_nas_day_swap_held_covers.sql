@@ -124,12 +124,16 @@ CREATE FUNCTION nas_cleanup_day_swap_clip_held(clip bigint, keep_everything bool
     AND nas_cleanup_day_swap_gss_waivable(clip)) IS NOT TRUE) END
 $$;
 
--- A keep-20 swap that failed its permit-time re-check: the first mismatch.
+-- A keep-20 swap that failed its permit-time re-check on the data: the first
+-- mismatch (a name missing or resized, a cover gone or changed, a hold).
 -- Chief of staff (Mooney, Dec 2): "re-checked per permit, with first-mismatch
--- stop". The day lane halts on such a row for every plan of the connection,
--- retired or not, so neither plan expiry nor replanning resumes deletion; and
--- the runner reads it as an anomaly (owner review). Append-only: only a later
--- reviewed act may lift it.
+-- stop", and "a REAL mismatch at permit time ... a durable halt of the SWAP lane
+-- only. Collated/KE lanes keep running unless their own checks fail ... a
+-- transient error (timeout, network, R2 HEAD error) -> no halt ... lifting a
+-- swap halt = a small audited operator command (an append-only lift row with
+-- the reason), not a migration." While a halt has no lift, no swap unit of the
+-- connection is permitted, in any plan, retired or not; every other day unit is
+-- unaffected. Both tables are append-only.
 CREATE TABLE nas_cleanup_day_swap_halts (
  unit_id bigint PRIMARY KEY REFERENCES nas_cleanup_day_units(id),
  refusal text NOT NULL CHECK(refusal<>''),
@@ -146,3 +150,28 @@ CREATE TRIGGER nas_cleanup_day_swap_halts_no_truncate BEFORE TRUNCATE ON nas_cle
 -- Like 0289: a replica-role session does not bypass the append-only guard.
 ALTER TABLE nas_cleanup_day_swap_halts ENABLE ALWAYS TRIGGER nas_cleanup_day_swap_halts_immutable;
 ALTER TABLE nas_cleanup_day_swap_halts ENABLE ALWAYS TRIGGER nas_cleanup_day_swap_halts_no_truncate;
+
+-- One audited lift of one halt (stoaramactl nas-day-swap-halt lift): who and
+-- why. A lifted halt stays recorded; a later mismatch records a new halt.
+CREATE TABLE nas_cleanup_day_swap_halt_lifts (
+ unit_id bigint PRIMARY KEY REFERENCES nas_cleanup_day_swap_halts(unit_id),
+ operator text NOT NULL CHECK(btrim(operator)<>''),
+ reason text NOT NULL CHECK(btrim(reason)<>''),
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER nas_cleanup_day_swap_halt_lifts_immutable BEFORE UPDATE OR DELETE ON nas_cleanup_day_swap_halt_lifts
+ FOR EACH ROW EXECUTE FUNCTION guard_nas_cleanup_day_swap_halt();
+CREATE TRIGGER nas_cleanup_day_swap_halt_lifts_no_truncate BEFORE TRUNCATE ON nas_cleanup_day_swap_halt_lifts
+ FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_day_swap_halt();
+ALTER TABLE nas_cleanup_day_swap_halt_lifts ENABLE ALWAYS TRIGGER nas_cleanup_day_swap_halt_lifts_immutable;
+ALTER TABLE nas_cleanup_day_swap_halt_lifts ENABLE ALWAYS TRIGGER nas_cleanup_day_swap_halt_lifts_no_truncate;
+
+-- The connection's first unlifted swap halt (its unit id), or NULL: the swap
+-- lane is open. The permit refuses every swap unit while it is not NULL, and
+-- the preparer plans none.
+CREATE FUNCTION nas_cleanup_day_swap_halted(connection bigint) RETURNS bigint LANGUAGE sql STABLE AS $$
+ SELECT h.unit_id FROM nas_cleanup_day_swap_halts h
+ JOIN nas_cleanup_day_units u ON u.id=h.unit_id JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
+ WHERE p.connection_id=connection AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halt_lifts l WHERE l.unit_id=h.unit_id)
+ ORDER BY h.unit_id LIMIT 1
+$$;

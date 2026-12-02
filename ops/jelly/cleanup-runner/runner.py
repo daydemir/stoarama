@@ -460,8 +460,6 @@ def day_state(plan, now):
     units = plan['units']
     if any(u['state'] == 'client_refused' for u in units):
         return 'anomaly'  # The NAS client disagreed with a server permit.
-    if any(u['swap_halted'] for u in units):
-        return 'anomaly'  # A keep-20 swap failed its permit-time re-check (0306): the server halted the lane.
     if plan['mode'] == 'retired' or all(u['state'] in DAY_TERMINAL for u in units):
         return 'done'
     if plan['mode'] == 'paused':

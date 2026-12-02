@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -296,44 +299,99 @@ func TestNASCleanupDaySwapPermit(t *testing.T) {
 func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	pool, exec, _, _, permit, state := daySwapEnabled(t)
 	ctx := context.Background()
+	halted := func() *int64 {
+		t.Helper()
+		var h *int64
+		if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_swap_halted(13)`).Scan(&h); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	// A re-check that cannot complete (here the cover read errors) is no
+	// mismatch: 503, nothing permitted or recorded, the unit retries.
+	exec(`ALTER FUNCTION nas_cleanup_day_swap_covers(bigint[]) RENAME TO nas_cleanup_day_swap_covers_away`)
+	if w := permit(nasSwapDayClientVersion); w.Code != 503 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRetryBlock) {
+		t.Fatalf("an incomplete re-check: %d %s", w.Code, w.Body)
+	}
+	exec(`ALTER FUNCTION nas_cleanup_day_swap_covers_away(bigint[]) RENAME TO nas_cleanup_day_swap_covers`)
+	if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 || halted() != nil {
+		t.Fatalf("an incomplete re-check changed the unit or halted: %s %d %d", st, attempt, spent)
+	}
+	// The first mismatch refuses the unit and halts the swap lane (0306).
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
 	daySwapDeliveryContributor(exec, 7)
 	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
-	// The first mismatch refuses the unit and halts the lane (0306).
-	if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
-		t.Fatalf("a swap whose stitched copy left the NAS after enable: %d %s", w.Code, w.Body)
-	}
+	permit(nasSwapDayClientVersion)
 	var refusal string
-	var planID int64
-	if err := pool.QueryRow(ctx, `SELECT h.refusal,u.plan_id FROM nas_cleanup_day_swap_halts h JOIN nas_cleanup_day_units u ON u.id=h.unit_id`).Scan(&refusal, &planID); err != nil ||
+	var unitID int64
+	if err := pool.QueryRow(ctx, `SELECT refusal,unit_id FROM nas_cleanup_day_swap_halts`).Scan(&refusal, &unitID); err != nil ||
 		!strings.HasPrefix(refusal, nasCleanupDaySwapRecheckBlock) || !strings.Contains(refusal, "catalogued clip is held") {
 		t.Fatalf("no swap halt recorded: %q %v", refusal, err)
 	}
 	if st, attempt, spent := state(); st != "refused" || attempt != 0 || spent != 0 {
 		t.Fatalf("a refused swap: %s %d %d", st, attempt, spent)
 	}
-	// The runner reads the halt from the plan status as an anomaly.
-	s := &Server{pool: pool, cfg: config.Config{NASCleanupDeletionEnabled: true, NASCleanupDayNonKEEnabled: true}}
-	var status struct {
-		Units []struct {
-			SwapHalted bool `json:"swap_halted"`
-		} `json:"units"`
+	// Only the swap lane halts: the day lane's own halt reads nothing.
+	if h := halted(); h == nil || *h != unitID {
+		t.Fatalf("the swap lane is not halted at unit %d: %v", unitID, h)
 	}
-	if w := dayCall(s.handleServiceNASCleanupDayStatus, fmt.Sprint(planID), nil); w.Code != 200 ||
-		json.Unmarshal(w.Body.Bytes(), &status) != nil || len(status.Units) != 1 || !status.Units[0].SwapHalted {
-		t.Fatalf("status does not show the swap halt: %d %s", w.Code, w.Body)
-	}
-	// Durable: the copy coming back, and the plan retiring (expiry, replanning),
-	// do not lift it.
-	exec(`DELETE FROM recording_collation_outputs WHERE id=9`)
-	exec(`BEGIN; SET LOCAL session_replication_role=replica; UPDATE nas_cleanup_day_plans SET mode='retired' WHERE id=` + fmt.Sprint(planID) + `; COMMIT`)
-	if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
-		t.Fatalf("a retired plan lifted the swap halt: %d %s", w.Code, w.Body)
+	var lane int64
+	if err := pool.QueryRow(ctx, nasCleanupDayHaltSQL, 13).Scan(&lane); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("a swap mismatch halted the whole day lane: %d %v", lane, err)
 	}
 	for _, del := range []string{`DELETE FROM nas_cleanup_day_swap_halts`,
 		`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM nas_cleanup_day_swap_halts; COMMIT`} {
 		if _, err := pool.Exec(ctx, del); err == nil {
 			t.Fatalf("a swap halt was deleted: %s", del)
+		}
+	}
+}
+
+// While the swap lane is halted every swap unit, in any plan, refuses; an
+// audited lift (0306 nas_cleanup_day_swap_halt_lifts) reopens it.
+func TestNASCleanupDaySwapHaltRefusesSwapsUntilLifted(t *testing.T) {
+	for _, lifted := range []bool{false, true} {
+		pool, exec, _, _, permit, state := daySwapEnabled(t)
+		exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,gss_index_sha256)
+ VALUES(92,47,13,'kswap-earlier',$1,repeat('d',64),1,1,1,'')`, cleanupPolicySHA)
+		exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state,refusal)
+ VALUES(92,1,3,'fixture/earlier','2026-09-24',1,1,'refused','fixture mismatch')`)
+		exec(`INSERT INTO nas_cleanup_day_swap_halts(unit_id,refusal) SELECT id,'fixture mismatch' FROM nas_cleanup_day_units WHERE plan_id=92`)
+		exec(`UPDATE nas_cleanup_day_plans SET mode='retired' WHERE id=92`)
+		if lifted {
+			exec(`INSERT INTO nas_cleanup_day_swap_halt_lifts(unit_id,operator,reason) SELECT id,'fixture','reviewed' FROM nas_cleanup_day_units WHERE plan_id=92`)
+		}
+		permit(nasSwapDayClientVersion)
+		st, attempt, _ := state()
+		var refusal string
+		if err := pool.QueryRow(context.Background(), `SELECT refusal FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
+ WHERE p.label='kday-swap'`).Scan(&refusal); err != nil {
+			t.Fatal(err)
+		}
+		if lifted && (st != "permitted" || attempt != 1) || !lifted && (st != "refused" || !strings.HasPrefix(refusal, nasCleanupDaySwapHaltedBlock)) {
+			t.Fatalf("lifted=%v: %s %d %q", lifted, st, attempt, refusal)
+		}
+	}
+}
+
+// Only a read that could not complete is transient; a refusal the data decided
+// never is.
+func TestNASCleanupDayTransient(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{&pgconn.PgError{Code: "57014"}, true},
+		{fmt.Errorf("covers: %w", &pgconn.PgError{Code: "42883"}), true},
+		{fmt.Errorf("read: %w", context.DeadlineExceeded), true},
+		{fmt.Errorf("R2 unavailable for the Keep Everything survivor check: %w", errCleanupDayUnanswered), true},
+		{errors.New("catalogued clip is held"), false},
+		{errors.New(nasCleanupDaySwapNamesBlock), false},
+		{fmt.Errorf("%s: clips 3", nasCleanupDaySwapUncoveredBlock), false},
+		{fmt.Errorf("%s: clips 3", nasCleanupKECoverBlock), false},
+	} {
+		if got := cleanupDayTransient(c.err); got != c.want {
+			t.Fatalf("%v: transient %v, want %v", c.err, got, c.want)
 		}
 	}
 }

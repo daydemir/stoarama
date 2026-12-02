@@ -184,22 +184,23 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 // clips it would delete that have no live stitched survivor, and the receipts
 // of the check. One held clip refuses the whole unit. An error holds, never
 // releases.
-func cleanupDayKEHeld(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64, proof cleanupDayKEProof) (held []int64, err error) {
+func cleanupDayKEHeld(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64, proof cleanupDayKEProof) (held []int64, unanswered bool, err error) {
 	verdicts, err := cleanupDayKEVerdicts(ctx, q, store, clips)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := cleanupDayKEReceipts(ctx, q, verdicts, proof); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	seen := map[int64]bool{}
 	for _, v := range verdicts {
+		unanswered = unanswered || v.Verdict == cleanupDayKEError
 		if v.held() && !seen[v.Clip] {
 			seen[v.Clip] = true
 			held = append(held, v.Clip)
 		}
 	}
-	return held, nil
+	return held, unanswered, nil
 }
 
 // cleanupDayKEReceipts appends one receipt per output (or uncovered clip) of the

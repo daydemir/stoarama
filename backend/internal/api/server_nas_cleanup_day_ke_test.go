@@ -225,7 +225,7 @@ func TestNASCleanupDayKEHappyPathIsCoveredAndLive(t *testing.T) {
 		}
 	}
 	// A read-only pre-filter writes no receipt: it is not delete authority.
-	if _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11, 12}, cleanupDayKEProof{}); err != nil {
+	if _, _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11, 12}, cleanupDayKEProof{}); err != nil {
 		t.Fatal(err)
 	}
 	var receipts int
@@ -242,7 +242,7 @@ func TestNASCleanupDayKERefusesWithoutASurvivor(t *testing.T) {
 	f.keClip(t, 11, "100000", 100, 100)
 	f.keClip(t, 12, "110000", 100, 100)
 	// With no completed load at all, every clip is uncovered.
-	if _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11}, cleanupDayKEProof{Phase: "enable", UnitID: 98}); err != nil {
+	if _, _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11}, cleanupDayKEProof{Phase: "enable", UnitID: 98}); err != nil {
 		t.Fatal(err)
 	}
 	if verdict, _ := f.keVerdictAndStatus(t, ctx, 11); verdict != cleanupDayKEUncovered {
@@ -284,7 +284,7 @@ func TestNASCleanupDayKERefusesAPartialCover(t *testing.T) {
 	second := keOutput{id: 2, key: dayKEOutputKey(2), body: bytes.Repeat([]byte{8}, 700), cover: []int64{11}}
 	f.keCatalogue(t, second)
 	f.keSurvivors(t, partial, second)
-	if _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11}, cleanupDayKEProof{Phase: "permit", UnitID: 95}); err != nil {
+	if _, _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11}, cleanupDayKEProof{Phase: "permit", UnitID: 95}); err != nil {
 		t.Fatal(err)
 	}
 	if verdict, _ := f.keVerdictAndStatus(t, ctx, 11); verdict != cleanupDayKEMissing {
@@ -305,7 +305,7 @@ func TestNASCleanupDayKEHeldOnEveryUnprovenOutput(t *testing.T) {
 	f.keSurvivors(t, out)
 	check := func() (string, int) {
 		t.Helper()
-		if _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11}, cleanupDayKEProof{Phase: "enable", UnitID: 97}); err != nil {
+		if _, _, err := cleanupDayKEHeld(ctx, f.pool, f.store, []int64{11}, cleanupDayKEProof{Phase: "enable", UnitID: 97}); err != nil {
 			t.Fatal(err)
 		}
 		return f.keVerdictAndStatus(t, ctx, 11)
@@ -318,8 +318,8 @@ func TestNASCleanupDayKEHeldOnEveryUnprovenOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cleanupDayKEHeld(ctx, f.pool, unreachable, []int64{11}, cleanupDayKEProof{Phase: "enable", UnitID: 96}); err != nil {
-		t.Fatal(err)
+	if held, unanswered, err := cleanupDayKEHeld(ctx, f.pool, unreachable, []int64{11}, cleanupDayKEProof{Phase: "enable", UnitID: 96}); err != nil || !unanswered || len(held) != 1 {
+		t.Fatalf("an unreachable R2 is unanswered and holds: %v %v %v", held, unanswered, err)
 	}
 	if verdict, status := f.keVerdictAndStatus(t, ctx, 11); verdict != cleanupDayKEError || status != 0 {
 		t.Fatalf("transport failure: %q %d", verdict, status)
