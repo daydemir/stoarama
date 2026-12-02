@@ -123,6 +123,22 @@ func TestNASCleanupDaySwapAdmission(t *testing.T) {
 		t.Fatalf("a NAS file that is not the catalogued clip qualified: %v", err)
 	}
 	exec(`UPDATE recording_clips SET size_bytes=size_bytes-1 WHERE id=2`)
+	// Two catalogued clips at one approved path, the other name gone: the
+	// counts agree, the names do not.
+	exec(`BEGIN; SET LOCAL session_replication_role=replica;
+CREATE TEMP TABLE dup_clip ON COMMIT DROP AS SELECT * FROM recording_clips WHERE id=1;
+UPDATE dup_clip SET id=4,object_key=object_key||'-dup';
+INSERT INTO recording_clips SELECT * FROM dup_clip;
+CREATE TEMP TABLE dup_file ON COMMIT DROP AS SELECT * FROM nas_inventory_files WHERE clip_id=1;
+UPDATE dup_file SET clip_id=4;
+INSERT INTO nas_inventory_files SELECT * FROM dup_file;
+UPDATE nas_inventory_files SET state='missing' WHERE clip_id=2;
+COMMIT`)
+	if _, _, err := cleanupDayCheck(ctx, pool, unit, nil, cleanupDayGSSProof{}); err == nil || err.Error() != nasCleanupDaySwapNamesBlock {
+		t.Fatalf("a duplicated catalogue path stood in for a missing name: %v", err)
+	}
+	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM nas_inventory_files WHERE clip_id=4; DELETE FROM recording_clips WHERE id=4;
+UPDATE nas_inventory_files SET state='present' WHERE clip_id=2; COMMIT`)
 	// A verified delivery receipt at the output's exact path and size is NAS
 	// presence too; one at another size is not.
 	receipt := func(size int64) {

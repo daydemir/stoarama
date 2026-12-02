@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path"
 	"regexp"
@@ -785,14 +786,21 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	if !swap {
 		return entries, nil, nil
 	}
-	// A swap deletes exactly its approved names: every one present at its named
-	// size, and that NAS file the catalogued clip (inventory size = catalogued
-	// size). Any name missing, resized or not the catalogued clip refuses the
-	// whole unit; at permit time that is the first-mismatch halt.
-	if len(kept) != len(u.Names) || slices.ContainsFunc(files, func(f present) bool {
-		_, ok := named[f.media.Name]
-		return ok && f.media.SizeBytes != f.catalogued
-	}) {
+	// A swap deletes exactly its approved names: each name approved once and
+	// matched by exactly one catalogued clip, present at its named size, which is
+	// its catalogued size. Any name missing, resized, ambiguous or not the
+	// catalogued clip refuses the whole unit; at permit time that is the
+	// first-mismatch halt.
+	matches := map[string]int{}
+	for _, f := range files {
+		if size, ok := named[f.media.Name]; ok {
+			if size != f.media.SizeBytes || size != f.catalogued {
+				return nil, nil, errors.New(nasCleanupDaySwapNamesBlock)
+			}
+			matches[f.media.Name]++
+		}
+	}
+	if len(named) != len(u.Names) || len(matches) != len(named) || slices.ContainsFunc(slices.Collect(maps.Values(matches)), func(n int) bool { return n != 1 }) {
 		return nil, nil, errors.New(nasCleanupDaySwapNamesBlock)
 	}
 	// A swap's named raw clips leave only against their stitched copies on the
