@@ -388,6 +388,26 @@ Check startup and pin verification with the queue off. Open work only after
 the matching API and schema are serving. The NAS-local client and proof
 replay use the October profile.
 
+The guest is the `stoarama-stitch` Lima VM on Durham, created from
+`clients/nas-pull/durham-guest.yaml` with `durham-start.sh` starting it at
+boot. Its 42 GiB disk is the VM's size cap. On every start the template's
+provision script masks the apt timers and unattended-upgrades and holds
+`ffmpeg` and every package that owns a library ffmpeg or ffprobe loads. The
+pins therefore stay valid until a reviewed repin: build a new bundle with
+`build_durham.py` from the upgraded packages, review and replay it, then roll
+the new profile out with the matching API. Do rollout and pilot work only in
+`/var/lib/stoarama-rollout`, never `/var/tmp`, and remove it when the rollout
+finishes; every guest start also removes it. The worker itself keeps only the
+in-flight hour: it deletes each hour's scratch once its result is recorded or
+its lease has expired.
+
+The unit stops after five failed starts in an hour rather than restarting
+forever. Workers retry transient errors in-process, so the process exits only
+on a pin, credential, state or unexpected error, and a tripped limit stays
+`failed` until an operator runs `systemctl reset-failed` and starts it. Rolly's
+dead-man (`ops/rolly/finish-deadman`, `--durham-stitch`) alerts whenever the
+unit is not `active/running`.
+
 The API grants staged output leases to connection 13 on
 `r2-copy-v7-certified-stitch` while both `NAS_STITCH_ENABLED` and
 `NAS_R2_COPY_ENABLED` are true. The client leaves the legacy opt-in out of its
