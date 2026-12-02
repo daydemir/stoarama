@@ -89,6 +89,12 @@ class MapTests(DeliveryServeTestCase):
         _, files, _ = pull.delivery_map(self.clips, self.map_body(self.entry(nas_paths=["joined/link.mp4"])))
         self.assertEqual(files, {})
 
+    def test_linked_directory_candidate_does_not_hide_a_real_one(self):
+        (self.clips / "alias").symlink_to(self.clips / "joined", target_is_directory=True)
+        linked = "alias/" + self.nas.split("/", 1)[1]
+        _, files, _ = pull.delivery_map(self.clips, self.map_body(self.entry(nas_paths=[linked, self.nas])))
+        self.assertEqual(files[self.name].nas_path, self.nas)
+
     def test_unsafe_or_duplicate_entries_fail(self):
         for bad in (["../etc/passwd"], ["/etc/passwd"], ["joined/../x.mp4"], ["joined//x.mp4"], ["a\\b"], ["a\0b"], [""], "joined/x.mp4"):
             with self.assertRaises(ValueError):
@@ -205,12 +211,34 @@ class ServerTests(DeliveryServeTestCase):
 class StaleTunnelTests(DeliveryServeTestCase):
     def test_stops_only_processes_run_from_the_state_frp_dir(self):
         links = {"/proc/7/exe": str(self.state / "frp/frpc-0.70.0"), "/proc/8/exe": "/usr/bin/python3",
-                 "/proc/9/exe": str(self.state / "frpx/frpc")}
-        with mock.patch.object(pull.os, "listdir", return_value=["7", "8", "9", "self"]), \
-                mock.patch.object(pull.os, "readlink", side_effect=lambda p: links[p]), \
-                mock.patch.object(pull.os, "kill") as kill:
+                 "/proc/9/exe": str(self.state / "frpx/frpc-0.71.1"), "/proc/10/exe": str(self.state / "frp/other"),
+                 "/proc/11/exe": str(self.state / "frp/frpc-0.71.1")}
+
+        def readlink(path):
+            if path == "/proc/12/exe":
+                raise FileNotFoundError(path)
+            return links[path]
+
+        def kill(pid, _signal):
+            if pid == 11:
+                raise ProcessLookupError(pid)
+
+        with mock.patch.object(pull.os, "listdir", return_value=["7", "8", "9", "10", "11", "12", "self"]), \
+                mock.patch.object(pull.os, "readlink", side_effect=readlink), \
+                mock.patch.object(pull.os, "kill", side_effect=kill) as killed:
             pull.stop_stale_frpc(self.cfg)
-        kill.assert_called_once_with(7, pull.signal.SIGTERM)
+        self.assertEqual(killed.call_args_list, [mock.call(7, pull.signal.SIGTERM), mock.call(11, pull.signal.SIGTERM)])
+
+    def test_state_dir_inside_clips_is_refused(self):
+        cfg = SimpleNamespace(output_dir=self.clips, state_dir=self.clips / "state")
+        with self.assertRaises(RuntimeError):
+            pull.delivery_state_dir(cfg)
+        (self.root / "alias").symlink_to(self.clips, target_is_directory=True)
+        with self.assertRaises(RuntimeError):
+            pull.delivery_state_dir(SimpleNamespace(output_dir=self.clips, state_dir=self.root / "alias"))
+        self.assertFalse((self.clips / "state").exists())
+        self.assertFalse((self.clips / "frp").exists())  # refused before creating anything
+        self.assertEqual(pull.delivery_state_dir(self.cfg), self.state / "frp")
 
     def test_state_files_replace_links_instead_of_writing_through_them(self):
         (self.state / "frp").mkdir()

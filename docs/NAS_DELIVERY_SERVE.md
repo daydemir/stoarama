@@ -79,6 +79,13 @@ plan, so the relay keeps a public IP that only CloudFront can reach. Sources:
 5. **CloudFront** allows GET/HEAD only. The relay's port is open only to CloudFront's
    origin-facing address list.
 
+The tunnel's state lives only in `/state/frp/`. The client refuses to start the tunnel if that
+directory resolves inside `/clips`, and writes its files through a pinned no-follow directory handle.
+
+**What "stop" means.** The 10-minute deadline refuses new requests. Switching to `off` or `check`
+also kills frpc, which cuts every transfer in flight. Neither revokes bytes CloudFront has already
+cached: revoking those takes a CloudFront invalidation.
+
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`
 or `serve`. `check` makes the NAS fetch the map and report what is present, and serve nothing.
 `off` stops the server and the tunnel within one poll (2 minutes). Once the switch has gone unconfirmed
@@ -116,6 +123,12 @@ caches safely without custom cache policies (Pro has none). A changed file gets 
 The files base URL is a build flag, so switching hosts means rebuilding. **Publish gate:** the build
 HEADs every served file at the base URL and needs 200, the exact Content-Length and an ETag equal to
 its sha256. Otherwise it writes no output folder. Until the tunnel is up, the gate fails closed.
+
+The gate proves what researchers will reach through CloudFront. Its ETag is the map's recorded
+sha256, not a fresh hash of NAS bytes, and a CloudFront cache can outlive a NAS file. So publishing
+needs both: the gate passing, **and** the NAS's own disk check (the `delivery-serve` client log line)
+showing `missing=0` for that generation. The downloader hashes every file and never finalizes one
+whose sha256 differs; it keeps that partial for inspection.
 
 ## Progress probe
 

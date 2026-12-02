@@ -53776,13 +53776,13 @@ def delivery_map(output_dir, body):
         report["served"] += 1
         found = None
         for candidate in candidates:
+            # The same link-refusing open the server uses, so both count the same files.
             try:
-                info = os.stat(Path(output_dir) / candidate, follow_symlinks=False)
-            except (FileNotFoundError, NotADirectoryError):
+                os.close(open_delivery_file(output_dir, DeliveryFile(candidate, size, sha)))
+            except OSError:
                 continue
-            if stat_module.S_ISREG(info.st_mode) and info.st_size == size:
-                found = candidate
-                break
+            found = candidate
+            break
         if found is None:
             report["missing"] += 1
             report["missing_bytes"] += size
@@ -53812,6 +53812,24 @@ def open_delivery_file(output_dir, entry):
         os.close(descriptor)
         raise FileNotFoundError(entry.nas_path)
     return descriptor
+
+
+def delivery_state_dir(cfg):
+    """The tunnel's state directory, created if absent; refused unless it is a real directory outside the clips root."""
+    frp = cfg.state_dir / "frp"
+    clips = Path(os.path.realpath(cfg.output_dir))
+
+    def refuse_inside_clips():
+        real = Path(os.path.realpath(frp))
+        if real == clips or clips in real.parents or real in clips.parents:
+            raise RuntimeError("delivery state directory must be outside the clips root")
+
+    refuse_inside_clips()  # before creating anything
+    frp.mkdir(mode=0o700, exist_ok=True)
+    refuse_inside_clips()
+    if not stat_module.S_ISDIR(os.lstat(frp).st_mode):
+        raise RuntimeError("delivery state directory must be a real directory")
+    return frp
 
 
 def delivery_range(header, size):
@@ -53943,16 +53961,20 @@ def frpc_binary(cfg):
 
 
 def write_delivery_state_file(path, data, mode):
-    """Write a fresh exclusive temporary beside path, then rename it over path (never writes through a link)."""
-    if not stat_module.S_ISDIR(os.lstat(path.parent).st_mode):
-        raise RuntimeError("delivery state directory is not a directory")
-    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
-    with os.fdopen(descriptor, "wb") as output:
-        output.write(data)
-        output.flush()
-        os.fchmod(output.fileno(), mode)
-        os.fsync(output.fileno())
-    os.replace(temporary, path)
+    """Write a fresh exclusive temporary in path's pinned directory, then rename it over path (never through a link)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    directory = os.open(path.parent, flags)
+    try:
+        temporary = ".%s.%s" % (path.name, uuid.uuid4().hex)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), mode, dir_fd=directory)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fchmod(output.fileno(), mode)
+            os.fsync(output.fileno())
+        os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        os.close(directory)
 
 
 def frpc_config(relay):
@@ -53987,10 +54009,10 @@ def stop_stale_frpc(cfg):
     for pid in pids:
         try:
             exe = os.readlink("/proc/%d/exe" % pid)
-        except OSError:
-            continue
-        if exe.startswith(frp) and pid != os.getpid():
-            os.kill(pid, signal.SIGTERM)
+            if exe.startswith(frp) and Path(exe).name.startswith("frpc-") and pid != os.getpid():
+                os.kill(pid, signal.SIGTERM)
+        except (OSError, ProcessLookupError):
+            continue  # exited during the scan
 
 
 class DeliveryServe:
@@ -54010,7 +54032,7 @@ class DeliveryServe:
             return
         self.stop_tunnel()
         stop_stale_frpc(self.cfg)
-        (self.cfg.state_dir / "frp").mkdir(mode=0o700, exist_ok=True)
+        delivery_state_dir(self.cfg)
         binary = frpc_binary(self.cfg)
         CLIENT_LOG_RING.add_secrets([relay[1]])
         config = self.cfg.state_dir / "frp" / "frpc.toml"
