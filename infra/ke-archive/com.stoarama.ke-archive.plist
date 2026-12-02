@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.stoarama.ke-archive</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>/Users/sunny/.local/bin/darma storage check &amp;&amp; exec /Users/sunny/.local/bin/darma run --slot -- /opt/homebrew/bin/python3 -I /Users/sunny/ke-archive/release/infra/ke-archive/ke_archive.py run --units 6</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/Users/sunny/.local/bin</string>
+    <key>FFMPEG_BIN</key>
+    <string>/opt/homebrew/bin/ffmpeg</string>
+    <key>FFPROBE_BIN</key>
+    <string>/opt/homebrew/bin/ffprobe</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/sunny/ke-archive/logs/run.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/sunny/ke-archive/logs/run.log</string>
+</dict>
+</plist>
