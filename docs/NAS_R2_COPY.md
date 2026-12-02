@@ -656,6 +656,22 @@ lost to the control child's 2 s socket timeout used to strand the whole batch
 until its one-hour TTL (2026-11-24: 32 items, 01:13 to 02:13); the next lease
 now recovers it.
 
+A slow object no longer holds its batch. Once a worker slot idles, the remaining
+GETs get `R2_FAST_COPY_STRAGGLER_SEC` (120 s), then stop between blocks; the
+batch reports them token-only (hold `copy straggler cut`, no backoff) and leases
+again. A GET that ends early (cut, truncation, timeout, socket error) truncates
+its hidden `.NAME.r2-copy-SOURCE.part` to the written-and-hashed prefix, fsyncs
+it, and records it in the local `r2_fast_copy_resume` table keyed by item id,
+object key, ETag, SHA-256 and size, with the prefix digest and file identity.
+The next lease of the same object re-hashes that prefix, then sends an unsigned
+`Range: bytes=N-` with the lease's `If-Match` (as the collated and joined
+downloads do on the same exact-GET presign) and requires 206, `Content-Range:
+bytes N-(size-1)/size` and the same ETag. Any other identity, file, digest,
+status or HTTP error forgets the row and the next attempt truncates the partial
+to zero; a resumed object whose full digest mismatches restarts whole rather
+than latching `checksum_mismatch`. Publication still requires the full SHA-256
+and size.
+
 Each lease response carries `workers`, the number of parallel object streams,
 from `connections.r2_fast_copy_workers` (default 16, 1..32; migration 0252).
 Change it without a redeploy with `stoaramactl nas-fast-copy set

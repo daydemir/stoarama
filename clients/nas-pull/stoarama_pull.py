@@ -1280,6 +1280,9 @@ class Inventory:
             self.db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS r2_copy_blocks(item_id INTEGER PRIMARY KEY, token TEXT NOT NULL, reason TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS r2_fast_copy_resume(item_id INTEGER PRIMARY KEY, object_key TEXT NOT NULL, etag TEXT NOT NULL,
+                    sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL, partial_bytes INTEGER NOT NULL,
+                    partial_sha256 TEXT NOT NULL, partial_identity TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS files (
                     clip_id INTEGER PRIMARY KEY,
                     recording_id INTEGER NOT NULL,
@@ -55930,9 +55933,26 @@ def r2_copy_worker(cfg, runtime, inventory, stop, worker):
                 log("WARN", "R2 copy held: %s%s" % (reason, memory_hold_diagnostics(reason)))
 
 
+# Once a batch's pool has an idle worker, its remaining transfers get this long,
+# then stop between blocks so the batch can report and lease again. Each keeps
+# its durable received prefix, which the next lease of the same object extends.
+R2_FAST_COPY_STRAGGLER_SEC = 120
+
+
+class R2FastCopyCut(R2CopyHold):
+    """A straggler stopped between blocks; its kept prefix resumes next lease."""
+
+    def __init__(self):
+        super().__init__("copy straggler cut")
+
+
+class R2FastCopyRestart(R2CopyHold):
+    """The kept prefix cannot be extended; the next lease restarts from byte 0."""
+
+
 class R2FastCopyGuard(R2CopyGuard):
-    def __init__(self, cfg, runtime, stop, deadline):
-        self.cfg, self.runtime, self.stop, self.deadline = cfg, runtime, stop, deadline
+    def __init__(self, cfg, runtime, stop, deadline, cut):
+        self.cfg, self.runtime, self.stop, self.deadline, self.cut = cfg, runtime, stop, deadline, cut
         self.checked = 0.0
 
     def check(self):
@@ -55951,8 +55971,57 @@ class R2FastCopyNoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def r2_fast_copy_stream(task, fd, guard, timings):
+def r2_fast_copy_forget(inventory, task):
+    with inventory.lock:
+        inventory.db.execute("DELETE FROM r2_fast_copy_resume WHERE item_id=?", (task["id"],))
+        inventory.db.commit()
+
+
+def r2_fast_copy_keep(inventory, task, fd, offset, digest):
+    """Record the received prefix only once exactly those bytes are durable.
+
+    Runs after a stop too, so it takes no guard: trim any unhashed tail of a
+    failed write, fsync, then bind the row to that file's identity and digest."""
     item = task["item"]
+    os.ftruncate(fd, offset)
+    os.fsync(fd)
+    identity = json.dumps(cleanup_identity(os.fstat(fd)))
+    with inventory.lock:
+        inventory.db.execute("INSERT OR REPLACE INTO r2_fast_copy_resume VALUES(?,?,?,?,?,?,?,?)", (
+            task["id"], item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"],
+            offset, digest.hexdigest(), identity))
+        inventory.db.commit()
+
+
+def r2_fast_copy_resume_point(inventory, task, fd, guard):
+    """The offset and digest this lease extends: a recorded prefix of the same
+    object that is still the same file and re-hashes to its recorded digest.
+    Anything else discards the partial and starts from byte 0."""
+    item = task["item"]
+    with inventory.lock:
+        row = inventory.db.execute("SELECT object_key,etag,sha256,size_bytes,partial_bytes,partial_sha256,partial_identity "
+                                   "FROM r2_fast_copy_resume WHERE item_id=?", (task["id"],)).fetchone()
+    if row is not None:
+        if (row[:4] == (item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"])
+                and json.loads(row[6]) == cleanup_identity(os.fstat(fd))):
+            size, digest, _ = r2_copy_hash(fd, guard)
+            if 0 < size == row[4] < item["size_bytes"] and digest.hexdigest() == row[5]:
+                return size, digest
+        r2_fast_copy_forget(inventory, task)
+    guard.disk()
+    os.ftruncate(fd, 0)
+    return 0, hashlib.sha256()
+
+
+def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
+    """GET the object from offset onward into fd, extending digest.
+
+    A resumed GET must be exactly the remaining bytes of the same generation:
+    206, Content-Range offset-(size-1)/size and the leased ETag. On an early end
+    the received prefix is kept for the next lease; a refused resume, a wrong
+    object or a wrong digest forgets it."""
+    item = task["item"]
+    size = item["size_bytes"]
     etag = normalized_etag(task["etag"])
     url = urllib.parse.urlsplit(task["url"])
     headers = task["headers"]
@@ -55961,60 +56030,90 @@ def r2_fast_copy_stream(task, fd, guard, timings):
             any(key not in ("If-Match", "Host") for key in headers) or
             headers.get("Host", [url.netloc]) != [url.netloc]):
         raise R2CopyHold("invalid copy capability")
-    request = urllib.request.Request(task["url"], method="GET",
-                                     headers={"User-Agent": USER_AGENT, "If-Match": headers["If-Match"][0]})
-    digest = hashlib.sha256()
+    resumed = offset > 0
+    # A resumed object refetches whole before any digest of it can latch.
+    wrong_bytes = R2FastCopyRestart("copy resumed bytes mismatch") if resumed else R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
+    request_headers = {"User-Agent": USER_AGENT, "If-Match": headers["If-Match"][0]}
+    if resumed:
+        # Unsigned like the collated/joined resumes on the same exact-GET presign.
+        request_headers["Range"] = "bytes=%d-" % offset
+    request = urllib.request.Request(task["url"], method="GET", headers=request_headers)
     written, hash_sec, first_byte = 0, 0.0, None
     started = time.monotonic()
+    timings["resumed_bytes"] = offset
     try:
-        # Open exactly once. The coordinator returns failures by lease token
-        # so the next attempt always receives a fresh signed capability.
-        opener = urllib.request.build_opener(R2FastCopyNoRedirect())
-        with opener.open(request, timeout=10) as response:
-            if response.status != 200 or normalized_etag(response.headers.get("ETag")) != etag:
-                raise R2CopyHold("copy GET identity changed")
-            if response.headers.get("Content-Length") != str(item["size_bytes"]):
-                raise R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
-            while True:
-                guard.check()
-                block = response.read1(R2_COPY_RANGE)
-                if first_byte is None:
-                    first_byte = time.monotonic()
-                if not block:
-                    break
-                written += len(block)
-                if written > item["size_bytes"]:
-                    raise R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
-                guard.disk()
-                remaining = memoryview(block)
-                while remaining:
-                    remaining = remaining[os.write(fd, remaining):]
-                hash_started = time.monotonic()
-                digest.update(block)
-                hash_sec += time.monotonic() - hash_started
-                del remaining, block
-    except urllib.error.HTTPError as exc:
-        if exc.fp is not None:
-            exc.close()
-        raise R2CopyHold("copy GET HTTP %d" % exc.code) from None
-    finally:
-        timings["get_first_byte_ms"] = round((first_byte - started) * 1000) if first_byte is not None else None
-        timings["transfer_ms"] = round((time.monotonic() - first_byte) * 1000) if first_byte is not None else None
-        timings["hash_ms"] = round(hash_sec * 1000, 3)
-        timings["transferred_bytes"] = written
-        R2_COPY_TELEMETRY.transferred(written)
+        try:
+            # Open exactly once. The coordinator returns failures by lease token
+            # so the next attempt always receives a fresh signed capability.
+            opener = urllib.request.build_opener(R2FastCopyNoRedirect())
+            with opener.open(request, timeout=10) as response:
+                if resumed:
+                    if (response.status != 206 or normalized_etag(response.headers.get("ETag")) != etag
+                            or response.headers.get("Content-Range") != "bytes %d-%d/%d" % (offset, size - 1, size)
+                            or response.headers.get("Content-Length") != str(size - offset)):
+                        raise R2FastCopyRestart("copy GET cannot resume")
+                else:
+                    if response.status != 200 or normalized_etag(response.headers.get("ETag")) != etag:
+                        raise R2CopyHold("copy GET identity changed")
+                    if response.headers.get("Content-Length") != str(size):
+                        raise R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
+                while True:
+                    guard.check()
+                    if offset < size and guard.cut.is_set():
+                        raise R2FastCopyCut()
+                    block = response.read1(R2_COPY_RANGE)
+                    if first_byte is None:
+                        first_byte = time.monotonic()
+                    if not block:
+                        break
+                    if offset + len(block) > size:
+                        raise wrong_bytes
+                    guard.disk()
+                    remaining, at = memoryview(block), offset
+                    while remaining:
+                        count = os.pwrite(fd, remaining, at)
+                        remaining, at = remaining[count:], at + count
+                    hash_started = time.monotonic()
+                    digest.update(block)
+                    hash_sec += time.monotonic() - hash_started
+                    # Only written and hashed bytes count as the kept prefix.
+                    offset += len(block)
+                    written += len(block)
+                    del remaining, block
+            if offset != size:
+                raise R2CopyHold("copy GET truncated")
+            if digest.hexdigest() != item["sha256"]:
+                raise wrong_bytes
+        except urllib.error.HTTPError as exc:
+            if exc.fp is not None:
+                exc.close()
+            # A presign that refuses the unsigned Range must not pin the item to it.
+            raise (R2FastCopyRestart if resumed else R2CopyHold)("copy GET HTTP %d" % exc.code) from None
+        finally:
+            timings["get_first_byte_ms"] = round((first_byte - started) * 1000) if first_byte is not None else None
+            timings["transfer_ms"] = round((time.monotonic() - first_byte) * 1000) if first_byte is not None else None
+            timings["hash_ms"] = round(hash_sec * 1000, 3)
+            timings["transferred_bytes"] = written
+            R2_COPY_TELEMETRY.transferred(written)
+    except (R2CopyBlocked, R2FastCopyRestart):
+        r2_fast_copy_forget(inventory, task)
+        raise
+    except (R2CopyHold, OSError, http.client.HTTPException):
+        if offset:
+            r2_fast_copy_keep(inventory, task, fd, offset, digest)
+        raise
+    if resumed:
+        r2_fast_copy_forget(inventory, task)
     info = os.fstat(fd)
-    if written != item["size_bytes"]:
-        raise R2CopyHold("copy GET truncated")
-    if info.st_size != written or digest.hexdigest() != item["sha256"]:
+    if info.st_size != size:
         raise R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
     return info
 
 
-def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
+def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, reread):
     item = task["item"]
     verify_only = r2_copy_work_mode(task) is R2CopyWorkMode.VERIFY_EXISTING
-    guard = R2FastCopyGuard(cfg, runtime, stop, deadline)
+    guard = R2FastCopyGuard(cfg, runtime, stop, deadline, cut)
     timings = {"id": task["id"], "size_bytes": item["size_bytes"]}
     started = time.monotonic()
     try:
@@ -56037,19 +56136,18 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
                 opened = os.fstat(fd)
                 if not stat_module.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > item["size_bytes"]:
                     raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
-                guard.disk()
-                os.ftruncate(fd, 0)
-                needed = item["size_bytes"]
+                offset, digest = cleanup_timed(timings, "resume_hash_ms", r2_fast_copy_resume_point, inventory, task, fd, guard)
+                needed = item["size_bytes"] - offset
                 with copy_storage_locked(cfg, runtime) as storage:
                     if (not storage.get("available") or int(storage["free_bytes"]) - runtime.capacity_reserved_bytes
                             < R2_COPY_FLOOR + needed + R2_COPY_SPACE_GUARD):
                         raise R2CopyHold("copy free-space reserve")
                     runtime.capacity_reserved_bytes += needed
                 resources.callback(runtime.release_storage_reservation, needed)
-                info = r2_fast_copy_stream(task, fd, guard, timings)
+                info = r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest)
                 if reread or item["kind"] != "raw":
                     size, digest, info = cleanup_timed(timings, "reread_ms", r2_copy_hash, fd, guard)
-                    if size != needed or digest.hexdigest() != item["sha256"]:
+                    if size != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
                         raise R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
             else:
                 resources.callback(os.close, fd)
@@ -56089,6 +56187,19 @@ def r2_fast_copy_local(cfg, runtime, stop, deadline, task, reread):
         log("INFO", "R2 fast copy item " + json.dumps(timings, sort_keys=True))
 
 
+def r2_fast_copy_drain(pending, workers, cut):
+    """Wait for every future. Once a worker slot idles, the remaining transfers
+    get R2_FAST_COPY_STRAGGLER_SEC, then cut stops them between blocks."""
+    running, idle_at = set(pending), None
+    while running:
+        if idle_at is None and len(running) < workers:
+            idle_at = time.monotonic()
+        timeout = None if idle_at is None or cut.is_set() else max(0, idle_at + R2_FAST_COPY_STRAGGLER_SEC - time.monotonic())
+        _, running = concurrent.futures.wait(running, timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED)
+        if idle_at is not None and time.monotonic() >= idle_at + R2_FAST_COPY_STRAGGLER_SEC:
+            cut.set()
+
+
 def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread):
     tasks = [valid_r2_copy_task(task) for task in response["tasks"]]
     supported = ("raw", "collated", "joined") if CLIENT_VERSION in NAS_DELIVERY_COPY_VERSIONS else ("raw",)
@@ -56104,6 +56215,7 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
     deadline = time.monotonic() + expiry.timestamp() - time.time() - 5
     stats = {"tasks": len(tasks), "verified": 0}
     retry = False
+    cut = threading.Event()
 
     with ExitStack() as owned:
         pending, results, completed = {}, [], {}
@@ -56134,10 +56246,11 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
                     results.append({"id": task["id"], "token": task["token"]})
                     retry = True
                     continue
-                pending[pool.submit(r2_fast_copy_local, cfg, runtime, stop, deadline, task, reread)] = task
+                pending[pool.submit(r2_fast_copy_local, cfg, runtime, inventory, stop, cut, deadline, task, reread)] = task
         finally:
-            # No lease can be returned while its worker owns a descriptor.
-            concurrent.futures.wait(pending)
+            # No lease can be returned while its worker owns a descriptor, and a
+            # new lease supersedes this one, so even a cut batch drains first.
+            r2_fast_copy_drain(pending, workers, cut)
         try:
             for future, task in pending.items():
                 item = task["item"]
@@ -56164,7 +56277,8 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
                     reason = str(exc) if isinstance(exc, R2CopyHold) else type(exc).__name__
                     R2_COPY_TELEMETRY.hold(reason)
                     log("WARN", "R2 fast copy held id=%d reason=%s" % (task["id"], reason))
-                    retry = True
+                    # A cut straggler kept its progress; lease again without backoff.
+                    retry |= not isinstance(exc, R2FastCopyCut)
                 else:
                     result.update(completion="downloaded" if committed else "verified_in_place",
                                   downloaded_bytes=committed, committed_bytes=committed)

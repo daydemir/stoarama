@@ -45,12 +45,14 @@ class FastCopyTests(unittest.TestCase):
         item = dict(kind="raw", source_id=n, stream_id=3, recording_id=2,
                     relative_path="p/clip-%d.mp4" % n, size_bytes=len(self.body),
                     sha256=hashlib.sha256(self.body).hexdigest())
-        return dict(id=n, token="%048x" % n, etag=self.etag[1:-1], item=item,
+        task = dict(id=n, token="%048x" % n, etag=self.etag[1:-1], item=item,
                     policy_sha256=pull.R2_RETIRE_COPY_POLICY,
                     clip=dict(item, clip_id=n, clip_start_at="2026-09-20T00:00:00Z",
                               clip_end_at="2026-09-20T00:01:00Z"),
                     url="https://r2.example/copy/%d?signature=test" % n,
                     headers={"If-Match": [self.etag]})
+        item["object_key"] = "raw/%d.mp4" % n
+        return task
 
     def open(self, request, timeout):
         self.assertEqual(request.get_header("If-match"), self.etag)
@@ -63,7 +65,178 @@ class FastCopyTests(unittest.TestCase):
         return self.cfg.output_dir / task["item"]["relative_path"]
 
     def local(self, task):
-        return pull.r2_fast_copy_local(self.cfg, self.runtime, self.stop, time.monotonic() + 60, task, False)
+        return pull.r2_fast_copy_local(self.cfg, self.runtime, self.inventory, self.stop, threading.Event(),
+                                       time.monotonic() + 60, task, False)
+
+    def response(self, status, body, headers):
+        response = io.BytesIO(body)
+        response.status = status
+        response.headers = {"ETag": self.etag, **headers}
+        return response
+
+    def truncated(self, received):
+        # The object's full headers, then the connection ends after `received` bytes.
+        def open_(request, timeout):
+            self.assertIsNone(request.get_header("Range"))
+            return self.response(200, self.body[:received], {"Content-Length": str(len(self.body))})
+        return open_
+
+    def ranged(self, start, *, status=206, body=None, content_range=None):
+        def open_(request, timeout):
+            self.assertEqual(request.get_header("Range"), "bytes=%d-" % start)
+            self.assertEqual(request.get_header("If-match"), self.etag)
+            tail = self.body[start:] if body is None else body
+            return self.response(status, tail, {
+                "Content-Length": str(len(tail)),
+                "Content-Range": content_range or "bytes %d-%d/%d" % (start, len(self.body) - 1, len(self.body))})
+        return open_
+
+    def opener(self, open_):
+        return mock.patch.object(pull.urllib.request, "build_opener", return_value=SimpleNamespace(open=open_))
+
+    def partial(self, task):
+        return self.path(task).parent / (".%s.r2-copy-%d.part" % (self.path(task).name, task["item"]["source_id"]))
+
+    def resume_row(self, task):
+        with self.inventory.lock:
+            return self.inventory.db.execute("SELECT partial_bytes, partial_sha256 FROM r2_fast_copy_resume WHERE item_id=?",
+                                             (task["id"],)).fetchone()
+
+    def interrupt(self, task, received):
+        with self.opener(self.truncated(received)), self.assertRaisesRegex(pull.R2CopyHold, "copy GET truncated"):
+            self.local(task)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:received])
+        self.assertEqual(self.resume_row(task), (received, hashlib.sha256(self.body[:received]).hexdigest()))
+        self.assertFalse(self.path(task).exists())
+
+    def assert_published(self, task):
+        self.assertEqual(self.path(task).read_bytes(), self.body)
+        self.assertFalse(self.partial(task).exists())
+        self.assertIsNone(self.resume_row(task))
+        self.assertEqual(self.runtime.capacity_reserved_bytes, 0)
+
+    def test_truncated_or_timed_out_get_resumes_by_range_to_exact_bytes(self):
+        self.interrupt(self.task(1), 8)
+        task = self.task(2)
+        def times_out(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:5], TimeoutError("read timed out")])
+            def read1(n):
+                value = next(reads)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            response.read1 = read1
+            return response
+        with self.opener(times_out), self.assertRaises(TimeoutError):
+            self.local(task)
+        self.assertEqual(self.resume_row(task), (5, hashlib.sha256(self.body[:5]).hexdigest()))
+        for task, start in ((self.task(1), 8), (task, 5)):
+            with self.opener(self.ranged(start)):
+                info, _, committed = self.local(task)
+            self.assertEqual(committed, len(self.body))
+            self.assertEqual(info.st_size, len(self.body))
+            self.assert_published(task)
+
+    def test_changed_etag_discards_partial_and_restarts(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        self.etag = '"etag-456"'
+        task.update(etag="etag-456", headers={"If-Match": [self.etag]})
+        def fresh(request, timeout):
+            self.assertIsNone(request.get_header("Range"))
+            return self.open(request, timeout)
+        with self.opener(fresh):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_refused_resume_restarts_from_zero(self):
+        cases = [dict(status=200, body=None), dict(content_range="bytes 8-18/20"),
+                 dict(content_range="bytes 0-19/20"), dict(body=b"x" * 12)]
+        for n, case in enumerate(cases, 1):
+            with self.subTest(case=case):
+                task = self.task(n)
+                self.interrupt(task, 8)
+                if case.get("status") == 200:
+                    case["body"] = self.body
+                with self.opener(self.ranged(8, **case)), self.assertRaises(pull.R2FastCopyRestart):
+                    self.local(task)
+                self.assertIsNone(self.resume_row(task))
+                self.assertFalse(self.path(task).exists())
+                with self.opener(self.truncated(len(self.body))):
+                    self.local(task)
+                self.assert_published(task)
+        task = self.task(9)
+        self.interrupt(task, 8)
+        refused = mock.Mock(side_effect=urllib.error.HTTPError(task["url"], 403, "signature", {}, None))
+        with self.opener(refused), self.assertRaisesRegex(pull.R2FastCopyRestart, "copy GET HTTP 403"):
+            self.local(task)
+        self.assertIsNone(self.resume_row(task))
+
+    def test_tampered_partial_fails_rehash_and_restarts(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with open(self.partial(task), "r+b") as tampered:
+            tampered.write(b"X")
+        # Model bit rot that kept size/times/inode: only the re-hash can notice.
+        identity = json.dumps(pull.cleanup_identity(self.partial(task).stat()))
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET partial_identity=?", (identity,))
+            self.inventory.db.commit()
+        with self.opener(self.truncated(len(self.body))):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_nothing_publishes_with_a_wrong_digest(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        honest = self.body
+        self.body = honest[:8] + b"Y" * (len(honest) - 8)
+        with self.opener(self.ranged(8)), self.assertRaisesRegex(pull.R2FastCopyRestart, "copy resumed bytes mismatch"):
+            self.local(task)
+        self.assertFalse(self.path(task).exists())
+        self.assertIsNone(self.resume_row(task))
+        with self.opener(self.truncated(len(self.body))), self.assertRaises(pull.R2CopyBlocked) as blocked:
+            self.local(task)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.CHECKSUM)
+        self.assertFalse(self.path(task).exists())
+        self.assertIsNone(self.resume_row(task))
+
+    def test_straggler_cut_reports_batch_and_resumes_next_lease(self):
+        fast, slow = self.task(1), self.task(2)
+        self.patch("R2_FAST_COPY_STRAGGLER_SEC", 0.2)
+        def trickle(request, timeout):
+            if request.full_url != slow["url"]:
+                return self.open(request, timeout)
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            sent = 0
+            def read1(n):
+                nonlocal sent
+                if sent:
+                    time.sleep(0.1)
+                step = 8 if not sent else 1
+                block = self.body[sent:sent + step]
+                sent += len(block)
+                return block
+            response.read1 = read1
+            return response
+        with self.opener(trickle):
+            self.assertFalse(self.run_batch([fast, slow]))
+        self.assertEqual(self.path(fast).read_bytes(), self.body)
+        self.assertFalse(self.path(slow).exists())
+        kept, digest = self.resume_row(slow)
+        self.assertTrue(8 <= kept < len(self.body))
+        self.assertEqual(digest, hashlib.sha256(self.body[:kept]).hexdigest())
+        self.assertEqual(self.partial(slow).read_bytes(), self.body[:kept])
+        results = self.calls[-1][1]["results"]
+        self.assertEqual(results[1], {"id": slow["id"], "token": slow["token"]})
+        self.assertEqual(results[0]["completion"], "downloaded")
+        self.assertEqual(pull.R2_COPY_TELEMETRY.holds, {"copy straggler cut": 1})
+        self.calls.clear()
+        with self.opener(self.ranged(kept)):
+            self.assertFalse(self.run_batch([slow]))
+        self.assert_published(slow)
+        self.assertEqual(self.calls[-1][1]["results"][0]["completion"], "downloaded")
 
     def run_batch(self, tasks, workers=2):
         reply = {"tasks": tasks, "workers": workers, "lease_expires_at": (datetime.datetime.now(datetime.timezone.utc)
