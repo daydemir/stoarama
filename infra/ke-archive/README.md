@@ -149,8 +149,11 @@ It installs the pinned linux `e5win` on the droplets.
 
 `com.stoarama.ke-archive.plist` runs a cycle on Sunny every 15 minutes for the
 droplets in `~/ke-archive/workers`, one line per unit slot: a droplet listed N
-times runs N units at once, which overlaps cold R2 fetches (minutes per unit)
-with the CPU work of the others. Scaling means editing that file, and with an
+times runs N units at once (6 per AMD s-8, which keeps its CPU saturated).
+A cold R2 object can take minutes to read, so the controller warms ahead: a
+one-byte read of every clip of the first two waves a minute before the first
+dispatch, then at each dispatch the unit two waves later. A one-byte read warms
+the whole object for any reader. Scaling means editing that file, and with an
 empty file nothing runs. A transient unit is skipped and retried next cycle;
 three in one run stop it. On a droplet one process works on a unit at a time. launchd never overlaps a job
 with itself, and a lock refuses a second controller. The home path,
