@@ -53871,22 +53871,30 @@ class DeliveryState:
         with self.lock:
             self.connections.discard(connection)
 
-    def refuse(self):
-        # Under the lock: a handler untracks before its socket closes, so no descriptor here can be reused.
+    def confirm(self, until):
         with self.lock:
-            self.serve_until = 0.0
-            self.epoch += 1
-            for connection in self.connections:  # cut transfers mid-chunk, however slowly the receiver reads
-                try:
-                    connection.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass  # already shut down
+            self.serve_until = until
+
+    def refuse(self):
+        with self.lock:
+            self.refuse_locked()
+
+    def refuse_locked(self):
+        # Under the lock: a handler untracks before its socket closes, so no descriptor here can be reused.
+        self.serve_until = 0.0
+        self.epoch += 1
+        for connection in self.connections:  # cut transfers mid-chunk, however slowly the receiver reads
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already shut down
 
     def watch(self, stop):
         """Refuse once the serve deadline passes, even while the switch loop is blocked."""
         while not stop.wait(DELIVERY_WATCH_SEC):
-            if self.serve_until and time.monotonic() >= self.serve_until:
-                self.refuse()
+            with self.lock:  # checked with confirm's lock, so a fresh confirmation is never refused
+                if self.serve_until and time.monotonic() >= self.serve_until:
+                    self.refuse_locked()
 
     def serving(self, epoch):
         return epoch == self.epoch and time.monotonic() < self.serve_until
@@ -54196,7 +54204,7 @@ def delivery_serve_loop(cfg, stop_event):
             if time.monotonic() - confirmed_at > DELIVERY_SERVE_CONFIRM_SEC:
                 mode, relay = DeliveryServeMode.OFF, None
             if mode is DeliveryServeMode.SERVE:
-                serve.state.serve_until = confirmed_at + DELIVERY_SERVE_CONFIRM_SEC
+                serve.state.confirm(confirmed_at + DELIVERY_SERVE_CONFIRM_SEC)
             else:
                 serve.state.refuse()
             if mode is DeliveryServeMode.OFF:

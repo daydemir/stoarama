@@ -408,9 +408,15 @@ class LoopTests(DeliveryServeTestCase):
         self.assertEqual(logs, [])
 
     def test_the_loop_runs_the_deadline_watchdog_for_its_lifetime(self):
-        calls = []
-        with mock.patch.object(pull.DeliveryState, "watch", autospec=True, side_effect=lambda state, stop: calls.append(stop)):
+        calls, started = [], threading.Event()
+
+        def watch(state, stop):
+            calls.append(stop)
+            started.set()
+
+        with mock.patch.object(pull.DeliveryState, "watch", autospec=True, side_effect=watch):
             self.run_loop({"mode": "off"})
+        self.assertTrue(started.wait(5))
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0].is_set())  # stopped when the loop ends
 
@@ -556,6 +562,18 @@ class SendRangeTests(unittest.TestCase):
             watcher.join(5)
         connection.shutdown.assert_called_once_with(pull.socket.SHUT_RDWR)
         self.assertEqual(state.serve_until, 0.0)
+
+    def test_the_watchdog_never_refuses_a_fresh_confirmation(self):
+        state = pull.DeliveryState(Path("."))
+        state.confirm(pull.time.monotonic() + 600)
+        epoch, stop = state.epoch, threading.Event()
+        with mock.patch.object(pull, "DELIVERY_WATCH_SEC", 0.02):
+            watcher = threading.Thread(target=state.watch, args=(stop,))
+            watcher.start()
+            pull.time.sleep(0.2)
+            stop.set()
+            watcher.join(5)
+        self.assertTrue(state.serving(epoch))
 
     def test_off_changes_the_epoch(self):
         state = pull.DeliveryState(Path("."))
