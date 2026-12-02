@@ -25,6 +25,11 @@ const (
 	nasR2FastCopyBatchSize  = 32
 	nasR2FastCopyHeadBudget = 500 * time.Millisecond
 	nasR2FastCopyMaxWorkers = 32
+	// A grant or result batch stops taking items once less than this remains
+	// of the request's control budget, and commits what it has: commit and
+	// response must still fit. Items not taken stay pending or leased for the
+	// next lease, which verifies a finished file in place.
+	nasR2FastCopyCommitReserve = 300 * time.Millisecond
 	// A fast-copy object must finish within one lease even at a slow 0.6 MB/s;
 	// a partial transfer restarts from zero, so larger objects would never land.
 	// Raw clips are tens of MB; anything larger stays pending and visible.
@@ -197,6 +202,12 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		util.WriteError(w, 409, "copy session changed during admission")
 		return
 	}
+	grantWindows, err := Keep20AuthorityWindows(ctx, tx)
+	if err != nil {
+		log.Printf("nas fast copy: copy window authority unavailable: %v", err)
+		util.WriteError(w, 503, "copy window authority unavailable")
+		return
+	}
 	if _, err = tx.Exec(ctx, nasR2FastCopyRelease+`connection_id=$1 AND kind IN ('raw','collated','joined') AND state IN ('leased','refresh_leased')`, cid); err != nil {
 		log.Printf("nas fast copy: copy lease supersede failed: %v", err)
 		util.WriteError(w, 503, "copy lease supersede failed")
@@ -204,7 +215,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	}
 	tasks := make([]nasR2FastCopyTask, 0, len(candidates))
 	for _, c := range candidates {
-		if len(tasks) >= limit {
+		if len(tasks) >= limit || nasR2FastCopyBudgetSpent(ctx) {
 			break
 		}
 		if c.Token == "" && c.reason == "" {
@@ -219,7 +230,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 			continue
 		}
 		if err == nil {
-			c.Clip, err = LoadNASR2CopySource(ctx, tx, c.Item)
+			c.Clip, err = LoadNASR2CopySourceInWindows(ctx, tx, c.Item, grantWindows)
 			if errors.Is(err, errNASR2CopySourceIdentity) {
 				c.reason, err = NASR2CopySourceChanged, nil
 			}
@@ -329,8 +340,16 @@ func (s *Server) handleNASR2FastCopyResults(w http.ResponseWriter, r *http.Reque
 		util.WriteError(w, 503, "copy policy unavailable")
 		return
 	}
+	resultWindows, err := Keep20AuthorityWindows(ctx, tx)
+	if err != nil {
+		util.WriteError(w, 503, "copy window authority unavailable")
+		return
+	}
 	verified := make([]int64, 0, len(req.Results))
 	for _, result := range req.Results {
+		if nasR2FastCopyBudgetSpent(ctx) {
+			break
+		}
 		var task nasR2CopyTask
 		var data json.RawMessage
 		err = tx.QueryRow(ctx, `SELECT id,item,work_mode FROM nas_r2_copy_items
@@ -346,7 +365,7 @@ func (s *Server) handleNASR2FastCopyResults(w http.ResponseWriter, r *http.Reque
 		exact := false
 		if err == nil && (result.Completion == NASR2CopyVerifiedInPlace ||
 			(result.Completion == NASR2CopyDownloaded && task.WorkMode == NASR2OrdinaryCopy && result.CommittedBytes == task.Item.SizeBytes)) {
-			if _, err = LoadNASR2CopySource(ctx, tx, task.Item); err == nil {
+			if _, err = LoadNASR2CopySourceInWindows(ctx, tx, task.Item, resultWindows); err == nil {
 				if nasR2DeliveryCopyKind(task.Item.Kind) {
 					exact = validNASR2DeliveryReceipt(task.Item, result.DeliveryReceipt)
 				} else if result.DeliveryReceipt == nil {
@@ -420,4 +439,11 @@ func (s *Server) handleAdminConnectionR2FastCopy(w http.ResponseWriter, r *http.
 		return
 	}
 	util.WriteJSON(w, http.StatusOK, out)
+}
+
+// nasR2FastCopyBudgetSpent reports that the request's control budget no longer
+// leaves room for another item plus commit and response.
+func nasR2FastCopyBudgetSpent(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) < nasR2FastCopyCommitReserve
 }
