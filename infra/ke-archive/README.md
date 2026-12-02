@@ -148,8 +148,11 @@ Sunny, on Jelly (which runs only `r2.py`) and on each droplet (through Sunny).
 It installs the pinned linux `e5win` on the droplets.
 
 `com.stoarama.ke-archive.plist` runs a cycle on Sunny every 15 minutes for the
-droplets listed one per line in `~/ke-archive/workers`. Scaling means editing
-that file, and with an empty file nothing runs. launchd never overlaps a job
+droplets in `~/ke-archive/workers`, one line per unit slot: a droplet listed N
+times runs N units at once, which overlaps cold R2 fetches (minutes per unit)
+with the CPU work of the others. Scaling means editing that file, and with an
+empty file nothing runs. A transient unit is skipped and retried next cycle;
+three in one run stop it. On a droplet one process works on a unit at a time. launchd never overlaps a job
 with itself, and a lock refuses a second controller. The home path,
 `ke_archive.py run` without `--worker`, stays as the fallback under
 `darma run --slot`.

@@ -70,7 +70,6 @@ DROPLET_TOOLS = '/opt/collate/bin'  # the pinned FFmpeg N-126239 that cloud-init
 DROPLET_WORKER = (f'cd ~ && exec env PATH={DROPLET_TOOLS}:/usr/bin:/bin FFMPEG_BIN={DROPLET_TOOLS}/ffmpeg '
                   f'FFPROBE_BIN={DROPLET_TOOLS}/ffprobe python3 -I ke-archive/release/infra/ke-archive/worker.py ')
 TRANSIENT_LIMIT = 3  # one slow or unreachable unit never blocks the rest; three in a run is an outage
-UNITS_PER_DROPLET = 3  # cold R2 fetches take minutes; three units keep the cores busy while one fetches
 SOURCE_TTL_S = 3600  # fetches start within minutes of minting
 PUT_TTL_S = 3600
 HALT = STATE / 'HALT'
@@ -101,8 +100,11 @@ JOIN_AUTHORITY = {
               'Nov 26: "safety is important not to stitch things that are actually skips in time.. but otherwise do '
               'relaly want things as stitched as possible"',
     'scope': 'KE archive only; not delivery, not Best-14',
-    'approved_per_join_upper_pct': 0.067476,  # the pooled measured rule, PLAN 337
-    # This rule's bounds on the labelled set, each with its method (both reproduced by the tests):
+    # Every bound with its method; all three are reproduced from the labelled set by the tests.
+    'approved_bound': {'per_join_upper_pct': 0.067476,
+                       'method': 'approved pooled E5 rule as measured (join = nomination; PLAN 337): skips 102/414 '
+                                 'joined (CP95 upper 28.3712%), controls 46/47 (CP95 lower 90.2999%), prevalence '
+                                 'upper 0.214764%'},
     'rule_bounds': [
         {'per_join_upper_pct': 0.080094,
          'method': 'unconditioned controls (conservative; Mooney b2): skips 88/414 joined (CP95 upper 24.83%), '
@@ -112,8 +114,6 @@ JOIN_AUTHORITY = {
                    'controls 37/37 (CP95 lower 92.2225%), prevalence upper 0.214764%; assumes skips and controls are '
                    'non-overlap at the same rate (93.0% vs 78.7% observed)'},
     ],
-    'components': {'skip_join_cp95_upper_pct': 28.3712, 'prevalence_upper_pct': 0.214764,
-                   'control_join_cp95_lower_pct': 90.2999},
     'per_stream_rate_measured': False,
 }
 NON_ACTIONS = ['no DB write or registration', 'no K v4 row', 'no NAS change', 'no raw retirement or delete',
@@ -695,15 +695,16 @@ def cmd_run(a) -> int:
     if a.build_only and not a.worker:
         raise SystemExit('--build-only is for droplet workers')
     if a.worker:
-        parity = {h: None if dry else passed_parity(h) for h in a.worker}
+        # Each --worker is one unit slot: a droplet listed N times runs N units at once.
+        parity = {h: None if dry else passed_parity(h) for h in dict.fromkeys(a.worker)}
         try:
-            for h in a.worker if not dry else ():
+            for h in parity if not dry else ():
                 prove_guards(h, create_fixed=False)
         except Halt as e:
             halt(str(e))
             return 2
         hosts = queue.Queue()
-        for h in a.worker * UNITS_PER_DROPLET:
+        for h in a.worker:
             hosts.put(h)
 
         def run_unit(unit):
@@ -712,7 +713,7 @@ def cmd_run(a) -> int:
                 return process_cloud(host, unit, release, dry, parity[host])
             finally:
                 hosts.put(host)
-        slots = len(a.worker) * UNITS_PER_DROPLET
+        slots = len(a.worker)
     else:
         cj, runner = pins.load()
         pins.check_e5win(E5WIN)

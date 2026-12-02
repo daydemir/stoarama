@@ -118,7 +118,7 @@ class MeasuredRuleTests(unittest.TestCase):
             sj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in sk)
             cj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in ct)
             return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
-        self.assertEqual(bound(ALL), ke_archive.JOIN_AUTHORITY['approved_per_join_upper_pct'])
+        self.assertEqual(bound(ALL), ke_archive.JOIN_AUTHORITY['approved_bound']['per_join_upper_pct'])
         sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
         sj, cj = (sum(e5.screen(r[3], r[2], True) is None for r in x) for x in (sk, ct))
         self.assertEqual((sj, len(sk), cj, len(ct)), (88, 414, 37, 47))
@@ -785,9 +785,10 @@ class WorkerTests(unittest.TestCase):
         FakeR2.store.clear()
         FakeR2.puts.clear()
         self.work = Path(tempfile.mkdtemp())
-        p = mock.patch.object(worker, 'WORK', self.work)
-        p.start()
-        self.addCleanup(p.stop)
+        for name, path in (('WORK', self.work), ('LOCKS', self.work / 'locks')):
+            p = mock.patch.object(worker, name, path)
+            p.start()
+            self.addCleanup(p.stop)
 
     def cap(self, **r):
         return r2.capability(self.client, r, 600)
@@ -885,6 +886,14 @@ class WorkerTests(unittest.TestCase):
             with mock.patch.object(ke_archive, 'r2_cmd', lambda *a: cmd), self.assertRaises(exc):
                 ke_archive.fetch(clip, str(self.work / f'home-{exc.__name__}.mp4'))
 
+    def test_a_unit_runs_in_one_worker_process_at_a_time(self):
+        held = worker.unit_lock('u')
+        out = json.loads(self.reply('clean', dict(unit_id='u')))
+        self.assertEqual(out['failure'], 'unit_busy')  # e.g. clean while a dead call's build still runs
+        self.assertEqual(json.loads(self.reply('clean', dict(unit_id='v'))), dict(cleaned='v'))  # other units run
+        held.close()
+        self.assertEqual(json.loads(self.reply('clean', dict(unit_id='u'))), dict(cleaned='u'))
+
     def test_fetch_accepts_only_the_catalog_identity(self):
         body = b'clip bytes'
         FakeR2.store['raw/c.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
@@ -916,11 +925,11 @@ class WorkerTests(unittest.TestCase):
         def leaky(req):
             raise RuntimeError('GET ' + req['sources']['1']['url'] + ' failed')
         with mock.patch.dict(worker.COMMANDS, build=leaky):
-            crash = self.reply('build', dict(sources={'1': cap}))
+            crash = self.reply('build', dict(unit=unit, sources={'1': cap}))
         self.assertEqual(json.loads(crash)['failure'], 'crash')
         self.assertIn('<presigned>', crash)
         with mock.patch.dict(worker.COMMANDS, build=lambda req: dict(echo=req['sources']['1']['url'])):
-            echo = self.reply('build', dict(sources={'1': cap}))
+            echo = self.reply('build', dict(unit=unit, sources={'1': cap}))
         self.assertEqual(json.loads(echo), dict(failure='url_leak'))
         for t in (text, crash, echo):
             self.assertNotIn('X-Amz-Signature', t)
@@ -1004,7 +1013,7 @@ class CloudControllerTests(unittest.TestCase):
         a = argparse.Namespace(worker=['h'], build_only=True, recordings=(418,), order=ke_archive.Order.GIVEN, units=6)
         with mock.patch.object(ke_archive, 'exclusive', lambda: None), mock.patch.object(ke_archive, 'DRY', d), \
                 mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', lambda: []), \
-                mock.patch.object(ke_archive, 'HALT', d / 'HALT'), mock.patch.object(ke_archive, 'UNITS_PER_DROPLET', 1), \
+                mock.patch.object(ke_archive, 'HALT', d / 'HALT'), \
                 mock.patch.object(ke_archive, 'plan', lambda r: units), mock.patch.object(ke_archive, 'process_cloud', process_cloud):
             return ke_archive.cmd_run(a), done
 

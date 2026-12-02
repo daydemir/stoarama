@@ -20,6 +20,7 @@ still contains a URL or signature is replaced by the failure `url_leak`.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.client
 import json
@@ -42,6 +43,7 @@ import proof  # noqa: E402
 
 STATE = Path.home() / 'ke-archive'
 WORK = STATE / 'work'
+LOCKS = STATE / 'locks'
 E5WIN = STATE / 'bin/e5win'
 FETCH_WORKERS = 32  # a cold object streams at ~40 kB/s, so a unit's clips all fetch at once
 FETCH_ATTEMPTS = 20  # R2 drops a cold read mid-body; each attempt resumes where the last stopped
@@ -302,10 +304,28 @@ def cmd_clean(req: dict) -> dict:
 COMMANDS = dict(build=cmd_build, decide=cmd_decide, stage=cmd_stage, guard=cmd_guard, clean=cmd_clean)
 
 
+# The unit a command works on. One worker process per unit: a call whose ssh died can still be
+# running, and a second call for its unit (a retry, or clean) must not share its scratch.
+UNIT_OF = {'build': lambda r: r['unit']['unit_id'], 'decide': lambda r: r['unit_id'],
+           'stage': lambda r: r['unit_id'], 'clean': lambda r: r['unit_id']}
+
+
+def unit_lock(unit_id: str):
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    f = open(LOCKS / f'{unit_id}.lock', 'w')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise Failure('unit_busy') from None
+    return f
+
+
 def main(argv: list) -> int:
     req = json.load(sys.stdin)
     urls = urls_in(req)
     try:
+        lock = unit_lock(UNIT_OF[argv[0]](req)) if argv[0] in UNIT_OF else None  # noqa: F841 (held until exit)
         reply = COMMANDS[argv[0]](req)
     except Failure as f:
         reply = dict(failure=f.code, clip_id=f.clip_id)
