@@ -529,6 +529,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 HTTP_TIMEOUT_SEC = 120
+# A directory-mode day needs a completed exact stream-day NAS inventory from the
+# last 24 h at enable and at every permit (server cleanupDayInventoryCheck). The
+# runner queues it and waits before enabling, so a missing inventory is never a
+# refused enable or a STOP. The scans are read-only; scope rows queue no restore.
+DAY_INVENTORY_FRESH = '20 hours'
+DAY_INVENTORY_WAIT_SEC = 60 * 60
+DAY_INVENTORY_POLL_SEC = 30
 PSQL_TIMEOUT_SEC = 330  # subprocess.run's wall clock over the whole psql process, its DNS and connect included
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 UNREACHABLE = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN}
@@ -890,6 +897,57 @@ class Runner:
 
     def stream_ready(self, sid, exclusions=FILE_EXCLUSIONS):
         return str(sid) not in (self.status.get(exclusions) or {})
+
+    def write(self, sql, step):
+        """One idempotent write transaction. Never emits SQL, connection strings or stderr."""
+        self.preparer()
+        try:
+            proc = subprocess.run(['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=sqlstate'],
+                input=('BEGIN;' + sql + ';COMMIT;').encode(),
+                env=self.prepare.pg_env(), capture_output=True, timeout=PSQL_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            raise Halt(step + ': psql process timeout') from None
+        except OSError:
+            raise Halt(step + ': psql unavailable') from None
+        if proc.returncode:
+            raise Halt(step + ': database write rejected')
+
+    def day_inventories(self, plan):
+        """Queue and await the exact stream-day NAS inventory each directory-mode unit needs.
+        True when every one is fresh, False when a STOP arrives first."""
+        units = [u for u in plan['units'] if day_mode(u['relative_dir'], u['stream_id'] in self.keep_everything) == 'dir']
+        if not units:
+            return True
+        encoded = base64.b64encode(json.dumps([{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'],
+                                                 'tz': self.timezones[u['stream_id']]} for u in units]).encode()).decode()
+        days = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz
+          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
+          r AS (SELECT DISTINCT c.recording_id rid,u.d FROM u JOIN recordings rec ON rec.account_id=47 AND rec.stream_id=u.sid
+            JOIN recording_clips c ON c.recording_id=rec.id
+            WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
+              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
+          q AS (SELECT r.* FROM r WHERE NOT EXISTS(SELECT 1 FROM nas_day_inventory_units ub WHERE ub.connection_id=13
+            AND ub.recording_id=r.rid AND ub.local_date=r.d AND ub.state='completed'
+            AND ub.completed_at>now()-interval '""" + DAY_INVENTORY_FRESH + """'))"""
+        label = 'runner-day-%d-%s' % (plan['id'], utcnow().strftime('%Y%m%dt%H%M%S'))
+        reason = 'cleanup runner: exact NAS inventory before day plan %d enable (read-only; no restore queued)' % plan['id']
+        self.write(days + " INSERT INTO nas_restore_day_scope(recording_id,local_date,reason) SELECT rid,d,'" + reason
+                   + "' FROM q ON CONFLICT DO NOTHING;" + days + " INSERT INTO nas_day_inventory_units(connection_id,label,recording_id,local_date,max_attempts)"
+                   " SELECT 13,'" + label + "',rid,d,3 FROM q ON CONFLICT DO NOTHING", 'day inventory request')
+        deadline = time.monotonic() + DAY_INVENTORY_WAIT_SEC
+        while True:
+            left = self.query(days + """ SELECT json_build_object('missing',(SELECT count(*) FROM q),
+              'failed',(SELECT count(*) FROM q WHERE EXISTS(SELECT 1 FROM nas_day_inventory_units ub WHERE ub.connection_id=13
+                AND ub.recording_id=q.rid AND ub.local_date=q.d AND ub.label='""" + label + """' AND ub.state='failed')))""",
+                              'day inventory query')
+            if left['missing'] == 0:
+                return True
+            require(left['failed'] == 0, 'stream-day NAS inventory failed')
+            require(time.monotonic() < deadline, 'stream-day NAS inventory did not complete within the hour')
+            if self.stopped():
+                return False
+            self.save('day_inventory', current_day_plan=plan['id'])
+            time.sleep(DAY_INVENTORY_POLL_SEC)
 
     def query(self, sql, step='catalog query'):
         self.preparer()
@@ -2154,6 +2212,8 @@ class Runner:
             p = self.day_plan(pid)
             if self.day_checked(p) is None:
                 continue
+            if not self.day_inventories(p):
+                break
             self.idle()
             self.save('day_enabling', started_day_plan_sha256=p['plan_sha256'])
             if self.stopped() or not self.day_enable(p):

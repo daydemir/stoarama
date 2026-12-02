@@ -2132,6 +2132,7 @@ class FakeDayRunner(FakeRunner):
     def ke_survivors_loaded(self): return True
     def day_pilot_balance(self): return (r.TRIAL_MAX_UNITS, r.TRIAL_MAX_BYTES)
     def day_pick(self): return self.day_picks.pop(0) if self.day_picks else None
+    def day_inventories(self, plan): self.events.append('inventory'); return True
     def finish_health(self): raise AssertionError('the day lane must not read finish health')
     def idle(self): self.events.append('idle')
     def plan(self, pid): return dict(copy.deepcopy(self.p), id=pid)
@@ -2243,6 +2244,29 @@ class DayLoopTests(unittest.TestCase):
             with patch.object(job, 'prepare_stream', side_effect=AssertionError('prepared')):
                 with self.assertRaisesRegex(r.Halt, 'complete GSS roster is not loaded'):
                     r.Runner.day_pick(job)
+
+    def test_a_directory_day_is_inventoried_before_enable(self):
+        # The runner queues the exact stream-day inventory and waits for it, so a
+        # missing inventory is never a refused enable or a STOP.
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW), \
+                patch.object(r.time, 'sleep'):
+            job = FakeDayRunner(root)
+            plan = dict(id=77, units=[dict(relative_dir='f/August/12-Wednesday', local_date='2026-08-12', stream_id=3)])
+            writes, answers = [], [dict(missing=1, failed=0), dict(missing=0, failed=0)]
+            job.write = lambda sql, step: writes.append(sql)
+            job.query = lambda sql, step='': answers.pop(0)
+            job.stopped = lambda: False
+            self.assertTrue(r.Runner.day_inventories(job, plan))
+            self.assertEqual(len(writes), 1)
+            self.assertIn('INSERT INTO nas_restore_day_scope', writes[0])
+            self.assertIn("SELECT 13,'runner-day-77-", writes[0])
+            self.assertEqual(answers, [])
+            answers[:] = [dict(missing=1, failed=1)]
+            with self.assertRaisesRegex(r.Halt, 'inventory failed'):
+                r.Runner.day_inventories(job, plan)
+            # A names-mode unit (KE stream 78, or a flat or collated day) needs none.
+            job.write = job.query = None
+            self.assertTrue(r.Runner.day_inventories(job, dict(id=78, units=[dict(relative_dir='f/August/12-Wednesday', local_date='2026-08-12', stream_id=78)])))
 
     def test_day_activation_needs_the_day_switch(self):
         with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
