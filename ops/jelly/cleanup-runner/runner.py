@@ -101,6 +101,9 @@ _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
 DAY_PLAZA_DIR = re.compile(r'(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)')
+# A collated delivery day: exactly joined/<folder>/<Month>/<DD-Weekday> (server cleanupDayCollated*).
+DAY_COLLATED_DIR = re.compile(r'joined/([^/]+)/(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
+DAY_COLLATED_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[01][0-9]|2[0-3])(?:_dst2)?(?:_part_[0-9]{2})?_[0-9]{6}-[0-9]{6}\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_PLAZA_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_SECONDS = re.compile(r'([1-9][0-9]{9})\.mp4')
 DAY_MILLIS = re.compile(r'([1-9][0-9]{12})\.mp4')
@@ -314,6 +317,8 @@ def day_digest(units):
 
 def day_folder_key(directory):
     parts = directory.split('/')
+    if DAY_COLLATED_DIR.fullmatch(directory):
+        return parts[1]
     if parts[0] == 'joined':
         return None
     return 'recordings/' + parts[1] if parts[0] == 'recordings' and len(parts) > 1 else parts[0]
@@ -339,7 +344,7 @@ def day_file_date(directory, name, zone):
     """Local date a raw media name in directory names, or None (server and client share the rule)."""
     plaza = DAY_PLAZA_DIR.fullmatch(directory)
     if plaza:
-        named = DAY_PLAZA_FILE.fullmatch(name)
+        named = (DAY_COLLATED_FILE if DAY_COLLATED_DIR.fullmatch(directory) else DAY_PLAZA_FILE).fullmatch(name)
         if not named or named.group(2) != plaza.group(1) or named.group(4) != plaza.group(3):
             return None
         day = int(plaza.group(2))
@@ -374,7 +379,7 @@ def day_names_ok(directory, day, tz, names, files, size):
 def day_mode(directory, keep_everything):
     """The permit mode the NAS client requires (cleanup_day_refusal): a non-Keep-Everything plaza
     day directory is directory mode; every other layout is an exact-names list."""
-    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) else 'names'
+    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) and not DAY_COLLATED_DIR.fullmatch(directory) else 'names'
 
 
 def day_verify(plan, windows, timezones, keep_everything, best14, folders, catalog, best14_loaded=None):
@@ -524,6 +529,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 HTTP_TIMEOUT_SEC = 120
+# A directory-mode day needs a completed exact stream-day NAS inventory from the
+# last 24 h at enable and at every permit (server cleanupDayInventoryCheck). The
+# runner queues it and waits before enabling, so a missing inventory is never a
+# refused enable or a STOP. The scans are read-only; scope rows queue no restore.
+DAY_INVENTORY_FRESH = '20 hours'
+DAY_INVENTORY_WAIT_SEC = 60 * 60
+DAY_INVENTORY_POLL_SEC = 30
 PSQL_TIMEOUT_SEC = 330  # subprocess.run's wall clock over the whole psql process, its DNS and connect included
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 UNREACHABLE = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN}
@@ -885,6 +897,57 @@ class Runner:
 
     def stream_ready(self, sid, exclusions=FILE_EXCLUSIONS):
         return str(sid) not in (self.status.get(exclusions) or {})
+
+    def write(self, sql, step):
+        """One idempotent write transaction. Never emits SQL, connection strings or stderr."""
+        self.preparer()
+        try:
+            proc = subprocess.run(['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=sqlstate'],
+                input=('BEGIN;' + sql + ';COMMIT;').encode(),
+                env=self.prepare.pg_env(), capture_output=True, timeout=PSQL_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            raise Halt(step + ': psql process timeout') from None
+        except OSError:
+            raise Halt(step + ': psql unavailable') from None
+        if proc.returncode:
+            raise Halt(step + ': database write rejected')
+
+    def day_inventories(self, plan):
+        """Queue and await the exact stream-day NAS inventory each directory-mode unit needs.
+        True when every one is fresh, False when a STOP arrives first."""
+        units = [u for u in plan['units'] if day_mode(u['relative_dir'], u['stream_id'] in self.keep_everything) == 'dir']
+        if not units:
+            return True
+        encoded = base64.b64encode(json.dumps([{'dir': u['relative_dir'], 'd': u['local_date'], 'sid': u['stream_id'],
+                                                 'tz': self.timezones[u['stream_id']]} for u in units]).encode()).decode()
+        days = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz
+          FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
+          r AS (SELECT DISTINCT c.recording_id rid,u.d FROM u JOIN recordings rec ON rec.account_id=47 AND rec.stream_id=u.sid
+            JOIN recording_clips c ON c.recording_id=rec.id
+            WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
+              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
+          q AS (SELECT r.* FROM r WHERE NOT EXISTS(SELECT 1 FROM nas_day_inventory_units ub WHERE ub.connection_id=13
+            AND ub.recording_id=r.rid AND ub.local_date=r.d AND ub.state='completed'
+            AND ub.completed_at>now()-interval '""" + DAY_INVENTORY_FRESH + """'))"""
+        label = 'runner-day-%d-%s' % (plan['id'], utcnow().strftime('%Y%m%dt%H%M%S'))
+        reason = 'cleanup runner: exact NAS inventory before day plan %d enable (read-only; no restore queued)' % plan['id']
+        self.write(days + " INSERT INTO nas_restore_day_scope(recording_id,local_date,reason) SELECT rid,d,'" + reason
+                   + "' FROM q ON CONFLICT DO NOTHING;" + days + " INSERT INTO nas_day_inventory_units(connection_id,label,recording_id,local_date,max_attempts)"
+                   " SELECT 13,'" + label + "',rid,d,3 FROM q ON CONFLICT DO NOTHING", 'day inventory request')
+        deadline = time.monotonic() + DAY_INVENTORY_WAIT_SEC
+        while True:
+            left = self.query(days + """ SELECT json_build_object('missing',(SELECT count(*) FROM q),
+              'failed',(SELECT count(*) FROM q WHERE EXISTS(SELECT 1 FROM nas_day_inventory_units ub WHERE ub.connection_id=13
+                AND ub.recording_id=q.rid AND ub.local_date=q.d AND ub.label='""" + label + """' AND ub.state='failed')))""",
+                              'day inventory query')
+            if left['missing'] == 0:
+                return True
+            require(left['failed'] == 0, 'stream-day NAS inventory failed')
+            require(time.monotonic() < deadline, 'stream-day NAS inventory did not complete within the hour')
+            if self.stopped():
+                return False
+            self.save('day_inventory', current_day_plan=plan['id'])
+            time.sleep(DAY_INVENTORY_POLL_SEC)
 
     def query(self, sql, step='catalog query'):
         self.preparer()
@@ -1766,14 +1829,24 @@ class Runner:
             JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
             WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
               AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
+          o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
+              (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
+                OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
+                OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids))) held
+            FROM u JOIN recording_collation_outputs o ON left('joined/'||o.nas_relative_path,length(u.dir)+1)=u.dir||'/'
+              AND strpos(substr('joined/'||o.nas_relative_path,length(u.dir)+2),'/')=0
+            JOIN recording_collation_hours h ON h.id=o.collation_hour_id JOIN recordings r ON r.id=h.recording_id AND r.stream_id=u.sid
+            WHERE u.dir LIKE 'joined/%' AND o.start_at>=u.d::timestamp AT TIME ZONE u.tz AND o.start_at<(u.d+1)::timestamp AT TIME ZONE u.tz),
           """ + self.ke_name_copies() + """,
           s AS (SELECT n.dir,n.d,n.name,(count(k.object_key)=1 AND coalesce(bool_and(k.live),false)) live,
               coalesce(bool_or(k.cat_sha<>k.nas_sha),false) mismatch,
               (count(k.object_key)=1 AND coalesce(bool_and(k.cat_sha ~ '^[0-9a-f]{64}$' AND k.nas_sha ~ '^[0-9a-f]{64}$'),false)) hashed
             FROM n LEFT JOIN k ON k.dir=n.dir AND k.d=n.d AND k.name=n.name GROUP BY n.dir,n.d,n.name)
           SELECT coalesce(json_agg(json_build_object('relative_dir',u.dir,'local_date',u.d::text,
-            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held_base(c.id,u.ke)),
-            'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside),
+            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held_base(c.id,u.ke))
+              +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.held),
+            'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside)
+              +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
             'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
             'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
@@ -2139,6 +2212,8 @@ class Runner:
             p = self.day_plan(pid)
             if self.day_checked(p) is None:
                 continue
+            if not self.day_inventories(p):
+                break
             self.idle()
             self.save('day_enabling', started_day_plan_sha256=p['plan_sha256'])
             if self.stopped() or not self.day_enable(p):

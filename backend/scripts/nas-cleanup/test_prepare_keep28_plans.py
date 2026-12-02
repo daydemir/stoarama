@@ -341,6 +341,27 @@ class DayPlanTests(unittest.TestCase):
         self.assertEqual(self.units(self.policy[3], self.facts(clip(out), held_dirs=[units[0]['relative_dir']])), [])
         self.assertEqual(self.units(self.policy[3], dict(self.facts(clip(out)), keep20_active=False)), [])
 
+    def test_a_collated_day_names_its_acknowledged_outputs(self):
+        def out(date, part, size=100, held=False, folder='99991_asia_japan_tokyo_shinjuku9', present=True):
+            raw = clip(date, folder=folder)
+            directory, name = raw[0].rsplit('/', 1)
+            name = name.replace('_hour_103000.mp4', '_hour_10_part_%02d_103000-104000.mp4' % part)
+            return ['joined/' + directory + '/' + name, raw[1], raw[2], held, size, part, present]
+        d = self.d(2026, 9, 12)
+        units = self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, 50), out(self.d(2026, 9, 20), 3)]))
+        self.assertEqual([(u['relative_dir'], u['local_date'], u['files'], u['bytes']) for u in units],
+                         [('joined/99991_asia_japan_tokyo_shinjuku9/September/12-Saturday', '2026-09-12', 2, 150)])
+        self.assertEqual([n['size_bytes'] for n in units[0]['names']], [100, 50])
+        # A held output keeps the whole day; another folder's or a nested path never qualifies.
+        self.assertEqual(self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, held=True)])), [])
+        nested = out(d, 1)
+        nested[0] = nested[0].replace('shinjuku9/', 'shinjuku9/x/')
+        self.assertEqual(self.units(self.policy[3], self.facts(collated=[nested])), [])
+        # An output not on the NAS is not named, but its hold still keeps the day.
+        units = self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, present=False)]))
+        self.assertEqual([(u['files'], u['bytes']) for u in units], [(1, 100)])
+        self.assertEqual(self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, held=True, present=False)])), [])
+
     def test_a_flat_directory_names_its_exact_media(self):
         # A flat recordings/<id> directory holds every day of its recording, so the
         # unit is names mode and lists exactly the inventoried media of its day.
