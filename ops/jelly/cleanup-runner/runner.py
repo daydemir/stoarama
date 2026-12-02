@@ -94,6 +94,9 @@ DAY_MAX_UNITS = 1000
 # Streams skipped after an evidenced atomic admission 409, kept per mode: a per-file
 # refusal (e.g. a source hold) never skips a stream's day plans, nor the reverse.
 FILE_EXCLUSIONS, DAY_EXCLUSIONS = 'excluded_streams', 'day_excluded_streams'
+# Partial day units an operator named for reconciliation (reconcile_day_unit.py); see day_accounted_sql.
+DAY_RECONCILED = 'day_reconciled_units'
+DAY_INVENTORY_LABEL = re.compile('[a-z0-9][a-z0-9._-]{0,79}')  # nas_day_inventory_units.label's CHECK
 EXCLUSIONS = (FILE_EXCLUSIONS, DAY_EXCLUSIONS)
 DAY_TERMINAL = {'deleted', 'refused', 'client_refused', 'retired'}
 # SQL CTEs over u (dir, d, sid, names): n, one row per Keep Everything name; k, each name's catalogued clips of
@@ -481,22 +484,64 @@ def day_absent(u):
             and all(receipts[0].get(k) == 0 for k in ('media_files', 'media_bytes', 'sidecar_files', 'sidecar_bytes')))
 
 
-def day_unfinished(u):
+def day_accounted_sql(unit_id, plan_id, plan_sha256, label):
+    """True only while a names-mode partial unit is accounted for file by file: the plan still has this
+    digest; the unit had exactly one permit and its one receipt is a partial with no refusal (a names
+    receipt counts every permitted name absent at that time, cumulative across attempts, so one attempt
+    keeps the arithmetic exact); and the completed day inventory `label` of the unit's stream-day, leased
+    by the server after the receipt (updated_at, server clocks on both sides), lists every permitted name
+    the receipt did not count at its permitted size (at least one, so the directory was read) and lacks
+    the rest, whose count and bytes equal the receipt's media exactly. A listed name at another size, a
+    directory-mode unit (no names) or any other mismatch is False. The inventory sees media only, never
+    sidecars; closing deletes nothing. Closing retires the unit and moves updated_at, so after a close
+    the proof no longer holds and an interrupted close STOPs for review. Read-only; the inputs are
+    validated ownership state (initialize)."""
+    return f"""SELECT to_json(EXISTS(SELECT 1 FROM nas_cleanup_day_units d
+ JOIN nas_cleanup_day_plans p ON p.id=d.plan_id AND p.plan_sha256='{plan_sha256}'
+ JOIN recordings r ON r.stream_id=d.stream_id
+ JOIN nas_day_inventory_units i ON i.recording_id=r.id AND i.local_date=d.local_date AND i.connection_id=p.connection_id
+  AND i.label='{label}' AND i.state='completed' AND i.leased_at>d.updated_at
+ CROSS JOIN LATERAL (SELECT count(*) n, count(f.relative_path) listed,
+   count(*) FILTER (WHERE f.size_bytes=(x->>'size_bytes')::bigint) present,
+   count(*) FILTER (WHERE f.relative_path IS NULL) absent,
+   coalesce(sum((x->>'size_bytes')::bigint) FILTER (WHERE f.relative_path IS NULL),0) absent_bytes
+  FROM jsonb_array_elements(d.names) x
+  LEFT JOIN nas_day_inventory_files f ON f.unit_id=i.id AND f.kind='raw' AND f.relative_path=d.relative_dir||'/'||(x->>'name')) a
+ CROSS JOIN LATERAL (SELECT count(*) n, sum((rc->>'media_files')::bigint) files, sum((rc->>'media_bytes')::bigint) bytes,
+   bool_and(rc->>'outcome'='partial' AND rc->>'refusal'='') partial
+  FROM jsonb_array_elements(d.receipts) rc) c
+ WHERE d.id={int(unit_id)} AND d.plan_id={int(plan_id)} AND d.state IN ('pending','retired')
+  AND d.attempt=1 AND c.n=1 AND c.partial
+  AND a.n=d.files AND a.listed=a.present AND a.present>0 AND a.present+a.absent=a.n
+  AND a.absent=c.files AND a.absent_bytes=c.bytes))"""
+
+
+def day_reconciled(u, reconciled):
+    """A partial unit an operator reconciled (DAY_RECONCILED) and whose evidence holds (Runner.day_reconciled,
+    day_accounted_sql): every receipt is a partial with no refusal. A refusal or an unreceipted permit never is."""
+    receipts = u.get('receipts') or []
+    return (u['unit_id'] in reconciled and u['state'] in ('pending', 'retired') and len(receipts) > 0
+            and all(rc.get('outcome') == 'partial' and rc.get('refusal') == '' for rc in receipts))
+
+
+def day_unfinished(u, reconciled):
     """A permitted unit whose receipts leave the server's day-lane halt standing (nasCleanupDayHaltSQL):
-    not deleted, not an absent refusal, and not a swap refused at its re-check (the swap lane's own halt).
-    Closing its plan would lift that halt, so no plan holding one is ever closed."""
+    not deleted, not an absent refusal, not a swap refused at its re-check (the swap lane's own halt),
+    and not a partial an operator reconciled. Closing its plan would lift that halt, so no plan holding
+    one is ever closed."""
     return u['attempt'] > 0 and not (u['state'] == 'deleted' or u['state'] == 'client_refused' and day_absent(u)
-                                     or u['state'] == 'refused' and (u.get('refusal') or '').startswith(DAY_SWAP_HALT_REFUSAL))
+                                     or u['state'] == 'refused' and (u.get('refusal') or '').startswith(DAY_SWAP_HALT_REFUSAL)
+                                     or day_reconciled(u, reconciled))
 
 
-def day_state(plan, now):
+def day_state(plan, now, reconciled):
     units = plan['units']
     if any(u['state'] == 'client_refused' for u in units):
         # The NAS client disagreed with a server permit: an anomaly, unless every
         # unit ever permitted either finished deleting or was refused only for an
         # absent directory or name (nothing to delete). A partial, in-flight or
         # otherwise refused unit beside it keeps the anomaly.
-        return 'absent' if all(day_absent(u) if u['state'] == 'client_refused' else not day_unfinished(u)
+        return 'absent' if all(day_absent(u) if u['state'] == 'client_refused' else not day_unfinished(u, reconciled)
                                for u in units) else 'anomaly'
     if plan['mode'] == 'retired' or all(u['state'] in DAY_TERMINAL for u in units):
         return 'done'
@@ -769,7 +814,14 @@ class Runner:
                                     and isinstance(v.get('label'), str)
                                     for k, v in status.get(key, {}).items())
                             for key in EXCLUSIONS)
-                    and isinstance(status.get('deferred_streams', {}), dict),
+                    and isinstance(status.get('deferred_streams', {}), dict)
+                    and isinstance(status.get(DAY_RECONCILED, {}), dict)
+                    and all(re.fullmatch('[1-9][0-9]*', k) and isinstance(v, dict) and v.get('unit_id') == int(k)
+                            and type(v.get('plan_id')) is int and v['plan_id'] > 0
+                            and isinstance(v.get('plan_sha256'), str) and re.fullmatch('[0-9a-f]{64}', v['plan_sha256'])
+                            and isinstance(v.get('inventory_label'), str) and DAY_INVENTORY_LABEL.fullmatch(v['inventory_label'])
+                            and all(isinstance(v.get(f), str) and v[f].strip() and len(v[f]) <= 2048 for f in ('reason', 'operator', 'at'))
+                            for k, v in status.get(DAY_RECONCILED, {}).items()),
                     'invalid ownership state')
         except Exception:
             raise Halt('execution ownership unreadable; unknown enabled plan; owner review required') from None
@@ -1861,6 +1913,14 @@ class Runner:
             self.monitor(pid)
         self.save('stopped')
 
+    def day_reconciled(self, p):
+        """The plan's units an operator named (DAY_RECONCILED) whose file-by-file evidence holds now in the
+        server's records (day_accounted_sql); an entry alone reconciles nothing."""
+        return frozenset(v['unit_id'] for v in (self.status.get(DAY_RECONCILED) or {}).values()
+                         if v['plan_id'] == p['id'] and v['plan_sha256'] == p['plan_sha256']
+                         and self.query(day_accounted_sql(v['unit_id'], p['id'], v['plan_sha256'], v['inventory_label']),
+                                        'day reconciliation evidence') is True)
+
     def day_plan(self, pid):
         p = self.api('GET', 'day-plans/' + str(int(pid)))
         require(p['id'] == pid, 'day plan identity differs')
@@ -2241,11 +2301,12 @@ class Runner:
             p = self.day_plan(pid)
             # A plan is one lane's; it runs while that lane's own switch stays on.
             lane = 'ke_day_deletion_enabled' if p['units'][0]['stream_id'] in self.keep_everything else 'day_deletion_enabled'
-            if day_state(p, utcnow()) != 'running' or p.get(lane) is not True:
+            reconciled = self.day_reconciled(p)
+            if day_state(p, utcnow(), reconciled) != 'running' or p.get(lane) is not True:
                 self.day_finish(p)
                 return
             progress = [(u['state'], u['attempt'], len(u.get('receipts') or [])) for u in p['units']]
-            if progress != seen or any(day_unfinished(u) for u in p['units']):
+            if progress != seen or any(day_unfinished(u, reconciled) for u in p['units']):
                 seen, since = progress, time.monotonic()
             elif time.monotonic() - since >= DAY_STALL_SEC:
                 # Only a swap left open pauses the stream's swaps (saved, so a restart
@@ -2264,7 +2325,8 @@ class Runner:
 
     def day_finish(self, p):
         """Pause, let live permits expire with their receipts, then close."""
-        pid, state = p['id'], day_state(p, utcnow())
+        pid = p['id']
+        state = day_state(p, utcnow(), self.day_reconciled(p))
         if p['mode'] == 'enabled':
             self.day_control(pid, 'control', {'plan_sha256': p['plan_sha256'], 'mode': 'paused',
                              'reason': 'completed: all directory-days finished' if state == 'done' else 'day cleanup ' + state}, 'paused')
@@ -2276,12 +2338,13 @@ class Runner:
             require(time.monotonic() < deadline, 'day permits did not drain; owner reconciliation needed')
             time.sleep(30)
         require(p['plan_sha256'] == self.status.get('started_day_plan_sha256', p['plan_sha256']), 'day plan digest differs')
-        state = day_state(p, utcnow())
+        reconciled = self.day_reconciled(p)  # re-proved once permits drained
+        state = day_state(p, utcnow(), reconciled)
         require(state != 'anomaly', 'NAS client refused a permitted directory-day; owner review required')
         # Every close path (done, stopped, expired, stalled, a restart): a permitted
         # unit that neither deleted nor was refused absent or as a swap keeps the
         # server's lane halt, so it STOPs for the owner instead of a close.
-        require(not any(day_unfinished(u) for u in p['units']), 'a permitted day unit did not finish; owner review required')
+        require(not any(day_unfinished(u, reconciled) for u in p['units']), 'a permitted day unit did not finish; owner review required')
         excluded = dict(self.status.get(DAY_EXCLUSIONS) or {})
         if state == 'absent':
             # The NAS differs from the catalogue for this stream: its day lane
@@ -2297,7 +2360,7 @@ class Runner:
                                       'reason': 'Day cleanup %s; never-permitted directory-days are replanned.' % state}, 'retired')
             require(closed['id'] == pid and closed['mode'] == 'retired', 'day close was not confirmed')
         final = self.day_plan(pid)
-        require(final['mode'] == 'retired' and day_state(final, utcnow()) == ('absent' if state == 'absent' else 'done'),
+        require(final['mode'] == 'retired' and day_state(final, utcnow(), reconciled) == ('absent' if state == 'absent' else 'done'),
                 'closed day plan differs; owner review required')
         self.save('day_batch_complete', current_day_plan=None, started_day_plan_sha256=None,
                   day_deleted_files=final['deleted_media_files'], day_deleted_bytes=final['deleted_media_bytes'])
