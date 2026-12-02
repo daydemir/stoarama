@@ -83,8 +83,9 @@ plan, so the relay keeps a public IP that only CloudFront can reach. Sources:
 relay token) live only in in-memory files (`memfd`), and frpc runs from them. No path under `/state`
 or `/clips` is created, changed or removed.
 
-**What "stop" means.** The 10-minute deadline makes the NAS refuse new requests. Switching to `off`
-or `check` also kills frpc, which cuts every origin transfer in flight. Neither stops CloudFront from
+**What "stop" means.** Switching to `off` or `check`, or 10 minutes without a confirmed switch, makes
+the NAS refuse new requests and cut every transfer in flight within one 8 MiB chunk, even if frpc
+could not be killed. `off` and `check` also kill frpc. Neither stops CloudFront from
 delivering bytes it has already fetched or cached: revoking those takes a CloudFront invalidation.
 
 **Off by default, one switch.** The API env `NAS_DELIVERY_SERVE_MODE` is `off` (default), `check`

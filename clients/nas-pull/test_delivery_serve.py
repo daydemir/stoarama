@@ -147,6 +147,30 @@ class ServerTests(DeliveryServeTestCase):
         connection.close()
         return response, data
 
+    def test_switching_off_cuts_a_transfer_in_flight(self):
+        big = os.urandom(32 * 1024 * 1024)
+        (self.clips / "joined/big.mp4").write_bytes(big)
+        sha = hashlib.sha256(big).hexdigest()
+        self.delivery.files = dict(self.delivery.files, **{"big.mp4": pull.DeliveryFile("joined/big.mp4", len(big), sha)})
+        self.before = snapshot(self.clips)
+        with mock.patch.object(pull, "DELIVERY_SEND_CHUNK", 64 * 1024):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request("GET", "/v1/%s/big.mp4" % sha)
+            response = connection.getresponse()
+            received = len(response.read(1024 * 1024))
+            self.delivery.serve_until = 0.0  # the switch loop's off
+            try:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+            except http.client.IncompleteRead as short:
+                received += len(short.partial)
+            connection.close()
+        self.assertEqual(response.status, 200)
+        self.assertLess(received, len(big) // 2)
+
     def test_binds_loopback_only(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
 
@@ -300,13 +324,15 @@ class MemoryTunnelLinuxTests(unittest.TestCase):
 
 
 class LoopTests(DeliveryServeTestCase):
-    def run_loop(self, settings, mapped=None, frpc=None, polls=1):
+    def run_loop(self, settings, mapped=None, frpc=None, polls=1, on_wait=None):
         stop = threading.Event()
         logs = []
         waits = []
 
         def wait(_seconds):
             waits.append(1)
+            if on_wait is not None:
+                on_wait(len(waits))
             if len(waits) >= polls:
                 stop.set()
             return stop.is_set()
@@ -382,14 +408,38 @@ class LoopTests(DeliveryServeTestCase):
             started.append(real_popen(["sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
             return started[-1]
 
+        closed_after_off = []
+
+        def on_wait(poll):
+            if poll == 2:  # right after the off poll, before the loop's final cleanup
+                closed_after_off.append(servers[0].socket.fileno() == -1)
+                closed_after_off.append(started[0].poll() is not None)
+
         relay = {"mode": "serve", "relay": {"addr": "relay.example.org:7000", "token": TOKEN}}
         with mock.patch.object(pull, "stop_stale_frpc", side_effect=scan), mock.patch.object(pull, "DeliveryServer", side_effect=server), \
                 mock.patch.object(pull, "frpc_process", side_effect=frpc_process):
-            logs = self.run_loop([relay, {"mode": "off"}], frpc=lambda name, data: os.open(os.devnull, os.O_RDONLY), polls=2)
+            logs = self.run_loop([relay, {"mode": "off"}], frpc=lambda name, data: os.open(os.devnull, os.O_RDONLY), polls=2, on_wait=on_wait)
         self.assertEqual(events[:2], ["scan", "server"])  # stale tunnels go before the server opens
         self.assertIn(("ERROR", "delivery-serve off failed: scan refused"), logs)
-        self.assertEqual(servers[0].socket.fileno(), -1)  # closed despite the failed scan
-        self.assertIsNotNone(started[0].poll())
+        self.assertEqual(closed_after_off, [True, True])  # server closed and tunnel stopped despite the failed scan
+
+
+class DeliveryServeStopTests(DeliveryServeTestCase):
+    def test_a_tunnel_that_fails_to_stop_is_dropped_for_the_stale_scan(self):
+        serve = pull.DeliveryServe(self.cfg)
+        serve.tunnel, serve.relay = mock.Mock(**{"terminate.side_effect": OSError("refused"), "poll.return_value": None}), ("relay:7000", TOKEN)
+        serve.server = mock.Mock()
+        with mock.patch.object(pull, "stop_stale_frpc"), self.assertRaises(OSError):
+            serve.stop()
+        self.assertEqual((serve.tunnel, serve.relay, serve.server), (None, None, None))  # a restart is not blocked
+
+    def test_a_failed_shutdown_still_closes_the_socket(self):
+        serve = pull.DeliveryServe(self.cfg)
+        server = serve.server = mock.Mock(**{"shutdown.side_effect": RuntimeError("stuck")})
+        with mock.patch.object(pull, "stop_stale_frpc"), self.assertRaises(RuntimeError):
+            serve.stop()
+        server.server_close.assert_called_once_with()
+        self.assertIsNone(serve.server)
 
 
 if __name__ == "__main__":

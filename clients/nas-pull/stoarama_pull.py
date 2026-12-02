@@ -53720,6 +53720,7 @@ DELIVERY_SERVE_POLL_SEC = 120
 DELIVERY_SERVE_CONFIRM_SEC = 600  # serving stops when the switch goes unconfirmed this long
 DELIVERY_MAP_REFRESH_SEC = 3600
 DELIVERY_MAP_READ_LIMIT = 64 * 1024 * 1024
+DELIVERY_SEND_CHUNK = 8 * 1024 * 1024  # each chunk rechecks the deadline, so off cuts transfers in flight
 DELIVERY_SERVE_PORT = 18787
 DELIVERY_RELAY_REMOTE_PORT = 8080
 DELIVERY_URL = re.compile(r"/v1/([0-9a-f]{64})/([^?#]+)(?:\?[^#]*)?")
@@ -53911,7 +53912,15 @@ class DeliveryRequestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if body:
                 self.wfile.flush()
-                self.connection.sendfile(source, start, end - start + 1)
+                offset, remaining = start, end - start + 1
+                while remaining:
+                    if time.monotonic() >= self.server.delivery.serve_until:
+                        self.close_connection = True  # switched off or unconfirmed mid-transfer: cut it short
+                        return
+                    sent = os.sendfile(self.connection.fileno(), source.fileno(), offset, min(remaining, DELIVERY_SEND_CHUNK))
+                    if sent == 0:
+                        raise ConnectionError("delivery file ended early")
+                    offset, remaining = offset + sent, remaining - sent
 
 
 class DeliveryServer(http.server.ThreadingHTTPServer):
@@ -54059,26 +54068,28 @@ class DeliveryServe:
                 log("WARN", "delivery-serve frpc: %s" % line.decode("utf-8", "replace").replace(token, "[REDACTED]").strip()[:500])
 
     def stop_tunnel(self):
-        if self.tunnel is None:
+        # Drop the reference first: a tunnel this fails to stop is still our child, so the stale scan gets it.
+        tunnel, self.tunnel, self.relay = self.tunnel, None, None
+        if tunnel is None:
             return
-        self.tunnel.terminate()
+        tunnel.terminate()
         try:
-            self.tunnel.wait(10)
+            tunnel.wait(10)
         except subprocess.TimeoutExpired:
-            self.tunnel.kill()
-            self.tunnel.wait()
-        self.tunnel = None
-        self.relay = None
+            tunnel.kill()
+            tunnel.wait()
 
     def stop(self):
         try:
             self.stop_tunnel()
             stop_stale_frpc()
         finally:  # the server closes even when tunnel cleanup fails
-            if self.server is not None:
-                self.server.shutdown()
-                self.server.server_close()
-                self.server = None
+            server, self.server = self.server, None
+            if server is not None:
+                try:
+                    server.shutdown()
+                finally:
+                    server.server_close()
 
 
 def fetch_delivery_map(cfg):
