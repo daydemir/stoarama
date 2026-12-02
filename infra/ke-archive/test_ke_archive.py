@@ -111,28 +111,20 @@ class MeasuredRuleTests(unittest.TestCase):
     def test_bounds_recorded_in_every_proof_reproduce_from_the_labelled_set(self):
         prevalence_upper = 0.00214764
         rows = labelled()
-
-        def bound(keep):
-            sk = [r for r in rows if r[0] != 'ctrl' and keep(r[2])]
-            ct = [r for r in rows if r[0] == 'ctrl' and keep(r[2])]
-            sj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in sk)
-            cj = sum(e5.screen(r[3], r[2], True) is None if keep is not ALL else r[3] for r in ct)
-            return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
-        self.assertEqual(bound(ALL), ke_archive.JOIN_AUTHORITY['approved_bound']['per_join_upper_pct'])
         sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
-        sj, cj = (sum(e5.screen(r[3], r[2], True) is None for r in x) for x in (sk, ct))
-        self.assertEqual((sj, len(sk), cj, len(ct)), (88, 414, 37, 47))
-        unconditioned, conditioned = (b['per_join_upper_pct'] for b in ke_archive.JOIN_AUTHORITY['rule_bounds'])
-        self.assertEqual(round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6), unconditioned)
-        self.assertEqual(bound(lambda v: v != 'overlap'), conditioned)
-        self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], pins.sha256_file(e5.__file__))
+
+        def bound(joined, expected_counts):
+            sj, cj = (sum(map(joined, x)) for x in (sk, ct))
+            self.assertEqual((sj, len(sk), cj, len(ct)), expected_counts)
+            return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
+        authority = ke_archive.JOIN_AUTHORITY
+        self.assertEqual(bound(lambda r: e5.screen(r[3], r[2], True) is None, (88, 414, 37, 47)),
+                         authority['rule_bound']['per_join_upper_pct'])
+        self.assertEqual(bound(lambda r: r[3], (102, 414, 46, 47)), authority['approved_bound']['per_join_upper_pct'])
+        self.assertEqual(authority['rule_source_sha256'], pins.sha256_file(e5.__file__))
 
 
 TOOLS = dict(dict.fromkeys(ke_archive.INSTRUMENT, 'x'), e5_sha256=ke_archive.JOIN_AUTHORITY['rule_source_sha256'])
-
-
-def ALL(verdict):
-    return True
 
 
 def _nominated(seam):

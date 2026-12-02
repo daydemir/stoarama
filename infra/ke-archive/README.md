@@ -42,10 +42,10 @@ file per local hour comes out, and real gaps stay separate files.
    102); a nominated `jump` or `low_motion` seam stays joinable (Deniz, Nov 26:
    "safety is important not to stitch things that are actually skips in time..
    but otherwise do relaly want things as stitched as possible"; Nov 30: "Stitch
-   anyway"). Every proof records the rule's source SHA-256, the approved pooled
-   0.067476%, and this rule's two bounds with their methods: 0.080094% with
-   unconditioned controls (conservative) and 0.062078% by README §3's
-   conditioned method. A worker whose `e5.py` differs from that SHA-256 halts
+   anyway"). Every proof records the rule's source SHA-256, this rule's bound of
+   0.080094% per join (all 414 skips and 47 controls, overlap and unknown
+   split), and the approved pooled 0.067476% for reference, each with its
+   method. A worker whose `e5.py` differs from that SHA-256 halts
    the run.
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).

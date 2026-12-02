@@ -100,20 +100,15 @@ JOIN_AUTHORITY = {
               'Nov 26: "safety is important not to stitch things that are actually skips in time.. but otherwise do '
               'relaly want things as stitched as possible"',
     'scope': 'KE archive only; not delivery, not Best-14',
-    # Every bound with its method; all three are reproduced from the labelled set by the tests.
+    # Both bounds with their methods, each reproduced from the labelled set by the tests.
+    'rule_bound': {'per_join_upper_pct': 0.080094,
+                   'method': 'this rule on all 414 skips and 47 controls, overlap and unknown split (Mooney b2): '
+                             'skips 88/414 joined (CP95 upper 24.83%), controls 37/47 (CP95 lower 66.59%), '
+                             'prevalence upper 0.214764%'},
     'approved_bound': {'per_join_upper_pct': 0.067476,
-                       'method': 'approved pooled E5 rule as measured (join = nomination; PLAN 337): skips 102/414 '
-                                 'joined (CP95 upper 28.3712%), controls 46/47 (CP95 lower 90.2999%), prevalence '
-                                 'upper 0.214764%'},
-    'rule_bounds': [
-        {'per_join_upper_pct': 0.080094,
-         'method': 'unconditioned controls (conservative; Mooney b2): skips 88/414 joined (CP95 upper 24.83%), '
-                   'controls 37/47 (CP95 lower 66.59%), prevalence upper 0.214764%'},
-        {'per_join_upper_pct': 0.062078,
-         'method': 'README section 3, conditioned on the kept verdicts: skips 88/385 joined (CP95 upper 26.6571%), '
-                   'controls 37/37 (CP95 lower 92.2225%), prevalence upper 0.214764%; assumes skips and controls are '
-                   'non-overlap at the same rate (93.0% vs 78.7% observed)'},
-    ],
+                       'method': 'reference: approved pooled E5 rule as measured (join = nomination; PLAN 337): '
+                                 'skips 102/414 joined (CP95 upper 28.3712%), controls 46/47 (CP95 lower 90.2999%), '
+                                 'prevalence upper 0.214764%'},
     'per_stream_rate_measured': False,
 }
 NON_ACTIONS = ['no DB write or registration', 'no K v4 row', 'no NAS change', 'no raw retirement or delete',
