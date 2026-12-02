@@ -4,10 +4,11 @@
 Runs on a droplet beside R2. Reads one JSON request on stdin, prints one JSON reply on stdout.
 
   build   {unit, sources: {clip_id: capability}}
+          refuse (UNREGISTERED) unless this machine is a registered E5 instrument (instruments.py),
           fetch every clip by its presigned exact GET (size and SHA-256 must equal the catalog),
           decide every seam with the pinned E5 chain, build and prove each multi-clip group.
           The unit's work dir stays for stage. Reply: {seams, groups, parts, tools}.
-  decide  {clips, pairs, sources}   parity only: E5 on exactly these clip pairs, nothing built.
+  identify {}   this machine's E5 instrument fingerprint and the registered instrument it is, if any.
   stage   {unit_id, parts: [{file, size_bytes, sha256, create, readback}]}
           one create-only PUT per part, then a full streamed GET read-back.
   guard   {fresh_hex, fresh_create, fixed_hex, fixed_create, fixed_stale, fixed_readback, create_fixed}
@@ -25,7 +26,6 @@ import hashlib
 import http.client
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e5  # noqa: E402
+import instruments  # noqa: E402
 import pins  # noqa: E402
 import proof  # noqa: E402
 
@@ -51,6 +52,7 @@ CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
 SOURCE_REFUSALS = ('source_gone', 'source_identity')
+UNREGISTERED = 'unregistered_instrument'  # this machine is no registered E5 instrument: the run halts
 
 
 class Failure(Exception):
@@ -158,15 +160,16 @@ def fresh(unit_id: str) -> Path:
     return work
 
 
-def sha256_of(path) -> str:
-    return pins.sha256_file(shutil.which(path) or path)
-
-
 def tools(cj) -> dict:
+    """The registered instrument deciding on this machine, checked at every unit start: its id, fingerprint, FFmpeg
+    version and code revision. A machine that is no registered instrument decides nothing (unregistered_instrument)."""
+    fp = instruments.fingerprint(cj.FFMPEG, cj.FFPROBE, E5WIN, e5.__file__)
+    try:
+        inst = instruments.identify(fp)
+    except instruments.Unregistered:
+        raise Failure(UNREGISTERED) from None
     version = subprocess.run([cj.FFMPEG, '-version'], capture_output=True, text=True).stdout.splitlines()[0]
-    return dict(platform=f'{platform.system()}-{platform.machine()}', ffmpeg_version=version,
-                ffmpeg_sha256=sha256_of(cj.FFMPEG), ffprobe_sha256=sha256_of(cj.FFPROBE),
-                e5win_sha256=pins.sha256_file(E5WIN), e5_sha256=pins.sha256_file(e5.__file__), revision=(pins.ROOT / 'REVISION').read_text().strip())
+    return dict(fp, instrument=inst.value, ffmpeg_version=version, revision=(pins.ROOT / 'REVISION').read_text().strip())
 
 
 def build_unit(cj, classifier, e5win: str, clips: list, paths: dict, work: str) -> tuple:
@@ -194,14 +197,15 @@ def build_unit(cj, classifier, e5win: str, clips: list, paths: dict, work: str) 
 
 
 def loaded():
+    """The pinned E5 chain; e5win and the tools are checked by tools(), as part of the instrument."""
     cj, runner = pins.load()
-    pins.check_e5win(E5WIN)
     return cj, e5.Classifier(runner)
 
 
 def cmd_build(req: dict) -> dict:
     unit = req['unit']
     cj, classifier = loaded()
+    identity = tools(cj)  # before anything is fetched
     work = fresh(unit['unit_id'])
     started = time.monotonic()
     paths = fetch_all(req['sources'], unit['clips'], work)
@@ -210,30 +214,19 @@ def cmd_build(req: dict) -> dict:
     for p in paths.values():
         os.remove(p)  # sources are no longer needed; the parts stay for stage
     parts = [dict(members=g, verify=v, file=os.path.basename(out), **file_identity(out)) for g, out, v in built]
-    return dict(seams=seams, groups=gs, parts=parts, tools=dict(tools(cj), cpus=os.cpu_count()),
+    return dict(seams=seams, groups=gs, parts=parts, tools=dict(identity, cpus=os.cpu_count()),
                 seconds=dict(seconds, fetch=round(fetched, 1)))
 
 
-def cmd_decide(req: dict) -> dict:
-    """Parity: the pinned E5 chain on exactly the given pairs, without the metadata gate."""
-    cj, classifier = loaded()
-    work = fresh(req['unit_id'])
+def cmd_identify(req: dict) -> dict:
+    """This machine's fingerprint and the registered instrument it is (None: it must not decide)."""
+    cj, _ = pins.load()
+    fp = instruments.fingerprint(cj.FFMPEG, cj.FFPROBE, E5WIN, e5.__file__)
     try:
-        paths = fetch_all(req['sources'], req['clips'], work)
-        by_id = {c['clip_id']: c for c in req['clips']}
-        with ThreadPoolExecutor(os.cpu_count()) as pool:
-            windows = list(pool.map(lambda p: e5.window(cj, str(E5WIN), paths[p[0]], paths[p[1]]), req['pairs']))
-        out = []
-        for (a, b), w in zip(req['pairs'], windows):
-            if 'match' not in w:
-                out.append(dict(prev_clip_id=a, next_clip_id=b, verdict=None, nominal_join=False, unavailable=True))
-                continue
-            d = classifier.decide(e5.classifier_row(by_id[a], by_id[b], dict(w['match'])))
-            out.append(dict(prev_clip_id=a, next_clip_id=b, verdict=w['match'].get('verdict'),
-                            nominal_join=bool(d.get('nomination')), frame_match=w['match']))
-        return dict(decisions=out, tools=tools(cj))
-    finally:
-        shutil.rmtree(work)
+        inst = instruments.identify(fp).value
+    except instruments.Unregistered:
+        inst = None
+    return dict(fingerprint=fp, instrument=inst, revision=(pins.ROOT / 'REVISION').read_text().strip())
 
 
 def put(cap: dict, path: str, headers: dict | None = None) -> int:
@@ -301,12 +294,12 @@ def cmd_clean(req: dict) -> dict:
     return dict(cleaned=req['unit_id'])
 
 
-COMMANDS = dict(build=cmd_build, decide=cmd_decide, stage=cmd_stage, guard=cmd_guard, clean=cmd_clean)
+COMMANDS = dict(build=cmd_build, identify=cmd_identify, stage=cmd_stage, guard=cmd_guard, clean=cmd_clean)
 
 
 # The unit a command works on. One worker process per unit: a call whose ssh died can still be
 # running, and a second call for its unit (a retry, or clean) must not share its scratch.
-UNIT_OF = {'build': lambda r: r['unit']['unit_id'], 'decide': lambda r: r['unit_id'],
+UNIT_OF = {'build': lambda r: r['unit']['unit_id'],
            'stage': lambda r: r['unit_id'], 'clean': lambda r: r['unit_id']}
 
 

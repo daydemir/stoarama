@@ -7,7 +7,7 @@ profile (328, 337, 349, 352, 355, 401, 407, 408, 410, 411, 418, 428, 431, 432,
 ```
 python3 -I infra/ke-archive/ke_archive.py plan      # live, read-only plan per recording, largest first
 python3 -I infra/ke-archive/ke_archive.py run --units 6 [--recordings 428,431] [--order largest|given] [--worker IP ...]
-python3 -I infra/ke-archive/ke_archive.py parity --worker IP   # decide-only E5 parity, nothing staged
+python3 -I infra/ke-archive/ke_archive.py identify [--worker IP]   # which registered E5 instrument it is; exit 1 if none
 python3 -I infra/ke-archive/ke_archive.py status    # totals from local receipts
 ```
 
@@ -42,11 +42,8 @@ file per local hour comes out, and real gaps stay separate files.
    102); a nominated `jump` or `low_motion` seam stays joinable (Deniz, Nov 26:
    "safety is important not to stitch things that are actually skips in time..
    but otherwise do relaly want things as stitched as possible"; Nov 30: "Stitch
-   anyway"). Every proof records the rule's source SHA-256, this rule's bound of
-   0.080094% per join (all 414 skips and 47 controls, overlap and unknown
-   split), and the approved pooled 0.067476% for reference, each with its
-   method. A worker whose `e5.py` differs from that SHA-256 halts
-   the run.
+   anyway"). Every proof records the rule's source SHA-256 and the instrument
+   that decided it, with that instrument's own bounds (see Instruments below).
 3. **Build** each multi-clip group with the staged units' continuity_join
    concat (stream copy, faststart).
 4. **Prove** each part (`proof.py`). This checks stream parameters and parsed
@@ -71,9 +68,10 @@ proof is not staged, and its members stay raw (receipt status `partial`).
 `pins.py` holds the SHA-256 of every shipped file that runs: continuity_join
 and its imports, the V85r runner, the vetoes and the policy tree. These are
 exactly the hashes that measured E5 (`false-join-e5-20261130`) and built the
-staged 349/428/431 units. `e5win` is pinned the same way. Its source is
-`e5win.go`, built in the v85r producer module at `52b630da`. A different byte
-stops the run before any import.
+staged 349/428/431 units. `e5win` (source `e5win.go`, built in the v85r
+producer module at `52b630da`) is pinned by the instrument registry with the
+other tools: a different byte is refused as `unregistered_instrument` at unit
+start, which halts the run.
 
 ## Safety
 
@@ -89,7 +87,7 @@ stops the run before any import.
 
 Sunny stays the controller. It plans, re-checks admission, writes receipts and
 proofs, and takes no batch slot. The media work runs on DigitalOcean droplets
-in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
+in nyc1 (`worker.py`). A droplet holds no R2 or database credential.
 
 1. Joins follow the same rule as the home path (step 2 above).
 2. Jelly's `r2.py presign` mints one capability per object: a SigV4 query-signed
@@ -130,15 +128,44 @@ in nyc3, beside R2 (`worker.py`). A droplet holds no R2 or database credential.
 7. `run --build-only` does everything except stage. Its receipts go under
    `~/ke-archive/dry/` and are never indexed, so they decide nothing.
 
-The droplet E5 runs the linux build of the same `e5win` source (`build-e5win.sh`,
-pinned in `pins.py`) on the pinned FFmpeg N-126239, not on the Mac toolchain E5
-was measured with. Before any droplet output is staged, `ke_archive.py parity
---worker IP` reruns E5, deciding only, on every seam the hand-built units decided
-on the Mac. It passes only when every verdict and nomination agrees. `run
---worker` refuses to start without a passing report for each worker, and halts if
-a worker's FFmpeg, ffprobe, e5win, platform or code revision differs from that
-report. Every proof and receipt records the hashes it ran with. Droplet host keys
-are pinned (`StrictHostKeyChecking=yes`).
+## Instruments
+
+An E5 verdict depends on the machine that computes the frame window: swscale
+picks its SIMD path by CPU features, so the same FFmpeg on another CPU
+generation, or another FFmpeg, can tip a near-tie seam. `instruments.py`
+registers each instrument this archive may decide with. Each entry pins the
+FFmpeg, ffprobe, `e5win` and `e5.py` SHA-256, the platform, the Python version,
+the CPU model and a SHA-256 of its feature flags. Each also carries that
+instrument's own measurement on the 461 labelled seams, unchanged `runcls`
+harness, every source verified by SHA-256:
+
+| instrument | machine | skips joined | controls joined | per-join bound | approved method on this instrument (reference) |
+|---|---|---|---|---|---|
+| `droplet-x86-20261202` | DigitalOcean s-8vcpu-16gb-amd (AMD family 23 model 49), image 255376831, FFmpeg N-126239 | 90/414 | 37/47 | 0.081730% | 0.068673% |
+
+The Mac instrument (Sunny, Apple M1, Homebrew ffmpeg 9.0.2_1, the toolchain
+of the original measurement: 88/414, 37/47, 0.080094%) enters the registry
+only once its own re-measure reproduces at most 88/414 skips and at least
+37/47 controls joined. Until then the home path refuses to decide.
+
+Mooney's ruling (2026-12-02): "Cloud-built units carry their own measured
+bound: 0.081730% (90/414 skips joined, 37/47 controls), recorded per unit
+together with the instrument id. Mac-built units keep 0.080094% (88/414,
+37/47)." The tests reproduce every bound from that instrument's labelled TSV
+in `testdata/`.
+
+A worker computes its fingerprint at every unit start and refuses
+(`unregistered_instrument`, which halts the run) unless it equals a registered
+one exactly. The controller re-identifies the reported fingerprint before it
+writes a receipt or a proof, and halts if a worker runs another code revision
+than the controller. Every receipt and proof records the instrument
+(`join_authority.instrument`: id, fingerprint, measurement, and each bound with
+its counts, Clopper-Pearson components and prevalence source). A unit with no
+candidate seam, or whose source was refused, was decided by no instrument and
+says so (`instrument: null`). Any change to the pinned tools, the CPU generation or
+`e5.py` means a re-measure and a new registry entry before staging.
+`ke_archive.py identify --worker IP` checks a droplet before it is used.
+Droplet host keys are pinned (`StrictHostKeyChecking=yes`).
 
 ## Deploy and run
 

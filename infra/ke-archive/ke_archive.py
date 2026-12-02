@@ -4,10 +4,12 @@
   ke_archive.py plan [--json]     the live, read-only plan: every uncovered local hour
   ke_archive.py run --units N     plan, then fetch -> E5 -> build -> prove -> stage N units
   ke_archive.py status            totals from the local receipts
+  ke_archive.py identify [--worker HOST]   which registered E5 instrument a worker (or this machine) is
 
 Scope is PLAN.md 337 only: the 15 KE recordings without a usable clock profile,
 where the shipped E5 classifier is the join authority (archive-only; Mooney's ruling
-b2: the measured rule with overlap and unknown split, per-join upper 0.080094%). PLAN 337, verbatim: "Every
+b2: the measured rule with overlap and unknown split). Each registered E5 instrument (instruments.py) carries
+its own measured per-join bound, and a unit records the one that decided it. PLAN 337, verbatim: "Every
 disputed, unknown, overlap or jump-disagreement seam stays split; the exception
 never widens a join." Only closed hours are planned. Output is one file per local hour at most; real gaps stay separate.
 
@@ -45,6 +47,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e5  # noqa: E402
+import instruments  # noqa: E402
 import pins  # noqa: E402
 import r2  # noqa: E402
 import worker  # noqa: E402
@@ -62,7 +65,6 @@ INDEX = RECEIPTS / 'index.jsonl'  # one line per receipt: what plan and status r
 LINEAGE = STATE / 'staged-lineage.jsonl'
 E5WIN = STATE / 'bin/e5win'
 OBJECTS = STATE / 'staged-objects.jsonl'  # every staged part, written before its proof: finds an orphan
-PARITY_SOURCES = str(Path.home() / 'ke-archive-unit/unit-*/e5-decisions.json')  # Mac E5, measured toolchain
 CLAIMED = str(Path.home() / 'ke-archive-unit/unit-*/engine-worklist.json')  # hand-built units in flight
 HOUR_GRACE_US = 24 * 3600 * 1_000_000  # an hour is planned only this long after it ends: late clips land first
 FETCH_WORKERS = 4
@@ -84,7 +86,6 @@ GUARD_EXPECTED = dict(probe_wrong_bytes=400, missing_if_none_match=403, second_p
                       fresh_stored=False, fixed_identity=True, fixed_readback=True)
 GUARD_PROBE = STATE / 'guard-probe.json'  # the one fixed guard-probe object (64 random bytes), created once
 GUARD_LOG = STATE / 'guard-proofs.jsonl'  # every guard proof: worker, probe keys, statuses
-PARITY = STATE / 'parity'
 DRY = STATE / 'dry'  # build-only receipts: never indexed, never decide anything
 KNOWN_DROPLETS = str(Path.home() / '.ssh/known_hosts')  # droplet host keys, pinned by the controller
 UNIT_WORKERS = 2  # one unit downloads while another uploads; the home WAN is the limit
@@ -94,7 +95,7 @@ JOIN_AUTHORITY = {
             f'{sorted(e5.JOIN_VERDICTS)} AND equal media AND the metadata gate AND no shipped collation split reason; '
             f'overlap, unknown and everything else split',
     'rule_source': 'infra/ke-archive/e5.py screen()',
-    'rule_source_sha256': pins.sha256_file(Path(e5.__file__)),
+    'rule_source_sha256': instruments.E5_SHA256,
     'measured_rule': 'records/finish-plan-20261117/gss-delivery/false-join-e5-20261130/scripts/runcls.py:84 '
                      "join=bool(r.get('nomination'))",
     'ruling': 'Mooney ruling (b), relayed 2026-12-02: join on the pooled E5 rule as measured; PLAN 337 split holds. '
@@ -102,22 +103,21 @@ JOIN_AUTHORITY = {
               'Deniz\'s intent is about not hiding skips, so fewer absolute false joins wins over a prettier ratio. '
               'Record 0.080094% per join in every proof." Final ruling b2 relayed 2026-12-02. A nominated jump or '
               'low_motion seam stays joinable; only overlap and unknown split ("jump-disagreement" is the '
-              'evidence-disagreement refusal).',
+              'evidence-disagreement refusal). Instruments, Mooney 2026-12-02: "Cloud-built units carry their own '
+              'measured bound: 0.081730% (90/414 skips joined, 37/47 controls), recorded per unit together with the '
+              'instrument id. Mac-built units keep 0.080094% (88/414, 37/47)."',
     'source': 'PLAN.md line 337 (November 30, clockless KE archive exception); Deniz verbatim, Nov 30: "Stitch anyway"; '
               'Nov 26: "safety is important not to stitch things that are actually skips in time.. but otherwise do '
               'relaly want things as stitched as possible"',
     'scope': 'KE archive only; not delivery, not Best-14',
-    # Both bounds with their methods, each reproduced from the labelled set by the tests.
-    'rule_bound': {'per_join_upper_pct': 0.080094,
-                   'method': 'this rule on all 414 skips and 47 controls, overlap and unknown split (Mooney b2): '
-                             'skips 88/414 joined (CP95 upper 24.83%), controls 37/47 (CP95 lower 66.59%), '
-                             'prevalence upper 0.214764%'},
-    'approved_bound': {'per_join_upper_pct': 0.067476,
-                       'method': 'reference: approved pooled E5 rule as measured (join = nomination; PLAN 337): '
-                                 'skips 102/414 joined (CP95 upper 28.3712%), controls 46/47 (CP95 lower 90.2999%), '
-                                 'prevalence upper 0.214764%'},
+    'bounds': 'per instrument, never pooled or swapped: join_authority.instrument names the registered instrument '
+              '(instruments.py) that decided this unit, its fingerprint, its own labelled-set measurement, its rule '
+              'bound (this rule, overlap and unknown split) and, for reference, the approved pooled method on the '
+              'same instrument; every bound is reproduced from its labelled set by the tests',
     'per_stream_rate_measured': False,
 }
+if pins.sha256_file(e5.__file__) != instruments.E5_SHA256:  # a controller on another rule writes no proof
+    raise SystemExit(f'{e5.__file__} is not the registered E5 rule {instruments.E5_SHA256}')
 NON_ACTIONS = ['no DB write or registration', 'no K v4 row', 'no NAS change', 'no raw retirement or delete',
                'no credential movement', 'single clips not uploaded']
 
@@ -383,13 +383,15 @@ def still_eligible(unit: dict) -> bool:
         for c in unit['clips'] for r in [live[c['clip_id']]])
 
 
-def part_proof(unit, members, seams, obj, verification, release, tools) -> dict:
+def part_proof(unit, members, seams, obj, verification, release, tools, instrument) -> dict:
+    """`tools` is the deciding worker's and `instrument` its registry record, from registered() in finish()."""
     ids = {c['clip_id'] for c in members}
     key = obj['key']
     return dict(
         schema='stoarama.ke-no-clock.proof.v2', unit_id=unit['unit_id'], recording_id=unit['recording_id'],
         stream_id=unit['stream_id'], timezone=unit['timezone'], local_hour=unit['local_hour'],
-        join_authority=JOIN_AUTHORITY, object=obj, release=release, tools=tools,
+        join_authority=dict(JOIN_AUTHORITY, instrument=instrument),
+        object=obj, release=release, tools=tools,
         classifier=dict(entry='classifier85_reject_only_v2.decision via runner.classifier()',
                         source_sha256=pins.FILES['clients/nas-pull/v85r/policy/v85-experiment-20261010/classifier-source/classifier85_reject_only_v2.py'],
                         window_producer='cmd/e5win', window_producer_sha256=tools['e5win_sha256'],
@@ -427,14 +429,16 @@ def write_receipt(unit: dict, body: dict, dry: Path | None = None) -> Path:
 
 
 def raw_receipt(unit: dict, release: str) -> Path:
-    """A unit without a joinable seam: every clip stays raw and nothing is transferred."""
+    """A unit without a joinable seam: every clip stays raw and nothing is transferred. No instrument decided it."""
     return write_receipt(unit, dict(status='raw', seams=[], parts=[], singletons=[c['clip_id'] for c in unit['clips']],
-                                    staged_bytes=0, seconds=0, release=release))
+                                    staged_bytes=0, seconds=0, release=release,
+                                    instrument=None, e5='not run: no candidate seam, nothing built or staged'))
 
 
 def refused_receipt(unit: dict, reason: str, release: str, started: float, dry: Path | None = None) -> Path:
     return write_receipt(unit, dict(status='refused', reason=reason, seams=[], parts=[], singletons=[],
-                                    staged_bytes=0, seconds=round(time.time() - started), release=release), dry)
+                                    staged_bytes=0, seconds=round(time.time() - started), release=release,
+                                    instrument=None, e5='not run: source refused, nothing built or staged'), dry)
 
 
 def journal(row: dict) -> None:
@@ -451,13 +455,16 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
 
     built: [{members, verify, size_bytes, sha256, md5, ...}]; stage_part(part, key) stages the media
     create-only with a full read-back and returns its verified identity. With `dry`, nothing is
-    staged and the unindexed receipt records what would have been.
+    staged and the unindexed receipt records what would have been. Every receipt and proof records the registered
+    instrument that decided the unit (`tools`), with its own bound.
     """
+    instrument = instruments.record(registered(tools))
     if dry:
         return write_receipt(unit, dict(status='built', seams=seams, groups=gs, singletons=[g[0] for g in gs if len(g) == 1],
                                         parts=[dict(p, built=p['verify']['ok'] and p['size_bytes'] <= r2.MAX_PUT,
                                                     staged=False) for p in built],
-                                        staged_bytes=0, seconds=seconds, release=release, tools=tools), dry)
+                                        staged_bytes=0, seconds=seconds, release=release, tools=tools,
+                                        instrument=instrument), dry)
     if not still_eligible(unit):
         return None
     by_id = {c['clip_id']: c for c in unit['clips']}
@@ -477,7 +484,7 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
         media = stage_part(p, key)
         journal(dict(state='staged', unit_id=unit['unit_id'], key=key, sha256=p['sha256']))
         with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
-            json.dump(part_proof(unit, [by_id[i] for i in p['members']], seams, obj, p['verify'], release, tools), f,
+            json.dump(part_proof(unit, [by_id[i] for i in p['members']], seams, obj, p['verify'], release, tools, instrument), f,
                       indent=1, sort_keys=True)
             f.write('\n')
             f.flush()
@@ -486,7 +493,7 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
     return write_receipt(unit, dict(
         status='partial' if any(not p['built'] for p in parts) else 'staged', seams=seams, parts=parts,
         singletons=[g[0] for g in gs if len(g) == 1], staged_bytes=sum(p['object']['size_bytes'] for p in parts if p['built']),
-        seconds=dict(seconds, stage=round(time.time() - started)), release=release, tools=tools))
+        seconds=dict(seconds, stage=round(time.time() - started)), release=release, tools=tools, instrument=instrument))
 
 
 def process(cj, classifier, unit: dict, release: str) -> Path | None:
@@ -494,6 +501,10 @@ def process(cj, classifier, unit: dict, release: str) -> Path | None:
     started = time.time()
     if not unit['candidate_seams']:
         return raw_receipt(unit, release)
+    try:
+        identity = worker.tools(cj)  # this machine must be a registered instrument before anything is fetched
+    except worker.Failure as f:
+        raise Halt(f'this machine: {f.code}') from None
     work = tempfile.mkdtemp(prefix='ke-archive-')
     try:
         clips = unit['clips']
@@ -507,7 +518,7 @@ def process(cj, classifier, unit: dict, release: str) -> Path | None:
         seams, gs, built, seconds = worker.build_unit(cj, classifier, str(E5WIN), clips, paths, work)
         parts = [dict(members=g, verify=v, path=out, **worker.file_identity(out)) for g, out, v in built]
         return finish(unit, seams, gs, parts, lambda p, key: stage(key, p['path'], 'video/mp4'), release,
-                      worker.tools(cj), dict(seconds, fetch=round(fetched - started)))
+                      identity, dict(seconds, fetch=round(fetched - started)))
     finally:
         shutil.rmtree(work)
 
@@ -652,21 +663,22 @@ def stage_remote(host: str, unit: dict, p: dict, key: str) -> dict:
                 verified_by=f'droplet {host} streamed full GET + Jelly HEAD')
 
 
-def process_cloud(host: str, unit: dict, release: str, dry: Path | None, parity_tools: dict | None) -> Path | None:
+def process_cloud(host: str, unit: dict, release: str, dry: Path | None) -> Path | None:
     started = time.time()
     if not unit['candidate_seams']:
         return raw_receipt(unit, release)
     caps = presign([dict(op='source', key=c['object_key'], etag=c['etag']) for c in unit['clips']], SOURCE_TTL_S)
     try:
         r = worker_call(host, 'build', dict(unit=unit, sources={str(c['clip_id']): cap for c, cap in zip(unit['clips'], caps)}))
+        if r.get('failure') == worker.UNREGISTERED:
+            raise Halt(f'{host} is no registered E5 instrument')
         if r.get('failure') in worker.SOURCE_REFUSALS:
             result = refused_receipt(unit, f'{r["failure"]} clip {r["clip_id"]}', release, started, dry)
         elif 'failure' in r:
             raise Transient(f'build {unit["unit_id"]} on {host}: {r["failure"]} clip {r.get("clip_id")} {r.get("detail", "")}')
+        elif r['tools']['revision'] != release:  # proof.py and worker.py are this release's, not only the instrument
+            raise Halt(f'{host} runs revision {r["tools"]["revision"]}, the controller {release}')
         else:
-            rule_identity(r['tools'])
-            if parity_tools is not None and instrument(r['tools']) != parity_tools:
-                raise Halt(f'{host} built with {instrument(r["tools"])}, parity passed with {parity_tools}')
             result = finish(unit, r['seams'], r['groups'], r['parts'], lambda p, key: stage_remote(host, unit, p, key),
                             release, dict(r['tools'], worker=host),
                             dict(r['seconds'], worker_call=round(time.time() - started)), dry)
@@ -687,7 +699,7 @@ def storage_ok() -> bool:
 
 
 def exclusive() -> object:
-    """One controller at a time: a second run or parity exits instead of racing the first."""
+    """One controller at a time: a second run exits instead of racing the first."""
     STATE.mkdir(exist_ok=True)
     f = open(STATE / 'run.lock', 'w')
     try:
@@ -715,9 +727,10 @@ def cmd_run(a) -> int:
         raise SystemExit('--build-only is for droplet workers')
     if a.worker:
         # Each --worker is one unit slot: a droplet listed N times runs N units at once.
-        parity = {h: None if dry else passed_parity(h) for h in dict.fromkeys(a.worker)}
+        for h in dict.fromkeys(a.worker):
+            print(f'{h}: {identify_worker(h, release)}', flush=True)  # every unit start checks again
         try:
-            for h in parity if not dry else ():
+            for h in dict.fromkeys(a.worker) if not dry else ():
                 prove_guards(h, create_fixed=False)
         except Halt as e:
             halt(str(e))
@@ -729,13 +742,16 @@ def cmd_run(a) -> int:
         def run_unit(unit):
             host = hosts.get()
             try:
-                return process_cloud(host, unit, release, dry, parity[host])
+                return process_cloud(host, unit, release, dry)
             finally:
                 hosts.put(host)
         slots = len(a.worker)
     else:
         cj, runner = pins.load()
-        pins.check_e5win(E5WIN)
+        try:
+            print(f'this machine: {worker.tools(cj)["instrument"]}', flush=True)  # every unit start checks again
+        except worker.Failure as f:
+            raise SystemExit(f'this machine: {f.code}') from None
         classifier = e5.Classifier(runner)
 
         def run_unit(unit):
@@ -800,82 +816,32 @@ def cmd_run(a) -> int:
     return 2 if HALT.exists() else 75 if transients or stop.is_set() else 0
 
 
-INSTRUMENT = ('platform', 'ffmpeg_sha256', 'ffprobe_sha256', 'e5win_sha256', 'revision')
+def registered(tools: dict) -> instruments.Instrument:
+    """The registered instrument a worker reported deciding with, re-identified here from its fingerprint."""
+    try:
+        inst = instruments.identify(tools)
+    except instruments.Unregistered as e:
+        raise Halt(str(e)) from None
+    if tools.get('instrument') != inst.value:
+        raise Halt(f'worker named instrument {tools.get("instrument")}, its fingerprint is {inst.value}')
+    return inst
 
 
-def instrument(tools: dict) -> dict:
-    """What makes a worker's E5 the instrument parity measured: binaries, platform and code revision."""
-    return {k: tools[k] for k in INSTRUMENT}
+def identify_worker(host: str, release: str) -> str:
+    """The registered instrument `host` is; any other machine, or one on another revision, is refused before a unit starts."""
+    r = worker_call(host, 'identify', {})
+    if not r.get('instrument'):
+        raise SystemExit(f'{host} is no registered E5 instrument: {r}')
+    if r['revision'] != release:
+        raise SystemExit(f'{host} runs revision {r["revision"]}, the controller {release}')
+    return r['instrument']
 
 
-def rule_identity(tools: dict) -> None:
-    """The worker's deciding e5.py must be the rule every proof names."""
-    if tools['e5_sha256'] != JOIN_AUTHORITY['rule_source_sha256']:
-        raise Halt(f'worker decided with e5.py {tools["e5_sha256"]}, proofs name {JOIN_AUTHORITY["rule_source_sha256"]}')
-
-
-def passed_parity(host: str) -> dict:
-    """The instrument of the latest parity report for `host`; staging refuses without a passing one."""
-    reports = sorted(PARITY.glob(f'{host}-*.json'))
-    if not reports:
-        raise SystemExit(f'no parity report for {host}: run parity --worker {host} first')
-    r = json.loads(reports[-1].read_text())
-    if not r['passed']:
-        raise SystemExit(f'latest parity for {host} failed: {reports[-1]}')
-    return instrument(r['tools'])
-
-
-def join_eligible(d: dict) -> bool:
-    """What E5 contributes to a join under this pipeline's rule (media equality is checked separately)."""
-    return bool(d['nominal_join']) and d['verdict'] in e5.JOIN_VERDICTS
-
-
-def compare(mac: list, cloud: list) -> dict:
-    """Seam-by-seam parity. A seam the Mac would not join that the worker would is a failure."""
-    theirs = {(d['prev_clip_id'], d['next_clip_id']): d for d in cloud}
-    rows = []
-    for m in mac:
-        c = theirs[(m['prev_clip_id'], m['next_clip_id'])]
-        diffs = {k: abs(v - c['frame_match'][k]) for k, v in m['frame_match'].items()
-                 if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(c.get('frame_match', {}).get(k), (int, float))} \
-            if c.get('frame_match') else {}
-        rows.append(dict(prev_clip_id=m['prev_clip_id'], next_clip_id=m['next_clip_id'], mac_verdict=m['verdict'],
-                         cloud_verdict=c['verdict'], mac_nominal=m['nominal_join'], cloud_nominal=c['nominal_join'],
-                         to_join=join_eligible(c) and not join_eligible(m), to_split=join_eligible(m) and not join_eligible(c),
-                         max_metric_diff=max(diffs.values(), default=0.0)))
-    return dict(seams=len(rows), to_join=sum(r['to_join'] for r in rows), to_split=sum(r['to_split'] for r in rows),
-                verdict_differs=sum(r['mac_verdict'] != r['cloud_verdict'] for r in rows),
-                nomination_differs=sum(r['mac_nominal'] != r['cloud_nominal'] for r in rows),
-                metrics_differ=sum(r['max_metric_diff'] > 0 for r in rows), rows=rows)
-
-
-def cmd_parity(a) -> int:
-    """Decide-only parity of the droplet E5 against the Mac decisions of the hand-built units; nothing is staged."""
-    lock = exclusive()  # noqa: F841
-    mac, clip_ids = [], set()
-    for f in sorted(glob.glob(PARITY_SOURCES)):
-        seams = [s for s in json.loads(Path(f).read_text())['seams'] if s.get('verdict') is not None]
-        mac += seams
-        clip_ids.update(i for s in seams for i in (s['prev_clip_id'], s['next_clip_id']))
-    rows = sql(CLIPS_SQL.format(where=f'c.id IN ({",".join(map(str, sorted(clip_ids)))})'))
-    clips = [dict(clip_row(r), start_utc=utc(int(r['start_us'])), end_utc=utc(int(r['end_us']))) for r in rows]
-    caps = presign([dict(op='source', key=c['object_key'], etag=c['etag']) for c in clips], SOURCE_TTL_S)
-    r = worker_call(a.worker, 'decide', dict(unit_id='parity', clips=clips, pairs=[[s['prev_clip_id'], s['next_clip_id']] for s in mac],
-                                             sources={str(c['clip_id']): cap for c, cap in zip(clips, caps)}))
-    if 'failure' in r:
-        raise SystemExit(f'parity on {a.worker}: {r}')
-    rule_identity(r['tools'])
-    if not mac:
-        raise SystemExit('no Mac decisions to compare')
-    c = compare(mac, r['decisions'])
-    report = dict(c, worker=a.worker, tools=r['tools'], sources=sorted(glob.glob(PARITY_SOURCES)), join_rule_sha256=JOIN_AUTHORITY['rule_source_sha256'],
-                  passed=c['seams'] == len(mac) > 0 and c['to_join'] == c['verdict_differs'] == c['nomination_differs'] == 0)
-    out = PARITY / f'{a.worker}-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}.json'
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps(report, indent=1, sort_keys=True) + '\n')
-    print(json.dumps({k: v for k, v in report.items() if k != 'rows'}, indent=1))
-    print(f'report: {out}')
-    return 0 if report['passed'] else 1
+def cmd_identify(a) -> int:
+    """The E5 instrument fingerprint of a droplet worker (or of this machine) and the registered instrument it is."""
+    r = worker_call(a.worker, 'identify', {}) if a.worker else worker.cmd_identify({})
+    print(json.dumps(r, indent=1, sort_keys=True))
+    return 0 if r.get('instrument') else 1
 
 
 def cmd_guard(a) -> int:
@@ -961,9 +927,9 @@ def main(argv=None) -> int:
     p.add_argument('--worker', required=True, metavar='HOST')
     p.add_argument('--create-fixed', action='store_true', help='create the one fixed guard-probe object (canary)')
     p.set_defaults(fn=cmd_guard)
-    p = sub.add_parser('parity')
-    p.add_argument('--worker', required=True, metavar='HOST')
-    p.set_defaults(fn=cmd_parity)
+    p = sub.add_parser('identify')
+    p.add_argument('--worker', metavar='HOST', help='a droplet worker; none identifies this machine')
+    p.set_defaults(fn=cmd_identify)
     sub.add_parser('status').set_defaults(fn=cmd_status)
     a = ap.parse_args(argv)
     return a.fn(a)
