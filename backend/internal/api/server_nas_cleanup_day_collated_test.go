@@ -2,9 +2,13 @@ package api
 
 import (
 	"context"
+	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
 // A collated delivery day is names mode at exactly joined/<folder>/<Month>/<DD-Weekday>:
@@ -60,5 +64,40 @@ func TestNASCleanupDayCollatedUnitIsExactNames(t *testing.T) {
 	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind,sha256) VALUES('stoarama','k','e',100,'media',repeat('c',64))`)
 	if _, _, err := dayCheck(ctx, pool, unit); err == nil || !strings.Contains(err.Error(), "held") {
 		t.Fatalf("a delivery hold did not keep the collated day: %v", err)
+	}
+}
+
+// A Keep Everything collated day names hundreds of outputs: their R2 proof runs
+// in parallel (serially, stream 14478's 3,409-output plan outlasted the
+// preparer's 300 s admission request), and one missing or resized output still
+// refuses the unit.
+func TestNASCleanupDayCollatedLiveProofIsParallelAndExact(t *testing.T) {
+	ctx := context.Background()
+	bucket := &fakeCleanupBucket{objects: map[string][]byte{}, headDelay: 20 * time.Millisecond}
+	srv := httptest.NewServer(bucket)
+	t.Cleanup(srv.Close)
+	store, err := r2.New(ctx, r2.Config{AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "fixture", Endpoint: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outputs []cleanupDayCollatedOutput
+	for i := int64(1); i <= 4*nasCleanupDayHeads; i++ {
+		key := fmt.Sprintf("joined/b/objects/%d.mp4", i)
+		bucket.objects[key] = []byte("media")
+		outputs = append(outputs, cleanupDayCollatedOutput{id: i, key: key, size: 5})
+	}
+	if err := cleanupDayCollatedLive(ctx, store, outputs); err != nil {
+		t.Fatalf("live outputs refused: %v", err)
+	}
+	if bucket.heads != len(outputs) || bucket.peakHeads < 2 || bucket.peakHeads > nasCleanupDayHeads {
+		t.Fatalf("%d HEADs, peak %d concurrent; want %d HEADs at 2..%d at once", bucket.heads, bucket.peakHeads, len(outputs), nasCleanupDayHeads)
+	}
+	resized := append([]cleanupDayCollatedOutput{}, outputs...)
+	resized[7].size = 6
+	missing := append(append([]cleanupDayCollatedOutput{}, outputs...), cleanupDayCollatedOutput{id: 999, key: "joined/b/objects/gone.mp4", size: 5})
+	for label, bad := range map[string][]cleanupDayCollatedOutput{"resized": resized, "missing": missing} {
+		if err := cleanupDayCollatedLive(ctx, store, bad); err == nil || !strings.Contains(err.Error(), "no exact live R2 copy") {
+			t.Errorf("%s output admitted: %v", label, err)
+		}
 	}
 }
