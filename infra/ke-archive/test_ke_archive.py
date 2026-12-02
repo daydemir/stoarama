@@ -18,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e5  # noqa: E402
+import instruments  # noqa: E402
 import ke_archive  # noqa: E402
 import pins  # noqa: E402
 import proof  # noqa: E402
@@ -65,9 +66,9 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(e5.screen(True, 'continuous', False), 'media_mismatch')
 
 
-def labelled():
-    """The measurement's labelled decisions: (set, seam, verdict, measured join = nomination)."""
-    rows = [line.split('\t') for line in (Path(__file__).parent / 'testdata/e5-measured-labelled.tsv').read_text().splitlines()
+def labelled(tsv='testdata/e5-measured-labelled.tsv'):
+    """A measurement's labelled decisions: (set, seam, verdict, measured join = nomination)."""
+    rows = [line.split('\t') for line in (Path(__file__).parent / tsv).read_text().splitlines()
             if not line.startswith('#')]
     return [(k, seam, verdict, join == 'True') for k, seam, verdict, join in rows]
 
@@ -108,23 +109,40 @@ class MeasuredRuleTests(unittest.TestCase):
                 if e5.screen(join, verdict, media) is None:
                     self.assertTrue(join, seam)
 
-    def test_bounds_recorded_in_every_proof_reproduce_from_the_labelled_set(self):
-        prevalence_upper = 0.00214764
-        rows = labelled()
-        sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
+    def test_every_instrument_bound_reproduces_from_its_own_labelled_set(self):
+        prevalence_upper = instruments.PREVALENCE_UPPER_PCT / 100
+        for inst, entry in instruments.REGISTRY.items():
+            rows = labelled(entry['labelled'])
+            self.assertEqual([r[1] for r in rows], [r[1] for r in labelled()], inst)  # the same 461 seams
+            sk, ct = [r for r in rows if r[0] != 'ctrl'], [r for r in rows if r[0] == 'ctrl']
 
-        def bound(joined, expected_counts):
-            sj, cj = (sum(map(joined, x)) for x in (sk, ct))
-            self.assertEqual((sj, len(sk), cj, len(ct)), expected_counts)
-            return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
-        authority = ke_archive.JOIN_AUTHORITY
-        self.assertEqual(bound(lambda r: e5.screen(r[3], r[2], True) is None, (88, 414, 37, 47)),
-                         authority['rule_bound']['per_join_upper_pct'])
-        self.assertEqual(bound(lambda r: r[3], (102, 414, 46, 47)), authority['approved_bound']['per_join_upper_pct'])
-        self.assertEqual(authority['rule_source_sha256'], pins.sha256_file(e5.__file__))
+            def bound(joined, recorded):
+                sj, cj = (sum(map(joined, x)) for x in (sk, ct))
+                self.assertEqual(dict(skips_joined=sj, skips=len(sk), controls_joined=cj, controls=len(ct)),
+                                 {k: v for k, v in recorded.items() if k != 'per_join_upper_pct'}, inst)
+                return round(cp_upper(sj, len(sk)) * prevalence_upper / cp_lower(cj, len(ct)) * 100, 6)
+            # Each row is joined by this rule exactly as e5.screen decides on that instrument's own verdict.
+            self.assertEqual(bound(lambda r: e5.screen(r[3], r[2], True) is None, entry['rule_bound']),
+                             entry['rule_bound']['per_join_upper_pct'], inst)
+            self.assertEqual(bound(lambda r: r[3], entry['approved_bound']), entry['approved_bound']['per_join_upper_pct'], inst)
+            self.assertEqual(entry['fingerprint']['e5_sha256'], pins.sha256_file(e5.__file__), inst)
+        self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], instruments.E5_SHA256)
+        self.assertEqual({e['rule_bound']['per_join_upper_pct'] for e in instruments.REGISTRY.values()}, {0.08173})
+
+    def test_an_instrument_is_its_exact_fingerprint(self):
+        for inst, entry in instruments.REGISTRY.items():
+            self.assertEqual(sorted(entry['fingerprint']), sorted(instruments.FIELDS))
+            self.assertIs(instruments.identify(dict(entry['fingerprint'], extra='ignored')), inst)
+            for k in instruments.FIELDS:  # one field off is another instrument, a CPU generation included
+                with self.assertRaises(instruments.Unregistered):
+                    instruments.identify(dict(entry['fingerprint'], **{k: 'other'}))
+        fp = instruments.fingerprint(CJ.FFMPEG, CJ.FFPROBE, sys.executable, e5.__file__)  # this machine, whatever it is
+        self.assertEqual(sorted(fp), sorted(instruments.FIELDS))
+        self.assertTrue(all(fp.values()))
 
 
-TOOLS = dict(dict.fromkeys(ke_archive.INSTRUMENT, 'x'), e5_sha256=ke_archive.JOIN_AUTHORITY['rule_source_sha256'])
+DROPLET = instruments.Instrument.DROPLET_X86_20261202
+TOOLS = dict(instruments.REGISTRY[DROPLET]['fingerprint'], instrument=DROPLET.value, ffmpeg_version='v', revision='rev')
 
 
 def _nominated(seam):
@@ -486,7 +504,8 @@ class ProcessTests(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
         self.patches = [mock.patch.object(ke_archive, 'RECEIPTS', Path(d)),
-                        mock.patch.object(ke_archive, 'INDEX', Path(d) / 'index.jsonl')]
+                        mock.patch.object(ke_archive, 'INDEX', Path(d) / 'index.jsonl'),
+                        mock.patch.object(ke_archive, 'CLAIMED', str(Path(d) / 'unit-*/engine-worklist.json'))]  # not the host's units
         for p in self.patches:
             p.start()
 
@@ -515,11 +534,22 @@ class ProcessTests(unittest.TestCase):
         with mock.patch.object(ke_archive, 'fetch', lambda c, p: Path(p).write_bytes(b'x')), \
                 mock.patch.object(e5, 'decide', split_all), \
                 mock.patch.object(ke_archive, 'still_eligible', lambda u: True), \
-                mock.patch.object(worker, 'tools', lambda cj: {}), \
+                mock.patch.object(worker, 'tools', lambda cj: TOOLS), \
                 mock.patch.object(ke_archive, 'stage', side_effect=AssertionError('uploaded a single clip')):
             path = ke_archive.process(CJ, None, unit, 'rev')
         r = json.loads(path.read_text())
         self.assertEqual((r['status'], r['parts'], r['singletons']), ('staged', [], [100, 101, 102]))
+        self.assertEqual(r['instrument'], json.loads(json.dumps(instruments.record(DROPLET))))
+
+    def test_a_machine_that_is_no_registered_instrument_fetches_nothing(self):
+        unit = self.unit(3)
+
+        def unregistered(cj):
+            raise worker.Failure('unregistered_instrument')
+        with mock.patch.object(ke_archive, 'fetch', side_effect=AssertionError('fetched')), \
+                mock.patch.object(worker, 'tools', unregistered):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.process(CJ, None, unit, 'rev')
 
 
 def ffmpeg(*args):
@@ -910,7 +940,7 @@ class WorkerTests(unittest.TestCase):
         cap = self.cap(op='source', key='raw/c.mp4', etag='e')
         dead = dict(cap, url=cap['url'].replace(str(self.server.server_port), '9'))
         unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
-        with mock.patch.object(worker, 'loaded', lambda: (CJ, None)):
+        with mock.patch.object(worker, 'loaded', lambda: (CJ, None)), mock.patch.object(worker, 'tools', lambda cj: TOOLS):
             text = self.reply('build', dict(unit=unit, sources={'1': dead}))
         self.assertEqual(json.loads(text), dict(failure='source_network', clip_id=1))
 
@@ -929,15 +959,40 @@ class WorkerTests(unittest.TestCase):
 
 
 class CloudControllerTests(unittest.TestCase):
-    def test_parity_fails_only_on_a_seam_the_mac_would_not_join(self):
-        mac = [dict(prev_clip_id=1, next_clip_id=2, verdict='jump', nominal_join=True, frame_match=dict(score=0.5)),
-               dict(prev_clip_id=2, next_clip_id=3, verdict='continuous', nominal_join=True, frame_match=dict(score=0.9)),
-               dict(prev_clip_id=3, next_clip_id=4, verdict='continuous', nominal_join=False, frame_match=dict(score=0.7))]
-        cloud = [dict(mac[0], verdict='continuous', frame_match=dict(score=0.51)), dict(mac[1], verdict='overlap'), dict(mac[2])]
-        r = ke_archive.compare(mac, cloud)  # pooled rule: jump joins, overlap does not
-        self.assertEqual((r['to_join'], r['to_split'], r['verdict_differs'], r['metrics_differ']), (0, 1, 2, 1))
-        r = ke_archive.compare([dict(mac[0], verdict='overlap')], cloud[:1])
-        self.assertEqual((r['to_join'], r['to_split']), (1, 0))
+    def test_every_receipt_and_proof_carries_the_deciding_instrument_and_only_its_bound(self):
+        unit = dict(unit_id='u', recording_id=418, stream_id=1, timezone='UTC', local_hour='h', candidate_seams=1,
+                    input_bytes=1, clips=[clip(0, 0), clip(1, 60_000_000)])
+        d = Path(tempfile.mkdtemp())
+        path = ke_archive.finish(unit, [], [[100, 101]], [], None, 'rev', TOOLS, {}, d)
+        self.assertEqual(json.loads(path.read_text())['instrument']['rule_bound']['per_join_upper_pct'], 0.08173)
+        obj = dict(key='k', sha256='0' * 64)
+        p = ke_archive.part_proof(unit, unit['clips'], [], obj, {}, 'rev', TOOLS)
+        self.assertEqual(p['join_authority']['instrument'], instruments.record(DROPLET))
+        self.assertNotIn('rule_bound', ke_archive.JOIN_AUTHORITY)  # no pooled or other-instrument bound anywhere
+
+    def test_a_worker_naming_another_instrument_than_its_fingerprint_halts(self):
+        with self.assertRaises(ke_archive.Halt):
+            ke_archive.registered(dict(TOOLS, instrument='mac-homebrew-9.0.2_1'))
+        self.assertIs(ke_archive.registered(TOOLS), DROPLET)
+
+    def test_an_unregistered_worker_halts_the_unit_and_never_starts_a_run(self):
+        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0:
+                                  dict(failure='unregistered_instrument', clip_id=None) if cmd == 'build' else {}):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.process_cloud('h', unit, 'rev', None)
+        with mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0: dict(fingerprint={}, instrument=None)):
+            with self.assertRaises(SystemExit):
+                ke_archive.identify_worker('h')
+
+    def test_the_worker_refuses_before_fetching_when_it_is_no_registered_instrument(self):
+        with mock.patch.object(worker, 'loaded', lambda: (CJ, None)), \
+                mock.patch.object(instruments, 'fingerprint', lambda *a: dict(TOOLS, cpu_features_sha256='zen4')), \
+                mock.patch.object(worker, 'fetch_all', side_effect=AssertionError('fetched')):
+            with self.assertRaises(worker.Failure) as e:
+                worker.cmd_build(dict(unit=dict(unit_id='u', clips=[]), sources={}))
+        self.assertEqual(e.exception.code, 'unregistered_instrument')
 
     def test_a_guard_that_r2_did_not_enforce_halts(self):
         d = Path(tempfile.mkdtemp())
@@ -973,24 +1028,16 @@ class CloudControllerTests(unittest.TestCase):
                 mock.patch.object(ke_archive, 'worker_call', call), \
                 mock.patch.object(ke_archive, 'finish', mock.Mock(side_effect=ke_archive.Halt('guard'))):
             with self.assertRaises(ke_archive.Halt):
-                ke_archive.process_cloud('h', unit, 'rev', None, ke_archive.instrument(TOOLS))
+                ke_archive.process_cloud('h', unit, 'rev', None)
         self.assertEqual(calls, ['build', 'clean'])
 
-    def built_with(self, tools, parity):
-        unit = dict(unit_id='u', candidate_seams=1, clips=[clip(0, 0)])
-        finish = mock.Mock(return_value=None)
-        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
-                mock.patch.object(ke_archive, 'finish', finish), \
-                mock.patch.object(ke_archive, 'worker_call',
-                                  lambda h, cmd, req, timeout=0: dict(seams=[], groups=[], parts=[], seconds={},
-                                                                      tools=tools) if cmd == 'build' else {}):
-            ke_archive.process_cloud('h', unit, 'rev', None, parity)
-        return finish.called
-
-    def test_a_worker_whose_instrument_differs_from_parity_halts(self):
-        self.assertTrue(self.built_with(TOOLS, ke_archive.instrument(TOOLS)))
-        with self.assertRaises(ke_archive.Halt):
-            self.built_with(dict(TOOLS, ffmpeg_sha256='other'), ke_archive.instrument(TOOLS))
+    def test_no_receipt_or_proof_comes_from_tools_that_are_no_registered_instrument(self):
+        unit = dict(unit_id='u', recording_id=418, clips=[])
+        for k in ('ffmpeg_sha256', 'cpu_features_sha256', 'python', 'e5_sha256'):  # e5_sha256: another rule
+            for dry in (Path(tempfile.mkdtemp()), None):  # build-only too
+                with mock.patch.object(ke_archive, 'still_eligible', side_effect=AssertionError('went on')):
+                    with self.assertRaises(ke_archive.Halt):
+                        ke_archive.finish(unit, [], [], [], None, 'rev', dict(TOOLS, **{k: 'other'}), {}, dry)
 
     def run_units(self, fails, warmed=None, prewarm=None):
         units = [dict(unit_id=f'u{i}', recording_id=418, input_bytes=1, candidate_seams=1, clips=[clip(i, i)]) for i in range(6)]
@@ -1002,7 +1049,7 @@ class CloudControllerTests(unittest.TestCase):
             return 0
         prewarm = prewarm or record
 
-        def process_cloud(host, unit, release, dry, parity):
+        def process_cloud(host, unit, release, dry):
             if unit['unit_id'] in fails:
                 raise ke_archive.Transient('slow')
             done.append(unit['unit_id'])
@@ -1013,6 +1060,7 @@ class CloudControllerTests(unittest.TestCase):
                 mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', lambda: []), \
                 mock.patch.object(ke_archive, 'HALT', d / 'HALT'), mock.patch.object(ke_archive, 'PREWARM_S', 0), \
                 mock.patch.object(ke_archive, 'prewarm', prewarm), \
+                mock.patch.object(ke_archive, 'identify_worker', lambda h: DROPLET.value), \
                 mock.patch.object(ke_archive, 'plan', lambda r: units), mock.patch.object(ke_archive, 'process_cloud', process_cloud):
             return ke_archive.cmd_run(a), done
 
@@ -1062,14 +1110,9 @@ class CloudControllerTests(unittest.TestCase):
                 mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
                 mock.patch.object(ke_archive, 'worker_call', lambda h, cmd, req, timeout=0:
                                   dict(failure='source_identity', clip_id=100) if cmd == 'build' else {}):
-            path = ke_archive.process_cloud('h', unit, 'rev', d / 'dry', None)
+            path = ke_archive.process_cloud('h', unit, 'rev', d / 'dry')
         self.assertEqual(path, d / 'dry' / '418' / 'u.json')
         self.assertFalse((d / 'index.jsonl').exists() or (d / 'receipts').exists())
-
-    def test_a_worker_deciding_with_another_rule_than_the_proofs_name_halts(self):
-        for parity in (ke_archive.instrument(TOOLS), None):  # build-only too
-            with self.assertRaises(ke_archive.Halt):
-                self.built_with(dict(TOOLS, e5_sha256='0' * 64), parity)
 
     def test_a_stored_identity_that_differs_halts(self):
         body = b'part'
@@ -1099,7 +1142,7 @@ class CloudControllerTests(unittest.TestCase):
         with mock.patch.object(ke_archive, 'OBJECTS', d / 'o.jsonl'), mock.patch.object(ke_archive, 'HALT', d / 'HALT'), \
                 mock.patch.object(ke_archive, 'still_eligible', lambda u: True):
             with self.assertRaises(ke_archive.Transient):
-                ke_archive.finish(unit, [], [[100, 101]], [part], dies, 'rev', {}, {})
+                ke_archive.finish(unit, [], [[100, 101]], [part], dies, 'rev', TOOLS, {})
 
     def test_a_part_over_one_put_is_refused_and_its_clips_stay_raw(self):
         unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,
@@ -1108,7 +1151,7 @@ class CloudControllerTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         with mock.patch.object(ke_archive, 'RECEIPTS', d), mock.patch.object(ke_archive, 'INDEX', d / 'i.jsonl'), \
                 mock.patch.object(ke_archive, 'still_eligible', lambda u: True):
-            path = ke_archive.finish(unit, [], [[100, 101]], [big], mock.Mock(side_effect=AssertionError('staged')), 'rev', {}, {})
+            path = ke_archive.finish(unit, [], [[100, 101]], [big], mock.Mock(side_effect=AssertionError('staged')), 'rev', TOOLS, {})
         r = json.loads(path.read_text())
         self.assertEqual((r['status'], r['parts'][0]['refused_by'], r['staged_bytes']), ('partial', 'over_single_put_limit', 0))
 
