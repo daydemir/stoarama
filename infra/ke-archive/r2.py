@@ -8,6 +8,12 @@ already live; the worker sends and receives bytes over SSH only. Python 3.9, std
                         full streamed GET read-back. Prints the receipt as one JSON line.
   lineage               stdin: proof keys already known, one per line; prints one JSON line
                         {key, recording_id, clip_ids} for every other proof under PREFIX
+  head KEY              the stored identity of one staged object as JSON (null when absent)
+  presign               stdin: {"expires": S, "requests": [...]}; prints one JSON list of
+                        {method, url, headers}, one per request, for a worker that holds no
+                        credential. source: exact GET (If-Match). create: create-only PUT with
+                        If-None-Match, length, type and SHA-256 signed. readback: exact GET of a
+                        staged object. The URLs go to stdout only, never to argv, logs or files.
 
 Writes go only under PREFIX and never replace an object. There is no delete.
 Exit 3 means the source object is absent or changed (deterministic); other
@@ -30,6 +36,9 @@ import xml.etree.ElementTree as ET
 PREFIX = 'joined/ke-no-clock-e5-20261130/'
 OBJECT_KEY = re.compile(re.escape(PREFIX) + r'objects/([0-9a-f]{64})\.mp4')
 PROOF_KEY = re.compile(re.escape(PREFIX) + r'proofs/[0-9a-f]{64}\.json')
+PROBE_KEY = re.compile(re.escape(PREFIX) + r'guard-probe/([0-9a-f]{64})\.bin')  # tiny R2 guard checks
+MAX_PUT = 5 * 1024 ** 3 - 5 * 1024 ** 2  # R2 single-PUT limit (4.995 GiB)
+MAX_PRESIGN_S = 3600
 BUCKET = 'stoarama'
 UNSIGNED = 'UNSIGNED-PAYLOAD'
 CHUNK = 1 << 20
@@ -44,6 +53,24 @@ def quote(s: str, safe: str = '-_.~') -> str:
     return urllib.parse.quote(s, safe=safe)
 
 
+def canonical_query(query: dict) -> str:
+    return '&'.join(f'{quote(k)}={quote(v)}' for k, v in sorted(query.items()))
+
+
+def signature(method: str, path: str, query: dict, headers: dict, payload: str, secret: str, region: str,
+              amz: str) -> tuple:
+    """(signed header names, SigV4 signature) of one canonical request."""
+    names = sorted(headers)
+    canonical = '\n'.join([method, path, canonical_query(query), ''.join(f'{k}:{headers[k]}\n' for k in names),
+                           ';'.join(names), payload])
+    scope = f'{amz[:8]}/{region}/s3/aws4_request'
+    to_sign = '\n'.join(['AWS4-HMAC-SHA256', amz, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ('AWS4' + secret).encode()
+    for part in (amz[:8], region, 's3', 'aws4_request'):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return ';'.join(names), hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+
+
 def sign(method: str, host: str, path: str, query: dict, headers: dict, access: str, secret: str,
          region: str, now: datetime.datetime) -> dict:
     """AWS SigV4 header auth over every given header plus host and x-amz-date."""
@@ -51,18 +78,52 @@ def sign(method: str, host: str, path: str, query: dict, headers: dict, access: 
     out = {k.lower(): str(v).strip() for k, v in headers.items()}
     out.update({'host': host, 'x-amz-date': amz})
     out.setdefault('x-amz-content-sha256', UNSIGNED)
-    names = sorted(out)
-    canonical = '\n'.join([
-        method, path, '&'.join(f'{quote(k)}={quote(v)}' for k, v in sorted(query.items())),
-        ''.join(f'{k}:{out[k]}\n' for k in names), ';'.join(names), out['x-amz-content-sha256']])
-    scope = f'{amz[:8]}/{region}/s3/aws4_request'
-    to_sign = '\n'.join(['AWS4-HMAC-SHA256', amz, scope, hashlib.sha256(canonical.encode()).hexdigest()])
-    key = ('AWS4' + secret).encode()
-    for part in (amz[:8], region, 's3', 'aws4_request'):
-        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
-    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
-    out['authorization'] = f'AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={";".join(names)}, Signature={signature}'
+    names, sig = signature(method, path, query, out, out['x-amz-content-sha256'], secret, region, amz)
+    out['authorization'] = f'AWS4-HMAC-SHA256 Credential={access}/{amz[:8]}/{region}/s3/aws4_request, SignedHeaders={names}, Signature={sig}'
     return out
+
+
+def presign(method: str, host: str, path: str, headers: dict, access: str, secret: str, region: str,
+            now: datetime.datetime, expires: int) -> str:
+    """AWS SigV4 query auth: the returned query signs host plus every given header, which the caller must send."""
+    amz = now.strftime('%Y%m%dT%H%M%SZ')
+    signed = {k.lower(): str(v).strip() for k, v in headers.items()}
+    signed['host'] = host
+    query = {'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': f'{access}/{amz[:8]}/{region}/s3/aws4_request',
+             'X-Amz-Date': amz, 'X-Amz-Expires': str(expires), 'X-Amz-SignedHeaders': ';'.join(sorted(signed))}
+    _, sig = signature(method, path, query, signed, UNSIGNED, secret, region, amz)
+    return canonical_query(query) + '&X-Amz-Signature=' + sig
+
+
+def create_headers(key: str, size: int, sha: str, content_type: str) -> dict:
+    """The signed headers of one create-only write; refuses any key or size this pipeline may not write."""
+    if not (OBJECT_KEY.fullmatch(key) or PROOF_KEY.fullmatch(key) or PROBE_KEY.fullmatch(key)):
+        raise SystemExit(f'refusing a write outside {PREFIX}: {key}')
+    m = OBJECT_KEY.fullmatch(key) or PROBE_KEY.fullmatch(key)
+    if m and m.group(1) != sha:
+        raise SystemExit('object key does not name its SHA-256')
+    if not 0 < size <= MAX_PUT:
+        raise SystemExit(f'{key}: {size} B is outside one PUT (max {MAX_PUT})')
+    return {'if-none-match': '*', 'content-type': content_type, 'content-length': str(size),
+            'x-amz-checksum-sha256': base64.b64encode(bytes.fromhex(sha)).decode(), 'x-amz-meta-sha256': sha}
+
+
+def staged_key(key: str) -> str:
+    if not (OBJECT_KEY.fullmatch(key) or PROOF_KEY.fullmatch(key) or PROBE_KEY.fullmatch(key)):
+        raise SystemExit(f'refusing a staged read outside {PREFIX}: {key}')
+    return key
+
+
+def capability(c, r: dict, expires: int) -> dict:
+    """One presign request -> {method, url, headers}. Every write is create-only; every read names its ETag."""
+    op = r['op']
+    if op == 'source':
+        return c.presigned('GET', r['key'], {'if-match': f'"{r["etag"]}"'}, expires)
+    if op == 'create':
+        return c.presigned('PUT', r['key'], create_headers(r['key'], r['size'], r['sha256'], r['content_type']), expires)
+    if op == 'readback':
+        return c.presigned('GET', staged_key(r['key']), {'if-match': f'"{r["etag"]}"'}, expires)
+    raise SystemExit(f'unknown presign op {op}')
 
 
 class HashingReader:
@@ -97,16 +158,29 @@ class Client:
         return cls(f'https://{os.environ["R2_ACCOUNT_ID"]}.r2.cloudflarestorage.com',
                    os.environ['R2_ACCESS_KEY_ID'], os.environ['R2_SECRET_ACCESS_KEY'])
 
+    @staticmethod
+    def path(key: str = '') -> str:
+        return f'/{BUCKET}/{quote(key, safe="/-_.~")}' if key else f'/{BUCKET}'
+
+    def presigned(self, method: str, key: str, headers: dict, expires: int) -> dict:
+        """One capability for a credential-less worker: the URL plus the headers it must send."""
+        if not 0 < expires <= MAX_PRESIGN_S:
+            raise SystemExit(f'presign lifetime {expires}s is outside 1..{MAX_PRESIGN_S}')
+        q = presign(method, self.host, self.path(key), headers, self.access, self.secret, self.region,
+                    datetime.datetime.now(datetime.timezone.utc), expires)
+        scheme = 'https' if self.secure else 'http'
+        return dict(method=method, url=f'{scheme}://{self.host}{self.path(key)}?{q}', headers=headers)
+
     def request(self, method: str, key: str = '', query: dict = None, headers: dict = None, body=None,
                 length: int = None) -> http.client.HTTPResponse:
         query = query or {}
-        path = f'/{BUCKET}/{quote(key, safe="/-_.~")}' if key else f'/{BUCKET}'
+        path = self.path(key)
         h = sign(method, self.host, path, query, headers or {}, self.access, self.secret, self.region,
                  datetime.datetime.now(datetime.timezone.utc))
         if length is not None:
             h['content-length'] = str(length)
         conn = (http.client.HTTPSConnection if self.secure else http.client.HTTPConnection)(self.host, timeout=120)
-        target = path + ('?' + '&'.join(f'{quote(k)}={quote(v)}' for k, v in sorted(query.items())) if query else '')
+        target = path + ('?' + canonical_query(query) if query else '')
         conn.request(method, target, body=body, headers=h)
         return conn.getresponse()
 
@@ -132,20 +206,13 @@ class Client:
 
     def put_create_only(self, key: str, size: int, sha: str, md5: str, content_type: str, stream) -> dict:
         """Create key from stream, or accept an existing key whose identity is exactly this one."""
-        if not (OBJECT_KEY.fullmatch(key) or PROOF_KEY.fullmatch(key)):
-            raise SystemExit(f'refusing a write outside {PREFIX}: {key}')
-        m = OBJECT_KEY.fullmatch(key)
-        if m and m.group(1) != sha:
-            raise SystemExit('object key does not name its SHA-256')
         want = dict(size_bytes=size, etag=md5, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode(),
                     metadata_sha256=sha)
         existing = self.head(key)
         created = existing is None
         if created:
             body = HashingReader(stream, size)
-            r = self.request('PUT', key, headers={'if-none-match': '*', 'content-type': content_type,
-                                                  'x-amz-checksum-sha256': want['checksum_sha256'],
-                                                  'x-amz-meta-sha256': sha}, body=body, length=size)
+            r = self.request('PUT', key, headers=create_headers(key, size, sha, content_type), body=body, length=size)
             r.read()
             if (body.n, body.sha.hexdigest(), body.md5.hexdigest()) != (size, sha, md5):
                 raise RuntimeError('streamed body differs from its declared identity')
@@ -213,6 +280,13 @@ def main(argv: list) -> int:
     if cmd == 'put':
         key, size, sha, md5, content_type = argv[1:]
         print(json.dumps(c.put_create_only(key, int(size), sha, md5, content_type, sys.stdin.buffer), sort_keys=True))
+        return 0
+    if cmd == 'head':
+        print(json.dumps(c.head(staged_key(argv[1])), sort_keys=True))
+        return 0
+    if cmd == 'presign':
+        req = json.load(sys.stdin)
+        print(json.dumps([capability(c, r, int(req['expires'])) for r in req['requests']]))
         return 0
     if cmd == 'lineage':
         known = set(sys.stdin.read().split())

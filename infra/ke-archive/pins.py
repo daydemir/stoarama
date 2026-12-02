@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import platform
 import sys
 from pathlib import Path
 
@@ -42,9 +43,14 @@ FILES = {
     'clients/nas-pull/v85r/policy/v89-experiment-20261009/dependencies/v7p99-rules/v7p99_one_sided_tail3_review.py': 'b5987e031cc48ebaf522bbfe8f58186a8bfa158433213c682f3a3cf95e5f7133',
 }
 
-# The measured windowed producer (source: e5win.go beside this file, built in the
-# v85r producer module at 52b630da). The binary is deployed beside the release.
-E5WIN_SHA256 = 'c4dcd75b0cc37539fc39239803519b320c16566141db1e7bf2f36a1ba5083b6d'
+# The measured windowed producer: e5win.go beside this file as cmd/e5win in the v85r
+# producer module (git tree a6b19f73, identical at 52b630da), go1.27.3. The darwin
+# binary is the one E5 was measured with; the linux one is build-e5win.sh's
+# reproducible build of the same source. Each is deployed beside its release.
+E5WIN_SHA256 = {
+    ('Darwin', 'arm64'): 'c4dcd75b0cc37539fc39239803519b320c16566141db1e7bf2f36a1ba5083b6d',
+    ('Linux', 'x86_64'): 'a0970a02166e48e179e69a9f7ce17ede1575b73027e411424d394d6e9ac58f99',
+}
 
 
 def sha256_file(path) -> str:
@@ -59,9 +65,11 @@ def mismatches() -> list:
     return [rel for rel, want in sorted(FILES.items()) if sha256_file(ROOT / rel) != want]
 
 
-def check_e5win(path) -> None:
-    if sha256_file(path) != E5WIN_SHA256:
+def check_e5win(path) -> str:
+    want = E5WIN_SHA256[(platform.system(), platform.machine())]
+    if sha256_file(path) != want:
         raise SystemExit(f'{path}: e5win differs from the measured producer')
+    return want
 
 
 def _module(name, path):

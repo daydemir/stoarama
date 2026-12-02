@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""KE archive worker: builds and stages one unit holding no credential and no database access.
+
+Runs on a droplet beside R2. Reads one JSON request on stdin, prints one JSON reply on stdout.
+
+  build   {unit, sources: {clip_id: capability}}
+          fetch every clip by its presigned exact GET (size and SHA-256 must equal the catalog),
+          decide every seam with the pinned E5 chain, build and prove each multi-clip group.
+          The unit's work dir stays for stage. Reply: {seams, groups, parts, tools}.
+  decide  {clips, pairs, sources}   parity only: E5 on exactly these clip pairs, nothing built.
+  stage   {unit_id, parts: [{file, size_bytes, sha256, create, readback, guards}]}
+          one create-only PUT per part, then a full streamed GET read-back. `guards`, on the
+          first part of a run, also proves that R2 enforces the signed conditions.
+  clean   {unit_id}
+
+A capability is {method, url, headers}, minted on Jelly. URLs arrive on stdin only and never
+leave: replies carry fixed failure codes, never network exception text, and a reply that
+still contains a URL or signature is replaced by the failure `url_leak`.
+"""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import traceback
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e5  # noqa: E402
+import pins  # noqa: E402
+import proof  # noqa: E402
+
+STATE = Path.home() / 'ke-archive'
+WORK = STATE / 'work'
+E5WIN = STATE / 'bin/e5win'
+FETCH_WORKERS = 8
+E5_WORKERS = 6
+CHUNK = 1 << 20
+SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
+# Failures that are a fact about the source, not the network: the unit gets a refused receipt.
+SOURCE_REFUSALS = ('source_gone', 'source_identity')
+
+
+class Failure(Exception):
+    """A fixed failure code. It never carries a URL or network exception text."""
+
+    def __init__(self, code: str, clip_id: int | None = None):
+        super().__init__(code)
+        self.code, self.clip_id = code, clip_id
+
+
+def scrub(text: str, urls: list) -> str:
+    for u in urls:
+        text = text.replace(u, '<presigned>').replace(urllib.parse.urlsplit(u).query, '<presigned>')
+    return SIGNATURE.sub('X-Amz-<redacted>', text)
+
+
+def urls_in(value) -> list:
+    if isinstance(value, dict):
+        return [u for k, v in value.items() for u in ([v] if k == 'url' else urls_in(v))]
+    if isinstance(value, list):
+        return [u for v in value for u in urls_in(v)]
+    return []
+
+
+def file_identity(path) -> dict:
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(CHUNK), b''):
+            sha.update(b)
+            md5.update(b)
+    return dict(size_bytes=os.path.getsize(path), sha256=sha.hexdigest(), md5=md5.hexdigest())
+
+
+def send(cap: dict, body=None, headers: dict | None = None) -> http.client.HTTPResponse:
+    """One request on a capability: exactly its method, URL and signed headers (or `headers` to probe)."""
+    u = urllib.parse.urlsplit(cap['url'])
+    conn = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)(u.netloc, timeout=300)
+    conn.request(cap['method'], f'{u.path}?{u.query}', body=body, headers=cap['headers'] if headers is None else headers)
+    return conn.getresponse()
+
+
+def status_of(cap: dict, body=None, headers: dict | None = None) -> int:
+    try:
+        r = send(cap, body, headers)
+        r.read()
+        return r.status
+    except (OSError, http.client.HTTPException):
+        raise Failure('network') from None
+
+
+def fetch(cap: dict, clip: dict, path: str) -> None:
+    """Exact source bytes, accepted only at the catalog size and SHA-256."""
+    h, n = hashlib.sha256(), 0
+    try:
+        r = send(cap)
+        if r.status in (404, 412):
+            raise Failure('source_gone', clip['clip_id'])
+        if r.status != 200:
+            raise Failure(f'source_http_{r.status}', clip['clip_id'])
+        with open(path, 'xb') as f:
+            for b in iter(lambda: r.read(CHUNK), b''):
+                f.write(b)
+                h.update(b)
+                n += len(b)
+    except (OSError, http.client.HTTPException):
+        raise Failure('source_network', clip['clip_id']) from None
+    if (n, h.hexdigest()) != (clip['size_bytes'], clip['sha256']):
+        raise Failure('source_identity', clip['clip_id'])
+
+
+def fetch_all(sources: dict, clips: list, work: Path) -> dict:
+    paths = {c['clip_id']: str(work / f'{c["clip_id"]}.mp4') for c in clips}
+    with ThreadPoolExecutor(FETCH_WORKERS) as pool:
+        list(pool.map(lambda c: fetch(sources[str(c['clip_id'])], c, paths[c['clip_id']]), clips))
+    return paths
+
+
+def fresh(unit_id: str) -> Path:
+    work = WORK / unit_id
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    return work
+
+
+def sha256_of(path) -> str:
+    return pins.sha256_file(shutil.which(path) or path)
+
+
+def tools(cj) -> dict:
+    version = subprocess.run([cj.FFMPEG, '-version'], capture_output=True, text=True).stdout.splitlines()[0]
+    return dict(platform=f'{platform.system()}-{platform.machine()}', ffmpeg_version=version,
+                ffmpeg_sha256=sha256_of(cj.FFMPEG), ffprobe_sha256=sha256_of(cj.FFPROBE),
+                e5win_sha256=pins.sha256_file(E5WIN), revision=(pins.ROOT / 'REVISION').read_text().strip())
+
+
+def build_unit(cj, classifier, e5win: str, clips: list, paths: dict, work: str) -> tuple:
+    """(seams, groups, [(group, part path, verification)]): E5 on every seam, then each multi-clip group built and proved."""
+    seams = e5.decide(cj, classifier, e5win, clips, paths)
+    by_id = {c['clip_id']: c for c in clips}
+    gs = e5.groups([c['clip_id'] for c in clips], seams)
+    multi = [g for g in gs if len(g) > 1]
+    sample = min(multi, key=lambda g: sum(by_id[i]['size_bytes'] for i in g)) if multi else None
+    built = []
+    for g in multi:
+        members = [dict(path=paths[i], media=cj.probe(paths[i])) for i in g]
+        out = os.path.join(work, f'part-{g[0]}.mp4')
+        proof.concat(cj, [m['path'] for m in members], out, work)
+        built.append((g, out, proof.verify(cj, out, members, framemd5=g is sample)))
+    return seams, gs, built
+
+
+def loaded():
+    cj, runner = pins.load()
+    pins.check_e5win(E5WIN)
+    return cj, e5.Classifier(runner)
+
+
+def cmd_build(req: dict) -> dict:
+    unit = req['unit']
+    cj, classifier = loaded()
+    work = fresh(unit['unit_id'])
+    paths = fetch_all(req['sources'], unit['clips'], work)
+    seams, gs, built = build_unit(cj, classifier, str(E5WIN), unit['clips'], paths, str(work))
+    for p in paths.values():
+        os.remove(p)  # sources are no longer needed; the parts stay for stage
+    parts = [dict(members=g, verify=v, file=os.path.basename(out), **file_identity(out)) for g, out, v in built]
+    return dict(seams=seams, groups=gs, parts=parts, tools=tools(cj))
+
+
+def cmd_decide(req: dict) -> dict:
+    """Parity: the pinned E5 chain on exactly the given pairs, without the metadata gate."""
+    cj, classifier = loaded()
+    work = fresh(req['unit_id'])
+    try:
+        paths = fetch_all(req['sources'], req['clips'], work)
+        by_id = {c['clip_id']: c for c in req['clips']}
+        with ThreadPoolExecutor(E5_WORKERS) as pool:
+            windows = list(pool.map(lambda p: e5.window(cj, str(E5WIN), paths[p[0]], paths[p[1]]), req['pairs']))
+        out = []
+        for (a, b), w in zip(req['pairs'], windows):
+            if 'match' not in w:
+                out.append(dict(prev_clip_id=a, next_clip_id=b, verdict=None, nominal_join=False, unavailable=True))
+                continue
+            d = classifier.decide(e5.classifier_row(by_id[a], by_id[b], dict(w['match'])))
+            out.append(dict(prev_clip_id=a, next_clip_id=b, verdict=w['match'].get('verdict'),
+                            nominal_join=bool(d.get('nomination')), frame_match=w['match']))
+        return dict(decisions=out, tools=tools(cj))
+    finally:
+        shutil.rmtree(work)
+
+
+def put(cap: dict, path: str, headers: dict | None = None) -> int:
+    with open(path, 'rb') as f:
+        return status_of(cap, f, headers)
+
+
+def readback(cap: dict) -> dict:
+    h, n = hashlib.sha256(), 0
+    try:
+        r = send(cap)
+        if r.status != 200:
+            r.read()
+            raise Failure(f'readback_http_{r.status}')
+        for b in iter(lambda: r.read(CHUNK), b''):
+            h.update(b)
+            n += len(b)
+        return dict(size_bytes=n, sha256=h.hexdigest(), etag=(r.getheader('etag') or '').strip('"'))
+    except (OSError, http.client.HTTPException):
+        raise Failure('readback_network') from None
+
+
+def prove_guards_before(g: dict, create: dict, path: str) -> dict:
+    """R2 must refuse a body that differs from its signed checksum, and a request missing a signed header."""
+    wrong = bytearray(bytes.fromhex(g['probe_hex']))
+    wrong[0] ^= 0xFF
+    without = {k: v for k, v in create['headers'].items() if k != 'if-none-match'}
+    return dict(probe_wrong_bytes=status_of(g['probe_create'], bytes(wrong)),
+                missing_if_none_match=put(create, path, without))
+
+
+def cmd_stage(req: dict) -> dict:
+    work = WORK / req['unit_id']
+    out = []
+    for p in req['parts']:
+        path = str(work / p['file'])
+        ident = file_identity(path)
+        if (ident['size_bytes'], ident['sha256']) != (p['size_bytes'], p['sha256']):
+            raise Failure('part_identity')
+        guards = prove_guards_before(p['guards'], p['create'], path) if p.get('guards') else None
+        status = put(p['create'], path)
+        if status not in (200, 412):
+            raise Failure(f'put_http_{status}')
+        if guards is not None:
+            guards.update(second_put=put(p['create'], path), stale_if_match=status_of(p['guards']['stale_readback']))
+        back = readback(p['readback'])
+        if (back['size_bytes'], back['sha256']) != (p['size_bytes'], p['sha256']):
+            raise Failure('readback_mismatch')
+        out.append(dict(sha256=p['sha256'], created=status == 200, readback=back, guards=guards))
+    return dict(staged=out)
+
+
+def cmd_clean(req: dict) -> dict:
+    work = WORK / req['unit_id']
+    if work.exists():
+        shutil.rmtree(work)
+    return dict(cleaned=req['unit_id'])
+
+
+COMMANDS = dict(build=cmd_build, decide=cmd_decide, stage=cmd_stage, clean=cmd_clean)
+
+
+def main(argv: list) -> int:
+    req = json.load(sys.stdin)
+    urls = urls_in(req)
+    try:
+        reply = COMMANDS[argv[0]](req)
+    except Failure as f:
+        reply = dict(failure=f.code, clip_id=f.clip_id)
+    except Exception:  # an unexpected crash: its trace, scrubbed
+        reply = dict(failure='crash', detail=scrub(traceback.format_exc()[-1500:], urls))
+    text = json.dumps(reply, sort_keys=True)
+    if scrub(text, urls) != text:
+        text = json.dumps(dict(failure='url_leak'))
+    print(text)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

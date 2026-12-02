@@ -20,6 +20,9 @@ import ke_archive  # noqa: E402
 import pins  # noqa: E402
 import proof  # noqa: E402
 import r2  # noqa: E402
+import worker  # noqa: E402
+import base64  # noqa: E402
+import urllib.parse  # noqa: E402
 
 CJ, RUNNER = pins.load()
 
@@ -192,7 +195,7 @@ class StillEligibleTests(unittest.TestCase):
         def sql(q):
             if 'recording_collation_outputs' in q:
                 return [dict(recording_id='349', start_us=str(s), end_us=str(e), ids=ids) for s, e, ids in outputs]
-            return [dict(id=str(c['clip_id']), recording_job_id=str(c['recording_job_id']),
+            return [dict(id=str(c['clip_id']), recording_id=str(c['recording_id']), recording_job_id=str(c['recording_job_id']),
                          capture_sequence=str(c['capture_sequence']), lease=c['lease'], object_key=c['object_key'],
                          etag='"' + c['etag'] + '"', size_bytes=str(c['size_bytes']), sha256=c['sha256'],
                          audio_present='t' if c['audio_present'] else 'f', start_us=str(c['start_us']),
@@ -276,6 +279,7 @@ class ProcessTests(unittest.TestCase):
         with mock.patch.object(ke_archive, 'fetch', lambda c, p: Path(p).write_bytes(b'x')), \
                 mock.patch.object(e5, 'decide', split_all), \
                 mock.patch.object(ke_archive, 'still_eligible', lambda u: True), \
+                mock.patch.object(worker, 'tools', lambda cj: {}), \
                 mock.patch.object(ke_archive, 'stage', side_effect=AssertionError('uploaded a single clip')):
             path = ke_archive.process(CJ, None, unit, 'rev')
         r = json.loads(path.read_text())
@@ -356,9 +360,26 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
         pass
 
     def key(self):
-        return self.path.split('?')[0][len('/stoarama/'):]
+        return urllib.parse.unquote(self.path.split('?')[0][len('/stoarama/'):])
+
+    def authorized(self) -> bool:
+        """Header auth (the relay) or a SigV4 query signature over exactly the headers it names."""
+        path, _, qs = self.path.partition('?')
+        q = dict(urllib.parse.parse_qsl(qs, keep_blank_values=True))
+        if 'X-Amz-Signature' not in q:
+            return self.headers['authorization'].startswith('AWS4-HMAC-SHA256 Credential=AK/')
+        sig = q.pop('X-Amz-Signature')
+        signed = {k: (self.headers.get(k) or '').strip() for k in q['X-Amz-SignedHeaders'].split(';')}
+        _, want = r2.signature(self.command, path, q, signed, r2.UNSIGNED, 'SK', 'auto', q['X-Amz-Date'])
+        return want == sig
+
+    def refuse(self, status):
+        self.send_response(status)
+        self.end_headers()
 
     def do_HEAD(self):
+        if not self.authorized():
+            return self.refuse(403)
         obj = self.store.get(self.key())
         if not obj:
             self.send_response(404)
@@ -371,6 +392,8 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if not self.authorized():
+            return self.refuse(403)
         obj = self.store.get(self.key())
         if not obj or self.headers.get('if-match', obj['headers']['ETag']) != obj['headers']['ETag']:
             self.send_response(404 if not obj else 412)
@@ -387,11 +410,12 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
         if len(body) != int(self.headers['content-length']):
             return  # the client abandoned the body: nothing is stored
         self.puts.append(dict(self.headers))
-        assert self.headers['authorization'].startswith('AWS4-HMAC-SHA256 Credential=AK/')
+        if not self.authorized():
+            return self.refuse(403)
         if self.key() in self.store and self.headers.get('if-none-match') == '*':
-            self.send_response(412)
-            self.end_headers()
-            return
+            return self.refuse(412)
+        if base64.b64encode(hashlib.sha256(body).digest()).decode() != self.headers['x-amz-checksum-sha256']:
+            return self.refuse(400)
         self.store[self.key()] = dict(body=body, headers={
             'ETag': '"%s"' % hashlib.md5(body).hexdigest(),
             'x-amz-checksum-sha256': self.headers['x-amz-checksum-sha256'],
@@ -476,3 +500,171 @@ class R2Tests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PresignTests(unittest.TestCase):
+    def test_aws_sigv4_presigned_reference_vector(self):
+        q = r2.presign('GET', 'examplebucket.s3.amazonaws.com', '/test.txt', {}, 'AKIAIOSFODNN7EXAMPLE',
+                       'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'us-east-1',
+                       datetime.datetime(2013, 5, 24, tzinfo=datetime.timezone.utc), 86400)
+        self.assertTrue(q.endswith('X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404'), q)
+
+    def test_capabilities_refuse_what_this_pipeline_may_not_do(self):
+        c = r2.Client('http://127.0.0.1:9', 'AK', 'SK')
+        sha = 'a' * 64
+        ok = dict(op='create', key=f'{r2.PREFIX}objects/{sha}.mp4', size=10, sha256=sha, content_type='video/mp4')
+        self.assertEqual(r2.capability(c, ok, 600)['headers']['if-none-match'], '*')
+        for bad in (dict(ok, key=f'joined/other/objects/{sha}.mp4'), dict(ok, key=f'{r2.PREFIX}objects/{"b" * 64}.mp4'),
+                    dict(ok, size=r2.MAX_PUT + 1), dict(ok, size=0), dict(op='readback', key='raw/clip.mp4', etag='e'),
+                    dict(op='delete', key=ok['key'])):
+            with self.assertRaises(SystemExit, msg=bad):
+                r2.capability(c, bad, 600)
+        with self.assertRaises(SystemExit):
+            r2.capability(c, ok, r2.MAX_PRESIGN_S + 1)
+
+
+class WorkerTests(unittest.TestCase):
+    """The credential-less worker against a fake R2 that checks query signatures and body checksums."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeR2)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.client = r2.Client(f'http://127.0.0.1:{cls.server.server_port}', 'AK', 'SK')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        FakeR2.store.clear()
+        FakeR2.puts.clear()
+        self.work = Path(tempfile.mkdtemp())
+        p = mock.patch.object(worker, 'WORK', self.work)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def cap(self, **r):
+        return r2.capability(self.client, r, 600)
+
+    def part(self, body):
+        (self.work / 'u').mkdir(exist_ok=True)
+        (self.work / 'u' / 'part-1.mp4').write_bytes(body)
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        key = f'{r2.PREFIX}objects/{sha}.mp4'
+        return key, sha, md5, dict(file='part-1.mp4', size_bytes=len(body), sha256=sha,
+                                   create=self.cap(op='create', key=key, size=len(body), sha256=sha, content_type='video/mp4'),
+                                   readback=self.cap(op='readback', key=key, etag=md5))
+
+    def test_stage_proves_every_r2_guard_and_reads_back(self):
+        key, sha, md5, part = self.part(os.urandom(70_000))
+        probe = os.urandom(64)
+        probe_key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(probe).hexdigest()}.bin'
+        part['guards'] = dict(probe_hex=probe.hex(), stale_readback=self.cap(op='readback', key=key, etag='0' * 32),
+                              probe_create=self.cap(op='create', key=probe_key, size=64, sha256=hashlib.sha256(probe).hexdigest(),
+                                                    content_type='application/octet-stream'))
+        s = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
+        self.assertEqual(s['guards'], dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=412, stale_if_match=412))
+        self.assertEqual((s['created'], s['readback']), (True, dict(size_bytes=70_000, sha256=sha, etag=md5)))
+        self.assertEqual(set(FakeR2.store), {key})  # the wrong-bytes probe stored nothing
+        self.assertEqual(dict(ke_archive.GUARD_EXPECTED, probe_stored=False),
+                         dict(s['guards'], probe_stored=probe_key in FakeR2.store))
+
+    def test_a_second_stage_of_the_same_bytes_is_refused_by_r2_and_still_verified(self):
+        key, sha, md5, part = self.part(b'part bytes')
+        first = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
+        again = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
+        self.assertEqual((first['created'], again['created']), (True, False))
+        self.assertEqual(len(FakeR2.store), 1)
+
+    def test_fetch_accepts_only_the_catalog_identity(self):
+        body = b'clip bytes'
+        FakeR2.store['raw/c.mp4'] = dict(body=body, headers={'ETag': '"%s"' % hashlib.md5(body).hexdigest()})
+        clip = dict(clip_id=1, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        good = self.cap(op='source', key='raw/c.mp4', etag=hashlib.md5(body).hexdigest())
+        worker.fetch(good, clip, str(self.work / 'ok.mp4'))
+        self.assertEqual((self.work / 'ok.mp4').read_bytes(), body)
+        with self.assertRaises(worker.Failure) as e:
+            worker.fetch(self.cap(op='source', key='raw/c.mp4', etag='f' * 32), clip, str(self.work / 'stale.mp4'))
+        self.assertEqual(e.exception.code, 'source_gone')
+        with self.assertRaises(worker.Failure) as e:
+            worker.fetch(good, dict(clip, sha256='0' * 64), str(self.work / 'other.mp4'))
+        self.assertEqual(e.exception.code, 'source_identity')
+
+    def reply(self, cmd, req):
+        out = io.StringIO()
+        with mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(req))), mock.patch.object(sys, 'stdout', out):
+            worker.main([cmd])
+        return out.getvalue()
+
+    def test_no_reply_ever_carries_a_url_or_signature(self):
+        cap = self.cap(op='source', key='raw/c.mp4', etag='e')
+        dead = dict(cap, url=cap['url'].replace(str(self.server.server_port), '9'))
+        unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
+        with mock.patch.object(worker, 'loaded', lambda: (CJ, None)):
+            text = self.reply('build', dict(unit=unit, sources={'1': dead}))
+        self.assertEqual(json.loads(text), dict(failure='source_network', clip_id=1))
+
+        def leaky(req):
+            raise RuntimeError('GET ' + req['sources']['1']['url'] + ' failed')
+        with mock.patch.dict(worker.COMMANDS, build=leaky):
+            crash = self.reply('build', dict(sources={'1': cap}))
+        self.assertEqual(json.loads(crash)['failure'], 'crash')
+        self.assertIn('<presigned>', crash)
+        with mock.patch.dict(worker.COMMANDS, build=lambda req: dict(echo=req['sources']['1']['url'])):
+            echo = self.reply('build', dict(sources={'1': cap}))
+        self.assertEqual(json.loads(echo), dict(failure='url_leak'))
+        for t in (text, crash, echo):
+            self.assertNotIn('X-Amz-Signature', t)
+            self.assertNotIn(urllib.parse.urlsplit(cap['url']).query, t)
+
+
+class CloudControllerTests(unittest.TestCase):
+    def test_parity_fails_only_on_a_seam_the_mac_would_not_join(self):
+        mac = [dict(prev_clip_id=1, next_clip_id=2, verdict='jump', nominal_join=True, frame_match=dict(score=0.5)),
+               dict(prev_clip_id=2, next_clip_id=3, verdict='continuous', nominal_join=True, frame_match=dict(score=0.9)),
+               dict(prev_clip_id=3, next_clip_id=4, verdict='continuous', nominal_join=False, frame_match=dict(score=0.7))]
+        cloud = [dict(mac[0], verdict='continuous', frame_match=dict(score=0.51)), dict(mac[1], verdict='overlap'), dict(mac[2])]
+        r = ke_archive.compare(mac, cloud)
+        self.assertEqual((r['to_join'], r['to_split'], r['verdict_differs'], r['metrics_differ']), (1, 1, 2, 1))
+
+    def test_a_guard_that_r2_did_not_enforce_halts(self):
+        body = b'part'
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        key = f'{r2.PREFIX}objects/{sha}.mp4'
+        head = dict(size_bytes=4, etag=md5, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode(), metadata_sha256=sha)
+        staged = dict(sha256=sha, created=True, readback=dict(size_bytes=4, sha256=sha, etag=md5),
+                      guards=dict(probe_wrong_bytes=400, missing_if_none_match=403, second_put=200, stale_if_match=412))
+        p = dict(file='part-1.mp4', size_bytes=4, sha256=sha, md5=md5)
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(staged=[staged])), \
+                mock.patch.object(ke_archive, 'jelly_head', lambda k: head if k == key else None):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.stage_remote('h', dict(unit_id='u'), p, key, ke_archive.GuardOnce())
+            guard = ke_archive.GuardOnce()
+            guard.take()  # later parts of the run skip the guard probes
+            self.assertEqual(ke_archive.stage_remote('h', dict(unit_id='u'), p, key, guard)['created'], True)
+
+    def test_a_stored_identity_that_differs_halts(self):
+        body = b'part'
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        staged = dict(sha256=sha, created=True, readback=dict(size_bytes=4, sha256=sha, etag=md5), guards=None)
+        guard = ke_archive.GuardOnce()
+        guard.take()
+        with mock.patch.object(ke_archive, 'presign', lambda reqs, ttl: [dict(url='u')] * len(reqs)), \
+                mock.patch.object(ke_archive, 'worker_call', lambda *a, **k: dict(staged=[staged])), \
+                mock.patch.object(ke_archive, 'jelly_head', lambda k: dict(size_bytes=4, etag='x', checksum_sha256='y', metadata_sha256=sha)):
+            with self.assertRaises(ke_archive.Halt):
+                ke_archive.stage_remote('h', dict(unit_id='u'), dict(file='p', size_bytes=4, sha256=sha, md5=md5),
+                                        f'{r2.PREFIX}objects/{sha}.mp4', guard)
+
+    def test_a_part_over_one_put_is_refused_and_its_clips_stay_raw(self):
+        unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,
+                    clips=[clip(0, 0), clip(1, 60_000_000)])
+        big = dict(members=[100, 101], verify=dict(ok=True), size_bytes=r2.MAX_PUT + 1, sha256='a' * 64, md5='b' * 32)
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(ke_archive, 'RECEIPTS', d), mock.patch.object(ke_archive, 'INDEX', d / 'i.jsonl'), \
+                mock.patch.object(ke_archive, 'still_eligible', lambda u: True):
+            path = ke_archive.finish(unit, [], [[100, 101]], [big], mock.Mock(side_effect=AssertionError('staged')), 'rev', {}, {})
+        r = json.loads(path.read_text())
+        self.assertEqual((r['status'], r['parts'][0]['refused_by'], r['staged_bytes']), ('partial', 'over_single_put_limit', 0))
