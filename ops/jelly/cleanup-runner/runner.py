@@ -72,6 +72,8 @@ R2PRUNE = Path.home() / 'stoarama-r2prune-lane' / 'r2prune'
 # First plans are small trials; the server re-checks every unit regardless.
 TRIAL_MAX_UNITS = 5
 TRIAL_MAX_BYTES = 10 * 10**9
+DAY_PLAN_DIR = re.compile(r'k(?:day|swap)-([0-9]{8}-[0-9]{6})-s([0-9]+)')
+SWAP_RECHECK_SEC = 3600  # A stream's swap pass that found nothing is retried after this; stitched copies land continuously.
 AWS = Path.home() / 'aws-cli' / 'aws'
 RESTORE_SAMPLE = 20
 # Bound the entire sample, not just reads which produce output.
@@ -2079,14 +2081,23 @@ class Runner:
         streams = set(self.windows) - self.keep_everything
         if ke:
             streams |= self.keep_everything & self.best14_loaded
-        for sid in sorted(streams):
+        # Keep-20 swaps run ahead of the collated and KE lanes (owner, Dec 2): every
+        # pick first tries the swaps alone of each stream that may have one, skipping
+        # a stream whose swap pass found none within SWAP_RECHECK_SEC, then walks
+        # every lane as before.
+        idle = self.__dict__.setdefault('swap_idle', {})
+        now = time.monotonic()
+        waiting = self.swap_waiting()
+        passes = [(sid, True) for sid in sorted(streams)
+                  if sid in waiting and now - idle.get(sid, -SWAP_RECHECK_SEC) >= SWAP_RECHECK_SEC]
+        for sid, swap in passes + [(sid, False) for sid in sorted(streams)]:
             if self.stopped():
                 return None
             if not self.stream_ready(sid, DAY_EXCLUSIONS):
                 continue
-            prefix = 'kday-' + utcnow().strftime('%Y%m%d-%H%M%S')
+            prefix = ('kswap-' if swap else 'kday-') + utcnow().strftime('%Y%m%d-%H%M%S')
             out = self.root / 'day-plans' / (prefix + '-s' + str(sid))
-            flags = ['--ke-day'] if sid in self.keep_everything else []
+            flags = (['--ke-day'] if sid in self.keep_everything else []) + (['--swap-only'] if swap else [])
             if not self.prepare_stream(sid, ['--day-plans', *flags, '--max-plans', '1', '--max-units', str(units),
                                              '--max-bytes', str(max_bytes), '--label-prefix', prefix,
                                              '--out', str(out), '--api', API, '--submit', '--atomic-admission'],
@@ -2096,7 +2107,29 @@ class Runner:
             if receipts:
                 require(len(receipts) == 1, 'preparer admitted more than one day plan')
                 return receipts[0]['id']
+            if swap:
+                idle[sid] = time.monotonic()
         return None
+
+    def swap_waiting(self):
+        """Streams a swap pass may find work in: their latest day preparation admitted a plan or left
+        unheld keep-20 raw waiting for a stitched cover, or none was recorded. A swap-only preparer
+        run costs minutes per stream, so a stream with nothing coverable is left to the full walk."""
+        latest = {}
+        for d in (self.root / 'day-plans').glob('k*'):
+            m = DAY_PLAN_DIR.fullmatch(d.name)
+            if m and (d / 'summary.json').is_file():
+                latest[int(m[2])] = max(latest.get(int(m[2]), ('', d)), (m[1], d))
+        waiting = set(self.windows) - set(latest)
+        for sid, (_, d) in latest.items():
+            # A scheduling hint only: an unreadable or malformed summary reads as unknown, never a STOP.
+            try:
+                summary = json.loads((d / 'summary.json').read_text())
+                if summary['receipts'] or summary.get('swap_uncovered_bytes', 1) > 0:
+                    waiting.add(sid)
+            except (OSError, ValueError, KeyError, TypeError):
+                waiting.add(sid)
+        return waiting
 
     def day_pilot_balance(self):
         """The server's authoritative 0280 pilot balance: units and bytes left.
