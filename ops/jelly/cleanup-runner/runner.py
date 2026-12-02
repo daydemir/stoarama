@@ -1846,9 +1846,14 @@ class Runner:
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
           c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap FROM u
             JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
-            WHERE left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0
-              AND CASE WHEN u.swap THEN EXISTS(SELECT 1 FROM jsonb_array_elements(u.names) n WHERE c.display_path=u.dir||'/'||(n->>'name'))
-                ELSE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz END)"""
+            WHERE NOT u.swap AND c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
+              AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0
+            UNION ALL
+            SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap FROM u
+            CROSS JOIN LATERAL jsonb_array_elements(u.names) n
+            JOIN recording_clips c ON c.display_path=u.dir||'/'||(n->>'name')
+            JOIN recordings r ON r.id=c.recording_id AND r.account_id=47 AND r.stream_id=u.sid
+            WHERE u.swap)"""
         # Per Keep Everything name, against the stream's catalogued clips of that path and size (the preparer's
         # rule): unlive, none whose own raw R2 object is live (a stitched output is not the same content);
         # mismatch, one whose catalogued and present NAS inventory sha256 differ; hashless, none with both.
