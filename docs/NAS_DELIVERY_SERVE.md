@@ -219,6 +219,14 @@ page against the real NAS server and runs its downloader), and Go `TestNASDelive
 
 ## Rollout (after SCL)
 
+0. Release the client that carries the serve thread. The running NAS client
+   `r2-copy-v8-served-copy` was cut from 385174fe before #737 merged, so it has
+   no serve thread. Next step: release `r2-copy-v8-delivery-serve` from main (add
+   the label to every version list, a storage-binding migration, an independent
+   safety review, then `release-nas-pull.sh` and `promote-nas-pull.sh
+   --expected-live-version r2-copy-v8-served-copy`). Timing (Mooney, 2026-12-02):
+   once goal 1 reaches 100% or Deniz brings the SCL OK, whichever comes first.
+   Never while the swap (#739) is landing: one NAS change at a time.
 1. Set `NAS_DELIVERY_SERVE_MODE=check`. The client log line shows served/present/missing.
 2. Once SCL's relay and CloudFront exist: set `NAS_DELIVERY_RELAY_ADDR` and
    `NAS_DELIVERY_RELAY_TOKEN`, then `NAS_DELIVERY_SERVE_MODE=serve`.
