@@ -1618,7 +1618,8 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			return
 		}
 		if err != nil && cleanupDaySwap(permitWindow, unit) {
-			// The first mismatch: refuse the unit and halt the swap lane durably.
+			// The first mismatch: refuse the unit and halt the swap lane, committed
+			// at once so nothing later in this request can roll the halt back.
 			refusal := fmt.Sprintf("%s: %v", nasCleanupDaySwapRecheckBlock, err)
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, refusal); err != nil {
 				util.WriteError(w, 500, "day cleanup refusal failed")
@@ -1628,7 +1629,12 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 				util.WriteError(w, 500, "day cleanup refusal failed")
 				return
 			}
-			continue
+			if err = tx.Commit(ctx); err != nil {
+				util.WriteError(w, 500, "day cleanup refusal failed")
+				return
+			}
+			util.WriteError(w, 409, fmt.Sprintf("%s: unit %d", nasCleanupDaySwapRecheckBlock, unitID))
+			return
 		}
 		if err != nil {
 			if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, err.Error()); err != nil {

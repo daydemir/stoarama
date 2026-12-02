@@ -324,6 +324,12 @@ func TestNASCleanupDayKEHeldOnEveryUnprovenOutput(t *testing.T) {
 	if verdict, status := f.keVerdictAndStatus(t, ctx, 11); verdict != cleanupDayKEError || status != 0 {
 		t.Fatalf("transport failure: %q %d", verdict, status)
 	}
+	// A confirmed mismatch beside an unanswered HEAD is a mismatch, never a
+	// retry: clip 12 has no survivor at all.
+	f.keClip(t, 12, "110000", 100, 100)
+	if held, unanswered, err := cleanupDayKEHeld(ctx, f.pool, unreachable, []int64{11, 12}, cleanupDayKEProof{Phase: "enable", UnitID: 96}); err != nil || unanswered || len(held) != 2 {
+		t.Fatalf("a confirmed mismatch read as unanswered: %v %v %v", held, unanswered, err)
+	}
 	for _, c := range []struct {
 		label   string
 		body    []byte

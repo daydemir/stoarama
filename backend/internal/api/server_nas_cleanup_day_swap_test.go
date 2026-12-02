@@ -321,7 +321,9 @@ func TestNASCleanupDaySwapPermitRefusesACopyLostAfterEnable(t *testing.T) {
 	exec(`BEGIN; SET LOCAL session_replication_role=replica; INSERT INTO delivery_nas_source_holds(clip_id) VALUES(1); COMMIT`)
 	daySwapDeliveryContributor(exec, 7)
 	daySwapOutput(t, ctx, pool, 9, 90, false, 1)
-	permit(nasSwapDayClientVersion)
+	if w := permit(nasSwapDayClientVersion); w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDaySwapRecheckBlock) {
+		t.Fatalf("a swap whose stitched copy left the NAS after enable: %d %s", w.Code, w.Body)
+	}
 	var refusal string
 	var unitID int64
 	if err := pool.QueryRow(ctx, `SELECT refusal,unit_id FROM nas_cleanup_day_swap_halts`).Scan(&refusal, &unitID); err != nil ||

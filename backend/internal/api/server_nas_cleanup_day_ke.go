@@ -192,15 +192,20 @@ func cleanupDayKEHeld(ctx context.Context, q cleanupDayQuerier, store *r2.Client
 	if err := cleanupDayKEReceipts(ctx, q, verdicts, proof); err != nil {
 		return nil, false, err
 	}
+	// unanswered: R2 did not answer some HEAD and no verdict confirmed a
+	// mismatch (missing, resized, other etag, uncovered). A confirmed mismatch
+	// always wins: it is a refusal the data decided, never a retry.
 	seen := map[int64]bool{}
+	confirmed := false
 	for _, v := range verdicts {
 		unanswered = unanswered || v.Verdict == cleanupDayKEError
+		confirmed = confirmed || v.held() && v.Verdict != cleanupDayKEError
 		if v.held() && !seen[v.Clip] {
 			seen[v.Clip] = true
 			held = append(held, v.Clip)
 		}
 	}
-	return held, unanswered, nil
+	return held, unanswered && !confirmed, nil
 }
 
 // cleanupDayKEReceipts appends one receipt per output (or uncovered clip) of the
