@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/r2"
+	"golang.org/x/sync/errgroup"
 )
 
 // A collated delivery day mirrors a plaza day under joined/: exactly
@@ -53,16 +54,10 @@ func cleanupDayCollatedCheck(ctx context.Context, q cleanupDayQuerier, u nasClea
 		return nil, err
 	}
 	defer rows.Close()
-	type output struct {
-		id   int64
-		name string
-		size int64
-		key  string
-	}
-	catalogued := map[string]output{}
+	catalogued := map[string]cleanupDayCollatedOutput{}
 	var ids []int64
 	for rows.Next() {
-		var o output
+		var o cleanupDayCollatedOutput
 		var p string
 		var a, b time.Time
 		var stream int64
@@ -102,7 +97,7 @@ func cleanupDayCollatedCheck(ctx context.Context, q cleanupDayQuerier, u nasClea
 		return nil, errors.New("catalogued collated output is held")
 	}
 	entries := make([]nasCleanupDayEntry, 0, len(u.Names))
-	var named []output
+	var named []cleanupDayCollatedOutput
 	for _, n := range u.Names {
 		o, ok := catalogued[n.Name]
 		if !ok || o.size != n.SizeBytes {
@@ -118,12 +113,39 @@ func cleanupDayCollatedCheck(ctx context.Context, q cleanupDayQuerier, u nasClea
 		if store == nil {
 			return nil, errors.New("R2 unavailable for the Keep Everything collated copy check")
 		}
-		for _, o := range named {
-			head, err := store.HeadRefusingRedirect(ctx, o.key)
-			if err != nil || head.SizeBytes != o.size {
-				return nil, fmt.Errorf("Keep Everything collated output %d has no exact live R2 copy", o.id)
-			}
+		if err := cleanupDayCollatedLive(ctx, store, named); err != nil {
+			return nil, err
 		}
 	}
 	return entries, nil
+}
+
+type cleanupDayCollatedOutput struct {
+	id   int64
+	name string
+	size int64
+	key  string
+}
+
+// cleanupDayCollatedLive proves every named Keep Everything collated output
+// live in R2 at its exact key and size. A day names hundreds of outputs, so the
+// HEADs run in parallel like the other day proofs (serially, a 14-unit plan
+// outlasted the preparer's 300 s admission request); the first missing,
+// resized or unanswered output refuses the unit.
+func cleanupDayCollatedLive(ctx context.Context, store *r2.Client, outputs []cleanupDayCollatedOutput) error {
+	headCtx, cancel := context.WithTimeout(ctx, nasCleanupDayHeadTimeout)
+	defer cancel()
+	group, groupCtx := errgroup.WithContext(headCtx)
+	group.SetLimit(nasCleanupDayHeads)
+	for _, o := range outputs {
+		o := o
+		group.Go(func() error {
+			head, err := store.HeadRefusingRedirect(groupCtx, o.key)
+			if err != nil || head.SizeBytes != o.size {
+				return fmt.Errorf("Keep Everything collated output %d has no exact live R2 copy", o.id)
+			}
+			return nil
+		})
+	}
+	return group.Wait()
 }
