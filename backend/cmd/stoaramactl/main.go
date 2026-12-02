@@ -293,6 +293,7 @@ func usage() {
   stoaramactl nas-r2-copy plan --input copy.jsonl.gz --sha256 SHA --out DIR
   stoaramactl nas-r2-copy queue --input raw-NNNN.jsonl --sha256 SHA [--apply] | status
   stoaramactl nas-r2-copy activate-keep20 --sha256 SHA --apply
+  stoaramactl nas-r2-copy defer-stitched-raw --keep-hours FILE.tsv [--apply --json] | reopen-deferred-raw [--apply --json]
   stoaramactl nas-restore request (--clip-ids 1,2 | --hour-record-id N | --recording-id N --from TIME --to TIME | --output-ids-file FILE) [--test-prefix --label L --max-bytes N --limit N --dry-run --json]
 	  stoaramactl nas-restore status [--label L --json] | cancel --label L
 	  stoaramactl nas-day-inventory scope --days-file TSV --reason TEXT [--recording-ids 1,2 --dry-run]
