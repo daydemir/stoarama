@@ -12,7 +12,7 @@ import (
 
 // The live-window and swap-day releases keep the delivery-copy release's copy contract.
 func TestNASR2DeliveryFastCopyLeaseAndReceipt(t *testing.T) {
-	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion} {
+	for _, version := range []string{nasDeliveryFastCopyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion} {
 		t.Run(version, func(t *testing.T) { testNASR2DeliveryFastCopy(t, version) })
 	}
 }
@@ -35,7 +35,7 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql", "0307_nas_served_copy.sql", "0308_nas_served_copy_storage_binding.sql", "0310_nas_delivery_serve_storage_binding.sql", "0311_r2_retirement_restorations.sql")
+	applyMigrations(t, f, "0297_nas_delivery_fast_copy.sql", "0302_nas_swap_day_storage_binding.sql", "0307_nas_served_copy.sql", "0308_nas_served_copy_storage_binding.sql", "0310_nas_delivery_serve_storage_binding.sql", "0311_r2_retirement_restorations.sql", "0312_nas_range_resume_storage_binding.sql")
 	body := []byte("verified kept R2 footage")
 	etag := md5.Sum(body)
 	collated := raw

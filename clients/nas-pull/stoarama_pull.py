@@ -84,7 +84,11 @@ SERVED_COPY_CLIENT_VERSION = "r2-copy-v8-served-copy"
 # reserve (min_free_bytes), and which carries the switched-off delivery serve
 # thread (docs/NAS_DELIVERY_SERVE.md). Everything else is served-copy's.
 DELIVERY_SERVE_CLIENT_VERSION = "r2-copy-v8-delivery-serve"
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION))
+# The range-resume release is the delivery-serve release whose fast copy resumes
+# a slow GET by Range from the bytes already written and cuts a straggler
+# between blocks (#752). Everything else is delivery-serve's.
+RANGE_RESUME_CLIENT_VERSION = "r2-copy-v8-range-resume"
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION))
 NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
