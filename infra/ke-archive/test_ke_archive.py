@@ -1003,7 +1003,8 @@ class CloudControllerTests(unittest.TestCase):
         registry = {DROPLET: dict(instruments.REGISTRY[DROPLET], fingerprint=here)}
         unit = dict(unit_id='u', clips=[dict(clip_id=1, size_bytes=1, sha256='0' * 64)])
         out = io.StringIO()
-        with mock.patch.dict(instruments.REGISTRY, registry, clear=True), mock.patch.object(pins, 'ROOT', d):
+        with mock.patch.dict(instruments.REGISTRY, registry, clear=True), mock.patch.object(pins, 'ROOT', d), \
+                mock.patch.object(pins, 'load', lambda: (CJ, RUNNER)):
             with mock.patch.object(worker, 'E5WIN', d / 'e5win'):
                 self.assertEqual(worker.cmd_identify({})['instrument'], DROPLET.value)
             with mock.patch.object(worker, 'E5WIN', d / 'other'):
