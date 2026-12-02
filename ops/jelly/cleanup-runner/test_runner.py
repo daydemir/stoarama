@@ -448,7 +448,7 @@ class LoopTests(unittest.TestCase):
             def command(args, **kwargs):
                 commands.append(args)
                 out = Path(args[args.index('--out') + 1])
-                out.mkdir(parents=True)
+                out.mkdir(parents=True, exist_ok=True)
                 (out / 'summary.json').write_text(json.dumps(dict(receipts=[], rejected_at_admission=[])))
             with patch.object(r, 'command', side_effect=command):
                 self.assertIsNone(r.Runner.pick(job, lookahead=True))
@@ -468,7 +468,7 @@ class LoopTests(unittest.TestCase):
             ids = iter([1405, 1406])
             def command(args, **kwargs):
                 out = Path(args[args.index('--out') + 1])
-                out.mkdir(parents=True)
+                out.mkdir(parents=True, exist_ok=True)
                 (out / 'summary.json').write_text(json.dumps(dict(
                     receipts=[dict(id=next(ids), label=next(labels))], rejected_at_admission=[])))
             with patch.object(r, 'command', side_effect=command):
@@ -675,7 +675,7 @@ class LoopTests(unittest.TestCase):
             def command(args, **kwargs):
                 seen.append(kwargs.get('timeout'))
                 out = Path(args[args.index('--out') + 1])
-                out.mkdir(parents=True)
+                out.mkdir(parents=True, exist_ok=True)
                 (out / 'summary.json').write_text(json.dumps(dict(receipts=[], rejected_at_admission=[])))
             with patch.object(r, 'command', side_effect=command):
                 r.Runner.pick(job, lookahead=True)
@@ -2284,6 +2284,43 @@ class DayLoopTests(unittest.TestCase):
             job.api = lambda method, path, body=None: reads.append((method, path)) or {'remaining_units': 3, 'remaining_bytes': 700}
             self.assertEqual(r.Runner.day_pilot_balance(job), (3, 700))
             self.assertEqual(reads, [('GET', 'day-pilot')])
+
+    def test_day_pick_runs_keep20_swaps_ahead_of_every_other_lane(self):
+        # Owner (Dec 2): swaps go first. Each stream gets a swap-only pass, then
+        # the full walk; a stream whose swap pass found none is skipped for an hour.
+        with tempfile.TemporaryDirectory() as root, patch.object(r, 'utcnow', return_value=NOW):
+            job = FakeDayRunner(root)
+            job.windows = {3: job.windows[3], 5: job.windows[3]}
+            calls = []
+            def prepare(sid, args, exclusions):
+                calls.append((sid, '--swap-only' in args, args[args.index('--label-prefix') + 1].split('-')[0]))
+                out = Path(args[args.index('--out') + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / 'summary.json').write_text(json.dumps({'receipts': [{'id': 9}] if (sid, '--swap-only' in args) == (5, True) else []}))
+                return True
+            with patch.object(job, 'prepare_stream', side_effect=prepare), patch.object(r.time, 'monotonic', return_value=10**6):
+                self.assertEqual(r.Runner.day_pick(job), 9)
+                self.assertEqual(calls, [(3, True, 'kswap'), (5, True, 'kswap')])
+                calls.clear()
+                job.windows = {3: job.windows[3]}
+                self.assertIsNone(r.Runner.day_pick(job))
+                self.assertEqual(calls, [(3, False, 'kday')])  # 3's swap pass found none just now.
+            calls.clear()
+            with patch.object(job, 'prepare_stream', side_effect=prepare), \
+                    patch.object(r.time, 'monotonic', return_value=10**6 + r.SWAP_RECHECK_SEC):
+                self.assertIsNone(r.Runner.day_pick(job))
+            self.assertEqual(calls, [(3, True, 'kswap'), (3, False, 'kday')])
+            # A stream whose latest preparation left nothing waiting for a cover gets no swap pass.
+            calls.clear()
+            done = Path(root) / 'day-plans' / 'kday-20991231-235959-s3'
+            done.mkdir()
+            (done / 'summary.json').write_text(json.dumps({'receipts': [], 'swap_uncovered_bytes': 0}))
+            with patch.object(job, 'prepare_stream', side_effect=prepare), \
+                    patch.object(r.time, 'monotonic', return_value=10**7):
+                self.assertIsNone(r.Runner.day_pick(job))
+            self.assertEqual(calls, [(3, False, 'kday')])
+            (done / 'summary.json').write_text(json.dumps({'receipts': [], 'swap_uncovered_bytes': 7}))
+            self.assertEqual(r.Runner.swap_waiting(job), {3, 5})  # 5's latest swap pass admitted a plan.
 
     def test_day_pick_fails_closed_without_a_gss_roster(self):
         with tempfile.TemporaryDirectory() as root:
