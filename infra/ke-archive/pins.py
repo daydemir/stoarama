@@ -16,11 +16,13 @@ GSS = ROOT / 'backend/scripts/gss'
 V85R = ROOT / 'clients/nas-pull/v85r'
 
 FILES = {
-    # continuity_join builder and the two modules it imports at load time.
+    # continuity_join builder and every module and data file it reads at import.
     'backend/scripts/gss/continuity_join.py': 'cc757dc17f471e36ddd3b1bd52bfe6056b01f39664ee7651a49135a32a6c856d',
     'backend/scripts/gss/best14_ledger.py': 'bfd8b0fb3fee11fcf7f03260a41e8ff5d6073a7da4be09faf7f7357c15076938',
     'backend/scripts/gss/build_generation.py': '700c34b3b4ba2e027f6a286ac69edefb745262afc9b3c903ed0cd034f77fbd4a',
     'backend/scripts/gss/delivery_naming.py': '8750207474d80a47195e313942969e296ed048268fd2f03c0d9730f022393b8c',
+    'backend/scripts/gss/assembly-veto.tsv': 'f52c76f7940e936b93a27691625a6380900d4e34e3e50cb02d1f029f7483e7b0',
+    'backend/scripts/gss/clock-profiles.tsv': 'f74ed896060ec2cb9f99ca27af5eae8304374c3fc7e6ee7d0c9fd63ec70d06ef',
     # E5: the V85r production adapter, its veto inventories and the frozen policy tree.
     'clients/nas-pull/v85r/runner.py': '77c8e08bcdc1c50f75d26f7f474c8211b3eccbce58794504d5334712c394270e',
     'clients/nas-pull/v85r/source71.json': '361336c4c2a17b6b5ec8849bce67f9ac5a55286bf3d154fdd4b898d6aec38ed0',

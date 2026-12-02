@@ -3,7 +3,7 @@
 # Needs git and ssh only. Usage: infra/ke-archive/deploy.sh <commit>
 set -eu
 commit=$(git rev-parse --verify "$1^{commit}")
-paths='infra/ke-archive backend/scripts/gss/continuity_join.py backend/scripts/gss/best14_ledger.py backend/scripts/gss/build_generation.py backend/scripts/gss/delivery_naming.py clients/nas-pull/v85r/runner.py clients/nas-pull/v85r/source71.json clients/nas-pull/v85r/human12.json clients/nas-pull/v85r/visual6.json clients/nas-pull/v85r/policy'
+paths='infra/ke-archive backend/scripts/gss clients/nas-pull/v85r/runner.py clients/nas-pull/v85r/source71.json clients/nas-pull/v85r/human12.json clients/nas-pull/v85r/visual6.json clients/nas-pull/v85r/policy'
 for host in sunny@sunnys-mac-mini jelly@jellys-mac-mini; do
   # shellcheck disable=SC2086
   git archive --format=tar "$commit" $paths | ssh -o BatchMode=yes "$host" "set -eu
