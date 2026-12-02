@@ -505,7 +505,10 @@ class Halt(Exception):
 
 
 def droplet_ssh(host: str, remote: str) -> list:
+    # Keepalives: a worker call is silent for many minutes and the home NAT drops idle TCP, which left
+    # one finished call waiting forever (ke-stitch-2, 432-2026-08-07T19). A dead link now fails in ~2 min.
     return ['ssh', '-i', DROPLET_KEY, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20',
+            '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
             '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={KNOWN_DROPLETS}', f'root@{host}', remote]
 
 
