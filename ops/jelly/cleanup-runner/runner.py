@@ -777,7 +777,7 @@ class Runner:
         body = self.query("""SELECT json_build_object(
  'loaded',coalesce((SELECT json_agg(DISTINCT d.stream_id) FROM nas_cleanup_best14_days d
    WHERE d.load_id=nas_cleanup_best14_current()),'[]'),
- 'days',coalesce((SELECT json_object_agg(s.stream_id::text,x.days) FROM (
+ 'days',coalesce((SELECT json_object_agg(s.stream_id::text,s.days) FROM (
    SELECT d.stream_id,json_agg(d.local_date::text ORDER BY d.local_date) days FROM nas_cleanup_best14_days d
    WHERE d.load_id=nas_cleanup_best14_current() GROUP BY d.stream_id) s),'{}'::json))""",
                          'Best-14 ledger query')
