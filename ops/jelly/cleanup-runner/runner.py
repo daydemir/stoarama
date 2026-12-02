@@ -101,6 +101,9 @@ _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
 DAY_PLAZA_DIR = re.compile(r'(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_FLAT_DIR = re.compile(r'(?:[^/]+/)+[1-9][0-9]*/(continuous|[1-9][0-9]*)')
+# A collated delivery day: exactly joined/<folder>/<Month>/<DD-Weekday> (server cleanupDayCollated*).
+DAY_COLLATED_DIR = re.compile(r'joined/([^/]+)/(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
+DAY_COLLATED_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[01][0-9]|2[0-3])(?:_dst2)?(?:_part_[0-9]{2})?_[0-9]{6}-[0-9]{6}\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_PLAZA_FILE = re.compile(r'[^/]*_(20[0-9]{2})_(%s)_W([1-6])_(%s)_hour_(?:[0-9]{2}|[0-9]{6})\.mp4' % ('|'.join(_MONTHS), '|'.join(_WEEKDAYS)))
 DAY_SECONDS = re.compile(r'([1-9][0-9]{9})\.mp4')
 DAY_MILLIS = re.compile(r'([1-9][0-9]{12})\.mp4')
@@ -314,6 +317,8 @@ def day_digest(units):
 
 def day_folder_key(directory):
     parts = directory.split('/')
+    if DAY_COLLATED_DIR.fullmatch(directory):
+        return parts[1]
     if parts[0] == 'joined':
         return None
     return 'recordings/' + parts[1] if parts[0] == 'recordings' and len(parts) > 1 else parts[0]
@@ -339,7 +344,7 @@ def day_file_date(directory, name, zone):
     """Local date a raw media name in directory names, or None (server and client share the rule)."""
     plaza = DAY_PLAZA_DIR.fullmatch(directory)
     if plaza:
-        named = DAY_PLAZA_FILE.fullmatch(name)
+        named = (DAY_COLLATED_FILE if DAY_COLLATED_DIR.fullmatch(directory) else DAY_PLAZA_FILE).fullmatch(name)
         if not named or named.group(2) != plaza.group(1) or named.group(4) != plaza.group(3):
             return None
         day = int(plaza.group(2))
@@ -374,7 +379,7 @@ def day_names_ok(directory, day, tz, names, files, size):
 def day_mode(directory, keep_everything):
     """The permit mode the NAS client requires (cleanup_day_refusal): a non-Keep-Everything plaza
     day directory is directory mode; every other layout is an exact-names list."""
-    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) else 'names'
+    return 'dir' if not keep_everything and DAY_PLAZA_DIR.fullmatch(directory) and not DAY_COLLATED_DIR.fullmatch(directory) else 'names'
 
 
 def day_verify(plan, windows, timezones, keep_everything, best14, folders, catalog, best14_loaded=None):
@@ -1766,14 +1771,22 @@ class Runner:
             JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
             WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
               AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
+          o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
+              delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes) held
+            FROM u JOIN recording_collation_outputs o ON left('joined/'||o.nas_relative_path,length(u.dir)+1)=u.dir||'/'
+              AND strpos(substr('joined/'||o.nas_relative_path,length(u.dir)+2),'/')=0
+            JOIN recording_collation_hours h ON h.id=o.collation_hour_id JOIN recordings r ON r.id=h.recording_id AND r.stream_id=u.sid
+            WHERE u.dir LIKE 'joined/%' AND o.start_at>=u.d::timestamp AT TIME ZONE u.tz AND o.start_at<(u.d+1)::timestamp AT TIME ZONE u.tz),
           """ + self.ke_name_copies() + """,
           s AS (SELECT n.dir,n.d,n.name,(count(k.object_key)=1 AND coalesce(bool_and(k.live),false)) live,
               coalesce(bool_or(k.cat_sha<>k.nas_sha),false) mismatch,
               (count(k.object_key)=1 AND coalesce(bool_and(k.cat_sha ~ '^[0-9a-f]{64}$' AND k.nas_sha ~ '^[0-9a-f]{64}$'),false)) hashed
             FROM n LEFT JOIN k ON k.dir=n.dir AND k.d=n.d AND k.name=n.name GROUP BY n.dir,n.d,n.name)
           SELECT coalesce(json_agg(json_build_object('relative_dir',u.dir,'local_date',u.d::text,
-            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held_base(c.id,u.ke)),
-            'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside),
+            'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND nas_cleanup_day_clip_held_base(c.id,u.ke))
+              +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.held),
+            'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside)
+              +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
             'unlive',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.live),
             'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
