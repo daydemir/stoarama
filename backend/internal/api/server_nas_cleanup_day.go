@@ -1878,6 +1878,18 @@ func cleanupDayDeletedMedia(units []nasCleanupDayStatusUnit) (files, bytes int64
 }
 
 // One receipt per directory permit; a retried identical receipt is a no-op.
+// A recovered, durable receipt describes the release that actually held its
+// permit. It must not be rewritten to the new release. Only the reviewed
+// recovery release can submit the immediately preceding release's receipt;
+// ordinary permit admission still requires an exact current session.
+func (s *Server) cleanupDayReceiptConnection(w http.ResponseWriter, r *http.Request, declared string) (int64, bool) {
+	current, admitted := nasRequestWorkVersion(r, nasConnectionCleanup)
+	if !admitted || current != nasReceiptRecoveryClientVersion || declared != nasRangeResumeClientVersion {
+		return s.cleanupDayConnection(w, r, declared)
+	}
+	return s.nasConnection(r.Context(), w, r, nasConnectionCleanup)
+}
+
 func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		nasCleanupDayReceipt
@@ -1888,7 +1900,7 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 		util.WriteError(w, 400, "exact unit, attempt, permit token and a consistent receipt required")
 		return
 	}
-	cid, ok := s.cleanupDayConnection(w, r, req.ClientVersion)
+	cid, ok := s.cleanupDayReceiptConnection(w, r, req.ClientVersion)
 	if !ok {
 		return
 	}

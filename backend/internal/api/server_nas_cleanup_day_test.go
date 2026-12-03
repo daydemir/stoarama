@@ -1865,3 +1865,101 @@ func TestNASCleanupDayReceiptLookupFailureIsTransient(t *testing.T) {
 		t.Fatalf("receipt lookup failure status: %d %s", w.Code, w.Body)
 	}
 }
+
+// A recovery release may send the immediately preceding release's exact
+// durable receipt, not acquire a permit under an old declared version.
+func TestNASCleanupDayRecoveryReceiptKeepsOriginalVersionAndPermitIdentity(t *testing.T) {
+	pool, exec, insert := dayFixture(t)
+	ctx := context.Background()
+	at := dayAt("2026-09-12", "103000")
+	insert(1, "2026-09-12", "103000", 100, at, at.Add(time.Minute))
+	unit := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12", StreamID: 3, Files: 1, Bytes: 100}
+	daySeedInventories(t, ctx, pool, exec, unit)
+	dayGSSRoster(t, exec, 1)
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true, R2Bucket: "fixture"}}
+	units := []nasCleanupDayUnit{unit}
+	digest := cleanupDayDigest(units)
+	w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{
+		"label": "kday-recovery-fixture", "policy_sha256": cleanupPolicySHA,
+		"plan_sha256": digest, "files": 1, "bytes": 100, "units": units,
+	})
+	if w.Code != 200 {
+		t.Fatalf("plan admission: %d %s", w.Code, w.Body)
+	}
+	var admitted struct{ ID int64 }
+	if err := json.Unmarshal(w.Body.Bytes(), &admitted); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasRangeResumeClientVersion)
+	w = dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(admitted.ID), map[string]any{
+		"plan_sha256": digest, "mode": "enabled", "reason": "fixture", "approval_hours": 1,
+	})
+	if w.Code != 200 {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	w = cleanupCall(t, s.handleAccountNASCleanupDayPermit, 47, 47, "", "", map[string]any{"client_version": nasRangeResumeClientVersion}, "fixture-boot "+nasRangeResumeClientVersion)
+	var permitted struct {
+		Unit *nasCleanupDayPermit `json:"unit"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &permitted); w.Code != 200 || err != nil || permitted.Unit == nil {
+		t.Fatalf("fixture permit: %d", w.Code)
+	}
+	p := permitted.Unit
+	// Exact expired attempt stays receiptable after client replacement.
+	exec(`UPDATE nas_cleanup_day_units SET permit_expires_at=now()-interval '1 minute' WHERE id=$1`, p.UnitID)
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-new-boot',last_seen_at=now() WHERE id=13`, nasReceiptRecoveryClientVersion)
+	header := "fixture-new-boot " + nasReceiptRecoveryClientVersion
+	recoveryCall := func(handler http.HandlerFunc, body any) *httptest.ResponseRecorder {
+		return cleanupCall(t, func(w http.ResponseWriter, r *http.Request) {
+			// cleanupCall normally derives User-Agent from the declared body.
+			// This replay intentionally carries the previous release's body
+			// under the current authenticated recovery release's header.
+			r.Header.Set("User-Agent", "stoarama-nas-pull/"+nasReceiptRecoveryClientVersion)
+			handler(w, r)
+		}, 47, 47, "", "", body, header)
+	}
+	if w := recoveryCall(s.handleAccountNASCleanupDayPermit, map[string]any{"client_version": nasRangeResumeClientVersion}); w.Code != 409 {
+		t.Fatalf("old declared permit accepted: %d", w.Code)
+	}
+	body := map[string]any{
+		"client_version": nasRangeResumeClientVersion, "unit_id": p.UnitID, "attempt": p.Attempt,
+		"permit_token": p.Token, "outcome": nasCleanupDayDeleted, "media_files": 1, "media_bytes": 100,
+		"sidecar_files": 0, "sidecar_bytes": 0, "remaining_files": 0, "refusal": "",
+	}
+	call := func() *httptest.ResponseRecorder {
+		return recoveryCall(s.handleAccountNASCleanupDayReceipt, body)
+	}
+	body["permit_token"] = strings.Repeat("a", 64)
+	if w := call(); w.Code != 409 {
+		t.Fatalf("wrong permit token accepted: %d", w.Code)
+	}
+	body["permit_token"] = p.Token
+	body["attempt"] = p.Attempt + 1
+	if w := call(); w.Code != 409 {
+		t.Fatalf("wrong attempt accepted: %d", w.Code)
+	}
+	body["attempt"] = p.Attempt
+	// An older, unrelated declared release continues to fail.
+	body["client_version"] = nasDeliveryServeClientVersion
+	if w := call(); w.Code != 409 {
+		t.Fatalf("unrelated old release accepted: %d", w.Code)
+	}
+	body["client_version"] = nasRangeResumeClientVersion
+	for i := 0; i < 2; i++ {
+		if w := call(); w.Code != 200 {
+			t.Fatalf("exact receipt replay %d: %d %s", i, w.Code, w.Body)
+		}
+	}
+	var state, version string
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT state,jsonb_array_length(receipts),receipts->0->>'client_version' FROM nas_cleanup_day_units WHERE id=$1`, p.UnitID).Scan(&state, &count, &version); err != nil {
+		t.Fatal(err)
+	}
+	if state != "deleted" || count != 1 || version != nasRangeResumeClientVersion {
+		t.Fatalf("receipt recording changed: %s %d %s", state, count, version)
+	}
+	body["media_bytes"] = 101
+	if w := call(); w.Code != 409 {
+		t.Fatalf("contradictory receipt accepted: %d", w.Code)
+	}
+}

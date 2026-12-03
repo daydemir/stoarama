@@ -115,6 +115,87 @@ class DayCleanupTests(unittest.TestCase):
             self.assertEqual([entry.args[1] for entry in request.call_args_list],
                              [pull.CLEANUP_DAY_RECEIPT_PATH] * 2 + [pull.CLEANUP_DAY_PERMIT_PATH])
 
+    def seed_rejected_receipt(self, status=401, count=1, **changes):
+        prior = dict(unit_id=7, attempt=1, permit_token="c" * 64,
+                     client_version=pull.RANGE_RESUME_CLIENT_VERSION, media_files=2, media_bytes=7,
+                     sidecar_files=0, sidecar_bytes=0, remaining_files=0, refusal="", outcome="deleted")
+        prior.update(changes)
+        pull.cleanup_day_journal(self.inventory, 7, "rejected", prior)
+        for _ in range(count):
+            pull.cleanup_ledger_append(self.cfg, dict(event="day_receipt_rejected", unit_id=7, attempt=1,
+                                                     http_status=status, at=pull.utc_now_precise()))
+        return prior
+
+    def test_reviewed_recovery_replays_exact_401_receipt_before_any_permit(self):
+        prior = self.seed_rejected_receipt()
+        expected = pull.cleanup_day_journal(self.inventory, None)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION):
+            # Before this boot's confirmed heartbeat and stable install there
+            # must be no request, nor a second definitive rejection.
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            self.assertEqual(self.sent, [])
+            self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
+            self.assertEqual(sum(row["event"] == "day_receipt_rejected" for row in self.ledger()), 1)
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertEqual(self.receipts(), [prior])
+        self.assertEqual([path for path, _ in self.sent], [pull.CLEANUP_DAY_RECEIPT_PATH, pull.CLEANUP_DAY_PERMIT_PATH])
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_recovery_transient_or_interruption_retains_rejected_phase(self):
+        prior = self.seed_rejected_receipt()
+        expected = pull.cleanup_day_journal(self.inventory, None)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION):
+            for error in (pull.urllib.error.HTTPError("fixture", 503, "unavailable", {}, None), KeyboardInterrupt()):
+                with mock.patch.object(pull, "cleanup_api_retry", side_effect=error) as request:
+                    with self.assertRaises(type(error)):
+                        pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+                    request.assert_called_once_with(self.cfg, pull.CLEANUP_DAY_RECEIPT_PATH, prior)
+                self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
+                self.assertEqual(sum(row["event"] == "day_receipt_rejected" for row in self.ledger()), 1)
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertEqual(self.receipts(), [prior])
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_second_definitive_rejection_preserves_latch_without_another_request(self):
+        prior = self.seed_rejected_receipt()
+        expected = pull.cleanup_day_journal(self.inventory, None)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry", side_effect=pull.urllib.error.HTTPError("fixture", 409, "mismatch", {}, None)) as request:
+            for _ in range(2):
+                with self.assertRaises(pull.CleanupResponseError):
+                    pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+                self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
+            request.assert_called_once_with(self.cfg, pull.CLEANUP_DAY_RECEIPT_PATH, prior)
+        self.assertEqual(sum(row["event"] == "day_receipt_rejected" for row in self.ledger()), 2)
+
+    def test_non401_legacy_rejection_never_replayed(self):
+        prior = self.seed_rejected_receipt(status=409)
+        expected = pull.cleanup_day_journal(self.inventory, None)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry") as request:
+            with self.assertRaises(pull.CleanupResponseError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+            request.assert_not_called()
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
+
+    def test_legacy_client_or_unproven_ledger_never_replays(self):
+        self.seed_rejected_receipt()
+        expected = pull.cleanup_day_journal(self.inventory, None)
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RANGE_RESUME_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry") as request:
+            with self.assertRaises(pull.CleanupResponseError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+            request.assert_not_called()
+        # A torn ledger cannot establish the exactly-one-rejection gate.
+        with open(self.cfg.state_dir / pull.CLEANUP_LEDGER_NAME, "ab") as stream:
+            stream.write(b"{")
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION), mock.patch.object(
+                pull, "cleanup_api_retry") as request:
+            with self.assertRaises(pull.CleanupResponseError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+            request.assert_not_called()
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
+
     def test_live_window_client_requires_both_permit_bounds(self):
         start, end, _ = self.pins["windows"][3]
         bounds = {"keep_start_at": start.isoformat(), "keep_end_at": end.isoformat()}
