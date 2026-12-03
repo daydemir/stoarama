@@ -60,6 +60,67 @@ def tearDownModule():
     _bound_cli_fixture.stop()
 
 
+class DBEgressDiagnosticTests(unittest.TestCase):
+    def test_changed_egress_requires_two_matching_probes(self):
+        for addresses, changed in [(['203.0.113.20', '203.0.113.20'], True),
+                                   (['203.0.113.10', '203.0.113.10'], False),
+                                   (['203.0.113.20', '203.0.113.21'], False),
+                                   (['not an ip', '203.0.113.20'], False)]:
+            with self.subTest(addresses=addresses), patch.dict(os.environ, {'STOARAMA_DB_EXPECTED_IPV4': '203.0.113.10'}), \
+                    patch.object(r.subprocess, 'run', side_effect=[SimpleNamespace(stdout=a.encode()) for a in addresses]) as probe:
+                result = r.db_egress_change()
+                self.assertEqual(bool(result), changed)
+                if changed:
+                    self.assertIn('expected 203.0.113.10, observed 203.0.113.20', result)
+                self.assertLessEqual(probe.call_count, 2)
+                for call in probe.call_args_list:
+                    self.assertEqual(call.kwargs['env'], {})
+                    self.assertEqual(call.kwargs['timeout'], 4)
+
+    def test_failure_alert_reports_changed_ip_only_after_containment(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = FakeRunner(root)
+            def diagnostic():
+                self.assertIn('OFF', job.events)
+                return ' — DB external egress changed'
+            with patch.object(r, 'db_egress_change', side_effect=diagnostic), \
+                    patch.object(job, 'notify') as notify:
+                job.fail('database connection or transaction unavailable')
+                notify.assert_called_once_with('STOPPED: owner review required — DB external egress changed')
+            self.assertTrue((job.root / 'STOP').exists())
+            self.assertEqual(job.status['last_error'], 'database connection or transaction unavailable')
+
+    def test_persistent_db_outage_alerts_before_containment_finishes(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = FakeRunner(root)
+            attempts = []
+            def off(*args, **kwargs):
+                attempts.append('OFF')
+                if len(attempts) <= 2:
+                    raise r.Halt('database connection or transaction unavailable')
+            def diagnostic():
+                self.assertEqual(attempts, ['OFF'])
+                return ' — DB external egress changed'
+            with patch.object(job, 'master', side_effect=off), patch.object(r.time, 'sleep'), \
+                    patch.object(r, 'db_egress_change', side_effect=diagnostic) as probe, \
+                    patch.object(job, 'notify') as notify:
+                job.fail('database connection or transaction unavailable')
+                self.assertEqual(probe.call_count, 1)
+                self.assertEqual(notify.call_args_list[0].args[0],
+                                 'Owned execution stop unconfirmed; supervising until contained — DB external egress changed')
+                self.assertEqual(notify.call_args_list[1].args[0], notify.call_args_list[0].args[0])
+            self.assertEqual(len(attempts), 3)
+            self.assertTrue((job.root / 'STOP').exists())
+
+    def test_unconfigured_or_unavailable_diagnostic_never_masks_failure(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(r.subprocess, 'run') as probe:
+            self.assertEqual(r.db_egress_change(), '')
+            probe.assert_not_called()
+        with patch.dict(os.environ, {'STOARAMA_DB_EXPECTED_IPV4': '203.0.113.10'}), \
+                patch.object(r.subprocess, 'run', side_effect=subprocess.TimeoutExpired('curl', 4)):
+            self.assertEqual(r.db_egress_change(), '')
+
+
 def fixture():
     item = dict(kind='raw', source_id=1, stream_id=3, size_bytes=100,
                 sha256='a'*64, start_at='2026-08-01T00:00:00+00:00',

@@ -157,3 +157,16 @@ The runner reuses D's installed admission module to detect abandoned attempts an
 orphan directories under its admission gate, including before borrowing its tick
 lock. A live recovery can coexist. A stopped selected plan remains pending only
 with fresh dry-run/zero-issued proof; neither prepared plan is discarded.
+
+
+### External DB egress diagnostic
+
+After a reviewed Render DB external allow-list change, set the nonsecret
+`STOARAMA_DB_EXPECTED_IPV4` in Jelly’s existing `recording-supervisor.env` to
+Jelly’s currently approved IPv4 (without `/32`). The runner sources it on
+startup. On its existing STOP/failure alert path only, it checks two independent
+HTTPS egress probes with short deadlines. Matching changed IPv4 results append
+an allow-list review hint to the existing notification. Probe failure or
+disagreement never masks the original failure, delays permit issuance, or grants
+new deletion authority. Never automatically widen the database allow-list;
+confirm the new egress and review the exact replacement CIDR before applying.
