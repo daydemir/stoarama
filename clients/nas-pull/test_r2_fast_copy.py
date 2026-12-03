@@ -45,12 +45,14 @@ class FastCopyTests(unittest.TestCase):
         item = dict(kind="raw", source_id=n, stream_id=3, recording_id=2,
                     relative_path="p/clip-%d.mp4" % n, size_bytes=len(self.body),
                     sha256=hashlib.sha256(self.body).hexdigest())
-        return dict(id=n, token="%048x" % n, etag=self.etag[1:-1], item=item,
+        task = dict(id=n, token="%048x" % n, etag=self.etag[1:-1], item=item,
                     policy_sha256=pull.R2_RETIRE_COPY_POLICY,
                     clip=dict(item, clip_id=n, clip_start_at="2026-09-20T00:00:00Z",
                               clip_end_at="2026-09-20T00:01:00Z"),
                     url="https://r2.example/copy/%d?signature=test" % n,
                     headers={"If-Match": [self.etag]})
+        item["object_key"] = "raw/%d.mp4" % n
+        return task
 
     def open(self, request, timeout):
         self.assertEqual(request.get_header("If-match"), self.etag)
@@ -63,7 +65,179 @@ class FastCopyTests(unittest.TestCase):
         return self.cfg.output_dir / task["item"]["relative_path"]
 
     def local(self, task):
-        return pull.r2_fast_copy_local(self.cfg, self.runtime, self.stop, time.monotonic() + 60, task, False)
+        return pull.r2_fast_copy_local(self.cfg, self.runtime, self.inventory, self.stop, threading.Event(),
+                                       time.monotonic() + 60, task, False)
+
+    def response(self, status, body, headers):
+        response = io.BytesIO(body)
+        response.status = status
+        response.headers = {key: value for key, value in {"ETag": self.etag, **headers}.items() if value is not None}
+        return response
+
+    def truncated(self, received):
+        # The object's full headers, then the connection ends after `received` bytes.
+        def open_(request, timeout):
+            self.assertIsNone(request.get_header("Range"))
+            return self.response(200, self.body[:received], {"Content-Length": str(len(self.body))})
+        return open_
+
+    def ranged(self, start, *, status=206, body=None, content_range=None, etag=""):
+        def open_(request, timeout):
+            self.assertEqual(request.get_header("Range"), "bytes=%d-" % start)
+            self.assertEqual(request.get_header("If-match"), self.etag)
+            tail = self.body[start:] if body is None else body
+            return self.response(status, tail, {
+                "ETag": self.etag if etag == "" else etag, "Content-Length": str(len(tail)),
+                "Content-Range": content_range or "bytes %d-%d/%d" % (start, len(self.body) - 1, len(self.body))})
+        return open_
+
+    def opener(self, open_):
+        return mock.patch.object(pull.urllib.request, "build_opener", return_value=SimpleNamespace(open=open_))
+
+    def partial(self, task):
+        return self.path(task).parent / (".%s.r2-copy-%d.part" % (self.path(task).name, task["item"]["source_id"]))
+
+    def resume_row(self, task):
+        with self.inventory.lock:
+            return self.inventory.db.execute("SELECT partial_bytes, partial_sha256 FROM r2_fast_copy_resume WHERE item_id=?",
+                                             (task["id"],)).fetchone()
+
+    def interrupt(self, task, received):
+        with self.opener(self.truncated(received)), self.assertRaisesRegex(pull.R2CopyHold, "copy GET truncated"):
+            self.local(task)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:received])
+        self.assertEqual(self.resume_row(task), (received, hashlib.sha256(self.body[:received]).hexdigest()))
+        self.assertFalse(self.path(task).exists())
+
+    def assert_published(self, task):
+        self.assertEqual(self.path(task).read_bytes(), self.body)
+        self.assertFalse(self.partial(task).exists())
+        self.assertIsNone(self.resume_row(task))
+        self.assertEqual(self.runtime.capacity_reserved_bytes, 0)
+
+    def test_truncated_or_timed_out_get_resumes_by_range_to_exact_bytes(self):
+        self.interrupt(self.task(1), 8)
+        task = self.task(2)
+        def times_out(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:5], TimeoutError("read timed out")])
+            def read1(n):
+                value = next(reads)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            response.read1 = read1
+            return response
+        with self.opener(times_out), self.assertRaises(TimeoutError):
+            self.local(task)
+        self.assertEqual(self.resume_row(task), (5, hashlib.sha256(self.body[:5]).hexdigest()))
+        for task, start in ((self.task(1), 8), (task, 5)):
+            with self.opener(self.ranged(start)):
+                info, _, committed = self.local(task)
+            self.assertEqual(committed, len(self.body))
+            self.assertEqual(info.st_size, len(self.body))
+            self.assert_published(task)
+
+    def test_changed_etag_discards_partial_and_restarts(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        self.etag = '"etag-456"'
+        task.update(etag="etag-456", headers={"If-Match": [self.etag]})
+        def fresh(request, timeout):
+            self.assertIsNone(request.get_header("Range"))
+            return self.open(request, timeout)
+        with self.opener(fresh):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_refused_resume_restarts_from_zero(self):
+        cases = [dict(status=200, body=None), dict(content_range="bytes 8-18/20"),
+                 dict(content_range="bytes 0-19/20"), dict(body=b"x" * 12),
+                 dict(etag=None), dict(etag='W/"etag-123"'), dict(etag='"bad etag"')]
+        for n, case in enumerate(cases, 1):
+            with self.subTest(case=case):
+                task = self.task(n)
+                self.interrupt(task, 8)
+                if case.get("status") == 200:
+                    case["body"] = self.body
+                with self.opener(self.ranged(8, **case)), self.assertRaises(pull.R2FastCopyRestart):
+                    self.local(task)
+                self.assertIsNone(self.resume_row(task))
+                self.assertFalse(self.path(task).exists())
+                with self.opener(self.truncated(len(self.body))):
+                    self.local(task)
+                self.assert_published(task)
+        task = self.task(19)
+        self.interrupt(task, 8)
+        refused = mock.Mock(side_effect=urllib.error.HTTPError(task["url"], 403, "signature", {}, None))
+        with self.opener(refused), self.assertRaisesRegex(pull.R2FastCopyRestart, "copy GET HTTP 403"):
+            self.local(task)
+        self.assertIsNone(self.resume_row(task))
+
+    def test_tampered_partial_fails_rehash_and_restarts(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with open(self.partial(task), "r+b") as tampered:
+            tampered.write(b"X")
+        # Model bit rot that kept size/times/inode: only the re-hash can notice.
+        identity = json.dumps(pull.cleanup_identity(self.partial(task).stat()))
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET partial_identity=?", (identity,))
+            self.inventory.db.commit()
+        with self.opener(self.truncated(len(self.body))):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_nothing_publishes_with_a_wrong_digest(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        honest = self.body
+        self.body = honest[:8] + b"Y" * (len(honest) - 8)
+        with self.opener(self.ranged(8)), self.assertRaisesRegex(pull.R2FastCopyRestart, "copy resumed bytes mismatch"):
+            self.local(task)
+        self.assertFalse(self.path(task).exists())
+        self.assertIsNone(self.resume_row(task))
+        with self.opener(self.truncated(len(self.body))), self.assertRaises(pull.R2CopyBlocked) as blocked:
+            self.local(task)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.CHECKSUM)
+        self.assertFalse(self.path(task).exists())
+        self.assertIsNone(self.resume_row(task))
+
+    def test_straggler_cut_reports_batch_and_resumes_next_lease(self):
+        fast, slow = self.task(1), self.task(2)
+        self.patch("R2_FAST_COPY_STRAGGLER_SEC", 0.2)
+        def trickle(request, timeout):
+            if request.full_url != slow["url"]:
+                return self.open(request, timeout)
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            sent = 0
+            def read1(n):
+                nonlocal sent
+                if sent:
+                    time.sleep(0.1)
+                step = 8 if not sent else 1
+                block = self.body[sent:sent + step]
+                sent += len(block)
+                return block
+            response.read1 = read1
+            return response
+        with self.opener(trickle):
+            self.assertFalse(self.run_batch([fast, slow]))
+        self.assertEqual(self.path(fast).read_bytes(), self.body)
+        self.assertFalse(self.path(slow).exists())
+        kept, digest = self.resume_row(slow)
+        self.assertTrue(8 <= kept < len(self.body))
+        self.assertEqual(digest, hashlib.sha256(self.body[:kept]).hexdigest())
+        self.assertEqual(self.partial(slow).read_bytes(), self.body[:kept])
+        results = self.calls[-1][1]["results"]
+        self.assertEqual(results[1], {"id": slow["id"], "token": slow["token"]})
+        self.assertEqual(results[0]["completion"], "downloaded")
+        self.assertEqual(pull.R2_COPY_TELEMETRY.holds, {"copy straggler cut": 1})
+        self.calls.clear()
+        with self.opener(self.ranged(kept)):
+            self.assertFalse(self.run_batch([slow]))
+        self.assert_published(slow)
+        self.assertEqual(self.calls[-1][1]["results"][0]["completion"], "downloaded")
 
     def run_batch(self, tasks, workers=2):
         reply = {"tasks": tasks, "workers": workers, "lease_expires_at": (datetime.datetime.now(datetime.timezone.utc)
@@ -278,6 +452,447 @@ class FastCopyTests(unittest.TestCase):
             with mock.patch.object(pull, "CLIENT_VERSION", version):
                 self.assertEqual(pull.cleanup_execution_group_size(), 1)
 
+    def test_partial_changed_after_prefix_check_never_publishes(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        def tamper_then_serve(request, timeout):
+            # The prefix already passed its check; the file changes under the GET.
+            with open(self.partial(task), "r+b") as partial:
+                partial.write(b"X")
+            return self.ranged(8)(request, timeout)
+        with self.opener(tamper_then_serve), self.assertRaisesRegex(pull.R2FastCopyRestart, "copy resumed bytes mismatch"):
+            self.local(task)
+        self.assertFalse(self.path(task).exists())
+        self.assertIsNone(self.resume_row(task))
+        with self.opener(self.truncated(len(self.body))):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_cut_needs_new_progress_so_a_slow_resume_cannot_livelock(self):
+        # A resumed task whose pre-GET work outlasts the straggler window used to be
+        # cut before its first block: zero progress, no backoff, forever.
+        slow, fast = self.task(1), self.task(2)
+        self.patch("R2_FAST_COPY_STRAGGLER_SEC", 0.2)
+        self.interrupt(slow, 8)
+        resume_point = pull.r2_fast_copy_resume_point
+        def slow_resume_point(inventory, task, fd, guard):
+            if task["id"] == slow["id"]:
+                time.sleep(0.5)
+            return resume_point(inventory, task, fd, guard)
+        self.patch("r2_fast_copy_resume_point", side_effect=slow_resume_point)
+        def trickle(request, timeout):
+            if request.full_url != slow["url"]:
+                return self.open(request, timeout)
+            start = int(request.get_header("Range")[len("bytes="):-1])
+            response = self.ranged(start)(request, timeout)
+            sent = start
+            def read1(n):
+                nonlocal sent
+                time.sleep(0.1)
+                block = self.body[sent:sent + 1]
+                sent += len(block)
+                return block
+            response.read1 = read1
+            return response
+        with self.opener(trickle):
+            self.assertFalse(self.run_batch([slow, fast]))
+            kept, _ = self.resume_row(slow)
+            self.assertGreater(kept, 8)
+            self.assertEqual(self.partial(slow).read_bytes(), self.body[:kept])
+            # A batch with nothing completed has no straggler: a lone task runs to the end.
+            self.calls.clear()
+            self.assertFalse(self.run_batch([slow]))
+        self.assert_published(slow)
+        self.assertEqual(self.calls[-1][1]["results"][0]["completion"], "downloaded")
+
+    def test_saving_progress_yields_to_cleanup_disk_priority(self):
+        task = self.task()
+        fsync = os.fsync
+        def priority_free_fsync(fd):
+            self.assertEqual(pull.NAS_COPY_PATHS.priority, 0)
+            fsync(fd)
+        def cleanup_starts_after_8_bytes(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:8], b""])
+            def read1(n):
+                block = next(reads)
+                if not block:
+                    with pull.NAS_COPY_PATHS.condition:
+                        pull.NAS_COPY_PATHS.priority += 1
+                    threading.Timer(0.2, release).start()
+                return block
+            response.read1 = read1
+            return response
+        def release():
+            with pull.NAS_COPY_PATHS.condition:
+                pull.NAS_COPY_PATHS.priority -= 1
+        ftruncate = os.ftruncate
+        def cleanup_returns_between_trim_and_fsync(fd, length):
+            ftruncate(fd, length)
+            if length == 8:
+                with pull.NAS_COPY_PATHS.condition:
+                    pull.NAS_COPY_PATHS.priority += 1
+                threading.Timer(0.2, release).start()
+        with self.opener(cleanup_starts_after_8_bytes), mock.patch.object(pull.os, "fsync", side_effect=priority_free_fsync), \
+                mock.patch.object(pull.os, "ftruncate", side_effect=cleanup_returns_between_trim_and_fsync):
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy GET truncated"):
+                self.local(task)
+        self.assertEqual(self.resume_row(task), (8, hashlib.sha256(self.body[:8]).hexdigest()))
+        # Stopped while cleanup holds the disk: nothing is saved, the old row cannot match.
+        def stop_during_cleanup(request, timeout):
+            response = self.ranged(8)(request, timeout)
+            reads = iter([self.body[8:12], b""])
+            def read1(n):
+                block = next(reads)
+                if not block:
+                    with pull.NAS_COPY_PATHS.condition:
+                        pull.NAS_COPY_PATHS.priority += 1
+                    self.stop.set()
+                return block
+            response.read1 = read1
+            return response
+        try:
+            with self.opener(stop_during_cleanup), self.assertRaisesRegex(pull.R2CopyHold, "copy stopped"):
+                self.local(task)
+        finally:
+            release()
+        self.assertEqual(self.resume_row(task)[0], 8)
+        self.assertEqual(len(self.partial(task).read_bytes()), 12)
+        self.stop.clear()
+        with self.opener(self.truncated(len(self.body))):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_verified_final_discards_only_a_partial_still_exactly_ours(self):
+        ours, foreign = self.task(1), self.task(2)
+        for task in (ours, foreign):
+            self.interrupt(task, 8)
+            self.path(task).write_bytes(self.body)
+        # Something else replaced the second partial: it is not ours to touch.
+        self.partial(foreign).unlink()
+        self.partial(foreign).write_bytes(b"someone else's bytes")
+        with self.opener(mock.Mock(side_effect=AssertionError("verified in place"))):
+            _, _, committed = self.local(ours)
+            self.assertEqual(committed, 0)
+            self.assertFalse(self.partial(ours).exists())
+            self.assertIsNone(self.resume_row(ours))
+            with self.assertRaises(pull.R2CopyBlocked) as blocked:
+                self.local(foreign)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.PARTIAL)
+        self.assertEqual(self.partial(foreign).read_bytes(), b"someone else's bytes")
+        self.assertIsNone(self.resume_row(foreign))
+        for task in (ours, foreign):
+            self.assertEqual(self.path(task).read_bytes(), self.body)
+
+    def test_interrupted_readback_verifies_locally_next_lease(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        rehash = pull.r2_copy_hash
+        with self.opener(self.ranged(8)), mock.patch.object(
+                pull, "r2_copy_hash", side_effect=[pull.R2CopyHold("copy stopped or lease expired"), rehash]):
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy stopped or lease expired"):
+                self.local(task)
+        self.assertEqual(self.resume_row(task), (len(self.body), hashlib.sha256(self.body).hexdigest()))
+        self.assertEqual(self.partial(task).read_bytes(), self.body)
+        self.inventory.fast_copy_digests.clear()  # A restarted process re-hashes.
+        with self.opener(mock.Mock(side_effect=AssertionError("complete partial re-downloaded"))):
+            _, _, committed = self.local(task)
+        self.assertEqual(committed, len(self.body))
+        self.assert_published(task)
+
+    def test_resume_on_server_errors_keeps_prefix_and_restarts_only_on_4xx(self):
+        for n, code in enumerate((503, 500, 429, 412, 416, 404), 1):
+            with self.subTest(code=code):
+                task = self.task(n)
+                self.interrupt(task, 8)
+                failed = mock.Mock(side_effect=urllib.error.HTTPError(task["url"], code, "x", {}, None))
+                with self.opener(failed), self.assertRaisesRegex(pull.R2CopyHold, "copy GET HTTP %d" % code) as held:
+                    self.local(task)
+                if code >= 500 or code == 429:
+                    self.assertNotIsInstance(held.exception, pull.R2FastCopyRestart)
+                    self.assertEqual(self.resume_row(task)[0], 8)
+                    self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+                else:
+                    self.assertIsInstance(held.exception, pull.R2FastCopyRestart)
+                    self.assertIsNone(self.resume_row(task))
+
+    def test_reset_must_fsync_before_forgetting_its_claim(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        fsync = os.fsync
+        def fail_reset(fd):
+            info = os.fstat(fd)
+            if pull.stat_module.S_ISREG(info.st_mode) and info.st_size == 0:
+                raise OSError(errno.EIO, "reset durability failed")
+            return fsync(fd)
+        with self.opener(self.ranged(8, status=200, body=self.body)), mock.patch.object(pull.os, "fsync", side_effect=fail_reset):
+            with self.assertRaisesRegex(OSError, "reset durability failed"):
+                self.local(task)
+        self.assertIsNotNone(self.resume_row(task))
+        self.assertEqual(self.partial(task).read_bytes(), b"")
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_publish_and_verified_final_discard_keep_claim_until_directory_fsync(self):
+        for n, in_place in enumerate((False, True), 1):
+            with self.subTest(in_place=in_place):
+                task = self.task(n)
+                self.path(task).parent.mkdir(parents=True, exist_ok=True)
+                if in_place:
+                    self.interrupt(task, 8)
+                    self.path(task).write_bytes(self.body)
+                fsync = os.fsync
+                def fail_dir(fd):
+                    if (pull.stat_module.S_ISDIR(os.fstat(fd).st_mode)
+                            and self.path(task).exists() and not self.partial(task).exists()):
+                        raise OSError(errno.EIO, "directory durability failed")
+                    return fsync(fd)
+                with self.opener(self.open), mock.patch.object(pull.os, "fsync", side_effect=fail_dir):
+                    with self.assertRaisesRegex(OSError, "directory durability failed"):
+                        self.local(task)
+                self.assertEqual(self.path(task).read_bytes(), self.body)
+                self.assertIsNotNone(self.resume_row(task))
+                with self.opener(mock.Mock(side_effect=AssertionError("verified in place"))):
+                    self.local(task)
+                self.assert_published(task)
+
+    def test_expiry_keeps_claim_until_unlink_is_durable(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        fsync = os.fsync
+        def fail_dir(fd):
+            if pull.stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "directory durability failed")
+            return fsync(fd)
+        with mock.patch.object(pull.os, "fsync", side_effect=fail_dir):
+            pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertFalse(self.partial(task).exists())
+        self.assertIsNotNone(self.resume_row(task))
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertIsNone(self.resume_row(task))
+
+    def test_fresh_copy_held_before_publish_has_a_durable_owner(self):
+        task = self.task()
+        namespace = pull.r2_copy_namespace
+        def hold_publish(parent, guard, mutate):
+            if mutate.__name__ == "publish":
+                raise pull.R2CopyHold("copy namespace yields to cleanup")
+            return namespace(parent, guard, mutate)
+        with self.opener(self.open), mock.patch.object(pull, "r2_copy_namespace", side_effect=hold_publish):
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy namespace yields to cleanup"):
+                self.local(task)
+        self.assertEqual(self.partial(task).read_bytes(), self.body)
+        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertFalse(self.path(task).exists())
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_claim_before_first_write_survives_a_hard_kill_and_expiry(self):
+        task = self.task()
+        class HardKill(BaseException):
+            pass
+        def die(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:8], HardKill()])
+            def read1(n):
+                value = next(reads)
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+            response.read1 = read1
+            return response
+        with self.opener(die), self.assertRaises(HardKill):
+            self.local(task)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        self.assertEqual(self.resume_row(task)[0], 0)
+        # Expiry cannot unlink the changed file, but must retain its ownership
+        # proof, so a later lease need not mistake our interrupted write for a
+        # foreign file. Clearing the cache simulates a new process.
+        self.inventory.fast_copy_digests.clear()
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_fresh_get_stopped_while_cleanup_has_priority_keeps_owner(self):
+        task = self.task()
+        def stopped(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:8], b""])
+            def read1(n):
+                block = next(reads)
+                if not block:
+                    with pull.NAS_COPY_PATHS.condition:
+                        pull.NAS_COPY_PATHS.priority += 1
+                    self.stop.set()
+                return block
+            response.read1 = read1
+            return response
+        try:
+            with self.opener(stopped), self.assertRaisesRegex(pull.R2CopyHold, "copy stopped"):
+                self.local(task)
+        finally:
+            with pull.NAS_COPY_PATHS.condition:
+                pull.NAS_COPY_PATHS.priority -= 1
+                pull.NAS_COPY_PATHS.condition.notify_all()
+            self.stop.clear()
+        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_interrupted_reset_does_not_forget_ownership_before_truncate(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        self.etag = '"etag-456"'
+        task.update(etag="etag-456", headers={"If-Match": [self.etag]})
+        guard = SimpleNamespace(disk=mock.Mock(side_effect=pull.R2CopyHold("copy stopped")))
+        with open(self.partial(task), "r+b") as fd:
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy stopped"):
+                pull.r2_fast_copy_resume_point(self.inventory, task, fd.fileno(), guard)
+        self.assertEqual(self.resume_row(task)[0], 8)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_concurrent_prefix_keeps_cannot_exceed_the_retention_cap(self):
+        self.patch("R2_FAST_COPY_RESUME_MAX_BYTES", 12)
+        barrier = threading.Barrier(2)
+        guard = SimpleNamespace(cleanup_first=lambda: barrier.wait(timeout=5))
+        def keep(task):
+            path = self.partial(task)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w+b") as fd:
+                fd.write(self.body[:8])
+                fd.flush()
+                return pull.r2_fast_copy_keep(self.inventory, task, fd.fileno(), 8,
+                                              hashlib.sha256(self.body[:8]), guard)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(keep, [self.task(1), self.task(2)]))
+        self.assertEqual(sorted(results), [False, True])
+        with self.inventory.lock:
+            self.assertEqual(self.inventory.db.execute(
+                "SELECT sum(partial_bytes) FROM r2_fast_copy_resume").fetchone()[0], 8)
+
+    def test_expired_replaced_parent_and_busy_path_do_not_block_other_rows(self):
+        tasks = [self.task(n) for n in range(1, 4)]
+        for n, task in enumerate(tasks):
+            relative = "p-%d/clip.mp4" % n
+            task["item"]["relative_path"] = task["clip"]["relative_path"] = relative
+            self.interrupt(task, 8)
+        old, busy, free = tasks
+        old_dir = self.partial(old).parent
+        moved = old_dir.with_name("moved")
+        old_dir.rename(moved)
+        old_dir.write_bytes(b"unrelated file")
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        with pull.NAS_COPY_PATHS.own(busy["item"]["relative_path"]):
+            pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertIsNone(self.resume_row(old))
+        self.assertEqual(old_dir.read_bytes(), b"unrelated file")
+        self.assertEqual((moved / self.partial(old).name).read_bytes(), self.body[:8])
+        self.assertIsNotNone(self.resume_row(busy))
+        self.assertEqual(self.partial(busy).read_bytes(), self.body[:8])
+        self.assertIsNone(self.resume_row(free))
+        self.assertFalse(self.partial(free).exists())
+
+    def test_malformed_expired_resume_identity_never_unlinks_its_file(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?,partial_identity=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1, "bad"))
+            self.inventory.db.commit()
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertIsNone(self.resume_row(task))
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+
+    def test_straggler_without_retention_capacity_finishes_instead_of_restarting(self):
+        fast, slow = self.task(1), self.task(2)
+        self.patch("R2_FAST_COPY_RESUME_MAX_BYTES", 0)
+        self.patch("R2_FAST_COPY_STRAGGLER_SEC", 0.05)
+        def trickle(request, timeout):
+            if request.full_url != slow["url"]:
+                return self.open(request, timeout)
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            sent = 0
+            def read1(n):
+                nonlocal sent
+                time.sleep(0.05)
+                block = self.body[sent:sent + 1]
+                sent += len(block)
+                return block
+            response.read1 = read1
+            return response
+        with self.opener(trickle):
+            self.assertFalse(self.run_batch([fast, slow]))
+        self.assert_published(fast)
+        self.assert_published(slow)
+
+    def test_absent_final_does_not_truncate_a_replaced_resume_inode(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        previous = self.partial(task).with_name("previous.part")
+        self.partial(task).rename(previous)
+        self.partial(task).write_bytes(b"foreign bytes")
+        with self.opener(mock.Mock(side_effect=AssertionError("foreign partial must not be opened for GET"))):
+            with self.assertRaises(pull.R2CopyBlocked) as blocked:
+                self.local(task)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.PARTIAL)
+        self.assertEqual(previous.read_bytes(), self.body[:8])
+        self.assertEqual(self.partial(task).read_bytes(), b"foreign bytes")
+        self.assertFalse(self.path(task).exists())
+
+    def test_retained_prefix_bytes_are_bounded_and_old_rows_expire(self):
+        old, replaced, fresh = self.task(1), self.task(2), self.task(3)
+        for task in (old, replaced, fresh):
+            self.interrupt(task, 8)
+        self.partial(replaced).unlink()
+        self.partial(replaced).write_bytes(b"someone else's bytes")
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=? WHERE item_id IN (?,?)",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1, old["id"], replaced["id"]))
+            self.inventory.db.commit()
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        with self.inventory.lock:
+            ids = [row[0] for row in self.inventory.db.execute("SELECT item_id FROM r2_fast_copy_resume")]
+        self.assertEqual(ids, [fresh["id"]])
+        self.assertEqual(set(self.inventory.fast_copy_digests), {fresh["id"]})
+        self.assertFalse(self.partial(old).exists())
+        self.assertEqual(self.partial(replaced).read_bytes(), b"someone else's bytes")
+        # Forgetting a stale binding during expiry must not turn its foreign
+        # nonempty file into a truncatable partial on a later lease.
+        with self.opener(mock.Mock(side_effect=AssertionError("unrecorded partial must not download"))):
+            with self.assertRaises(pull.R2CopyBlocked) as blocked:
+                self.local(replaced)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.PARTIAL)
+        self.assertEqual(self.partial(replaced).read_bytes(), b"someone else's bytes")
+        self.assertEqual(self.partial(fresh).read_bytes(), self.body[:8])
+        # Past the bound a failed GET keeps nothing and empties its own partial.
+        self.patch("R2_FAST_COPY_RESUME_MAX_BYTES", 12)
+        over = self.task(4)
+        with self.opener(self.truncated(8)), self.assertRaisesRegex(pull.R2CopyHold, "copy GET truncated"):
+            self.local(over)
+        self.assertIsNone(self.resume_row(over))
+        self.assertEqual(self.partial(over).read_bytes(), b"")
+        self.assertEqual(self.resume_row(fresh)[0], 8)
 
 if __name__ == "__main__":
     unittest.main()

@@ -656,6 +656,45 @@ lost to the control child's 2 s socket timeout used to strand the whole batch
 until its one-hour TTL (2026-11-24: 32 items, 01:13 to 02:13); the next lease
 now recovers it.
 
+A slow object no longer holds its batch. Once one task of the batch has
+completed and a worker slot idles, each remaining GET that has run
+`R2_FAST_COPY_STRAGGLER_SEC` (120 s) and written a new block in this lease stops
+at its next block boundary only if its durable prefix can be retained under
+the cap. A lone task, a task still re-hashing, or one with no retention capacity
+finishes its GET instead of cutting, so every cut is progress. The batch reports cut tasks token-only (hold `copy
+straggler cut`, no backoff) and leases again.
+
+Before writing the first block, a fresh GET commits a zero-byte ownership
+row for its empty private inode. A crash or hold can leave an unrecorded tail
+on that inode; the next lease can reset it, but never resumes unverified bytes.
+A GET that ends early (cut, truncation, timeout, socket error, 5xx or 429)
+yields to cleanup's disk priority, truncates its hidden
+`.NAME.r2-copy-SOURCE.part` to the written-and-hashed prefix, yields again,
+fsyncs it, and records it in the local `r2_fast_copy_resume` table keyed by item
+id, object key, ETag, SHA-256 and size, with the prefix digest, file identity,
+path and time. Kept prefixes total at most `R2_FAST_COPY_RESUME_MAX_BYTES`
+(64 GiB); past that a failed GET empties its own partial instead. The next lease
+of the same object checks that identity and digest (from this process's kept
+digest state, else a re-hash), then sends an unsigned `Range: bytes=N-` with the
+lease's `If-Match` (as the collated and joined downloads do on the same
+exact-GET presign) and requires 206, `Content-Range: bytes N-(size-1)/size` and
+the same strong ETag. A nonempty partial with no resume row or a replacement
+inode latches a partial conflict without modifying it. Other resume mismatches
+or a refused Range (4xx but 429) reset the known partial through its open
+descriptor before the next lease. Its claim remains until the reset's file
+fsync succeeds.
+
+A resumed (or reread) file records its complete state, then is re-hashed whole
+from its descriptor before publication; an interrupted read-back verifies the
+complete partial locally next lease, and a mismatch restarts it whole rather
+than latching `checksum_mismatch`. Publication or unlink forgets its claim
+only after the parent directory fsync succeeds.
+A final verified in place unlinks a kept partial only while it is still exactly
+the recorded file (any other file there keeps the `partial_conflict` latch), and
+before each lease rows older than `R2_FAST_COPY_RESUME_DAYS` (7) are forgotten
+the same way. A busy path, transient I/O failure, or owned inode with
+unrecorded changes keeps its claim without blocking unrelated leases.
+
 Each lease response carries `workers`, the number of parallel object streams,
 from `connections.r2_fast_copy_workers` (default 16, 1..32; migration 0252).
 Change it without a redeploy with `stoaramactl nas-fast-copy set
