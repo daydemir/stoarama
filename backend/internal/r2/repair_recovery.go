@@ -120,9 +120,10 @@ const (
 	repairMaxAttempts     = 3
 	repairAttemptTimeout  = 2 * time.Minute
 	repairReadbackTimeout = 90 * time.Second
-	// Three PUTs, up to six bounded HEAD/readbacks, short backoff and DB
-	// operations. The CLI owns this deadline; the Python child timeout is
-	// deliberately longer so it never kills a still-budgeted PUT.
+	repairVerifyAttempts  = 3
+	repairVerifyBudget    = repairVerifyAttempts*repairReadbackTimeout + 3*time.Second
+	// Overall cap across PUTs, bounded read-only verification and DB work.
+	// The Python watchdog is deliberately longer than this deadline.
 	RepairRecoveryPutBudget = 16 * time.Minute
 )
 
@@ -164,24 +165,124 @@ func classifyRepairPut(err error) repairPutClass {
 	return repairPutOther
 }
 
-// Only a strict HEAD 404 counts as absent. A successful HEAD followed by
-// any failed GET, changed generation, wrong size or hash is unverified,
-// not an invitation to try a PUT.
-func (c *Client) repairDestinationExact(ctx context.Context, key string, size int64, sha string) (ObjectHead, bool, error) {
-	check, cancel := context.WithTimeout(ctx, repairReadbackTimeout)
-	defer cancel()
-	head, err := c.Head(check, key)
-	if repairHTTPStatus(err, http.StatusNotFound) {
-		return ObjectHead{}, true, nil
+type repairVerifyClass string
+type repairVerifyPhase string
+
+const (
+	verifyHead            repairVerifyPhase = "head"
+	verifyGet             repairVerifyPhase = "get"
+	verifyOK              repairVerifyClass = "ok"
+	verifyAbsent          repairVerifyClass = "absent"
+	verifyTimeout         repairVerifyClass = "timeout"
+	verifyConnectionReset repairVerifyClass = "connection_reset"
+	verifyHTTP5xx         repairVerifyClass = "http_5xx"
+	verifyHTTP403         repairVerifyClass = "http_403"
+	verifyGet404          repairVerifyClass = "get_404"
+	verifyChanged         repairVerifyClass = "identity_changed"
+	verifyRedirect        repairVerifyClass = "redirect"
+	verifyMismatch        repairVerifyClass = "mismatch"
+	verifyOther           repairVerifyClass = "other"
+)
+
+func classifyRepairVerification(phase repairVerifyPhase, err error) repairVerifyClass {
+	if err == nil {
+		return verifyOK
 	}
-	if err != nil {
-		return ObjectHead{}, false, errors.New("repair destination HEAD unverified")
+	if errors.Is(err, errImmutableMismatch) {
+		return verifyMismatch
 	}
-	head, err = c.readBackHeadExact(check, key, head, size, sha)
-	if err != nil {
-		return ObjectHead{}, false, errors.New("repair destination exact readback unverified")
+	var response *awshttp.ResponseError
+	if errors.As(err, &response) {
+		switch status := response.HTTPStatusCode(); {
+		case status == http.StatusNotFound:
+			if phase == verifyHead {
+				return verifyAbsent
+			}
+			return verifyGet404
+		case status == http.StatusPreconditionFailed:
+			return verifyChanged
+		case status == http.StatusForbidden:
+			return verifyHTTP403
+		case status >= 300 && status < 400:
+			return verifyRedirect
+		case status >= 500 && status < 600:
+			return verifyHTTP5xx
+		default:
+			return verifyOther
+		}
 	}
-	return head, false, nil
+	switch classifyRepairPut(err) {
+	case repairPutTimeout:
+		return verifyTimeout
+	case repairPutConnectionReset:
+		return verifyConnectionReset
+	default:
+		return verifyOther
+	}
+}
+
+func transientRepairVerification(class repairVerifyClass) bool {
+	return class == verifyTimeout || class == verifyConnectionReset || class == verifyHTTP5xx
+}
+
+// Only a strict HEAD 404 before any present HEAD counts as absent. After
+// a successful HEAD, all GET retries use that SAME pinned ETag/version.
+// Changed identity, missing GET, redirects, mismatches and other errors
+// stop; a transient read failure never grants another PUT by itself.
+func (c *Client) repairDestinationExact(ctx context.Context, key string, size int64, sha string, op int64, checkNumber int) (ObjectHead, bool, error) {
+	budget, cancelBudget := context.WithTimeout(ctx, repairVerifyBudget)
+	defer cancelBudget()
+	var head ObjectHead
+	pinned := false
+	for attempt := 1; attempt <= repairVerifyAttempts; attempt++ {
+		if budget.Err() != nil {
+			break
+		}
+		read, cancel := context.WithTimeout(budget, repairReadbackTimeout)
+		report := func(phase repairVerifyPhase, err error, start time.Time) repairVerifyClass {
+			class := classifyRepairVerification(phase, err)
+			log.Printf("repair_verify_attempt intent_id=%d check=%d attempt=%d phase=%s class=%s elapsed_ms=%d", op, checkNumber, attempt, phase, class, time.Since(start).Milliseconds())
+			return class
+		}
+		var class repairVerifyClass
+		if !pinned {
+			start := time.Now()
+			h, err := c.Head(read, key)
+			if err == nil && (h.ETag == "" || h.SizeBytes != size) {
+				err = errImmutableMismatch
+			}
+			class = report(verifyHead, err, start)
+			if class == verifyAbsent {
+				cancel()
+				return ObjectHead{}, true, nil
+			}
+			if err == nil {
+				head = h
+				pinned = true
+			}
+		}
+		if pinned {
+			start := time.Now()
+			h, err := c.readBackHeadExact(read, key, head, size, sha)
+			class = report(verifyGet, err, start)
+			if err == nil {
+				cancel()
+				return h, false, nil
+			}
+		}
+		cancel()
+		if !transientRepairVerification(class) || attempt == repairVerifyAttempts {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * time.Second)
+		select {
+		case <-budget.Done():
+			timer.Stop()
+			return ObjectHead{}, false, errors.New("repair destination verification deadline")
+		case <-timer.C:
+		}
+	}
+	return ObjectHead{}, false, errors.New("repair destination exact verification unverified")
 }
 
 func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, size int64, sha string) (ObjectHead, bool, error) {
@@ -250,8 +351,13 @@ func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, s
 		return retain("repair destination unverified")
 	}
 	confirmedCreated := false
+	checkNumber := 0
+	checkDestination := func() (ObjectHead, bool, error) {
+		checkNumber++
+		return c.repairDestinationExact(ctx, key, size, sha, op, checkNumber)
+	}
 	for {
-		head, absent, err := c.repairDestinationExact(ctx, key, size, sha)
+		head, absent, err := checkDestination()
 		if err != nil {
 			return failedCheck()
 		}
@@ -274,7 +380,7 @@ func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, s
 				return retain("retry deadline")
 			case <-timer.C:
 			}
-			head, absent, err = c.repairDestinationExact(ctx, key, size, sha)
+			head, absent, err = checkDestination()
 			if err != nil {
 				return failedCheck()
 			}

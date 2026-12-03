@@ -40,6 +40,36 @@ PUT_ATTEMPT_LINE = re.compile(
     r"intent_id=([1-9][0-9]*) attempt=([123]) class=(ok|timeout|connection_reset|http_412|http_5xx|http_4xx|other)"
 )
 
+VERIFY_ATTEMPT_LINE = re.compile(
+    r"\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} repair_verify_attempt "
+    r"intent_id=([1-9][0-9]*) check=([1-9][0-9]*) attempt=([123]) phase=(head|get) "
+    r"class=(ok|absent|timeout|connection_reset|http_5xx|http_403|get_404|identity_changed|redirect|mismatch|other) "
+    r"elapsed_ms=([0-9]+)"
+)
+
+def verification_attempts_from_stderr(stderr):
+    if isinstance(stderr,bytes): stderr=stderr.decode('utf-8',errors='replace')
+    attempts=[]
+    for line in (stderr or '').splitlines():
+        match=VERIFY_ATTEMPT_LINE.fullmatch(line)
+        if not match: continue
+        op,check,attempt,phase,kind,elapsed=match.groups()
+        entry={"intent_id":int(op),"check":int(check),"attempt":int(attempt),
+               "phase":phase,"class":kind,"elapsed_ms":int(elapsed)}
+        if attempts:
+            prev=attempts[-1]
+            same=entry['check']==prev['check']
+            valid=(entry['intent_id']==prev['intent_id'] and
+                   ((same and (entry['attempt']==prev['attempt']+1 or
+                               (entry['attempt']==prev['attempt'] and prev['phase']=='head' and phase=='get'))
+                     and not (prev['phase']=='get' and phase=='head')) or
+                    (entry['check']==prev['check']+1 and entry['attempt']==1 and phase=='head')))
+        else:
+            valid=entry['check']==1 and entry['attempt']==1 and phase=='head'
+        if not valid: raise RepairCommandError('verification_diagnostic_sequence_invalid',[],attempts)
+        attempts.append(entry)
+    return attempts
+
 def put_attempts_from_stderr(stderr):
     # The child may emit arbitrary provider diagnostics. Retain only the
     # pinned writer's fixed grammar; never emit raw stdout/stderr or URLs.
@@ -56,10 +86,11 @@ def put_attempts_from_stderr(stderr):
     return attempts
 
 class RepairCommandError(RuntimeError):
-    def __init__(self,failure_class,attempts):
+    def __init__(self,failure_class,attempts,verification_attempts=None):
         super().__init__(failure_class)
         self.failure_class=failure_class
         self.attempts=attempts
+        self.verification_attempts=verification_attempts if verification_attempts is not None else []
 
 
 def sha_file(path):
@@ -120,13 +151,15 @@ def ctl_run(ctl, command, cid, option, path):
         result=subprocess.run([ctl,command,'--manifest-sha256',PIN,'--clip-id',str(cid),option,str(path)],
                               capture_output=True,text=True,timeout=PUT_TIMEOUT_SECONDS if command=='put' else 300)
     except subprocess.TimeoutExpired as err:
-        raise RepairCommandError('child_timeout',put_attempts_from_stderr(err.stderr) if command=='put' else []) from None
+        raise RepairCommandError('child_timeout',put_attempts_from_stderr(err.stderr) if command=='put' else [],
+                                 verification_attempts_from_stderr(err.stderr) if command=='put' else []) from None
     attempts=put_attempts_from_stderr(result.stderr) if command=='put' else []
+    verifications=verification_attempts_from_stderr(result.stderr) if command=='put' else []
     if result.returncode!=0:
         # The bounded Go writer exhausted/refused its exact intent. Stop
         # dispatch, retaining only sanitized typed attempt classifications.
-        raise RepairCommandError('child_exit',attempts)
-    return result.stdout.strip(),attempts
+        raise RepairCommandError('child_exit',attempts,verifications)
+    return result.stdout.strip(),attempts,verifications
 
 def process(row,ctl,scratch,put_lock,stopped,receipt_path):
     cid=int(row['clip_id'])
@@ -134,6 +167,7 @@ def process(row,ctl,scratch,put_lock,stopped,receipt_path):
     start=time.monotonic()
     stage='fetch'
     put_attempts=[]
+    verification_attempts=[]
     if stopped.is_set(): return
     try:
         if shutil.disk_usage(scratch).free < FLOOR+4*max(sz,rsz):
@@ -155,12 +189,12 @@ def process(row,ctl,scratch,put_lock,stopped,receipt_path):
                 if stopped.is_set(): return
                 try:
                     stage='put'
-                    out,put_attempts=ctl_run(ctl,'put',cid,'--input',rep)
+                    out,put_attempts,verification_attempts=ctl_run(ctl,'put',cid,'--input',rep)
                     prefix=f'repair_verified clip_id={cid} bytes={rsz} sha256={row["repaired_sha256"]} created='
                     if out not in (prefix+'true',prefix+'false'):
                         raise RuntimeError('receipt mismatch')
                     journal(receipt_path,dict(clip_id=cid,status='verified',bytes=rsz,sha256=row['repaired_sha256'],created=out.endswith('true'),
-                                              duration=res['duration'],frames=res['frames'],seconds=round(time.monotonic()-start,3),put_attempts=put_attempts))
+                                              duration=res['duration'],frames=res['frames'],seconds=round(time.monotonic()-start,3),put_attempts=put_attempts,verification_attempts=verification_attempts))
                 except Exception:
                     stopped.set()
                     raise
@@ -171,9 +205,10 @@ def process(row,ctl,scratch,put_lock,stopped,receipt_path):
         if isinstance(err,RepairCommandError):
             failure_class=err.failure_class
             put_attempts=err.attempts
+            verification_attempts=err.verification_attempts
         with put_lock:
             journal(receipt_path,dict(clip_id=cid,status='failed_or_unverified',stage=stage,
-                                      failure_class=failure_class,put_attempts=put_attempts))
+                                      failure_class=failure_class,put_attempts=put_attempts,verification_attempts=verification_attempts))
         raise
 
 def main():

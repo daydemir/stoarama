@@ -32,7 +32,7 @@ class ExactRepairRecoveryTests(unittest.TestCase):
             calls.append(command)
             if command=='fetch':Path(path).write_bytes(b'original');return 'verified'
             self.assertEqual(Path(path).read_bytes(),b'repaired')
-            return f'repair_verified clip_id=1 bytes=8 sha256={SHA(b"repaired")} created=true',[{'intent_id':1,'attempt':1,'class':'ok'}]
+            return f'repair_verified clip_id=1 bytes=8 sha256={SHA(b"repaired")} created=true',[{'intent_id':1,'attempt':1,'class':'ok'}],[]
         with patch.object(rr,'FLOOR',0),patch.object(rr,'ctl_run',side_effect=ctl),patch.object(rr.repair,'reconstruct',side_effect=self.transform),patch.object(rr.repair,'presign',side_effect=AssertionError('legacy presign called')):
             rr.process(self.row,'fixture',str(self.root),self.lock,self.stop,self.receipts)
         self.assertEqual(calls,['fetch','put'])
@@ -72,6 +72,21 @@ class RepairDiagnosticTests(unittest.TestCase):
         self.assertEqual(rr.put_attempts_from_stderr("2026/12/03 17:00:00 repair_put_attempt intent_id=42 attempt=4 class=http_5xx"),[])
         with self.assertRaises(rr.RepairCommandError):
             rr.put_attempts_from_stderr(stderr+"2026/12/03 17:00:04 repair_put_attempt intent_id=43 attempt=3 class=ok")
+
+    def test_verification_diagnostics_are_typed_and_ordered(self):
+        stderr="untrusted provider stderr secret fixture\n"
+        stderr+="2026/12/03 19:00:00 repair_verify_attempt intent_id=42 check=1 attempt=1 phase=head class=ok elapsed_ms=12\n"
+        stderr+="2026/12/03 19:00:01 repair_verify_attempt intent_id=42 check=1 attempt=1 phase=get class=timeout elapsed_ms=90\n"
+        stderr+="2026/12/03 19:00:02 repair_verify_attempt intent_id=42 check=1 attempt=2 phase=get class=ok elapsed_ms=4\n"
+        v=rr.verification_attempts_from_stderr(stderr)
+        self.assertEqual([(x['phase'],x['class'],x['elapsed_ms']) for x in v],[('head','ok',12),('get','timeout',90),('get','ok',4)])
+        with self.assertRaises(rr.RepairCommandError):
+            rr.verification_attempts_from_stderr(stderr+"2026/12/03 19:00:03 repair_verify_attempt intent_id=42 check=1 attempt=3 phase=head class=absent elapsed_ms=1")
+        result=__import__('subprocess').CompletedProcess(['fixture'],1,'untrusted output',stderr)
+        with patch.object(rr.subprocess,'run',return_value=result):
+            with self.assertRaises(rr.RepairCommandError) as raised:
+                rr.ctl_run('fixture','put',42,'--input','file')
+        self.assertEqual(raised.exception.verification_attempts,v)
 
     def test_child_timeout_above_go_budget(self):
         import subprocess

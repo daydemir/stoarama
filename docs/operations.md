@@ -511,9 +511,14 @@ and exact If-Match readback either prove the expected bytes (complete that
 same intent), or a definitive HEAD 404 permits another bounded attempt after
 backoff and a fresh check. A 404 does **not** prove a preceding PUT cannot
 land late; identical conditional writes cannot overwrite it. Present
-different bytes, failed HEAD/GET, lost DB session, or an exhausted absent
-intent remain stopped. Keep the attempt history and original journal;
-only fixed, sanitized PUT result classes are recorded, never raw stderr.
+different bytes, changed identity, redirects, forbidden or missing GET,
+lost DB session, or an exhausted intent remain stopped. Strict read-only
+verification may retry timeout, connection reset or HTTP 5xx up to three
+attempts within a total per-check and overall CLI deadline. After a
+successful HEAD, all retries use the same pinned ETag/version; failed GET
+is never absence and never grants another PUT. Keep the attempt history and
+original journal; fixed, sanitized PUT and verification result classes and
+read latency are recorded, never raw stderr.
 
 The normal `put` path reuses an exact existing open intent, with its
 remaining durable attempt budget, after an explicitly reviewed resume.
