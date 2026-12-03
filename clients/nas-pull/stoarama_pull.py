@@ -1674,7 +1674,7 @@ class Inventory:
         different_generation = row[6] != generation
         if different_generation:
             if (row[4] != "present" or not re.fullmatch(r"[0-9a-f]{64}", row[3])
-                    or (row[6] != reuse_generation and (row[13] <= 0 or row[14] <= row[13]))):
+                    or ((not reuse_generation or row[6] != reuse_generation) and (row[13] <= 0 or row[14] <= row[13]))):
                 return False
             try:
                 verified = parse_certification_timestamp(row[15], "inventory verified_at")

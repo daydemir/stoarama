@@ -495,6 +495,16 @@ class InventoryScanResumeTests(unittest.TestCase):
         self.assertIn((generation, 2), reported)
         self.assertNotIn(("live", 1), reported)
 
+    def test_empty_legacy_generation_without_interval_must_rehash_on_fresh_scan(self):
+        self.clip(1, "a/clip.mp4")
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.inventory.db.execute("UPDATE files SET seen_generation='' WHERE clip_id=1")
+        self.inventory.db.commit()
+        with mock.patch.object(pull, "sha256_file_throttled", wraps=pull.sha256_file_throttled) as hashed:
+            self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(hashed.call_count, 1)
+        self.assertEqual(self.states(), {1: "present"})
+
     def test_legacy_startup_consumed_dirty_scan_token_is_republished(self):
         self.clip(1, "a/clip.mp4")
         self.clip(2, "b/clip.mp4")
