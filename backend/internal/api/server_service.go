@@ -17,7 +17,7 @@ func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, err := s.authenticateAccountRequest(r)
 		if err != nil {
-			util.WriteError(w, http.StatusUnauthorized, "unauthorized")
+			writeAccountAuthFailure(w, err)
 			return
 		}
 		if principal.Role != accountRoleAdmin {

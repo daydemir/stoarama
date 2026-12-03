@@ -1913,7 +1913,11 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
  EXISTS(SELECT 1 FROM jsonb_array_elements(u.receipts) e WHERE (e->>'attempt')::int=$4)
  FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
  WHERE u.id=$1 AND p.connection_id=$2 FOR UPDATE OF u`, req.UnitID, cid, string(receipt), req.Attempt).Scan(&state, &attempt, &tokenSHA, &duplicate, &conflict)
-	if err != nil || tokenSHA == nil || *tokenSHA != cleanupSHA([]byte(req.Token)) || attempt != req.Attempt {
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		util.WriteError(w, http.StatusServiceUnavailable, "day cleanup receipt unavailable")
+		return
+	}
+	if errors.Is(err, pgx.ErrNoRows) || tokenSHA == nil || *tokenSHA != cleanupSHA([]byte(req.Token)) || attempt != req.Attempt {
 		util.WriteError(w, 409, "receipt does not match the unit's permit")
 		return
 	}

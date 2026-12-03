@@ -1839,3 +1839,29 @@ func TestNASCleanupDayWindowMismatchDoesNotSpend(t *testing.T) {
 		t.Fatalf("refused with %q, but spent units=%d bytes=%d (want 0,0)", refusal, spentUnits, spentBytes)
 	}
 }
+
+// A database read failure is not a contradictory receipt. The exact permit
+// comparison remains fail-closed, but the client may retry transient errors.
+func TestNASCleanupDayReceiptLookupFailureIsTransient(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasRangeResumeClientVersion)
+	s := &Server{pool: pool}
+	body := map[string]any{
+		"client_version": nasRangeResumeClientVersion, "unit_id": 999, "attempt": 1,
+		"permit_token": strings.Repeat("a", 64), "outcome": nasCleanupDayDeleted,
+		"media_files": 1, "media_bytes": 100, "sidecar_files": 0,
+		"sidecar_bytes": 0, "remaining_files": 0, "refusal": "",
+	}
+	call := func() *httptest.ResponseRecorder {
+		return cleanupCall(t, s.handleAccountNASCleanupDayReceipt, 47, 47, "", "", body, "fixture-boot "+nasRangeResumeClientVersion)
+	}
+	if w := call(); w.Code != http.StatusConflict {
+		t.Fatalf("missing permit status: %d %s", w.Code, w.Body)
+	}
+	// This isolated fixture now fails the actual receipt QueryRow, after
+	// connection identity and the lane lock have both succeeded.
+	exec(`ALTER TABLE nas_cleanup_day_units RENAME TO unavailable_day_units`)
+	if w := call(); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("receipt lookup failure status: %d %s", w.Code, w.Body)
+	}
+}
