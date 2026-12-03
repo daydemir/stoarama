@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	_ "embed"
@@ -488,6 +489,25 @@ type nasCleanupDayEntry struct {
 	Name      string `json:"name"`
 	SizeBytes int64  `json:"size_bytes"`
 	Sidecar   bool   `json:"sidecar"`
+}
+
+// JSON's zero values are not evidence: require every field of an exact entry.
+func (e *nasCleanupDayEntry) UnmarshalJSON(raw []byte) error {
+	var v struct {
+		Name      *string `json:"name"`
+		SizeBytes *int64  `json:"size_bytes"`
+		Sidecar   *bool   `json:"sidecar"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return err
+	}
+	if v.Name == nil || v.SizeBytes == nil || v.Sidecar == nil {
+		return errors.New("exact day entry fields required")
+	}
+	*e = nasCleanupDayEntry{Name: *v.Name, SizeBytes: *v.SizeBytes, Sidecar: *v.Sidecar}
+	return nil
 }
 
 // cleanupDayMedia totals the media (not sidecar) entries.
@@ -1856,67 +1876,11 @@ func (rc nasCleanupDayReceipt) valid() bool {
 	}
 }
 
-// cleanupDayExactReceipt checks the partition of the original permitted media,
-// not whatever inventory happens to contain at receipt time. A directory-mode
-// permit may also select each permitted media's actual sidecar; names mode
-// must contain the permit's exact sidecars at their exact sizes.
-func cleanupDayExactReceipt(rc nasCleanupDayReceipt, raw []byte, namesMode bool) bool {
-	if rc.Removed == nil || rc.Remaining == nil || len(raw) == 0 || rc.Refusal != "" {
-		return false
-	}
-	var entries []nasCleanupDayEntry
-	if json.Unmarshal(raw, &entries) != nil || len(entries) == 0 {
-		return false
-	}
-	permit := make(map[string]nasCleanupDayEntry, len(entries))
-	for _, e := range entries {
-		if _, dup := permit[e.Name]; dup {
-			return false
-		}
-		permit[e.Name] = e
-	}
-	seen := map[string]bool{}
-	var mediaFiles, mediaBytes, sidecarFiles, sidecarBytes int64
-	for group, list := range [][]nasCleanupDayEntry{*rc.Removed, *rc.Remaining} {
-		for _, e := range list {
-			if e.SizeBytes < 0 || seen[e.Name] {
-				return false
-			}
-			seen[e.Name] = true
-			if e.Sidecar && !namesMode {
-				name := strings.TrimSuffix(e.Name, ".stoarama.json")
-				m, ok := permit[name]
-				if !ok || m.Sidecar || name == e.Name {
-					return false
-				}
-			} else if p, ok := permit[e.Name]; !ok || p != e {
-				return false
-			}
-			if group == 0 {
-				if e.Sidecar {
-					sidecarFiles++
-					if e.SizeBytes > int64(^uint64(0)>>1)-sidecarBytes {
-						return false
-					}
-					sidecarBytes += e.SizeBytes
-				} else {
-					mediaFiles++
-					if e.SizeBytes > int64(^uint64(0)>>1)-mediaBytes {
-						return false
-					}
-					mediaBytes += e.SizeBytes
-				}
-			}
-		}
-	}
-	for name, e := range permit {
-		if (!e.Sidecar || namesMode) && !seen[name] {
-			return false
-		}
-	}
-	return mediaFiles == rc.MediaFiles && mediaBytes == rc.MediaBytes &&
-		sidecarFiles == rc.SidecarFiles && sidecarBytes == rc.SidecarBytes &&
-		int64(len(*rc.Remaining)) == rc.RemainingFiles
+// Use the same persisted-partition validator as the storage survivor fence.
+func cleanupDayExactReceipt(ctx context.Context, q cleanupDayQuerier, permit, receipt []byte, namesMode bool) (bool, error) {
+	var exact bool
+	err := q.QueryRow(ctx, `SELECT nas_cleanup_day_exact_receipt_valid($1::jsonb,$2::jsonb,$3)`, permit, receipt, namesMode).Scan(&exact)
+	return exact, err
 }
 
 // nasCleanupDayStatusUnit is a unit as the status read returns it.
@@ -2023,8 +1987,19 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 	if next == "pending" && state == "retired" {
 		next = "retired"
 	}
-	if state == "permitted" && next == "pending" && req.ClientVersion == nasDayAccountedClientVersion &&
-		cleanupDayExactReceipt(req.nasCleanupDayReceipt, permitEntries, namesMode) {
+	exact := false
+	if req.ClientVersion == nasDayAccountedClientVersion && (req.Outcome == nasCleanupDayPartial || req.Outcome == nasCleanupDayDeleted) {
+		exact, err = cleanupDayExactReceipt(ctx, tx, permitEntries, receipt, namesMode)
+		if err != nil {
+			util.WriteError(w, 503, "day cleanup exact receipt unavailable")
+			return
+		}
+		if req.Outcome == nasCleanupDayDeleted && !exact {
+			util.WriteError(w, 409, "day cleanup exact terminal receipt does not match permit")
+			return
+		}
+	}
+	if state == "permitted" && next == "pending" && exact {
 		// An accounted partial is terminal without changing the original
 		// permit, digest or charge. Survivors go through a fresh plan.
 		removed, _ := json.Marshal(*req.Removed)

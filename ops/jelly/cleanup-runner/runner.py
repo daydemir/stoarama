@@ -110,7 +110,8 @@ KE_NAME_COPIES = """n AS (SELECT u.dir,u.d,u.sid,x->>'name' name,(x->>'size_byte
             FROM n JOIN recordings r ON r.account_id=47 AND r.stream_id=n.sid
             JOIN recording_clips rc ON rc.recording_id=r.id AND rc.display_path=n.dir||'/'||n.name AND rc.size_bytes=n.size
             LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=rc.id AND f.state='present'
-              AND f.relative_path=rc.display_path)"""
+              AND f.relative_path=rc.display_path
+              AND NOT nas_cleanup_day_receipted_absent(13,rc.display_path,f.size_bytes,f.verified_at))"""
 _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
            'August', 'September', 'October', 'November', 'December')
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
@@ -2012,7 +2013,8 @@ class Runner:
         ke_live = self.query(units + """
           SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
           WHERE EXISTS(SELECT 1 FROM nas_inventory_files f JOIN recording_clips rc ON rc.id=f.clip_id
-            WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=rc.display_path)""",
+            WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=rc.display_path
+            AND NOT nas_cleanup_day_receipted_absent(13,rc.display_path,f.size_bytes,f.verified_at))""",
                              'day KE survivor query') or []
         ke_held = self.day_ke_held([clip for _dir, _day, clip in ke_live])
         ke_held_by_day = defaultdict(set)

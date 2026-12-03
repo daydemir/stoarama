@@ -397,3 +397,19 @@ func TestStorageSurvivorNASReconciledDayHistory(t *testing.T) {
 		t.Fatalf("complete database receipt history refused: %v", err)
 	}
 }
+
+func TestStorageSurvivorNASAccountedDayHistory(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	ctx := context.Background()
+	survivorNASFixturePlans(t, pool)
+	exec(strings.Replace(survivorDayPermitSQL, "WHERE id=801", `,permit_entries='[{"name":"clip.mp4","size_bytes":20,"sidecar":false}]' WHERE id=801`, 1))
+	receipt := `[{"attempt":1,"outcome":"partial","media_files":0,"media_bytes":0,"sidecar_files":1,"sidecar_bytes":2,"remaining_files":1,"refusal":"","client_version":"r2-copy-v8-day-accounted","removed":[{"name":"clip.mp4.stoarama.json","size_bytes":2,"sidecar":true}],"remaining":[{"name":"clip.mp4","size_bytes":20,"sidecar":false}]}]`
+	_, err := pool.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt)
+	survivorRequireRefusal(t, err, "identity and receipts are append-only")
+	exec(`INSERT INTO nas_cleanup_day_removals(unit_id,attempt,connection_id,relative_path,size_bytes,sidecar) VALUES (801,1,13,'fixture/clip.mp4.stoarama.json',2,true)`)
+	exec(`UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt)
+	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+	if _, err = pool.Exec(ctx, survivorNASFixture); err != nil {
+		t.Fatalf("exact accounted history refused: %v", err)
+	}
+}

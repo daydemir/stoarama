@@ -541,7 +541,8 @@ class DayCleanupTests(unittest.TestCase):
         self.assertFalse(any(x.exists() for x in (first, sidecar, second)))
         [receipt] = self.receipts()
         self.assertEqual((receipt["outcome"], receipt["media_files"], receipt["sidecar_files"]), ("deleted", 2, 1))
-        self.assertNotIn("removed", receipt)
+        self.assertEqual(len(receipt["removed"]), 3)
+        self.assertEqual(receipt["remaining"], [])
         before = len(self.sent)
         self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
         self.assertEqual(len(self.sent), before)
@@ -593,6 +594,80 @@ class DayCleanupTests(unittest.TestCase):
         self.assertEqual(receipt["outcome"], "partial")
         self.assertTrue(receipt["refusal"])
         self.assertEqual(second.read_bytes(), b"changed")
+
+    def test_accounted_vanished_name_stops_later_unlinks_and_persists_mismatch(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def vanish(name, dir_fd):
+            unlink(name, dir_fd=dir_fd)
+            if name == first.name:
+                unlink(sidecar)
+        real_fsync = os.fsync
+        def fail_directory_fsync(fd):
+            if os.fstat(fd).st_ino == self.dir.stat().st_ino:
+                raise OSError("crash before receipt")
+            return real_fsync(fd)
+        with mock.patch.object(pull.os, "unlink", side_effect=vanish), mock.patch.object(pull.os, "fsync", side_effect=fail_directory_fsync):
+            with self.assertRaises(OSError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        self.assertTrue(second.exists())
+        [(uid, phase, body)] = pull.cleanup_day_journal(self.inventory, None)
+        self.assertEqual((uid, phase), (7, "intent"))
+        self.assertIn("disappeared", json.loads(body)["refusal"])
+        # Even restoration of the previously missing sidecar cannot erase
+        # the already-observed mismatch and advance the day lane.
+        sidecar.write_bytes(b"{}")
+        self.next_permit = None
+        self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        [receipt] = self.receipts()
+        self.assertEqual(receipt["outcome"], "partial")
+        self.assertIn("disappeared", receipt["refusal"])
+
+    def test_accounted_dir_keeps_orphan_sidecar_and_reports_exact_full_partition(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        orphan = self.write(plaza(DAY, "123000") + pull.CLEANUP_DAY_SIDECAR, b"{}")
+        self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertTrue(orphan.exists())
+        self.assertFalse(any(x.exists() for x in (first, sidecar, second)))
+        [receipt] = self.receipts()
+        self.assertEqual(receipt["outcome"], "deleted")
+        self.assertEqual({e["name"] for e in receipt["removed"]}, {first.name, sidecar.name, second.name})
+        self.assertEqual(receipt["remaining"], [])
+
+    def test_accounted_nested_mount_is_refused_before_any_unlink(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        inode = self.dir.stat().st_ino
+        with mock.patch.object(pull, "directory_descriptor_mount_id", side_effect=lambda fd, dev: "foreign" if os.fstat(fd).st_ino == inode else "root"):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertTrue(all(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(self.receipts()[0]["outcome"], "refused")
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_accounted_update_does_not_exec_with_unacknowledged_receipt(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def fail_second(name, dir_fd):
+            if name == second.name:
+                raise RuntimeError("interrupted")
+            unlink(name, dir_fd=dir_fd)
+        with mock.patch.object(pull.os, "unlink", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        runtime = SimpleNamespace(heartbeat_succeeded=False, stable_marked=False)
+        self.assertFalse(pull.cleanup_day_update_safe(self.cfg, self.inventory, runtime))
+        runtime.heartbeat_succeeded = runtime.stable_marked = True
+        with mock.patch.object(pull, "cleanup_api_retry", side_effect=OSError("transport")):
+            self.assertFalse(pull.cleanup_day_update_safe(self.cfg, self.inventory, runtime))
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None)[0][1], "receipt")
+        before = len(self.sent)
+        self.assertTrue(pull.cleanup_day_update_safe(self.cfg, self.inventory, runtime))
+        self.assertEqual([path for path, _ in self.sent[before:]], [pull.CLEANUP_DAY_RECEIPT_PATH])
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+        self.assertTrue(second.exists())
 
     def test_day_release_is_on_the_cleanup_line(self):
         self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.LOW_MEMORY_CLEANUP_VERSIONS)

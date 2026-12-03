@@ -171,18 +171,25 @@ pace between copies. Cleanup priority and copy's own readback are unchanged.
 
 The accounted-day release stops before taking a new permit, not during an
 issued unlink pass. It finishes that unit within the existing ten-minute
-permit and expiry margin; a first mismatch still stops unlinking. An
-interrupted exact intent can be read-only replayed on the same mounted root
-and directory identity, fsynced and accounted without issuing a second
-permit or unlinking anything. A partial is terminal only for this release
-and only when its exact removed/remaining media and sidecar partition
-matches the original persisted permit; an old counts-only receipt, any
-mismatch or missing evidence retains the existing halt. The runner retires
+permit and expiry margin; the first disappeared or changed selected name
+stops unlinking and durably records the refusal. An interrupted exact intent
+can be read-only replayed on the same mounted root and directory identity
+(including the descriptor mount ID), fsynced and accounted without issuing
+a second permit or unlinking anything. Self-update cannot exec another release
+until the old day journal is acknowledged; no new day permit is requested
+at this boundary. New full receipts and terminal accounted partials require
+an exact removed/remaining media and sidecar partition of the original
+persisted permit. An old counts-only partial, any mismatch or missing
+evidence retains the existing halt. Directory mode leaves an orphan sidecar
+whose media is not in the current permit untouched (including a tiny leftover
+from a crash between media and sidecar unlink). The runner retires
 an accounted unit and admits any survivors through a new digest, all existing
 holds and a new pilot charge; a directory-mode survivor plan needs a fresh
 read-only day scan leased after the receipt. Exact removal provenance filters
 only the NAS day cleanup candidates; general inventory, collated ACKs and
-the R2 retirement custody veto are not rewritten. No R2 deletion is authorized.
+the R2 retirement custody veto are not rewritten. The storage survivor fence
+recognizes an accounted attempt only through the same exact partition plus
+immutable removal provenance. No R2 deletion is authorized.
 
 The NAS writes a no-follow resumable private partial, checks each range's
 Content-Range/ETag, verifies whole-file SHA/size, fsyncs and hardlinks the final

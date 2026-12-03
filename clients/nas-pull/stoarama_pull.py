@@ -1090,6 +1090,17 @@ def inventory_scratch_path_now(root, backing, *, fresh=False):
     return InventoryScratchBacking(device, backing.filesystem, mount_id)
 
 
+def directory_descriptor_mount_id(descriptor, device):
+    if not sys.platform.startswith("linux"):
+        return "%d:%d" % (os.major(device), os.minor(device))
+    with open("/proc/self/fdinfo/%d" % descriptor, encoding="ascii") as metadata:
+        mount_id = next((row.split()[1] for row in metadata.read(65536).splitlines()
+                         if row.startswith("mnt_id:")), None)
+    if mount_id is None:
+        raise InventoryProgressError("directory mount identity is unavailable")
+    return mount_id
+
+
 def open_directory_identity(path):
     """(fd, st_dev, Linux mount id) from the directory's own open descriptor.
 
@@ -1101,14 +1112,7 @@ def open_directory_identity(path):
                          getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
         device = os.fstat(descriptor).st_dev
-        if not sys.platform.startswith("linux"):
-            return descriptor, device, "%d:%d" % (os.major(device), os.minor(device))
-        with open("/proc/self/fdinfo/%d" % descriptor, encoding="ascii") as metadata:
-            mount_id = next((row.split()[1] for row in metadata.read(65536).splitlines()
-                             if row.startswith("mnt_id:")), None)
-        if mount_id is None:
-            raise InventoryProgressError("inventory scratch mount identity is unavailable")
-        return descriptor, device, mount_id
+        return descriptor, device, directory_descriptor_mount_id(descriptor, device)
     except BaseException:
         os.close(descriptor)
         raise
@@ -20059,6 +20063,11 @@ def cleanup_day_select(descriptor, permit):
         for entry in permit["entries"]:
             if cleanup_day_file_date(permit["relative_dir"], cleanup_day_media_name(entry["name"])[0], zone) != day:
                 return None, "permitted name %r does not name the permitted date" % entry["name"]
+        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            media_names = {entry["name"] for entry in permit["entries"] if not entry["sidecar"]}
+            if any(entry["sidecar"] and cleanup_day_media_name(entry["name"])[0] not in media_names
+                   for entry in permit["entries"]):
+                return None, "permitted sidecar has no permitted media"
         # The whole unit is checked before any unlink: the first permitted name
         # that is absent, not a regular file, or not its inventoried size
         # refuses the unit, so a mismatch never leaves a partially cleaned day.
@@ -20097,16 +20106,30 @@ def cleanup_day_select(descriptor, permit):
             if media.get(name) != declared.get(name):
                 return None, "media %r is not the inventoried file (%s on the NAS, %s declared)" % (
                     name, media.get(name), declared.get(name))
+    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        # A sidecar of media already removed by a prior accounted partial is
+        # not a new media survivor. Leave that orphan on the NAS; it cannot
+        # authorize deleting anything outside the approved media set.
+        files = [entry for entry in files if not entry[2] or cleanup_day_media_name(entry[0])[0] in media]
     return sorted(files), None
 
 
 def cleanup_day_mount_root(root):
     if not os.path.ismount(str(root)):
         raise CleanupResponseError("day cleanup clips mount unavailable")
-    info = root.lstat()
-    if not stat_module.S_ISDIR(info.st_mode):
-        raise CleanupResponseError("day cleanup clips root is not a directory")
-    return [info.st_dev, info.st_ino]
+    descriptor, device, mount_id = open_directory_identity(root)
+    try:
+        info = os.fstat(descriptor)
+        if not stat_module.S_ISDIR(info.st_mode) or not os.path.ismount(str(root)):
+            raise CleanupResponseError("day cleanup clips root is not a mounted directory")
+        return [device, info.st_ino, mount_id]
+    finally:
+        os.close(descriptor)
+
+
+def cleanup_day_directory_identity(descriptor):
+    info = os.fstat(descriptor)
+    return [info.st_dev, info.st_ino, directory_descriptor_mount_id(descriptor, info.st_dev)]
 
 
 def cleanup_day_scope_identity(root, directory, descriptor, expected=None):
@@ -20114,12 +20137,12 @@ def cleanup_day_scope_identity(root, directory, descriptor, expected=None):
     # absence evidence. Both the opened handle and the current pathname must
     # name the original directory, on the original mounted root.
     root_id = cleanup_day_mount_root(root)
-    opened = os.fstat(descriptor)
-    directory_id = [opened.st_dev, opened.st_ino]
+    directory_id = cleanup_day_directory_identity(descriptor)
+    if directory_id[2] != root_id[2]:
+        raise CleanupResponseError("day cleanup directory is on another mount")
     current = cleanup_day_open(root, directory)
     try:
-        info = os.fstat(current)
-        if directory_id != [info.st_dev, info.st_ino] or root_id != cleanup_day_mount_root(root):
+        if directory_id != cleanup_day_directory_identity(current) or root_id != cleanup_day_mount_root(root):
             raise CleanupResponseError("day cleanup directory changed")
     finally:
         os.close(current)
@@ -20153,10 +20176,8 @@ def cleanup_day_receipt(descriptor, intent, outcome=None, refusal=""):
             if exact:
                 receipt["removed"].append(entry)
     receipt["outcome"] = (outcome or (CleanupDayOutcome.PARTIAL if receipt["remaining_files"] else CleanupDayOutcome.DELETED)).value
-    if exact and receipt["outcome"] != CleanupDayOutcome.PARTIAL.value:
-        # A successful full unit keeps the existing aggregate receipt. Only
-        # partials need a durable exact partition to authorize replanning.
-        del receipt["removed"], receipt["remaining"]
+    if exact and receipt["refusal"] and not receipt["remaining_files"]:
+        raise CleanupResponseError("day cleanup mismatch remains unresolved; no exact partial can be reported")
     return receipt
 
 
@@ -20276,6 +20297,16 @@ def cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
     return True
 
 
+def cleanup_day_account_exact(cfg, inventory, descriptor, intent):
+    cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+    receipt = cleanup_day_receipt(descriptor, intent, refusal=intent.get("refusal", ""))
+    if receipt["refusal"] and receipt["refusal"] != intent.get("refusal"):
+        intent["refusal"] = receipt["refusal"]
+        cleanup_day_journal(inventory, intent["unit_id"], "intent", intent)
+    cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+    return receipt
+
+
 def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
     intent = json.loads(body)
     if (intent.get("client_version") != DAY_ACCOUNTED_CLIENT_VERSION
@@ -20283,6 +20314,7 @@ def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
             or type(intent.get("attempt")) is not int or intent["attempt"] <= 0
             or not re.fullmatch(r"[a-f0-9]{64}", str(intent.get("permit_token")))
             or not isinstance(intent.get("scope_identity"), list)
+            or not isinstance(intent.get("refusal", ""), str) or len(intent.get("refusal", "")) > 500
             or not isinstance(intent.get("relative_dir"), str)
             or any(part in ("", ".", "..") or "\\" in part or "\x00" in part for part in intent["relative_dir"].split("/"))
             or not isinstance(intent.get("files"), list) or not intent["files"]
@@ -20295,8 +20327,7 @@ def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
         # A crash may have skipped the original fsync. Make the observed
         # namespace durable before sending an exact absence receipt.
         os.fsync(descriptor)
-        receipt = cleanup_day_receipt(descriptor, intent)
-        cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+        receipt = cleanup_day_account_exact(cfg, inventory, descriptor, intent)
         cleanup_day_finish(cfg, inventory, receipt, {})
     finally:
         os.close(descriptor)
@@ -20320,6 +20351,21 @@ def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
         raise CleanupResponseError("NAS day unit %d has no durable terminal receipt; reconcile before retry" % unresolved[0])
 
 
+def cleanup_day_update_safe(cfg, inventory, runtime):
+    if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
+        return True
+    try:
+        if not cleanup_day_journal(inventory, None):
+            return True
+        if not runtime.heartbeat_succeeded or not runtime.stable_marked:
+            return False
+        cleanup_day_replay(cfg, inventory, recovery_ready=True)
+        return not cleanup_day_journal(inventory, None)
+    except Exception as exc:
+        log("WARN", "self-update deferred until day receipt is acknowledged: %s" % type(exc).__name__)
+        return False
+
+
 def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
     """Delete one permitted directory-day in a single pass, or refuse it."""
     base = dict(unit_id=permit["unit_id"], attempt=permit["attempt"], permit_token=permit["permit_token"])
@@ -20336,13 +20382,19 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
                 descriptor = cleanup_day_open(cfg.output_dir, permit["relative_dir"])
             except FileNotFoundError:
                 refusal = "permitted directory is absent"
-            except OSError as exc:
+            except (OSError, CleanupResponseError, InventoryProgressError) as exc:
                 refusal = "directory unavailable: %s" % type(exc).__name__
         files = []
+        scope_identity = None
         if refusal is None and descriptor is not None:
             files, refusal = cleanup_day_select(descriptor, permit)
         if refusal is None and cleanup_day_swap(permit):
             refusal = cleanup_day_cover_refusal(cfg.output_dir, permit["covers"])
+        if refusal is None and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            try:
+                scope_identity = cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor)
+            except (OSError, CleanupResponseError, InventoryProgressError) as exc:
+                refusal = "day cleanup directory scope changed: %s" % type(exc).__name__
         timings["select_ms"] = round((time.monotonic() - listed) * 1000)
         if refusal is not None:
             cleanup_day_finish(cfg, inventory, cleanup_day_receipt(None, base, CleanupDayOutcome.REFUSED, refusal[:500]), timings)
@@ -20350,7 +20402,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         intent = dict(base, plan_id=permit["plan_id"], plan_sha256=permit["plan_sha256"], relative_dir=permit["relative_dir"],
                       local_date=permit["local_date"], stream_id=permit["stream_id"], files=files, client_version=CLIENT_VERSION)
         if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
-            intent["scope_identity"] = cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor)
+            intent["scope_identity"] = scope_identity
         cleanup_timed(timings, "intent_ledger_ms", cleanup_ledger_append, cfg, dict(
             {k: v for k, v in intent.items() if k != "permit_token"}, event="day_intent",
             file_count=len(files), bytes=sum(size for _, size, _ in files), at=utc_now_precise()))
@@ -20378,19 +20430,23 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
                         info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                         if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
                             mismatch = ("permitted name %r changed before unlink" % name)[:500]
+                            intent["refusal"] = mismatch
+                            cleanup_day_journal(inventory, permit["unit_id"], "intent", intent)
                             break
                     os.unlink(name, dir_fd=descriptor)
                 except FileNotFoundError:
-                    pass
+                    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                        mismatch = ("permitted name %r disappeared during unlink pass" % name)[:500]
+                        intent["refusal"] = mismatch
+                        cleanup_day_journal(inventory, permit["unit_id"], "intent", intent)
+                        break
                 unlinked += 1
             elapsed = time.monotonic() - started
             timings.update(unlink_ms=round(elapsed * 1000), unlink_files=unlinked,
                            unlink_mean_ms=round(elapsed * 1000 / unlinked, 2) if unlinked else 0)
             cleanup_timed(timings, "dir_fsync_ms", os.fsync, descriptor)
         if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
-            cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
-            receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent, None, mismatch)
-            cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
+            receipt = cleanup_timed(timings, "account_ms", cleanup_day_account_exact, cfg, inventory, descriptor, intent)
         else:
             receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent)
         cleanup_day_finish(cfg, inventory, receipt, timings)
@@ -20448,6 +20504,8 @@ def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory)
     if cfg.dry_run or stop_event.is_set():
         return False
+    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        cleanup_day_mount_root(cfg.output_dir)
     response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH, {"client_version": CLIENT_VERSION})
     permit = response.get("unit") if isinstance(response, dict) else None
     if permit is None:
@@ -54970,7 +55028,7 @@ def run(cfg):
             # No delivery page is active at this boundary. A staged candidate
             # may replace the process even when storage/list work is failing,
             # provided the inventory thread has reached its stop checkpoint.
-            if not runtime.handoff_final_check_requested.is_set() and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
+            if not runtime.handoff_final_check_requested.is_set() and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker) and cleanup_day_update_safe(cfg, inventory, runtime):
                 runtime.set_phase(Phase.UPDATING)
                 exec_candidate(cfg, runtime)
             if not heartbeat.is_alive():
@@ -55012,7 +55070,7 @@ def run(cfg):
                     # not resurrect the previous client indefinitely.
                     mark_runtime(cfg, runtime, "healthy")
                     runtime.stable_marked = True
-                if not runtime.handoff_final_check_requested.is_set() and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
+                if not runtime.handoff_final_check_requested.is_set() and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker) and cleanup_day_update_safe(cfg, inventory, runtime):
                     runtime.set_phase(Phase.UPDATING)
                     exec_candidate(cfg, runtime)
                 set_idle_unless_capacity_blocked(runtime)

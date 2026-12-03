@@ -2021,7 +2021,15 @@ func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
 		MediaBytes: removed[0].SizeBytes, RemainingFiles: 1, ClientVersion: nasDayAccountedClientVersion,
 		Removed: &removed, Remaining: &remaining}
 	raw, _ := json.Marshal(p.Entries)
-	if !cleanupDayExactReceipt(rc, raw, false) {
+	exactReceipt := func(value nasCleanupDayReceipt) bool {
+		body, _ := json.Marshal(value)
+		ok, err := cleanupDayExactReceipt(ctx, pool, raw, body, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if !exactReceipt(rc) {
 		t.Fatal("exact receipt did not partition permit")
 	}
 	for _, bad := range []nasCleanupDayReceipt{
@@ -2037,8 +2045,22 @@ func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
 			return x
 		}(),
 	} {
-		if cleanupDayExactReceipt(bad, raw, false) {
+		if exactReceipt(bad) {
 			t.Fatal("inexact receipt could account")
+		}
+	}
+	w = call(s.handleAccountNASCleanupDayReceipt, map[string]any{
+		"client_version": nasDayAccountedClientVersion, "unit_id": p.UnitID, "attempt": p.Attempt, "permit_token": p.Token,
+		"outcome": "deleted", "media_files": 1, "media_bytes": removed[0].SizeBytes, "sidecar_files": 0, "sidecar_bytes": 0,
+		"remaining_files": 0, "refusal": "", "removed": removed, "remaining": []nasCleanupDayEntry{},
+	})
+	if w.Code != 409 {
+		t.Fatalf("incomplete full receipt accepted: %d %s", w.Code, w.Body)
+	}
+	for _, malformed := range []string{`{"name":"x.mp4","size_bytes":0}`, `{"name":"x.mp4","sidecar":false}`, `{"name":"x.mp4","size_bytes":0,"sidecar":null}`} {
+		var e nasCleanupDayEntry
+		if json.Unmarshal([]byte(malformed), &e) == nil {
+			t.Fatal("missing exact entry field accepted")
 		}
 	}
 	body := struct {
