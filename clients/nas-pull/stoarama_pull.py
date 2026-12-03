@@ -18995,7 +18995,7 @@ class CleanupProtocolUnsupported(RuntimeError):
     """The server predates cleanup protocol 2."""
 
 
-def cleanup_api_retry(cfg, path, body):
+def cleanup_api_retry(cfg, path, body, *, stop_event=None):
     """POST an idempotent cleanup request, retrying transient failures.
 
     Only used for requests the server treats idempotently: a lease carries a
@@ -19003,13 +19003,21 @@ def cleanup_api_retry(cfg, path, body):
     request_ids (a retry returns the recorded decision or the one permit
     already issued, never a new one) and receipts are idempotent."""
     for delay in CLEANUP_RETRY_DELAYS + (None,):
+        if stop_event is not None and stop_event.is_set():
+            return None
         try:
-            return restore_api(cfg, path, body, retry_stale=True)
+            # A stop-aware permit must not send a second POST from inside
+            # restore_api after a stale connection. Retry only here, where the
+            # stop is checked again. A successful in-flight permit still drains.
+            return restore_api(cfg, path, body, retry_stale=stop_event is None)
         except Exception as exc:
             if delay is None or not transient_error(exc):
                 raise
             log("WARN", "cleanup %s transient failure (%s); retrying" % (path.rsplit("/", 1)[-1], classify_transport_error(exc).value))
-            time.sleep(delay)
+            if stop_event is None:
+                time.sleep(delay)
+            elif stop_event.wait(delay):
+                return None
 
 
 class CleanupBatcher:
@@ -20563,7 +20571,9 @@ def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
         cleanup_day_mount_root(cfg.output_dir)
         if stop_event.is_set():
             return False
-    response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH, {"client_version": CLIENT_VERSION})
+    permit_options = {"stop_event": stop_event} if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else {}
+    response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH,
+                             {"client_version": CLIENT_VERSION}, **permit_options)
     permit = response.get("unit") if isinstance(response, dict) else None
     if permit is None:
         return False

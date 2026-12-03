@@ -208,7 +208,16 @@ func TestStorageSurvivorNASInterlock(t *testing.T) {
 	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_maintenance`)
 	survivorRequireRefusal(t, err, "prevents maintenance fence release")
 	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_units`)
-	survivorRequireRefusal(t, err, "cleanup audit is immutable")
+	survivorRequireRefusal(t, err, "foreign key constraint")
+	// FK references now refuse a bare truncate before its original audit
+	// trigger. Cascade must still refuse via one of the immutable history guards.
+	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_units CASCADE`)
+	if err == nil || (!strings.Contains(err.Error(), "cleanup audit is immutable") &&
+		!strings.Contains(err.Error(), "NAS day removal proof is append-only")) {
+		t.Fatalf("cascade could truncate audit: %v", err)
+	}
+	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_removals`)
+	survivorRequireRefusal(t, err, "NAS day removal proof is append-only")
 	// Non-authorizing observations and receipt state may still be recorded.
 	exec(`UPDATE nas_cleanup_items SET state='would_delete' WHERE id=800`)
 }

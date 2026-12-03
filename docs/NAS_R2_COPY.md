@@ -169,8 +169,8 @@ copy batch/legacy task is active, inventory yields about nine times each
 metadata or payload read's duration; it remains cancellable and resumes normal
 pace between copies. Cleanup priority and copy's own readback are unchanged.
 
-The accounted-day release stops before taking a new permit, not during an
-issued unlink pass. It finishes that unit within the existing ten-minute
+The accounted-day release stops before taking a new permit, including
+transient acquisition retries, not during an issued unlink pass. It finishes that unit within the existing ten-minute
 permit and expiry margin; the first disappeared or changed selected name
 stops unlinking and durably records the refusal. An interrupted exact intent
 can be read-only replayed on the same mounted root and directory device/inode,

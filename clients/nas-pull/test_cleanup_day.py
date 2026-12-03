@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 spec = importlib.util.spec_from_file_location('pull', Path(__file__).with_name('stoarama_pull.py'))
 pull = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pull)
+ORIGINAL_CLEANUP_API_RETRY = pull.cleanup_api_retry
 
 UTC = datetime.timezone.utc
 DAY = datetime.date(2026, 9, 12)  # Saturday
@@ -57,7 +58,7 @@ class DayCleanupTests(unittest.TestCase):
         self.addCleanup(api.stop)
         self.next_permit = None
 
-    def api(self, cfg, path, body):
+    def api(self, cfg, path, body, **kwargs):
         self.sent.append((path, json.loads(json.dumps(body))))
         if path == pull.CLEANUP_DAY_PERMIT_PATH:
             return {'unit': self.next_permit}
@@ -723,6 +724,38 @@ class DayCleanupTests(unittest.TestCase):
         with mock.patch.object(pull, "cleanup_day_mount_root", side_effect=probe):
             self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
         self.assertEqual(self.sent, [])
+
+    def test_accounted_permit_transport_retry_stops_before_new_post(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        stop = threading.Event()
+        sent = []
+        def transport(cfg, path, body, **kwargs):
+            sent.append((path, stop.is_set(), kwargs["retry_stale"]))
+            stop.set()
+            raise TimeoutError("request failed before issuance")
+        with mock.patch.object(pull, "cleanup_api_retry", ORIGINAL_CLEANUP_API_RETRY), mock.patch.object(pull, "restore_api", side_effect=transport):
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertEqual(sent, [(pull.CLEANUP_DAY_PERMIT_PATH, False, False)])
+        self.assertTrue(all(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_accounted_inflight_permit_success_after_stop_still_drains(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        stop = threading.Event()
+        calls = []
+        def transport(cfg, path, body, **kwargs):
+            calls.append((path, kwargs["retry_stale"]))
+            if path == pull.CLEANUP_DAY_PERMIT_PATH:
+                stop.set()  # The server issued this already-in-flight permit.
+                return {"unit": self.next_permit}
+            return self.api(cfg, path, body)
+        with mock.patch.object(pull, "cleanup_api_retry", ORIGINAL_CLEANUP_API_RETRY), mock.patch.object(pull, "restore_api", side_effect=transport):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertEqual(calls, [(pull.CLEANUP_DAY_PERMIT_PATH, False), (pull.CLEANUP_DAY_RECEIPT_PATH, True)])
+        self.assertFalse(any(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(self.receipts()[0]["outcome"], "deleted")
 
     def test_accounted_staged_update_defers_copy_stop_on_transient_but_not_terminal_latch(self):
         self.mock_accounted_release()
