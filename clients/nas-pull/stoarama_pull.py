@@ -26171,8 +26171,8 @@ def drain_collated(cfg, runtime, stop_event):
     with concurrent.futures.ThreadPoolExecutor(max_workers=policy["download_parallel"]) as executor:
         pending = {executor.submit(deliver, item) for item in items}
         feeding = True
-        while pending:
-            # Refill while the queue holds at most one wave, so workers never idle on a page boundary.
+        while feeding or pending:
+            # Refill while the queue holds at most one wave, even if all workers finished.
             if feeding and len(pending) <= policy["download_parallel"]:
                 try:
                     page = None if pages >= COLLATED_RUN_PAGES or stop_event.is_set() else collated_page(cfg, runtime)
@@ -26184,6 +26184,8 @@ def drain_collated(cfg, runtime, stop_event):
                     pages += 1
                     pending |= {executor.submit(deliver, item) for item in page[1]}
                     continue
+            if not pending:
+                break
             done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
             for future in done:
                 try:
