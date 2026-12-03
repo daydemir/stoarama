@@ -308,9 +308,7 @@ jobs:
         run: go test ./internal/r2 ./cmd/stoaramactl ./cmd/r2prune -run '^TestExactRepair' -count=1 -v
       - name: Test exact local repair reconstruction and no automatic replay
         working-directory: .
-        run: |
-          python3 ops/jelly/repair/test_repair.py
-          python3 ops/jelly/repair/test_repair_recovery.py
+        run: python3 -m unittest discover -s ops/jelly/repair -p 'test_repair*.py' -v
       - name: Test migration lock timeout
         env:
           STOARAMA_TEST_DATABASE_URL: postgres://stoarama@localhost:5432/stoarama_test?sslmode=disable
