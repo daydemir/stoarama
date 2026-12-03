@@ -156,6 +156,15 @@ func gen3ExternalProof(ctx context.Context, pool *pgxpool.Pool, c *r2.Client, pr
 	if err := gen3RegistryExcludesParts(rollback, parts); err != nil {
 		return g, err
 	}
+	// The dependency-aware publisher cannot safely swap or roll back unless
+	// both actual registries' complete assembly-input holds are imported.
+	if err := api.RequireDeliveryOutputDependencies(ctx, pool, live.OutputDependencies); err != nil {
+		return g, fmt.Errorf("live dependency hold proof: %w", err)
+	}
+	if err := api.RequireDeliveryOutputDependencies(ctx, pool, rollback.OutputDependencies); err != nil {
+		return g, fmt.Errorf("rollback dependency hold proof: %w", err)
+	}
+
 	// Both snapshot digests include exact registry bytes, supporting assets,
 	// direct object identity, and the complete assembly dependency map.
 	raw, _ := json.Marshal(struct {

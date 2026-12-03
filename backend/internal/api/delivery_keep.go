@@ -261,13 +261,19 @@ func RequireDeliveryKeep(ctx context.Context, q deliveryKeepQuerier, s DeliveryK
 			return errors.New("live delivery and durable keep holds disagree; retirement/publication refused")
 		}
 	}
-	if len(s.OutputDependencies) == 0 {
+	return RequireDeliveryOutputDependencies(ctx, q, s.OutputDependencies)
+}
+
+// RequireDeliveryOutputDependencies checks the exact recorded input IDs and
+// recordings using the same serving proof, including for a pinned rollback.
+func RequireDeliveryOutputDependencies(ctx context.Context, q deliveryKeepQuerier, deps map[int64]int64) error {
+	if len(deps) == 0 {
 		return nil
 	}
-	ids := slices.Sorted(maps.Keys(s.OutputDependencies))
+	ids := slices.Sorted(maps.Keys(deps))
 	recordings := make([]int64, len(ids))
 	for i, id := range ids {
-		recordings[i] = s.OutputDependencies[id]
+		recordings[i] = deps[id]
 	}
 	var matches bool
 	if err := q.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM unnest($1::bigint[],$2::bigint[]) x(id,recording)

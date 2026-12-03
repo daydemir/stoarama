@@ -675,7 +675,8 @@ approval, publish and registration takes Jelly's actual generation.lock,
 refuses an unresolved generation-transition.json, reads complete exact
 current/live and rollback registries and their growth/assembly dependencies
 with the API's existing registry validator, compares live/rollback hashes
-and sizes to the completed DB index, and checks every old output ID, key
+and sizes to the completed DB index, verifies all live and rollback assembly
+input holds through the serving gate, and checks every old output ID, key
 and byte alias. The approval binds that snapshot digest, the old registered
 part roster and the owner publisher's exact file SHA. The new dependency-aware
 gss_gen.py must be installed with an independent GSS-owner review after 0318,
@@ -712,7 +713,9 @@ reviewed proof includes the permanent gen3 prefix and exact repair key holds.
 3. `gen3-publish --worklist <hour> --local-dir <local-dir> --apply` reads the
    immutable approval, prehashes files, holds one pinned exclusive writer
    session for the whole hour, commits each exact intent and its wire marker
-   separately, then uses one conditional checksum-bound PUT and full readback. No broad settlement
+   separately, then uses one conditional checksum-bound PUT and full readback. The PUT
+   timeout scales by exact part size (five minutes plus 100 kB/s); review
+   the largest actual part and measured Jelly throughput before launch. No broad settlement
    or retries of ambiguous writes. `gen3-settle --intent-id N --apply` verifies
    only a single exact extant object, or strict absence when no durable wire
    marker exists; an attempted but absent write remains open. Never hand-edit the intent ledger. An unresolved intent stops work.

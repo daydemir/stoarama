@@ -78,6 +78,14 @@ func (c *Client) beginGen3Session(ctx context.Context, hour string, drained bool
 func (c *Client) BeginCollationGen3Publication(ctx context.Context, hour string) (*Client, func(), error) {
 	return c.beginGen3Session(ctx, hour, true)
 }
+
+// A fixed ten-minute window is too short for Jelly's demonstrated slow
+// upstream. Allow five minutes of overhead plus the full bytes at a
+// conservative 100 kB/s. Still one bounded attempt; no retry on timeout.
+func gen3PutBudget(n int64) time.Duration {
+	return 5*time.Minute + time.Duration((n+99_999)/100_000)*time.Second
+}
+
 func completeGen3Intent(conn *pgxpool.Conn, op int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -143,7 +151,7 @@ func (c *Client) putGen3Recovery(ctx context.Context, in *s3.PutObjectInput, n i
 		_ = wire.Rollback(context.Background())
 		return finishNoWrite(errors.New("gen3 wire admission refused; no PUT"))
 	}
-	putCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	putCtx, cancel := context.WithTimeout(ctx, gen3PutBudget(n))
 	_, putErr := c.s3.PutObject(putCtx, in)
 	cancel()
 	refused := repairHTTPStatus(putErr, http.StatusPreconditionFailed)
