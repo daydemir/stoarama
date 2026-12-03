@@ -480,7 +480,8 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
                    content_type='video/mp4', checksum_sha256_b64=base64.b64encode(bytes.fromhex(p['sha256'])).decode())
         if HALT.exists():
             raise Halt('HALT appeared while this unit was running')
-        journal(dict(state='putting', unit_id=unit['unit_id'], key=key, sha256=p['sha256'], clip_ids=p['members']))
+        journal(dict(state='putting', unit_id=unit['unit_id'], key=key, sha256=p['sha256'], clip_ids=p['members'],
+                     size_bytes=p['size_bytes'], md5_etag=p['md5']))
         media = stage_part(p, key)
         journal(dict(state='staged', unit_id=unit['unit_id'], key=key, sha256=p['sha256']))
         with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
@@ -613,7 +614,19 @@ def prove_guards(host: str, create_fixed: bool) -> dict:
                                         fixed_create=caps[1], fixed_stale=caps[2], fixed_readback=caps[3],
                                         create_fixed=create_fixed))
     if 'failure' in r:
-        raise Halt(f'guard proof on {host}: {r["failure"]}')
+        info = r.get('readback_failure')
+        if info is not None:
+            info = safe_readback_diagnostic(info, caps)
+            try:
+                with STATE_LOCK, GUARD_LOG.open('a') as f:
+                    f.write(json.dumps(dict(at=datetime.datetime.now(datetime.timezone.utc).isoformat(), worker=host,
+                                            fixed_key=fixed['key'], fresh_key=fresh_key, ok=False,
+                                            failure=r['failure'], readback=info)) + '\n')
+                    f.flush()
+                    os.fsync(f.fileno())
+            except OSError:
+                raise Halt(f'guard diagnostic write failed on {host}: {r["failure"]} {json.dumps(info)}') from None
+        raise Halt(f'guard proof on {host}: {r["failure"]}' + (f' {json.dumps(info)}' if info is not None else ''))
     sha = hashlib.sha256(fixed_bytes).hexdigest()
     found = dict(r['guards'], fresh_stored=jelly_head(fresh_key) is not None,
                  fixed_identity=jelly_head(fixed['key']) == dict(size_bytes=64, etag=fixed['md5'], metadata_sha256=sha,
@@ -638,7 +651,23 @@ def guard_probe_request(probe: bytes, key: str) -> dict:
 
 # Worker failures that contradict a guarantee rather than a network hiccup: they halt.
 CONTRADICTIONS = ('part_identity', 'readback_mismatch')
-REFUSALS = tuple(f'{op}_http_{code}' for op in ('put', 'readback') for code in (400, 403, 404, 412))  # 5xx stays Transient
+REFUSALS = tuple(f'put_http_{code}' for code in (400, 403, 404, 412))  # PUT behavior unchanged
+
+
+def safe_readback_diagnostic(info: dict, caps: list) -> dict:
+    # Workers return only fixed codes, sanitized ETags, counts and hashes. Never
+    # persist a capability in a controller diagnostic even if a worker misbehaves.
+    text = json.dumps(info, sort_keys=True)
+    if worker.scrub(text, worker.urls_in(caps)) != text:
+        raise Halt('readback diagnostic contains a capability')
+    return info
+
+
+def readback_http_contradiction(code: str) -> bool:
+    if not code.startswith('readback_http_'):
+        return False
+    status = code.removeprefix('readback_http_')
+    return not (status.isdecimal() and 500 <= int(status) < 600)
 
 
 def stage_remote(host: str, unit: dict, p: dict, key: str) -> dict:
@@ -649,12 +678,29 @@ def stage_remote(host: str, unit: dict, p: dict, key: str) -> dict:
                     dict(op='readback', key=key, etag=p['md5'])], PUT_TTL_S)
     part = dict(file=p['file'], size_bytes=p['size_bytes'], sha256=p['sha256'], create=caps[0], readback=caps[1])
     r = worker_call(host, 'stage', dict(unit_id=unit['unit_id'], parts=[part]))
+
+    def record_readback(state, info, failure=None):
+        info = safe_readback_diagnostic(info, caps)
+        text = json.dumps(info, sort_keys=True)
+        try:
+            journal(dict(state=state, unit_id=unit['unit_id'], key=key, sha256=p['sha256'],
+                         size_bytes=p['size_bytes'], md5_etag=p['md5'], worker=host, failure=failure, readback=info))
+        except OSError:
+            # Losing a diagnostic must not turn a contradiction into an unhandled
+            # exception or let a retried stage continue without an audit record.
+            raise Halt(f'readback diagnostic write failed on {host}: {key} {failure or state} {text}') from None
+        return text
+
     if 'failure' in r:
         f = r['failure']
-        if f in CONTRADICTIONS or f in REFUSALS:
-            raise Halt(f'stage {key} on {host}: {f}')
-        raise Transient(f'stage {key} on {host}: {f}')
+        info = r.get('readback_failure')
+        details = ' ' + record_readback('readback_failure', info, f) if info is not None else ''
+        if f in CONTRADICTIONS or f in REFUSALS or readback_http_contradiction(f):
+            raise Halt(f'stage {key} on {host}: {f}{details}')
+        raise Transient(f'stage {key} on {host}: {f}{details}')
     s = r['staged'][0]
+    if 'readback_retries' in s:
+        record_readback('readback_retry', s['readback_retries'])
     head = jelly_head(key)
     if head != want or s['readback'] != dict(size_bytes=p['size_bytes'], sha256=p['sha256'], etag=p['md5']):
         raise Halt(f'{key}: stored identity {head} / read-back {s["readback"]} differs from {want}')

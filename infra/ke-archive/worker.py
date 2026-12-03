@@ -21,6 +21,8 @@ still contains a URL or signature is replaced by the failure `url_leak`.
 """
 from __future__ import annotations
 
+import datetime
+import enum
 import fcntl
 import hashlib
 import http.client
@@ -48,6 +50,7 @@ LOCKS = STATE / 'locks'
 E5WIN = STATE / 'bin/e5win'
 FETCH_WORKERS = 32  # a cold object streams at ~40 kB/s, so a unit's clips all fetch at once
 FETCH_ATTEMPTS = 20  # R2 drops a cold read mid-body; each attempt resumes where the last stopped
+READBACK_ATTEMPTS = 3  # one PUT, strictly bounded retries of its exact conditional GET only
 CHUNK = 1 << 20
 SIGNATURE = re.compile(r'X-Amz-[A-Za-z-]+=[^&\s"\']*')
 # Failures that are a fact about the source, not the network: the unit gets a refused receipt.
@@ -58,9 +61,9 @@ UNREGISTERED = 'unregistered_instrument'  # this machine is no registered E5 ins
 class Failure(Exception):
     """A fixed failure code. It never carries a URL or network exception text."""
 
-    def __init__(self, code: str, clip_id: int | None = None):
+    def __init__(self, code: str, clip_id: int | None = None, readback: dict | None = None):
         super().__init__(code)
-        self.code, self.clip_id = code, clip_id
+        self.code, self.clip_id, self.readback = code, clip_id, readback
 
 
 def scrub(text: str, urls: list) -> str:
@@ -111,38 +114,140 @@ def chunks(r):
         return
 
 
-def fetch(cap: dict, clip: dict, path: str) -> None:
-    """Exact source bytes, accepted only at the catalog size and SHA-256 of everything received.
+class ReadKind(enum.Enum):
+    SOURCE = 'source'
+    READBACK = 'readback'
 
-    A cold R2 object streams at ~40 kB/s and R2 may close the connection mid-body (clip 722630:
-    17.8 of 23.4 MB after 428 s, 20.4 MB after 109 s, then whole in 0.9 s), which http.client
-    returns as a short body. Each attempt resumes with a Range from the byte reached, under the
-    capability's If-Match, so the object cannot change between pieces. A body still short after
-    FETCH_ATTEMPTS is source_network (transient); only the full length with another SHA-256 is
-    source_identity."""
-    h, n, size = hashlib.sha256(), 0, clip['size_bytes']
-    with open(path, 'wb') as f:
-        for _ in range(FETCH_ATTEMPTS):
-            try:
-                r = send(cap, headers=dict(cap['headers'], Range=f'bytes={n}-') if n else None)
-            except (OSError, http.client.HTTPException):
-                continue
-            if r.status in (404, 412):
-                raise Failure('source_gone', clip['clip_id'])
-            if r.status != (206 if n else 200) or (n and not r.getheader('Content-Range', '').startswith(f'bytes {n}-')):
-                raise Failure(f'source_http_{r.status}', clip['clip_id'])
-            for b in chunks(r):
-                if n + len(b) > size:
-                    raise Failure('source_identity', clip['clip_id'])
-                f.write(b)
-                h.update(b)
-                n += len(b)
+
+def safe_etag(value) -> str | None:
+    """Only a literal single-part MD5 can enter a read-back diagnostic."""
+    if value is None:
+        return None
+    match = re.fullmatch(r'"([a-f0-9]{32})"', value)
+    return match[1] if match else 'invalid'
+
+
+def content_length(value) -> int | None:
+    # Never include an arbitrary provider header in a failure reply.
+    return int(value) if value is not None and re.fullmatch(r'[0-9]{1,16}', value) else None
+
+
+def readback_deadline(cap: dict) -> float:
+    """Do not start another exact GET after the signed capability expires."""
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(cap['url']).query)
+    try:
+        signed_at = datetime.datetime.strptime(q['X-Amz-Date'][0], '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc)
+        seconds = int(q['X-Amz-Expires'][0])
+        if not 0 < seconds <= 3600:
+            raise ValueError()
+    except (KeyError, ValueError, IndexError):
+        raise Failure('readback_mismatch', readback=dict(reason='invalid_expiry', attempts=[])) from None
+    return time.monotonic() + signed_at.timestamp() + seconds - time.time()
+
+
+def exact_read(cap: dict, size: int, sha: str, sink, kind: ReadKind, attempts: int, *,
+               etag: str = '', clip_id: int | None = None, deadline: float = float('inf')) -> tuple:
+    """One streamed identity, with Range resumes under the same signed If-Match.
+
+    Source reads retain the catalog refusal rules. A staged read-back may resume
+    only a correctly declared response to the exact object; wrong identity,
+    response shape or full-body SHA is a contradiction, never a retry.
+    Diagnostics contain only fixed codes, numbers, safe ETags and hashes.
+    """
+    h, n, history = hashlib.sha256(), 0, []
+    staged = kind is ReadKind.READBACK
+    for attempt in range(1, attempts + 1):
+        if staged and time.monotonic() + 1 >= deadline:
+            break
+        received, response_hash = 0, hashlib.sha256()
+        status = declared = response_etag = None
+
+        def observation(code):
+            return dict(attempt=attempt, status=status, declared_bytes=declared, response_etag=response_etag,
+                        response_bytes=received, response_sha256=response_hash.hexdigest(), received_bytes=n,
+                        received_sha256=h.hexdigest(), outcome=code)
+
+        def fail(code, reason=None):
+            if staged:
+                info = dict(attempts=history + [observation(code)])
+                if reason is not None:
+                    info['reason'] = reason
+                raise Failure(code, readback=info)
+            raise Failure(code, clip_id)
+
+        headers = dict(cap['headers'], Range=f'bytes={n}-') if n else None
+        try:
+            # Source retains its existing timeout/attempt budget. Staged reads
+            # never start a new request beyond their own presign lifetime.
+            r = (send(cap, headers=headers, timeout=min(300, max(1, deadline - time.monotonic())))
+                 if staged else send(cap, headers=headers))
+        except OSError:  # includes RemoteDisconnected, a dropped connection without response headers
+            if staged:
+                history.append(observation('readback_network'))
+            continue
+        except http.client.HTTPException:
+            # Malformed status/header syntax is not a dropped well-formed response.
+            # Source transport handling remains unchanged.
+            if staged:
+                fail('readback_mismatch', 'malformed_http_response')
+            continue
+        try:
+            status = r.status
+            if staged:
+                declared = content_length(r.getheader('Content-Length'))
+                response_etag = safe_etag(r.getheader('ETag'))
+                if r.headers.defects:
+                    fail('readback_mismatch', 'malformed_http_response')
+            if not staged and status in (404, 412):
+                fail('source_gone')
+            want_status = 206 if n else 200
+            want_range = f'bytes {n}-{size - 1}/{size}'
+            if status != want_status:
+                fail('readback_mismatch' if staged and status in (200, 206) else f'{kind.value}_http_{status}')
+            if n:
+                actual_range = r.getheader('Content-Range', '')
+                if staged and actual_range != want_range:
+                    fail('readback_mismatch')
+                if not staged and not actual_range.startswith(f'bytes {n}-'):
+                    fail(f'source_http_{status}')
+            if staged and (declared != size - n or response_etag != etag or r.getheader('Transfer-Encoding') is not None
+                           or (not n and r.getheader('Content-Range') is not None)):
+                fail('readback_mismatch')
+            for block in chunks(r):
+                if staged:
+                    received += len(block)
+                    response_hash.update(block)
+                if n + len(block) > size:
+                    fail('readback_mismatch' if staged else 'source_identity')
+                sink(block)
+                h.update(block)
+                n += len(block)
+                if staged and time.monotonic() >= deadline:
+                    break
             if n == size:
-                break
-    if n != size:
-        raise Failure('source_network', clip['clip_id'])
-    if h.hexdigest() != clip['sha256']:
-        raise Failure('source_identity', clip['clip_id'])
+                if h.hexdigest() != sha:
+                    fail('readback_mismatch' if staged else 'source_identity')
+                if staged and history:
+                    history.append(observation('readback_verified'))
+                return dict(size_bytes=n, sha256=h.hexdigest(), etag=etag), history
+            if staged:
+                history.append(observation('readback_incomplete'))
+        finally:
+            r.close()
+    if staged:
+        code = 'readback_incomplete' if any(a['outcome'] == 'readback_incomplete' for a in history) else 'readback_network'
+        diagnostics = dict(attempts=history)
+        if time.monotonic() + 1 >= deadline:
+            diagnostics['reason'] = 'capability_expired'
+        raise Failure(code, readback=diagnostics)
+    raise Failure('source_network', clip_id)
+
+
+def fetch(cap: dict, clip: dict, path: str) -> None:
+    """Exact source bytes, accepted only at the catalog size and SHA-256."""
+    with open(path, 'wb') as f:
+        exact_read(cap, clip['size_bytes'], clip['sha256'], f.write, ReadKind.SOURCE, FETCH_ATTEMPTS,
+                   clip_id=clip['clip_id'])
 
 
 def fetch_all(sources: dict, clips: list, work: Path) -> dict:
@@ -234,19 +339,12 @@ def put(cap: dict, path: str, headers: dict | None = None) -> int:
         return status_of(cap, f, headers)
 
 
-def readback(cap: dict) -> dict:
-    h, n = hashlib.sha256(), 0
-    try:
-        r = send(cap)
-        if r.status != 200:
-            r.read()
-            raise Failure(f'readback_http_{r.status}')
-        for b in iter(lambda: r.read(CHUNK), b''):
-            h.update(b)
-            n += len(b)
-        return dict(size_bytes=n, sha256=h.hexdigest(), etag=(r.getheader('etag') or '').strip('"'))
-    except (OSError, http.client.HTTPException):
-        raise Failure('readback_network') from None
+def readback(cap: dict, size: int, sha: str, etag: str, attempts: int) -> tuple:
+    """Exact conditional read-back; resume only a correctly declared short body."""
+    if cap['method'] != 'GET' or cap['headers'].get('if-match') != f'"{etag}"':
+        raise Failure('readback_mismatch', readback=dict(reason='capability_identity', attempts=[]))
+    return exact_read(cap, size, sha, lambda _: None, ReadKind.READBACK, attempts,
+                      etag=etag, deadline=readback_deadline(cap))
 
 
 def cmd_guard(req: dict) -> dict:
@@ -266,7 +364,15 @@ def cmd_guard(req: dict) -> dict:
     if req['create_fixed']:
         found['create_fixed'] = status_of(req['fixed_create'], fixed)
     found.update(second_put=status_of(req['fixed_create'], fixed), stale_if_match=status_of(req['fixed_stale']))
-    return dict(guards=found, readback=readback(req['fixed_readback']))
+    # A guard is a one-shot proof, never a resumed read.
+    try:
+        back, _ = readback(req['fixed_readback'], len(fixed), hashlib.sha256(fixed).hexdigest(),
+                           hashlib.md5(fixed).hexdigest(), 1)
+    except Failure as f:
+        if f.readback is not None:
+            f.readback['guard_statuses'] = found
+        raise
+    return dict(guards=found, readback=back)
 
 
 def cmd_stage(req: dict) -> dict:
@@ -280,10 +386,16 @@ def cmd_stage(req: dict) -> dict:
         status = put(p['create'], path)
         if status not in (200, 412):
             raise Failure(f'put_http_{status}')
-        back = readback(p['readback'])
-        if (back['size_bytes'], back['sha256']) != (p['size_bytes'], p['sha256']):
-            raise Failure('readback_mismatch')
-        out.append(dict(sha256=p['sha256'], created=status == 200, readback=back))
+        try:
+            back, retries = readback(p['readback'], p['size_bytes'], p['sha256'], ident['md5'], READBACK_ATTEMPTS)
+        except Failure as f:
+            if f.readback is not None:
+                f.readback['put_status'] = status
+            raise
+        staged = dict(sha256=p['sha256'], created=status == 200, readback=back)
+        if retries:
+            staged['readback_retries'] = dict(put_status=status, attempts=retries)
+        out.append(staged)
     return dict(staged=out)
 
 
@@ -322,6 +434,8 @@ def main(argv: list) -> int:
         reply = COMMANDS[argv[0]](req)
     except Failure as f:
         reply = dict(failure=f.code, clip_id=f.clip_id)
+        if f.readback is not None:
+            reply['readback_failure'] = f.readback
     except Exception:  # an unexpected crash: its trace, scrubbed
         reply = dict(failure='crash', detail=scrub(traceback.format_exc()[-1500:], urls))
     text = json.dumps(reply, sort_keys=True)
