@@ -160,12 +160,20 @@ class CollatedDownloadTests(unittest.TestCase):
                 second_page_started.set()
             return True
         acked = []
+        wait = pull.concurrent.futures.wait
+        def wait_for_workers(futures, *, return_when):
+            # FIRST_COMPLETED may return every future if all workers finish
+            # before the feeder resumes. Force that schedule on page two.
+            if request.call_count == 2:
+                return wait(futures)
+            return wait(futures, return_when=return_when)
         self.runtime.reserve_joined_storage = lambda *a, **k: True
         self.runtime.release_storage_reservation = lambda needed: None
         with mock.patch.object(pull, "request_json", side_effect=pages) as request, \
                 mock.patch.object(pull, "collated_bytes_needed", return_value=0), \
                 mock.patch.object(pull, "storage_status", return_value={}), \
                 mock.patch.object(pull, "download_collated_item", side_effect=download), \
+                mock.patch.object(pull.concurrent.futures, "wait", side_effect=wait_for_workers), \
                 mock.patch.object(pull, "ack_collated_item", side_effect=lambda cfg, item, *a, **k: acked.append(item["output_id"])):
             self.assertTrue(pull.drain_collated(self.cfg, self.runtime, threading.Event()))
         # The next page's downloads ran while the first page's slow one was in flight.
