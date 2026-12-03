@@ -121,6 +121,20 @@ copy network request or whole-file hash. The pool supervisor drains every worker
 before update or inventory close. Verify live cleanup permit timings and rate
 with the combined client before claiming production throughput.
 
+The receipt-recovery release has exactly the range-resume copy and cleanup
+gates. The server distinguishes an unavailable database (retryable 503) from
+an invalid credential or conflicting receipt (401/409). For a durably rejected
+receipt from range-resume, the recovery client may replay the original body
+only if the stable fsynced ledger proves exactly one rejection of that unit and
+attempt with HTTP 401. It never reconstructs a receipt or changes its version,
+token or counts. The server accepts that prior declared version only on the
+receipt route under the current reviewed recovery release and still checks the
+exact connection, token hash, attempt, state and duplicate/contradiction rules.
+The local rejected phase persists through transport failure or interruption;
+a second definitive rejection retains the latch. No new day permit is fetched
+before the retained receipt is acknowledged. A counts-only partial still
+halts the existing lane for reconciliation, and no R2 deletion is authorized.
+
 The NAS writes a no-follow resumable private partial, checks each range's
 Content-Range/ETag, verifies whole-file SHA/size, fsyncs and hardlinks the final
 without overwriting it. It hashes the committed file again, creates its normal
