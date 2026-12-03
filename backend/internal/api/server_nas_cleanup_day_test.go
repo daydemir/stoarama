@@ -1974,6 +1974,7 @@ func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
 		at := dayAt("2026-09-12", hour)
 		insert(int64(i+1), "2026-09-12", hour, int64(i+1)*100, at, at.Add(time.Minute))
 	}
+	exec(`UPDATE nas_inventory_files SET sidecar_relative_path=relative_path||'.stoarama.json',sidecar_size_bytes=2,sidecar_sha256=repeat('a',64) WHERE clip_id=2`)
 	at := dayAt("2026-10-10", "103000")
 	insert(3, "2026-10-10", "103000", 500, at, at.Add(time.Minute))
 	day12 := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12", StreamID: 3, Files: 2, Bytes: 300}
@@ -2012,13 +2013,16 @@ func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
 		return p.Unit
 	}
 	p := permit()
-	if p.RelativeDir != day12.RelativeDir || len(p.Entries) != 2 {
+	if p.RelativeDir != day12.RelativeDir || len(p.Entries) != 3 {
 		t.Fatalf("exact directory permit: %+v", p)
 	}
-	removed := []nasCleanupDayEntry{p.Entries[0]}
+	removed := []nasCleanupDayEntry{p.Entries[0], p.Entries[2]}
 	remaining := []nasCleanupDayEntry{p.Entries[1]}
+	if !removed[1].Sidecar || remaining[0].Sidecar {
+		t.Fatalf("unexpected permit entries: %+v", p.Entries)
+	}
 	rc := nasCleanupDayReceipt{Attempt: p.Attempt, Outcome: nasCleanupDayPartial, MediaFiles: 1,
-		MediaBytes: removed[0].SizeBytes, RemainingFiles: 1, ClientVersion: nasDayAccountedClientVersion,
+		MediaBytes: removed[0].SizeBytes, SidecarFiles: 1, SidecarBytes: removed[1].SizeBytes, RemainingFiles: 1, ClientVersion: nasDayAccountedClientVersion,
 		Removed: &removed, Remaining: &remaining}
 	raw, _ := json.Marshal(p.Entries)
 	exactReceipt := func(value nasCleanupDayReceipt) bool {
@@ -2031,6 +2035,12 @@ func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
 	}
 	if !exactReceipt(rc) {
 		t.Fatal("exact receipt did not partition permit")
+	}
+	mismatch := rc
+	mismatch.RemainingFiles = 0
+	mismatch.Refusal = "last name disappeared"
+	if !mismatch.valid() || exactReceipt(mismatch) {
+		t.Fatal("zero-survivor mismatch cannot be clean terminal authority")
 	}
 	for _, bad := range []nasCleanupDayReceipt{
 		{Attempt: p.Attempt, Outcome: nasCleanupDayPartial, MediaFiles: 1, MediaBytes: rc.MediaBytes, RemainingFiles: 1},
@@ -2081,8 +2091,9 @@ func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_inventory_files WHERE connection_id=13 AND state='present' AND relative_path=$1`, day12.RelativeDir+"/"+removed[0].Name).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("day-only proof unexpectedly changed general NAS/R2 custody: %d %v", count, err)
 	}
-	if files, size, err := dayCheck(ctx, pool, day12); err != nil || files != 1 || size != remaining[0].SizeBytes {
-		t.Fatalf("survivor candidate: %d %d %v", files, size, err)
+	entries, _, err := cleanupDayCheck(ctx, pool, day12, nil, cleanupDayGSSProof{})
+	if err != nil || len(entries) != 1 || entries[0] != remaining[0] {
+		t.Fatalf("survivor permit included stale sidecar: %+v %v", entries, err)
 	}
 	if inv, err := cleanupDayInventory(ctx, pool, day12); err != nil || inv != nil {
 		t.Fatalf("pre-removal inventory still valid: %+v %v", inv, err)

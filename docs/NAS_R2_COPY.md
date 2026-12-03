@@ -173,14 +173,19 @@ The accounted-day release stops before taking a new permit, not during an
 issued unlink pass. It finishes that unit within the existing ten-minute
 permit and expiry margin; the first disappeared or changed selected name
 stops unlinking and durably records the refusal. An interrupted exact intent
-can be read-only replayed on the same mounted root and directory identity
-(including the descriptor mount ID), fsynced and accounted without issuing
-a second permit or unlinking anything. Self-update cannot exec another release
-until the old day journal is acknowledged; no new day permit is requested
-at this boundary. New full receipts and terminal accounted partials require
+can be read-only replayed on the same mounted root and directory device/inode,
+with current same-mount descriptor IDs pinned throughout (a container restart
+may assign a different mount ID), fsynced and accounted without issuing a
+second permit or unlinking anything. A changed durable root/dir identity stays
+latched. Self-update stops only the day worker first: receipt transport failure
+keeps copy, inventory and stitch running until acknowledgement. An irreversible
+local intent mismatch or rejected receipt stays latched in the day lane, but
+may not prevent updating to a reviewed reconciliation release. No new day permit
+is requested at the update boundary. New full receipts and terminal accounted partials require
 an exact removed/remaining media and sidecar partition of the original
 persisted permit. An old counts-only partial, any mismatch or missing
-evidence retains the existing halt. Directory mode leaves an orphan sidecar
+evidence retains the existing halt. A mismatch with zero remaining selected
+names still records a refusal-carrying partial, never a clean deleted receipt. Directory mode leaves an orphan sidecar
 whose media is not in the current permit untouched (including a tiny leftover
 from a crash between media and sidecar unlink). The runner retires
 an accounted unit and admits any survivors through a new digest, all existing
@@ -190,6 +195,13 @@ only the NAS day cleanup candidates; general inventory, collated ACKs and
 the R2 retirement custody veto are not rewritten. The storage survivor fence
 recognizes an accounted attempt only through the same exact partition plus
 immutable removal provenance. No R2 deletion is authorized.
+
+The Synology Compose template sets a 15-minute stop grace for an issued
+ten-minute permit. Existing Container Manager installations need that setting
+once before relying on an ordinary UI stop to drain; a client self-update
+cannot modify host Docker configuration. A forced SIGKILL or power loss
+instead uses the durable intent/receipt replay when the original storage
+identity is still provable.
 
 The NAS writes a no-follow resumable private partial, checks each range's
 Content-Range/ETag, verifies whole-file SHA/size, fsyncs and hardlinks the final

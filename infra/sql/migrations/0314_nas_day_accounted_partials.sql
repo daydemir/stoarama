@@ -17,10 +17,15 @@ CREATE TABLE nas_cleanup_day_removals (
 );
 CREATE FUNCTION guard_nas_cleanup_day_removal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- IF TG_OP<>'INSERT' OR NOT EXISTS(SELECT 1 FROM nas_cleanup_day_units u
- JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
+ IF TG_OP<>'INSERT' THEN
+  RAISE EXCEPTION 'NAS day removal proof is append-only and bound to the current permit';
+ END IF;
+ -- Serialize even independent SQL inserts with the terminal unit transition;
+ -- no extra proof row can arrive after the exact accounted receipt commits.
+ PERFORM 1 FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
  WHERE u.id=NEW.unit_id AND u.attempt=NEW.attempt AND u.state='permitted' AND p.connection_id=NEW.connection_id
-   AND u.permit_entries IS NOT NULL) THEN
+   AND u.permit_entries IS NOT NULL FOR UPDATE OF u;
+ IF NOT FOUND THEN
   RAISE EXCEPTION 'NAS day removal proof is append-only and bound to the current permit';
  END IF;
  RETURN NEW;
@@ -29,11 +34,12 @@ CREATE TRIGGER nas_cleanup_day_removal_identity BEFORE INSERT OR UPDATE OR DELET
  FOR EACH ROW EXECUTE FUNCTION guard_nas_cleanup_day_removal();
 CREATE TRIGGER nas_cleanup_day_removals_no_truncate BEFORE TRUNCATE ON nas_cleanup_day_removals
  FOR EACH STATEMENT EXECUTE FUNCTION guard_nas_cleanup_day_removal();
-CREATE INDEX nas_cleanup_day_removals_path ON nas_cleanup_day_removals(connection_id,relative_path,size_bytes,removed_at DESC) WHERE NOT sidecar;
+CREATE INDEX nas_cleanup_day_removals_path ON nas_cleanup_day_removals(connection_id,relative_path,size_bytes,removed_at DESC);
 CREATE FUNCTION nas_cleanup_day_receipted_absent(cid bigint,p text,n bigint,present_at timestamptz)
  RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT EXISTS(SELECT 1 FROM nas_cleanup_day_removals r
- WHERE r.connection_id=cid AND r.relative_path=p AND r.size_bytes=n AND NOT r.sidecar
+ JOIN nas_cleanup_day_units u ON u.id=r.unit_id AND u.attempt=r.attempt AND u.state='accounted'
+ WHERE r.connection_id=cid AND r.relative_path=p AND r.size_bytes=n
    AND r.removed_at>=coalesce(present_at,'-infinity'::timestamptz))
 $$;
 

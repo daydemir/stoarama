@@ -20177,7 +20177,7 @@ def cleanup_day_receipt(descriptor, intent, outcome=None, refusal=""):
                 receipt["removed"].append(entry)
     receipt["outcome"] = (outcome or (CleanupDayOutcome.PARTIAL if receipt["remaining_files"] else CleanupDayOutcome.DELETED)).value
     if exact and receipt["refusal"] and not receipt["remaining_files"]:
-        raise CleanupResponseError("day cleanup mismatch remains unresolved; no exact partial can be reported")
+        receipt["outcome"] = CleanupDayOutcome.PARTIAL.value
     return receipt
 
 
@@ -20297,40 +20297,56 @@ def cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
     return True
 
 
-def cleanup_day_account_exact(cfg, inventory, descriptor, intent):
-    cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+class CleanupDayUnresolved(CleanupResponseError):
+    """Local durable day evidence cannot be reconciled automatically."""
+
+
+def cleanup_day_account_exact(cfg, inventory, descriptor, intent, scope_identity):
+    cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, scope_identity)
     receipt = cleanup_day_receipt(descriptor, intent, refusal=intent.get("refusal", ""))
     if receipt["refusal"] and receipt["refusal"] != intent.get("refusal"):
         intent["refusal"] = receipt["refusal"]
         cleanup_day_journal(inventory, intent["unit_id"], "intent", intent)
-    cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+    cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, scope_identity)
     return receipt
 
 
 def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
-    intent = json.loads(body)
-    if (intent.get("client_version") != DAY_ACCOUNTED_CLIENT_VERSION
+    try:
+        intent = json.loads(body)
+    except (ValueError, TypeError) as exc:
+        raise CleanupDayUnresolved("day cleanup intent is not readable") from exc
+    if (not isinstance(intent, dict) or intent.get("client_version") != DAY_ACCOUNTED_CLIENT_VERSION
             or type(intent.get("unit_id")) is not int or intent["unit_id"] != unit_id
             or type(intent.get("attempt")) is not int or intent["attempt"] <= 0
             or not re.fullmatch(r"[a-f0-9]{64}", str(intent.get("permit_token")))
-            or not isinstance(intent.get("scope_identity"), list)
+            or not isinstance(intent.get("scope_identity"), list) or len(intent["scope_identity"]) != 2
+            or not all(isinstance(info, list) and len(info) == 3 and type(info[0]) is int
+                       and type(info[1]) is int and isinstance(info[2], str) for info in intent["scope_identity"])
             or not isinstance(intent.get("refusal", ""), str) or len(intent.get("refusal", "")) > 500
             or not isinstance(intent.get("relative_dir"), str)
             or any(part in ("", ".", "..") or "\\" in part or "\x00" in part for part in intent["relative_dir"].split("/"))
             or not isinstance(intent.get("files"), list) or not intent["files"]
             or not all(isinstance(entry, list) and len(entry) == 3 and
                        cleanup_day_valid_entry(dict(zip(("name", "size_bytes", "sidecar"), entry))) for entry in intent["files"])):
-        raise CleanupResponseError("day cleanup intent is not exact reviewed evidence")
-    descriptor = cleanup_day_open(cfg.output_dir, intent["relative_dir"])
+        raise CleanupDayUnresolved("day cleanup intent is not exact reviewed evidence")
+    descriptor = None
     try:
-        cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
-        # A crash may have skipped the original fsync. Make the observed
-        # namespace durable before sending an exact absence receipt.
+        descriptor = cleanup_day_open(cfg.output_dir, intent["relative_dir"])
+        current = cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor)
+        # Linux mount IDs are per namespace. A restarted container may assign
+        # a new ID to the same volume; require original dev/inode for both
+        # root and dir, then pin the current same-mount identity throughout.
+        if [info[:2] for info in current] != [info[:2] for info in intent["scope_identity"]]:
+            raise CleanupDayUnresolved("day cleanup intent root or directory changed")
         os.fsync(descriptor)
-        receipt = cleanup_day_account_exact(cfg, inventory, descriptor, intent)
-        cleanup_day_finish(cfg, inventory, receipt, {})
+        receipt = cleanup_day_account_exact(cfg, inventory, descriptor, intent, current)
+    except (OSError, CleanupResponseError, InventoryProgressError) as exc:
+        raise CleanupDayUnresolved("day cleanup intent cannot be reconciled on the mounted directory") from exc
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
+    cleanup_day_finish(cfg, inventory, receipt, {})
 
 
 def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
@@ -20355,15 +20371,49 @@ def cleanup_day_update_safe(cfg, inventory, runtime):
     if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
         return True
     try:
-        if not cleanup_day_journal(inventory, None):
+        rows = cleanup_day_journal(inventory, None)
+        if not rows:
             return True
+        # Keep unresolvable evidence latched in the day lane, not the whole
+        # client. A future release may provide a reviewed reconciliation path.
+        for _, phase, body in rows:
+            if phase not in ("intent", "receipt"):
+                return True
+            try:
+                stored = json.loads(body)
+            except (ValueError, TypeError):
+                return True
+            if not isinstance(stored, dict) or stored.get("client_version") != CLIENT_VERSION:
+                return True
         if not runtime.heartbeat_succeeded or not runtime.stable_marked:
             return False
         cleanup_day_replay(cfg, inventory, recovery_ready=True)
         return not cleanup_day_journal(inventory, None)
+    except CleanupDayUnresolved:
+        log("WARN", "self-update retains unresolved day intent for reconciliation")
+        return True
     except Exception as exc:
+        # A definitive rejection is now durable. A transient receipt failure
+        # leaves the original journal and the other workers live for retry.
+        try:
+            if any(phase == "rejected" for _, phase, _ in cleanup_day_journal(inventory, None)):
+                return True
+        except Exception:
+            pass  # No reliable journal read: keep all other workers live and retry.
         log("WARN", "self-update deferred until day receipt is acknowledged: %s" % type(exc).__name__)
         return False
+
+
+def cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker,
+                               inventory_stop_event, joined_stop_event):
+    if (CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION and update_ready.is_set()
+            and not inventory_stop_event.is_set()
+            and (cleanup_worker is None or not cleanup_worker.is_alive())
+            and cleanup_day_update_safe(cfg, inventory, runtime)):
+        # Only after day authority is drained (or durably latched) stop copy
+        # and inventory. Receipt transport failures must not wedge these lanes.
+        inventory_stop_event.set()
+        joined_stop_event.set()
 
 
 def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
@@ -20387,7 +20437,12 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         files = []
         scope_identity = None
         if refusal is None and descriptor is not None:
-            files, refusal = cleanup_day_select(descriptor, permit)
+            try:
+                files, refusal = cleanup_day_select(descriptor, permit)
+            except OSError as exc:
+                if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
+                    raise
+                refusal = "directory selection changed or unavailable: %s" % type(exc).__name__
         if refusal is None and cleanup_day_swap(permit):
             refusal = cleanup_day_cover_refusal(cfg.output_dir, permit["covers"])
         if refusal is None and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
@@ -20446,7 +20501,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
                            unlink_mean_ms=round(elapsed * 1000 / unlinked, 2) if unlinked else 0)
             cleanup_timed(timings, "dir_fsync_ms", os.fsync, descriptor)
         if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
-            receipt = cleanup_timed(timings, "account_ms", cleanup_day_account_exact, cfg, inventory, descriptor, intent)
+            receipt = cleanup_timed(timings, "account_ms", cleanup_day_account_exact, cfg, inventory, descriptor, intent, intent["scope_identity"])
         else:
             receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent)
         cleanup_day_finish(cfg, inventory, receipt, timings)
@@ -20506,6 +20561,8 @@ def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
         return False
     if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
         cleanup_day_mount_root(cfg.output_dir)
+        if stop_event.is_set():
+            return False
     response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH, {"client_version": CLIENT_VERSION})
     permit = response.get("unit") if isinstance(response, dict) else None
     if permit is None:
@@ -53469,7 +53526,7 @@ def stage_update(cfg):
     return version
 
 
-def update_loop(cfg, runtime, stop_event, inventory_stop_event, update_ready, joined_stop_event=None):
+def update_loop(cfg, runtime, stop_event, inventory_stop_event, update_ready, joined_stop_event=None, cleanup_stop_event=None):
     while not stop_event.is_set():
         try:
             if stage_update(cfg):
@@ -53477,9 +53534,12 @@ def update_loop(cfg, runtime, stop_event, inventory_stop_event, update_ready, jo
                 # background inventory scan to stop at a durable checkpoint;
                 # both delivery loops remain live while their active page or
                 # joined range reaches a durable boundary.
-                inventory_stop_event.set()
-                if joined_stop_event is not None:
-                    joined_stop_event.set()
+                if cleanup_stop_event is not None:
+                    cleanup_stop_event.set()
+                else:
+                    inventory_stop_event.set()
+                    if joined_stop_event is not None:
+                        joined_stop_event.set()
                 update_ready.set()
                 return
         except Exception as exc:
@@ -54948,12 +55008,14 @@ def run(cfg):
     stop_event = threading.Event()
     inventory_stop_event = threading.Event()
     joined_stop_event = threading.Event()
+    cleanup_stop_event = threading.Event() if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else inventory_stop_event
     update_ready = threading.Event()
 
     def stop(_signum, _frame):
         stop_event.set()
         inventory_stop_event.set()
         joined_stop_event.set()
+        cleanup_stop_event.set()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -54987,17 +55049,18 @@ def run(cfg):
         cleanup_kwargs = {"verification_only": True}
         if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
             cleanup_kwargs["recovery_ready"] = lambda: runtime.heartbeat_succeeded and runtime.stable_marked
-        cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
+        cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, cleanup_stop_event, cleanup_verified),
                                           kwargs=cleanup_kwargs, daemon=True)
         cleanup_worker.start()
     stitch_worker = None
     if not cfg.dry_run:
         stitch_worker = threading.Thread(target=stitch_loop, args=(cfg, inventory, inventory_stop_event), daemon=True, name="nas-v85r-stitch")
         stitch_worker.start()
+    updater_options = {"kwargs": {"cleanup_stop_event": cleanup_stop_event}} if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else {}
     updater = threading.Thread(
         target=update_loop,
         args=(cfg, runtime, stop_event, inventory_stop_event, update_ready, joined_stop_event),
-        daemon=True,
+        daemon=True, **updater_options,
     )
     updater.start()
     listing_worker = threading.Thread(target=listing_proof_loop, args=(cfg, inventory_stop_event), daemon=True, name="nas-listing-proof")
@@ -55028,7 +55091,9 @@ def run(cfg):
             # No delivery page is active at this boundary. A staged candidate
             # may replace the process even when storage/list work is failing,
             # provided the inventory thread has reached its stop checkpoint.
-            if not runtime.handoff_final_check_requested.is_set() and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker) and cleanup_day_update_safe(cfg, inventory, runtime):
+            if not stop_event.is_set() and not runtime.handoff_final_check_requested.is_set():
+                cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker, inventory_stop_event, joined_stop_event)
+            if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
                 runtime.set_phase(Phase.UPDATING)
                 exec_candidate(cfg, runtime)
             if not heartbeat.is_alive():
@@ -55070,7 +55135,9 @@ def run(cfg):
                     # not resurrect the previous client indefinitely.
                     mark_runtime(cfg, runtime, "healthy")
                     runtime.stable_marked = True
-                if not runtime.handoff_final_check_requested.is_set() and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker) and cleanup_day_update_safe(cfg, inventory, runtime):
+                if not stop_event.is_set() and not runtime.handoff_final_check_requested.is_set():
+                    cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker, inventory_stop_event, joined_stop_event)
+                if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
                     runtime.set_phase(Phase.UPDATING)
                     exec_candidate(cfg, runtime)
                 set_idle_unless_capacity_blocked(runtime)
@@ -55095,6 +55162,7 @@ def run(cfg):
         stop_event.set()
         inventory_stop_event.set()
         joined_stop_event.set()
+        cleanup_stop_event.set()
         heartbeat.join(timeout=HEARTBEAT_TIMEOUT_SEC + 1)
         storage_probe.join(timeout=1)
         inventory_worker.join(timeout=INVENTORY_SHUTDOWN_TIMEOUT_SEC)

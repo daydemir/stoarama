@@ -407,7 +407,46 @@ func TestStorageSurvivorNASAccountedDayHistory(t *testing.T) {
 	_, err := pool.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt)
 	survivorRequireRefusal(t, err, "identity and receipts are append-only")
 	exec(`INSERT INTO nas_cleanup_day_removals(unit_id,attempt,connection_id,relative_path,size_bytes,sidecar) VALUES (801,1,13,'fixture/clip.mp4.stoarama.json',2,true)`)
-	exec(`UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt)
+	absent := func(path string, size int64) bool {
+		var found bool
+		if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_receipted_absent(13,$1,$2,NULL)`, path, size).Scan(&found); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if absent("fixture/clip.mp4.stoarama.json", 2) {
+		t.Fatal("unfinalized removal became absence")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt); err != nil {
+		t.Fatal(err)
+	}
+	extra := `INSERT INTO nas_cleanup_day_removals(unit_id,attempt,connection_id,relative_path,size_bytes,sidecar) VALUES (801,1,13,'fixture/clip.mp4',20,false)`
+	race, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer race.Rollback(ctx)
+	if _, err = race.Exec(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = race.Exec(ctx, extra)
+	survivorRequireBusy(t, err)
+	if err = race.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, extra)
+	survivorRequireRefusal(t, err, "bound to the current permit")
+	if !absent("fixture/clip.mp4.stoarama.json", 2) || absent("fixture/clip.mp4", 20) {
+		t.Fatal("exact finalized sidecar/remaining media scope differs")
+	}
 	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
 	if _, err = pool.Exec(ctx, survivorNASFixture); err != nil {
 		t.Fatalf("exact accounted history refused: %v", err)

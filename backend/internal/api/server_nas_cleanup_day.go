@@ -431,7 +431,9 @@ type cleanupDayQuerier interface {
 // holds every day of the recording, and evaluating it per directory clip made
 // a 13-unit enable take ~130 s.
 const cleanupDayUnitSQL = `SELECT c.id,c.display_path,c.clip_start_at,c.clip_end_at,r.stream_id,
- coalesce(f.size_bytes,-1),f.sidecar_relative_path,f.sidecar_size_bytes,c.size_bytes
+ coalesce(f.size_bytes,-1),
+ CASE WHEN nas_cleanup_day_receipted_absent(13,f.sidecar_relative_path,f.sidecar_size_bytes,f.verified_at)
+  THEN NULL ELSE f.sidecar_relative_path END,f.sidecar_size_bytes,c.size_bytes
  FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
  LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
   AND NOT nas_cleanup_day_receipted_absent(13,c.display_path,f.size_bytes,f.verified_at)
@@ -1868,7 +1870,11 @@ func (rc nasCleanupDayReceipt) valid() bool {
 	case nasCleanupDayDeleted:
 		return counts && rc.RemainingFiles == 0 && rc.Refusal == ""
 	case nasCleanupDayPartial:
-		return counts && rc.RemainingFiles > 0
+		// A first mismatch can leave every selected name absent (e.g. an
+		// external disappearance of the last name). Preserve the refusal,
+		// never report clean deletion or account it as terminal.
+		return counts && (rc.RemainingFiles > 0 ||
+			rc.ClientVersion == nasDayAccountedClientVersion && rc.RemainingFiles == 0 && rc.Refusal != "")
 	case nasCleanupDayRefused:
 		return counts && rc.MediaFiles == 0 && rc.SidecarFiles == 0 && rc.Refusal != ""
 	default:
