@@ -45,6 +45,7 @@ type Client struct {
 	// collation_v2_recovery_scope, the sole collation exception to the writer
 	// fence (migration 0262).
 	collationRecoveryHourID string
+	repairRecoveryScopeID   int64
 }
 
 type Config struct {
@@ -497,6 +498,9 @@ func (c *Client) PutReaderIfAbsentVerified(ctx context.Context, key, contentType
 	}
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
+	}
+	if c.repairRecoveryScopeID != 0 {
+		return c.putRepairRecovery(ctx, in, expectedSize, expectedSHA256)
 	}
 	if c.collationRecoveryHourID != "" {
 		return c.putCollationRecovery(ctx, in, expectedSize, expectedSHA256)

@@ -303,7 +303,7 @@ func (a *admissionFixture) deleteAgainst(t *testing.T, fake *fakeStore, fresh, s
 	dir := t.TempDir()
 	ledger := filepath.Join(dir, "ledger.jsonl")
 	prev := newObjectStore
-	newObjectStore = func() (objectStore, error) { return fake, nil }
+	newObjectStore = func(_ repairScopeProof) (objectStore, error) { return fake, nil }
 	t.Cleanup(func() { newObjectStore = prev })
 	args := append([]string{"--manifest", manifest, "--summary", summaryPath, "--fresh-listing", fresh,
 		"--expected-sha256", mustSHA(t, manifest), "--expected-summary-sha256", mustSHA(t, summaryPath),

@@ -67,6 +67,9 @@ func noRetry() aws.Retryer {
 // and what it refused, by key. R2 ignores If-Match on DELETE, so the proof is
 // the caller's HEADs; this call is sent exactly once.
 func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[string]string, error) {
+	if err := s.repairProof.permits(keys); err != nil {
+		return nil, nil, err
+	}
 	ids := make([]types.ObjectIdentifier, len(keys))
 	for i, k := range keys {
 		ids[i] = types.ObjectIdentifier{Key: aws.String(k)}
@@ -145,7 +148,14 @@ const (
 
 // newObjectStore is the seam tests replace with a fake; production opens the
 // R2 client from the environment.
-var newObjectStore = func() (objectStore, error) { return storeFromEnv() }
+var newObjectStore = func(proof repairScopeProof) (objectStore, error) {
+	if err := proof.permits(nil); err != nil {
+		return nil, err
+	}
+	st, err := storeFromEnv()
+	st.repairProof = proof
+	return st, err
+}
 
 func runDelete(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("delete", flag.ExitOnError)
@@ -203,11 +213,11 @@ func runDelete(ctx context.Context, args []string) error {
 	if err := adm.checkLineageManifest(manifestFile); err != nil {
 		return err
 	}
-	st, err := newObjectStore()
+	r, err := files.loadWith(in)
 	if err != nil {
 		return err
 	}
-	r, err := files.loadWith(in)
+	st, err := newObjectStore(r.repairProof)
 	if err != nil {
 		return err
 	}

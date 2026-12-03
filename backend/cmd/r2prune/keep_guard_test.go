@@ -1254,6 +1254,7 @@ func TestRedirectOnHeadFails(t *testing.T) {
 	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
 	t.Setenv("R2_BUCKET", "stoarama")
 	st, err := storeFromEnv()
+	st.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1295,6 +1296,7 @@ func TestHeadRequiresExact200(t *testing.T) {
 			t.Setenv("R2_SECRET_ACCESS_KEY", "s")
 			t.Setenv("R2_BUCKET", "stoarama")
 			st, err := storeFromEnv()
+			st.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
 			if err != nil {
 				t.Fatal(err)
 			}

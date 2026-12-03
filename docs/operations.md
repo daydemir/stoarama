@@ -459,6 +459,61 @@ Matches are never written to `nas_inventory_files`. That ledger is the client's
 sidecar-backed evidence, which cleanup, retirement and the cleanup runner's
 final check read as exact-path proof. `cancel --label L` withdraws the scope.
 
+
+### Exact keep-20 repaired-variant recovery (one approved cohort)
+
+The repair recovery migration is additive: it does not authorize a PUT until
+5037 exact source/repaired identities are installed from the reviewed manifest
+(SHA-256 `7b31227be66347e926ce3213c9c4d44b35cd6d803162330f6c10bd880d3496b0`).
+The full set is checked atomically in SQL against the current originals and
+active bucket/endpoint fence; partial or caller-chosen scopes are refused.
+No original is overwritten or deleted. The old Jelly repair SQLite ledger
+remains read-only; exact repairs are reconstructed locally using its existing
+strict remux/decoder and the reviewed FFmpeg toolchain; receipts are isolated.
+
+Before **any** scope install or repaired PUT, obtain fresh independent Sol and
+Opus approval of the exact code and production preflight, including a current
+Cloudflare bucket lifecycle GET proving no delete transition affects the
+reviewed keys, the exact old delete receipts and source identities, and no
+active legacy repair writer/capabilities or R2 deletion cycle. The direct
+r2prune and xdel executors remain frozen. Verify the installed r2prune
+`protect.sql` (compare with the ops copy) and binary are reviewed, or keep STOP
+in place with the required replacement/review recorded before any reopen.
+The new binary will refuse *all* direct deletion until the complete scope
+sentinel (only after irreversible admission closure and zero open repair
+operations) and exact pinned key set are present in its input, even from an
+otherwise valid pre-recovery plan. xdel must independently include the same
+5037 held keys in a fresh reviewed keep set before any future reopening.
+The permanent holds outlive admission closure. A later Durham move must use
+a fresh R2 listing, not the pre-recovery listing.
+
+On Jelly only, install the reviewed binary as `stoaramactl.bin` beside
+`repairctl.py`; set `REPAIR_RECOVERY_BINARY_SHA256` to its reviewed digest.
+The shim loads only existing Jelly R2 and PG* credentials in the Go child,
+never a DSN on argv or in Python reconstruction. The CLI verifies database,
+role, isolation and the active fence. Dry-run the full scope via
+`repairctl.py scope --manifest EXACT-REPAIR-5037-v2.tsv --sha256 <pin>`.
+Apply the same exact manifest only after preflight/authorization. Run
+`repair_recovery.py` under `darma run --wake --slot` with the reviewed
+manifest, authoritative live SQLite ledger, separate receipts, bound ctl and
+bounded scratch/worker count. First use a reviewed small canary; no automatic
+retry, legacy presigned writer or junk-overwrite. Any mismatched identity or
+failed PUT stops new dispatch. A verified existing object is accepted only
+after full exact readback.
+
+A durable attempt marker is committed before a single conditional PUT. An
+ambiguous attempted-but-absent PUT remains open indefinitely: a local timeout,
+dead process or 404 is not proof that it cannot land. The open operation
+blocks R2 deletion/fence release. Report to the owner; never run a bulk settle
+or hand-modify the writer ledger. After reviewed reconciliation of ONE stopped
+operation, `repairctl.py settle --manifest-sha256 <pin> --intent-id N --apply`
+may settle exact verified readback, or absence only if no durable attempt
+marker exists. No retry of an ambiguous key. After all receipts and fresh
+listing/readback are verified, explicitly close admission with
+`repairctl.py close --manifest-sha256 <pin> --apply`; holds remain. Do not
+clear fences, enable retirement, touch the historical repair ledger or
+publish collations as part of this repair writer.
+
 ## R2 writer readiness reconciliation
 
 Migration0198 separates the retirement consumer's `r2_retirement_writes_blocked`

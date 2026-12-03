@@ -129,8 +129,9 @@ func fail(err error) {
 }
 
 type store struct {
-	s3     *s3.Client
-	bucket string
+	repairProof repairScopeProof
+	s3          *s3.Client
+	bucket      string
 }
 
 func storeFromEnv() (store, error) {

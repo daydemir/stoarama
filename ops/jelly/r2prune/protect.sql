@@ -16,3 +16,7 @@ COPY (WITH held AS (SELECT kind,source_id FROM nas_cleanup_reserved_files
  UNION SELECT 'nas_cleanup_hold',o.object_key FROM held h JOIN recording_collation_outputs o ON h.kind='collated' AND o.id=h.source_id) TO STDOUT;
 COPY (SELECT 'owner_keep_prefix',prefix FROM r2_owner_keep_prefixes WHERE bucket='stoarama') TO STDOUT;
 COPY (SELECT 'page_exempt',x.object_key FROM r2_delivery_exemptions x WHERE x.bucket='stoarama' AND r2_delivery_exempt(x.bucket,x.object_key)) TO STDOUT;
+
+-- Exact immutable repair recovery holds; sentinel is absent until the full pin is installed, closed and drained.
+COPY (SELECT owner_keep_key,repaired_key FROM repair_recovery_scope WHERE bucket=stoarama ORDER BY repaired_key COLLATE "C") TO STDOUT;
+COPY (SELECT owner_keep_scope,repair_recovery_manifest_pin()||:||count(*)::text FROM repair_recovery_scope WHERE bucket=stoarama HAVING count(*)=5037) TO STDOUT;
