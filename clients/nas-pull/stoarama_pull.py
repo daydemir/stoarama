@@ -1331,7 +1331,7 @@ class Inventory:
                     observed_revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS inventory_scan_visit ON inventory_scan_dirs(visit,path);
-                CREATE INDEX IF NOT EXISTS inventory_scan_unchecked ON inventory_scan_dirs(path) WHERE visit<>'' AND checked=0;
+                CREATE INDEX IF NOT EXISTS inventory_scan_unchecked ON inventory_scan_dirs(path) WHERE visit<>'' AND (checked=0 OR live_revision<>observed_revision);
                 CREATE TABLE IF NOT EXISTS unmatched_files (
                     relative_path TEXT PRIMARY KEY,
                     size_bytes INTEGER NOT NULL,
@@ -1373,7 +1373,7 @@ class Inventory:
         with self.lock:
             self.db.close()
 
-    def _upsert(self, clip, state, verified_at, mtime_ns, generation="live", commit=True, scan_pass="", file_identity=(0, 0, 0), sidecar_evidence=("", 0, ""), pending=None):
+    def _upsert(self, clip, state, verified_at, mtime_ns, generation="live", commit=True, scan_pass="", file_identity=(0, 0, 0), sidecar_evidence=("", 0, ""), pending=None, observation_cutoff=None):
         ctime_ns, inode, device = file_identity
         sidecar_path, sidecar_size, sidecar_sha = sidecar_evidence
         with self.lock:
@@ -1391,7 +1391,7 @@ class Inventory:
                      clip_start_us=excluded.clip_start_us,clip_end_us=excluded.clip_end_us,
                      seen_generation=excluded.seen_generation,scan_pass=excluded.scan_pass,
                      client_updated_at=excluded.client_updated_at,dirty=1
-                   WHERE files.client_updated_at<=excluded.client_updated_at""",
+                   WHERE files.client_updated_at<=?""",
                 (
                     int(clip["clip_id"]), int(clip["recording_id"]), str(clip["relative_path"]),
                     int(clip["size_bytes"]), str(clip["sha256"]).lower(), state,
@@ -1399,7 +1399,7 @@ class Inventory:
                     str(sidecar_path), int(sidecar_size), str(sidecar_sha).lower(),
                     optional_certification_timestamp_microseconds(clip.get("clip_start_at"), "clip_start_at"),
                     optional_certification_timestamp_microseconds(clip.get("clip_end_at"), "clip_end_at"),
-                    generation, scan_pass, updated_at,
+                    generation, scan_pass, updated_at, observation_cutoff or updated_at,
                 ),
             )
             if generation == "live":
@@ -1412,7 +1412,7 @@ class Inventory:
                     self._scan_write(pending, """
                         INSERT INTO inventory_scan_dirs(path,live_revision)
                         SELECT ?,1 WHERE EXISTS (SELECT 1 FROM inventory_scan_dirs WHERE path='')
-                        ON CONFLICT(path) DO UPDATE SET live_revision=live_revision+1
+                        ON CONFLICT(path) DO UPDATE SET live_revision=live_revision+1,checked=0
                         """, (parent,))
             if commit and pending is None:
                 self.db.commit()
@@ -1741,13 +1741,13 @@ class Inventory:
                     self._scan_write(pending, "UPDATE unmatched_files SET scan_pass=? WHERE relative_path=? AND client_updated_at=?", (scan_pass, relative_path, row[8]))
         return current
 
-    def _retire_unmatched_linked_path(self, relative_path, generation, scan_pass, pending=None):
+    def _retire_unmatched_linked_path(self, relative_path, generation, scan_pass, pending=None, observation_cutoff=None):
         observed_at = utc_now_precise()
         with self.lock:
             self._scan_write(pending,
                 """UPDATE unmatched_files SET state='missing',seen_generation=?,scan_pass=?,client_updated_at=?,dirty=1
                    WHERE relative_path=? AND state<>'missing' AND client_updated_at<=?""",
-                (generation, scan_pass, observed_at, relative_path, observed_at),
+                (generation, scan_pass, observed_at, relative_path, observation_cutoff or observed_at),
             )
 
     def summary(self):
@@ -1812,7 +1812,7 @@ class Inventory:
             return self._full_scan_locked(cfg, stop_event)
 
     def _scan_directory_files(self, cfg, stop_event, generation, started_at, scan_pass,
-                              paths, known_paths, progress, pending, require_root):
+                              paths, known_paths, progress, pending, require_root, observed_at):
         scanned, skipped, skip_reasons = progress
         for sidecar in paths:
             if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
@@ -1841,9 +1841,17 @@ class Inventory:
                 sidecar_relative = str(sidecar.relative_to(cfg.output_dir))
                 sidecar_evidence = (sidecar_relative, len(sidecar_bytes), hashlib.sha256(sidecar_bytes).hexdigest())
                 known_paths.add(scan_pass + "/" + str(relative))
+                self._retire_unmatched_linked_path(str(relative), generation, scan_pass, pending, observed_at)
                 if inventory_paced_read(stop_event, path.is_symlink):
-                    raise OSError(errno.ELOOP, "inventory media is a symlink")
-                self._retire_unmatched_linked_path(str(relative), generation, scan_pass, pending)
+                    # A symlink is not regular media in this dataset. Preserve
+                    # an exact linked identity as mismatch, never hash its target.
+                    self._upsert(clip, "mismatch", None, 0, generation, pending=pending,
+                                 scan_pass=scan_pass, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
+                    scanned += 1
+                    if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
+                        require_root()
+                        self._publish_scan_batch(cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending)
+                    continue
                 if inventory_paced_read(stop_event, self._linked_scan_row_is_current, clip, generation, scan_pass, path, sidecar_evidence, pending):
                     scanned += 1
                     if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
@@ -1865,7 +1873,7 @@ class Inventory:
                     except FileChangedDuringHash:
                         self._upsert(
                             clip, "mismatch", None, 0, generation, pending=pending,
-                            scan_pass=scan_pass, file_identity=(0, 0, 0),
+                            scan_pass=scan_pass, file_identity=(0, 0, 0), observation_cutoff=observed_at,
                         )
                         raise
                     else:
@@ -1876,7 +1884,7 @@ class Inventory:
                 else:
                     state, verified_at, mtime_ns = "missing", None, 0
                     identity = (0, 0, 0)
-                self._upsert(clip, state, verified_at, mtime_ns, generation, pending=pending, scan_pass=scan_pass, file_identity=identity, sidecar_evidence=sidecar_evidence)
+                self._upsert(clip, state, verified_at, mtime_ns, generation, pending=pending, scan_pass=scan_pass, file_identity=identity, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
                 scanned += 1
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
                     require_root()
@@ -1919,7 +1927,7 @@ class Inventory:
                 if scan_pass + "/" + relative in known_paths:
                     continue
                 if inventory_paced_read(stop_event, path.is_symlink):
-                    raise OSError(errno.ELOOP, "inventory file is a symlink")
+                    continue  # Unmatched links are outside the regular-file dataset.
                 if not inventory_paced_read(stop_event, path.is_file):
                     continue
                 stat = inventory_paced_read(stop_event, path.stat)
@@ -1942,8 +1950,8 @@ class Inventory:
                              file_inode=excluded.file_inode,file_device=excluded.file_device,
                              seen_generation=excluded.seen_generation,scan_pass=excluded.scan_pass,
                              client_updated_at=excluded.client_updated_at,dirty=1
-                           WHERE unmatched_files.client_updated_at<=excluded.client_updated_at""",
-                        (relative, size_bytes, sha256, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_dev, generation, scan_pass, updated_at),
+                           WHERE unmatched_files.client_updated_at<=?""",
+                        (relative, size_bytes, sha256, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_dev, generation, scan_pass, updated_at, observed_at),
                     )
                 scanned += 1
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
@@ -2053,7 +2061,8 @@ class Inventory:
                         if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' LIMIT 1").fetchone():
                             break  # A failed directory is retried on the next invocation.
                         row = self.db.execute(
-                            "SELECT path,visit,fingerprint,live_revision,observed_revision FROM inventory_scan_dirs WHERE visit<>'' AND checked=0 ORDER BY path LIMIT 1"
+                            "SELECT path,visit,fingerprint,live_revision,observed_revision FROM inventory_scan_dirs WHERE visit<>'' AND (checked=0 OR live_revision<>observed_revision) AND attempt<>? ORDER BY path LIMIT 1",
+                            (attempt,),
                         ).fetchone()
                     if row is None:
                         break
@@ -2081,13 +2090,13 @@ class Inventory:
                     # Metadata-only reconciliation of the saved traversal. Never reread or
                     # rehash the sidecars of an unchanged, already committed directory.
                     self._commit_scan_batch(pending=[
-                        ("UPDATE inventory_scan_dirs SET checked=1 WHERE path=? AND live_revision=?", (relative, revision))
+                        ("UPDATE inventory_scan_dirs SET checked=1,attempt='' WHERE path=? AND live_revision=?", (relative, revision))
                     ])
                     continue
                 visit = os.urandom(16).hex()
                 before_skips = progress[1]
                 progress = self._scan_directory_files(cfg, stop_event, generation, started_at, visit,
-                                                     paths, known_paths, progress, pending, require_root)
+                                                     paths, known_paths, progress, pending, require_root, observed_at)
                 if progress is None:
                     return
                 if stop_event.is_set():
@@ -2107,9 +2116,13 @@ class Inventory:
                             """, (child,))
                     self._scan_write(pending, """
                         UPDATE inventory_scan_dirs
-                        SET visit=?,observed_at=?,fingerprint=?,checked=?,attempt=?,observed_revision=? WHERE path=?
+                        SET visit=?,observed_at=?,fingerprint=?,
+                            checked=CASE WHEN live_revision=? THEN ? ELSE 0 END,
+                            attempt=CASE WHEN ? OR (? AND live_revision<>?) THEN ? ELSE '' END,
+                            observed_revision=? WHERE path=?
                         """, (visit if successful else "", observed_at, fingerprint,
-                              int(bool(old_visit) and successful), attempt, revision, relative))
+                              revision, int(bool(old_visit) and successful),
+                              not successful, bool(old_visit), revision, attempt, revision, relative))
                     # The directory token/cursor and its final observation batch are
                     # one SQLite commit. Earlier batches are only positive evidence.
                     self._commit_scan_batch(progress, pending)
@@ -2122,14 +2135,14 @@ class Inventory:
             if stop_event.is_set():
                 return
             with self.lock:
-                incomplete = self.db.execute("SELECT count(*) FROM inventory_scan_dirs WHERE visit='' OR checked=0").fetchone()[0]
+                incomplete = self.db.execute("SELECT count(*) FROM inventory_scan_dirs WHERE visit='' OR checked=0 OR live_revision<>observed_revision").fetchone()[0]
             if incomplete or progress[1]:
                 raise RuntimeError("inventory scan incomplete: %d directory(s), %d skipped path(s)" % (incomplete, progress[1]))
             require_root()
             completed_at = utc_now_precise()
             with self.lock:
                 try:
-                    if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 LIMIT 1").fetchone():
+                    if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 OR live_revision<>observed_revision LIMIT 1").fetchone():
                         raise InventoryProgressError("inventory scan incomplete: another directory was queued")
                     # Only the final complete traversal may infer absence. A row
                     # from a completed directory belongs to its exact latest visit.
@@ -2153,7 +2166,14 @@ class Inventory:
             if stop_event.is_set():
                 return
             require_root()
-            digest, clips, total_bytes, mismatches, unmatched = self._digest_and_counts()
+            known_paths.checkpoint()
+            with self.lock:
+                # The last upload may have included a new live row and queued
+                # another directory. Do not certify or clear an incomplete queue.
+                if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 OR live_revision<>observed_revision LIMIT 1").fetchone():
+                    raise InventoryProgressError("inventory scan incomplete: live observations changed during final sync")
+                completed_at = utc_now_precise()
+                digest, clips, total_bytes, mismatches, unmatched = self._digest_and_counts()
             if stop_event.is_set():
                 return
             if not post_inventory_scan_page(cfg, {
@@ -20448,7 +20468,7 @@ def inventory_live_parent(relative):
 
 def inventory_scan_directory_fd(root, relative):
     # Only a proven missing path component or ordinary non-directory is
-    # absence evidence. A symlink, permission error or changed type refuses.
+    # absence evidence. A symlink is a non-directory; permission errors or changing types refuse.
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     descriptor = os.open(str(root), flags)
     try:
@@ -20457,12 +20477,14 @@ def inventory_scan_directory_fd(root, relative):
                 child = os.open(part, flags, dir_fd=descriptor)
             except FileNotFoundError:
                 return None
-            except NotADirectoryError:
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTDIR, errno.ELOOP):
+                    raise
                 try:
                     info = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
                 except FileNotFoundError:
                     return None
-                if not stat_module.S_ISDIR(info.st_mode) and not stat_module.S_ISLNK(info.st_mode):
+                if not stat_module.S_ISDIR(info.st_mode):
                     return None
                 raise
             os.close(descriptor)
@@ -20488,8 +20510,7 @@ def inventory_scan_directory(root, relative):
                 name = entry.name
                 st = entry.stat(follow_symlinks=False)
                 directory = stat_module.S_ISDIR(st.st_mode)
-                linked_directory = stat_module.S_ISLNK(st.st_mode) and entry.is_dir(follow_symlinks=True)
-                if not relative and inventory_raw_root_excluded(name, directory or linked_directory):
+                if not relative and inventory_raw_root_excluded(name, directory):
                     continue
                 child = relative + "/" + name if relative else name
                 # Child directory timestamps change when its contents change; its
@@ -20498,9 +20519,9 @@ def inventory_scan_directory(root, relative):
                 digest.update(os.fsencode(name) + b"\0" + repr(identity).encode("ascii") + b"\n")
                 if directory:
                     dirs.append(child)
-                elif not linked_directory:
-                    # Like os.walk(followlinks=False), never traverse symlink dirs.
-                    # Other symlinks go through the per-file fail-closed skip.
+                else:
+                    # No symlink is traversed. Linked media becomes mismatch;
+                    # unmatched links are ignored instead of hashing targets.
                     files.append(root / child)
         return dirs, files, digest.hexdigest()
     finally:

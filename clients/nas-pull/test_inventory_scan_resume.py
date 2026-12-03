@@ -155,7 +155,7 @@ class InventoryScanResumeTests(unittest.TestCase):
         original = self.inventory._commit_scan_batch
 
         def checkpoint(progress=None, pending=None):
-            checked = [params[0] for sql, params in pending or () if "SET checked=1 WHERE path=" in sql]
+            checked = [params[0] for sql, params in pending or () if "SET checked=1" in sql and "WHERE path=" in sql]
             original(progress, pending)
             if "a" in checked:
                 stop.set()
@@ -305,21 +305,117 @@ class InventoryScanResumeTests(unittest.TestCase):
         self.assertEqual(self.inventory.db.execute("SELECT state FROM unmatched_files WHERE relative_path='a'").fetchone()[0], "present")
         self.assertEqual(len(self.completed()), 1)
 
-    def test_symlink_file_isolated_without_freezing_later_directory(self):
+    def test_unmatched_symlinks_are_ignored_and_linked_media_is_mismatch(self):
         self.clip(1, "a/clip.mp4")
-        self.clip(2, "b/clip.mp4")
+        linked = self.clip(2, "b/clip.mp4")
         self.clip(3, "c/clip.mp4")
         external = Path(self.temp.name) / "outside.mp4"
-        external.write_bytes(b"outside")
-        link = self.cfg.output_dir / "b/bad.mp4"
-        link.symlink_to(external)
-        with self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
+        external.write_bytes(b"x")
+        linked.unlink()
+        linked.symlink_to(external)
+        (self.cfg.output_dir / "b/bad.mp4").symlink_to(external)
+        (self.cfg.output_dir / "b/dangling").symlink_to(external.with_name("absent"))
+        (self.cfg.output_dir / "a/alias.mp4").symlink_to(self.cfg.output_dir / "a/clip.mp4")
+        original = pull.sha256_file_throttled_stable
+        def hash_regular(path, *args, **kwargs):
+            self.assertFalse(path.is_symlink(), "inventory must never hash a symlink target")
+            return original(path, *args, **kwargs)
+        with mock.patch.object(pull, "sha256_file_throttled_stable", side_effect=hash_regular):
             self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "present", 2: "mismatch", 3: "present"})
+        self.assertEqual(self.inventory.db.execute("SELECT count(*) FROM unmatched_files WHERE state='present'").fetchone()[0], 0)
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_queued_real_directory_replaced_by_symlink_is_not_traversed(self):
+        path = self.live(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("")
+        self.reboot()
+        external = Path(self.temp.name) / "external"
+        path.parent.rename(external)
+        path.parent.symlink_to(external, target_is_directory=True)
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "missing", 2: "present"})
+        self.assertTrue((external / "clip.mp4").is_file())
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_concurrent_live_restoration_cannot_be_overwritten_by_stale_missing(self):
+        path = self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("b")
+        self.reboot()
+        path.unlink()  # Keep sidecar, so the scan observes exact media absence.
+        original = self.inventory._upsert
+        injected = False
+        def upsert(clip, state, *args, **kwargs):
+            nonlocal injected
+            if clip["clip_id"] == 1 and state == "missing" and not injected:
+                injected = True
+                self.live(1, "a/clip.mp4")  # Newer valid live observation.
+            return original(clip, state, *args, **kwargs)
+        with mock.patch.object(self.inventory, "_upsert", side_effect=upsert):
+            with self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
+                self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertTrue(injected)
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.states()[1], "present")
         self.assertFalse(self.completed())
-        self.assertEqual(self.states(), {1: "present", 2: "present", 3: "present"})
-        link.unlink()
+        self.assertFalse(any(row["clip_id"] == 1 and row["state"] == "missing"
+                             for page in self.pages for row in page.get("files", ())))
         self.reboot()
         self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "present", 2: "present"})
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_live_delivery_then_removal_during_rescan_defers_completion(self):
+        self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("b")
+        self.reboot()
+        (self.cfg.output_dir / "a/extra.mp4").write_bytes(b"extra")
+        original = self.inventory._scan_directory_files
+        injected = False
+        def scan(*args, **kwargs):
+            nonlocal injected
+            result = original(*args, **kwargs)
+            paths = args[5]
+            if not injected and any(path.parent.name == "a" for path in paths):
+                injected = True
+                path = self.live(3, "a/new.mp4")
+                path.unlink()
+                pull.stitch_sidecar_path(path).unlink()
+            return result
+        with mock.patch.object(self.inventory, "_scan_directory_files", side_effect=scan):
+            with self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
+                self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertTrue(injected)
+        self.assertFalse(self.completed())
+        self.reboot()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "present", 2: "present", 3: "missing"})
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_final_sync_cannot_complete_with_a_new_unvisited_live_directory(self):
+        self.clip(1, "a/clip.mp4")
+        original = self.inventory.sync_dirty
+        calls = 0
+        def sync(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                path = self.live(2, "new/clip.mp4")
+                path.unlink()
+                pull.stitch_sidecar_path(path).unlink()
+                path.parent.rmdir()
+            return original(*args, **kwargs)
+        with mock.patch.object(self.inventory, "sync_dirty", side_effect=sync):
+            with self.assertRaisesRegex(pull.InventoryProgressError, "live observations changed during final sync"):
+                self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertFalse(self.completed())
+        self.assertEqual(self.inventory.db.execute("SELECT visit FROM inventory_scan_dirs WHERE path='new'").fetchone()[0], "")
+        self.reboot()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "present", 2: "missing"})
         self.assertEqual(len(self.completed()), 1)
 
     def test_directory_checkpoint_rolls_back_with_uncommitted_rows(self):
