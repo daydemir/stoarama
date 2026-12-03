@@ -695,6 +695,11 @@ before each lease rows older than `R2_FAST_COPY_RESUME_DAYS` (7) are forgotten
 the same way. A busy path, transient I/O failure, or owned inode with
 unrecorded changes keeps its claim without blocking unrelated leases.
 
+Release `r2-copy-v8-range-resume` carries the Range resume and the straggler
+cut. It is `r2-copy-v8-delivery-serve` plus these two changes; every version
+list, gate and lease the server keeps for delivery-serve also covers it, and
+0312 admits it to the storage binding and the 64-lease copy cap.
+
 Each lease response carries `workers`, the number of parallel object streams,
 from `connections.r2_fast_copy_workers` (default 16, 1..32; migration 0252).
 Change it without a redeploy with `stoaramactl nas-fast-copy set
