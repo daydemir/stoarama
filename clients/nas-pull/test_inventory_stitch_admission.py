@@ -30,6 +30,10 @@ def test_backing_fd(root, descriptor, device, mount_id):
 
 class InventoryPathIndexTests(unittest.TestCase):
     def setUp(self):
+        mounted = mock.patch.object(pull, "inventory_scan_root",
+            side_effect=lambda root: (root.stat().st_dev, root.stat().st_ino, "test-mount"))
+        mounted.start()
+        self.addCleanup(mounted.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.cfg = base.NASPullTests().config(Path(self.temp.name))

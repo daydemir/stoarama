@@ -31,6 +31,10 @@ SPEC.loader.exec_module(pull)
 
 class NASPullTests(unittest.TestCase):
     def setUp(self):
+        mounted = mock.patch.object(pull, "inventory_scan_root",
+            side_effect=lambda root: (root.stat().st_dev, root.stat().st_ino, "test-mount"))
+        mounted.start()
+        self.addCleanup(mounted.stop)
         disk = mock.patch.object(pull, "inventory_scratch_backing_fd",
             side_effect=lambda root, fd, device, mount_id: pull.InventoryScratchBacking(device, pull.InventoryScratchFilesystem.EXT4, mount_id))
         disk.start()
@@ -296,9 +300,9 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             calls = []
             original_hash = pull.sha256_file_throttled_stable
 
-            def checked_hash(path, *args):
+            def checked_hash(path, *args, **kwargs):
                 self.assertNotEqual(path.relative_to(cfg.output_dir).parts[0], pull.JOINED_ROOT)
-                return original_hash(path, *args)
+                return original_hash(path, *args, **kwargs)
 
             with mock.patch.object(pull, "sha256_file_throttled_stable", side_effect=checked_hash), mock.patch.object(
                 pull, "request_json", side_effect=lambda *_a, **kw: calls.append(kw["body"]) or {}
@@ -970,8 +974,8 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             stop = threading.Event()
             original_hash = pull.sha256_file_throttled
 
-            def stop_after_first(path, mbps, stop_event):
-                result = original_hash(path, mbps, stop_event)
+            def stop_after_first(path, mbps, stop_event, **kwargs):
+                result = original_hash(path, mbps, stop_event, **kwargs)
                 stop.set()
                 return result
 
@@ -985,12 +989,12 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             resumed = pull.Inventory(cfg)
             hashed = []
 
-            def record_hash(path, mbps, stop_event):
+            def record_hash(path, mbps, stop_event, **kwargs):
                 relative = str(path.relative_to(cfg.output_dir))
                 hashed.append(relative)
                 if relative == first[0]:
                     raise AssertionError("resumed scan rehashed its committed row")
-                return original_hash(path, mbps, stop_event)
+                return original_hash(path, mbps, stop_event, **kwargs)
 
             calls = []
             with mock.patch.object(pull, "sha256_file_throttled", side_effect=record_hash), mock.patch.object(
@@ -1049,8 +1053,8 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             stop = threading.Event()
             original_hash = pull.sha256_file_throttled
 
-            def interrupt(path_arg, mbps, stop_event):
-                result = original_hash(path_arg, mbps, stop_event)
+            def interrupt(path_arg, mbps, stop_event, **kwargs):
+                result = original_hash(path_arg, mbps, stop_event, **kwargs)
                 stop.set()
                 return result
 
@@ -1088,8 +1092,8 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             stop = threading.Event()
             original_hash = pull.sha256_file_throttled
 
-            def interrupt(path_arg, mbps, stop_event):
-                result = original_hash(path_arg, mbps, stop_event)
+            def interrupt(path_arg, mbps, stop_event, **kwargs):
+                result = original_hash(path_arg, mbps, stop_event, **kwargs)
                 stop.set()
                 return result
 
@@ -1101,9 +1105,9 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
             hashed = []
 
-            def record_hash(path_arg, mbps, stop_event):
+            def record_hash(path_arg, mbps, stop_event, **kwargs):
                 hashed.append(str(path_arg.relative_to(cfg.output_dir)))
-                return original_hash(path_arg, mbps, stop_event)
+                return original_hash(path_arg, mbps, stop_event, **kwargs)
 
             with mock.patch.object(pull, "sha256_file_throttled", side_effect=record_hash), mock.patch.object(pull, "request_json", return_value={}):
                 inventory.full_scan(cfg, threading.Event())
@@ -1130,8 +1134,8 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             )
             original_hash = pull.sha256_file_throttled
 
-            def replace_after_hash(path_arg, mbps, stop_event):
-                result = original_hash(path_arg, mbps, stop_event)
+            def replace_after_hash(path_arg, mbps, stop_event, **kwargs):
+                result = original_hash(path_arg, mbps, stop_event, **kwargs)
                 replacement = path_arg.with_suffix(".replacement")
                 replacement.write_bytes(b"z")
                 os.replace(replacement, path_arg)
@@ -1165,8 +1169,8 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             stop = threading.Event()
             original_hash = pull.sha256_file_throttled
 
-            def interrupt(path_arg, mbps, stop_event):
-                result = original_hash(path_arg, mbps, stop_event)
+            def interrupt(path_arg, mbps, stop_event, **kwargs):
+                result = original_hash(path_arg, mbps, stop_event, **kwargs)
                 stop.set()
                 return result
 
@@ -1227,9 +1231,9 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
             rehashed = []
             original_hash = pull.sha256_file_throttled
 
-            def record_rehash(path_arg, mbps, stop_event):
+            def record_rehash(path_arg, mbps, stop_event, **kwargs):
                 rehashed.append(str(path_arg))
-                return original_hash(path_arg, mbps, stop_event)
+                return original_hash(path_arg, mbps, stop_event, **kwargs)
 
             with mock.patch.object(pull, "sha256_file_throttled", side_effect=record_rehash), mock.patch.object(
                 pull, "request_json", return_value={}
@@ -1237,7 +1241,8 @@ if '-c' in sys.argv and sys.argv[sys.argv.index('-c')+1] == 'copy':
                 inventory.full_scan(cfg, threading.Event())
             self.assertEqual(rehashed, [], "unchanged cached file was rehashed")
             self.assertGreaterEqual(len(commits), 1000 // pull.INVENTORY_SYNC_BATCH)
-            self.assertLessEqual(len(commits), 15)
+            # One durable visit and one metadata validation per directory (root + recordings).
+            self.assertLessEqual(len(commits), 15 + 2 * 2)
             inventory.close()
 
     def test_drain_list_502_retries_with_backoff_before_delivering_page(self):

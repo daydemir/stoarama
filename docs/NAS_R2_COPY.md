@@ -137,6 +137,20 @@ for this boot's successful heartbeat and stable install so a pre-heartbeat
 retained receipt is acknowledged. A counts-only partial still
 halts the existing lane for reconciliation, and no R2 deletion is authorized.
 
+The background raw inventory uses the same durable local journal for a
+directory work queue and each exact completed visit. Linked sidecars and
+unmatched files are processed together in their directory; a restart resumes
+pending directories, then compares saved directory-entry identities without
+rereading unchanged sidecars or rehashing media. It reprocesses changed
+directories (including additions, replacements and removals). Directory
+checkpoint and the last observation batch commit together. Only a complete,
+zero-skip scan on the same mounted root may infer unseen rows missing; each
+directory's listing time protects newer live delivery observations. Existing
+hash timestamps still describe when bytes were actually verified. While a
+copy batch/legacy task is active, inventory yields about nine times each
+metadata or payload read's duration; it remains cancellable and resumes normal
+pace between copies. Cleanup priority and copy's own readback are unchanged.
+
 The NAS writes a no-follow resumable private partial, checks each range's
 Content-Range/ETag, verifies whole-file SHA/size, fsyncs and hardlinks the final
 without overwriting it. It hashes the committed file again, creates its normal
