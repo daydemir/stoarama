@@ -616,6 +616,99 @@ class FastCopyTests(unittest.TestCase):
                     self.assertIsInstance(held.exception, pull.R2FastCopyRestart)
                     self.assertIsNone(self.resume_row(task))
 
+    def test_fresh_copy_held_before_publish_has_a_durable_owner(self):
+        task = self.task()
+        namespace = pull.r2_copy_namespace
+        def hold_publish(parent, guard, mutate):
+            if mutate.__name__ == "publish":
+                raise pull.R2CopyHold("copy namespace yields to cleanup")
+            return namespace(parent, guard, mutate)
+        with self.opener(self.open), mock.patch.object(pull, "r2_copy_namespace", side_effect=hold_publish):
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy namespace yields to cleanup"):
+                self.local(task)
+        self.assertEqual(self.partial(task).read_bytes(), self.body)
+        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertFalse(self.path(task).exists())
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_claim_before_first_write_survives_a_hard_kill_and_expiry(self):
+        task = self.task()
+        class HardKill(BaseException):
+            pass
+        def die(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:8], HardKill()])
+            def read1(n):
+                value = next(reads)
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+            response.read1 = read1
+            return response
+        with self.opener(die), self.assertRaises(HardKill):
+            self.local(task)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        self.assertEqual(self.resume_row(task)[0], 0)
+        # Expiry cannot unlink the changed file, but must retain its ownership
+        # proof, so a later lease need not mistake our interrupted write for a
+        # foreign file. Clearing the cache simulates a new process.
+        self.inventory.fast_copy_digests.clear()
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_fresh_get_stopped_while_cleanup_has_priority_keeps_owner(self):
+        task = self.task()
+        def stopped(request, timeout):
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            reads = iter([self.body[:8], b""])
+            def read1(n):
+                block = next(reads)
+                if not block:
+                    with pull.NAS_COPY_PATHS.condition:
+                        pull.NAS_COPY_PATHS.priority += 1
+                    self.stop.set()
+                return block
+            response.read1 = read1
+            return response
+        try:
+            with self.opener(stopped), self.assertRaisesRegex(pull.R2CopyHold, "copy stopped"):
+                self.local(task)
+        finally:
+            with pull.NAS_COPY_PATHS.condition:
+                pull.NAS_COPY_PATHS.priority -= 1
+                pull.NAS_COPY_PATHS.condition.notify_all()
+            self.stop.clear()
+        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_interrupted_reset_does_not_forget_ownership_before_truncate(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        self.etag = '"etag-456"'
+        task.update(etag="etag-456", headers={"If-Match": [self.etag]})
+        guard = SimpleNamespace(disk=mock.Mock(side_effect=pull.R2CopyHold("copy stopped")))
+        with open(self.partial(task), "r+b") as fd:
+            with self.assertRaisesRegex(pull.R2CopyHold, "copy stopped"):
+                pull.r2_fast_copy_resume_point(self.inventory, task, fd.fileno(), guard)
+        self.assertEqual(self.resume_row(task)[0], 8)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
     def test_concurrent_prefix_keeps_cannot_exceed_the_retention_cap(self):
         self.patch("R2_FAST_COPY_RESUME_MAX_BYTES", 12)
         barrier = threading.Barrier(2)

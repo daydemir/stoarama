@@ -56000,8 +56000,8 @@ def r2_fast_copy_partial_name(item):
 
 def r2_fast_copy_row(inventory, item_id):
     with inventory.lock:
-        return inventory.db.execute("SELECT object_key,etag,sha256,size_bytes,partial_bytes,partial_sha256,partial_identity "
-                                    "FROM r2_fast_copy_resume WHERE item_id=?", (item_id,)).fetchone()
+        return inventory.db.execute("SELECT object_key,etag,sha256,size_bytes,partial_bytes,partial_sha256,partial_identity,"
+                                    "relative_path,partial_name FROM r2_fast_copy_resume WHERE item_id=?", (item_id,)).fetchone()
 
 
 def r2_fast_copy_forget(inventory, item_id):
@@ -56013,13 +56013,26 @@ def r2_fast_copy_forget(inventory, item_id):
             inventory.db.commit()
 
 
+def r2_fast_copy_bind(inventory, task, identity, offset, digest):
+    """Write a row under inventory.lock; offset 0 owns the file, not its bytes."""
+    item = task["item"]
+    inventory.db.execute("INSERT OR REPLACE INTO r2_fast_copy_resume VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+        task["id"], item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"],
+        offset, digest.hexdigest(), json.dumps(identity), time.time(),
+        item["relative_path"], r2_fast_copy_partial_name(item)))
+    inventory.db.commit()
+    if offset:
+        inventory.fast_copy_digests[task["id"]] = (identity, digest.copy())
+    else:
+        inventory.fast_copy_digests.pop(task["id"], None)
+
+
 def r2_fast_copy_keep(inventory, task, fd, offset, digest, guard):
     """Record a received prefix only once exactly those bytes are durable.
 
     Within R2_FAST_COPY_RESUME_MAX_BYTES across all rows: yield to cleanup's
     disk priority, trim any unhashed tail of a failed write, yield again, fsync,
     then bind the row to that file's identity and digest. Returns whether kept."""
-    item = task["item"]
     guard.cleanup_first()
     os.ftruncate(fd, offset)
     guard.cleanup_first()
@@ -56029,14 +56042,11 @@ def r2_fast_copy_keep(inventory, task, fd, offset, digest, guard):
         retained = inventory.db.execute("SELECT coalesce(sum(partial_bytes),0) FROM r2_fast_copy_resume WHERE item_id!=?",
                                         (task["id"],)).fetchone()[0]
         if retained + offset > R2_FAST_COPY_RESUME_MAX_BYTES:
-            r2_fast_copy_forget(inventory, task["id"])
+            # No resumable prefix, but this still owns the file. The caller
+            # must not forget that claim before an actual reset or publish.
+            r2_fast_copy_bind(inventory, task, identity, 0, hashlib.sha256())
             return False
-        inventory.db.execute("INSERT OR REPLACE INTO r2_fast_copy_resume VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
-            task["id"], item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"],
-            offset, digest.hexdigest(), json.dumps(identity), time.time(),
-            item["relative_path"], r2_fast_copy_partial_name(item)))
-        inventory.db.commit()
-        inventory.fast_copy_digests[task["id"]] = (identity, digest.copy())
+        r2_fast_copy_bind(inventory, task, identity, offset, digest)
     return True
 
 
@@ -56051,16 +56061,18 @@ def r2_fast_copy_saved_identity(raw):
 
 
 def r2_fast_copy_discard(parent, partial, identity, guard):
-    """Unlink the partial only while it is exactly the file this client recorded;
-    any other file at that name is left untouched."""
+    """Only unlink on an exact identity. Return False for an owned inode
+    with unrecorded changes: keep its claim so a later lease can reset it."""
     def unlink():
         try:
-            current = os.stat(partial, dir_fd=parent, follow_symlinks=False)
+            current = cleanup_identity(os.stat(partial, dir_fd=parent, follow_symlinks=False))
         except FileNotFoundError:
-            return
-        if cleanup_identity(current) == identity:
+            return True
+        if current == identity:
             os.unlink(partial, dir_fd=parent)
-    r2_copy_namespace(parent, guard, unlink)
+            return True
+        return identity is None or current[3:] != identity[3:]
+    return r2_copy_namespace(parent, guard, unlink)
 
 
 def r2_fast_copy_expire(cfg, runtime, inventory, stop):
@@ -56082,7 +56094,8 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
             with NAS_COPY_PATHS.own(relative):
                 parent = r2_copy_parent(cfg, relative, guard, create=False)
                 try:
-                    r2_fast_copy_discard(parent, partial, identity, guard)
+                    if not r2_fast_copy_discard(parent, partial, identity, guard):
+                        continue
                 finally:
                     os.close(parent)
         except R2CopyBlocked:
@@ -56107,29 +56120,32 @@ def r2_fast_copy_resume_point(inventory, task, fd, guard):
     item = task["item"]
     row = r2_fast_copy_row(inventory, task["id"])
     identity = cleanup_identity(os.fstat(fd))
-    if row is None and identity[0]:
+    saved = r2_fast_copy_saved_identity(row[6]) if row is not None else None
+    owns = (saved is not None and saved[3:] == identity[3:]
+            and row[7:] == (item["relative_path"], r2_fast_copy_partial_name(item)))
+    # The claim was committed before any GET writes. A crash can leave extra
+    # unrecorded bytes on that inode, but another inode or unclaimed nonempty
+    # private name is not ours to truncate.
+    if identity[0] and not owns:
         raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
-    if row is not None:
-        saved = r2_fast_copy_saved_identity(row[6])
-        # A resume row does not authorize truncating a replacement inode. The
-        # same inode may have an unrecorded tail from an interrupted write; its
-        # saved prefix is still resumed only on an exact identity/digest match.
-        if identity[0] and (saved is None or saved[3:] != identity[3:]):
-            raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
-        if (row[:4] == (item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"])
-                and saved == identity and 0 < row[4] == identity[0] <= item["size_bytes"]):
-            with inventory.lock:
-                cached = inventory.fast_copy_digests.get(task["id"])
-            if cached is not None and cached[0] == identity:
-                digest = cached[1].copy()
-            else:
-                _, digest, _ = r2_copy_hash(fd, guard)
-            if digest.hexdigest() == row[5]:
-                return row[4], digest
-        r2_fast_copy_forget(inventory, task["id"])
+    if (owns and row[:4] == (item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"])
+            and saved == identity and 0 < row[4] == identity[0] <= item["size_bytes"]):
+        with inventory.lock:
+            cached = inventory.fast_copy_digests.get(task["id"])
+        if cached is not None and cached[0] == identity:
+            digest = cached[1].copy()
+        else:
+            _, digest, _ = r2_copy_hash(fd, guard)
+        if digest.hexdigest() == row[5]:
+            return row[4], digest
     guard.disk()
     os.ftruncate(fd, 0)
-    return 0, hashlib.sha256()
+    digest = hashlib.sha256()
+    # Keep any old claim until the reset succeeds, then durably claim the
+    # empty file for the new lease before writing the first block.
+    with inventory.lock:
+        r2_fast_copy_bind(inventory, task, cleanup_identity(os.fstat(fd)), 0, digest)
+    return 0, digest
 
 
 def r2_fast_copy_etag(headers):
@@ -56242,12 +56258,15 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
         r2_fast_copy_forget(inventory, task["id"])
         raise
     except R2CopyBlocked:
+        guard.cleanup_first()
+        os.ftruncate(fd, 0)
         r2_fast_copy_forget(inventory, task["id"])
         raise
     except (R2CopyHold, OSError, http.client.HTTPException):
         if offset and not r2_fast_copy_keep(inventory, task, fd, offset, digest, guard):
             guard.cleanup_first()
             os.ftruncate(fd, 0)
+            r2_fast_copy_forget(inventory, task["id"])
         raise
     info = os.fstat(fd)
     if info.st_size != size:
@@ -56301,9 +56320,8 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                         r2_fast_copy_keep(inventory, task, fd, item["size_bytes"], digest, guard)
                     size, digest, info = cleanup_timed(timings, "reread_ms", r2_copy_hash, fd, guard)
                     if size != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
-                        if offset:
-                            guard.cleanup_first()
-                            os.ftruncate(fd, 0)
+                        guard.cleanup_first()
+                        os.ftruncate(fd, 0)
                         r2_fast_copy_forget(inventory, task["id"])
                         raise R2FastCopyRestart("copy resumed bytes mismatch") if offset else R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
             else:
@@ -56314,10 +56332,11 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                 if not verify_only:
                     # A kept partial still exactly ours is no conflict once the final verifies.
                     row = r2_fast_copy_row(inventory, task["id"])
-                    if row is not None:
-                        r2_fast_copy_discard(parent, partial, r2_fast_copy_saved_identity(row[6]), guard)
+                    if row is not None and r2_fast_copy_discard(parent, partial, r2_fast_copy_saved_identity(row[6]), guard):
                         r2_fast_copy_forget(inventory, task["id"])
                     r2_copy_remove_private(parent, partial, name, guard, sync_parent=False)
+                    if row is not None:
+                        r2_fast_copy_forget(inventory, task["id"])
             guard.disk()
             cleanup_timed(timings, "file_fsync_ms", os.fsync, fd)
             if from_partial:

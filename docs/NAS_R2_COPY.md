@@ -664,6 +664,9 @@ the cap. A lone task, a task still re-hashing, or one with no retention capacity
 finishes its GET instead of cutting, so every cut is progress. The batch reports cut tasks token-only (hold `copy
 straggler cut`, no backoff) and leases again.
 
+Before writing the first block, a fresh GET commits a zero-byte ownership
+row for its empty private inode. A crash or hold can leave an unrecorded tail
+on that inode; the next lease can reset it, but never resumes unverified bytes.
 A GET that ends early (cut, truncation, timeout, socket error, 5xx or 429)
 yields to cleanup's disk priority, truncates its hidden
 `.NAME.r2-copy-SOURCE.part` to the written-and-hashed prefix, yields again,
@@ -687,8 +690,8 @@ than latching `checksum_mismatch`. The row is forgotten only after publication.
 A final verified in place unlinks a kept partial only while it is still exactly
 the recorded file (any other file there keeps the `partial_conflict` latch), and
 before each lease rows older than `R2_FAST_COPY_RESUME_DAYS` (7) are forgotten
-the same way. A busy path or transient I/O failure waits for a later expiry
-pass without blocking unrelated leases.
+the same way. A busy path, transient I/O failure, or owned inode with
+unrecorded changes keeps its claim without blocking unrelated leases.
 
 Each lease response carries `workers`, the number of parallel object streams,
 from `connections.r2_fast_copy_workers` (default 16, 1..32; migration 0252).
