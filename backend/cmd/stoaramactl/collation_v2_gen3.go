@@ -37,12 +37,14 @@ type gen3Target struct {
 type gen3GSS struct {
 	LoadID                      int64 `json:"load_id"`
 	Generations, Live, Rollback string
+	Proof                       gen3RegistryProof
 }
 type gen3Bundle struct {
 	Work     collation.HourWork
 	Manifest collation.HourManifest
 	Body     []byte
 	SHA      string
+	Endpoint string
 	GSS      gen3GSS
 }
 
@@ -90,7 +92,10 @@ func gen3PredecessorUnserved(ctx context.Context, pool *pgxpool.Pool, id int64) 
  CROSS JOIN delivery_nas_source_hold_release_current() c WHERE o.collation_hour_id=$1 AND s.generation IN(c.p_live,c.p_rollback))
  OR EXISTS(SELECT 1 FROM recording_collation_hours h LEFT JOIN recording_collation_outputs o ON o.collation_hour_id=h.id
  WHERE h.id=$1 AND (collation_v2_recovery_retirement_pending(h.manifest_object_key) OR collation_v2_recovery_retirement_pending(o.object_key)))`, id).Scan(&blocked)
-	if err != nil || blocked {
+	if err != nil {
+		return fmt.Errorf("gen3 predecessor dependency check unavailable: %w", err)
+	}
+	if blocked {
 		return errors.New("gen3 predecessor is held for served content or pending retirement")
 	}
 	return nil
@@ -261,7 +266,21 @@ func gen3LocalBundle(w collation.HourWork, dir string) (gen3Bundle, error) {
 	}
 	return b, nil
 }
-func gen3Preflight(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b *gen3Bundle) error {
+func gen3Endpoint(ctx context.Context, pool *pgxpool.Pool, client *r2.Client) (string, error) {
+	endpoint := client.EndpointSHA256()
+	var ok bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM r2_retirement_writer_fences WHERE bucket=$1 AND endpoint_sha256=$2)`, client.Bucket(), endpoint).Scan(&ok); err != nil || !ok || client.Bucket() != "stoarama" {
+		return "", errors.New("gen3 exact bucket/endpoint fence unavailable")
+	}
+	return endpoint, nil
+}
+func gen3Preflight(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b *gen3Bundle, proof gen3GSS) error {
+	var err error
+	b.Endpoint, err = gen3Endpoint(ctx, pool, client)
+	if err != nil {
+		return err
+	}
+
 	var installed, first bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('collation_gen3_approvals') IS NOT NULL`).Scan(&installed); err != nil {
 		return err
@@ -273,7 +292,7 @@ func gen3Preflight(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b
 		}
 	}
 	if first {
-		if err := requireFreshRecoveryBatch(ctx, pool, collation.R2Store{Client: client}, collation.Gen3BatchID); err != nil {
+		if err := requireFreshRecoveryBatch(ctx, pool, collation.R2Store{Client: client.StrictCollationGen3Read()}, collation.Gen3BatchID); err != nil {
 			return err
 		}
 	}
@@ -282,7 +301,13 @@ func gen3Preflight(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b
 	if err != nil {
 		return err
 	}
-	b.GSS = g
+	if !gen3SameBase(g, proof) || !collationSHA256.MatchString(proof.Proof.LiveRegistrySHA) || !collationSHA256.MatchString(proof.Proof.RollbackRegistrySHA) || !collationSHA256.MatchString(proof.Proof.ExternalSnapshotSHA) {
+		return errors.New("exact current/rollback external proof required")
+	}
+	b.GSS = proof
+	if err := gen3CustodyPreflight(ctx, pool, b.Work.Supersession.PredecessorID); err != nil {
+		return err
+	}
 	if err := gen3PredecessorUnserved(ctx, pool, b.Work.Supersession.PredecessorID); err != nil {
 		return err
 	}
@@ -312,33 +337,74 @@ func gen3Preflight(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b
 	}
 	return nil
 }
+func gen3CustodyPreflight(ctx context.Context, pool *pgxpool.Pool, id int64) error {
+	var good bool
+	err := pool.QueryRow(ctx, `WITH p AS (SELECT h.*,r.stream_id FROM recording_collation_hours h JOIN recordings r ON r.id=h.recording_id WHERE h.id=$1),
+ clips AS (SELECT (x->'clip'->>'clip_id')::bigint id FROM p CROSS JOIN LATERAL jsonb_array_elements(p.manifest->'clips') x),
+ parts AS (SELECT o.* FROM recording_collation_outputs o WHERE o.collation_hour_id=$1)
+ SELECT EXISTS(SELECT 1 FROM p WHERE coalesce(jsonb_array_length(p.manifest->'outputs'),-1)=(SELECT count(*) FROM parts)
+ AND NOT EXISTS(SELECT 1 FROM parts o WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(p.manifest->'outputs') x
+  WHERE (x->>'part')::int=o.part AND (x->>'parts')::int=o.parts AND x->>'object_key'=o.object_key
+  AND (x->>'size_bytes')::bigint=o.size_bytes AND x->>'sha256'=o.sha256 AND x->>'nas_relative_path'=o.nas_relative_path
+  AND (x->>'start_utc')::timestamptz=o.start_at AND (x->>'end_utc')::timestamptz=o.end_at
+  AND abs(extract(epoch FROM ((x->>'r2_verified_at')::timestamptz-o.r2_verified_at)))<=0.000001
+  AND ARRAY(SELECT i::bigint FROM jsonb_array_elements_text(x->'source_clip_ids') i)=o.source_clip_ids))
+ AND ((p.status='quarantine_only' AND jsonb_array_length(p.manifest->'outputs')=0) OR
+  (p.status='collated' AND jsonb_array_length(p.manifest->'outputs')>0)))
+ AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f JOIN p ON p.stream_id=f.stream_id)
+ AND NOT EXISTS(SELECT 1 FROM nas_r2_copy_items i WHERE i.state IN ('pending','leased')
+  AND ((i.kind='raw' AND i.source_id IN(SELECT id FROM clips)) OR (i.kind='collated' AND i.source_id IN(SELECT id FROM parts))))
+ AND NOT EXISTS(SELECT 1 FROM nas_restore_requests q WHERE (q.state IN ('pending','leased') OR q.put_expires_at>clock_timestamp())
+  AND (q.clip_id IN(SELECT id FROM clips) OR q.output_id IN(SELECT id FROM parts)))
+ AND NOT EXISTS(SELECT 1 FROM p JOIN nas_cleanup_day_units u ON u.stream_id=p.stream_id AND u.local_date=p.local_date
+  JOIN nas_cleanup_day_plans plan ON plan.id=u.plan_id WHERE u.state IN ('pending','permitted') AND plan.mode<>'retired')
+ AND NOT EXISTS(SELECT 1 FROM nas_cleanup_source_holds h JOIN nas_cleanup_plans plan ON plan.id=h.plan_id
+  WHERE h.clip_id IN(SELECT id FROM clips) AND plan.mode<>'retired')
+ AND NOT EXISTS(SELECT 1 FROM nas_cleanup_items i JOIN nas_cleanup_plans plan ON i.plan_id=plan.id
+  CROSS JOIN LATERAL (SELECT plan.manifest->(i.ordinal-1) x) item
+  WHERE plan.mode<>'retired' AND i.state IN ('pending','leased','would_delete','delete_issued','unverified')
+   AND ((item.x->>'kind'='raw' AND (item.x->>'source_id')::bigint IN(SELECT id FROM clips))
+    OR (item.x->>'kind'='collated' AND (item.x->>'source_id')::bigint IN(SELECT id FROM parts))))
+ AND NOT EXISTS(SELECT 1 FROM delivery_nas_handoff_outputs d WHERE d.output_id IN(SELECT id FROM parts))
+ AND NOT EXISTS(SELECT 1 FROM recording_clips c WHERE c.id IN(SELECT id FROM clips)
+  AND (collation_v2_recovery_retirement_pending(c.object_key) OR collation_v2_recovery_retirement_pending('repaired/'||c.object_key)
+   OR EXISTS(SELECT 1 FROM storage_survivor_reservations r WHERE r.store='r2' AND r.location IN(c.object_key,'repaired/'||c.object_key))))
+ AND NOT EXISTS(SELECT 1 FROM parts o WHERE collation_v2_recovery_retirement_pending(o.object_key)
+  OR EXISTS(SELECT 1 FROM storage_survivor_reservations r WHERE r.store='r2' AND r.location=o.object_key))`, id).Scan(&good)
+	if err != nil || !good {
+		return errors.New("gen3 predecessor output roster or conflicting NAS work not clear")
+	}
+	return nil
+}
+
 func gen3ApprovalDigest(b gen3Bundle) string {
 	// Stable proof binds exact local manifest, predecessor, and the live/rollback
 	// roster. Byte content is separately bound by b.SHA.
 	v := struct {
-		Hour, SHA    string
-		Supersession *collation.Supersession
-		GSS          gen3GSS
-	}{b.Work.HourID, b.SHA, b.Work.Supersession, b.GSS}
+		Hour, SHA, Endpoint string
+		Supersession        *collation.Supersession
+		GSS                 gen3GSS
+	}{b.Work.HourID, b.SHA, b.Endpoint, b.Work.Supersession, b.GSS}
 	raw, _ := json.Marshal(v)
 	return gen3Digest(raw)
 }
 func installGen3Approval(ctx context.Context, pool *pgxpool.Pool, b gen3Bundle, apply bool, expected string) error {
 	digest := gen3ApprovalDigest(b)
 	fmt.Printf("gen3 approval hour=%s predecessor=%d parts=%d clips=%d manifest_sha256=%s approval_sha256=%s gss_load=%d live=%s rollback=%s\n", b.Work.HourID, b.Work.Supersession.PredecessorID, len(b.Manifest.Outputs), len(b.Manifest.Clips), b.SHA, digest, b.GSS.LoadID, b.GSS.Live, b.GSS.Rollback)
+	fmt.Printf("gen3 external live_registry_sha256=%s rollback_registry_sha256=%s snapshot_sha256=%s\n", b.GSS.Proof.LiveRegistrySHA, b.GSS.Proof.RollbackRegistrySHA, b.GSS.Proof.ExternalSnapshotSHA)
 	if !apply {
 		return nil
 	}
 	if expected != digest {
 		return errors.New("gen3 exact reviewed approval digest required")
 	}
-	_, err := pool.Exec(ctx, `INSERT INTO collation_gen3_approvals(hour_id,predecessor_id,predecessor_manifest_sha256,repair_ledger_sha256,manifest_bytes,manifest_sha256,manifest,gss_load_id,gss_generations_sha256,live_generation,rollback_generation)
- VALUES($1,$2,$3,$4,$5,$6,convert_from($5,'UTF8')::jsonb,$7,$8,$9,$10)`, b.Work.HourID, b.Work.Supersession.PredecessorID, b.Work.Supersession.PredecessorManifestSHA256, b.Work.Supersession.RepairLedgerSHA256, b.Body, b.SHA, b.GSS.LoadID, b.GSS.Generations, b.GSS.Live, b.GSS.Rollback)
+	_, err := pool.Exec(ctx, `INSERT INTO collation_gen3_approvals(hour_id,predecessor_id,predecessor_manifest_sha256,repair_ledger_sha256,manifest_bytes,manifest_sha256,manifest,gss_load_id,gss_generations_sha256,live_generation,rollback_generation,live_registry_sha256,rollback_registry_sha256,external_snapshot_sha256,endpoint_sha256)
+ VALUES($1,$2,$3,$4,$5,$6,convert_from($5,'UTF8')::jsonb,$7,$8,$9,$10,$11,$12,$13,$14)`, b.Work.HourID, b.Work.Supersession.PredecessorID, b.Work.Supersession.PredecessorManifestSHA256, b.Work.Supersession.RepairLedgerSHA256, b.Body, b.SHA, b.GSS.LoadID, b.GSS.Generations, b.GSS.Live, b.GSS.Rollback, b.GSS.Proof.LiveRegistrySHA, b.GSS.Proof.RollbackRegistrySHA, b.GSS.Proof.ExternalSnapshotSHA, b.Endpoint)
 	return err
 }
 func loadGen3Approval(ctx context.Context, pool *pgxpool.Pool, w collation.HourWork) (gen3Bundle, error) {
 	b := gen3Bundle{Work: w}
-	if err := pool.QueryRow(ctx, `SELECT manifest_bytes,manifest_sha256,gss_load_id,gss_generations_sha256,live_generation,rollback_generation FROM collation_gen3_approvals WHERE hour_id=$1`, w.HourID).Scan(&b.Body, &b.SHA, &b.GSS.LoadID, &b.GSS.Generations, &b.GSS.Live, &b.GSS.Rollback); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT manifest_bytes,manifest_sha256,gss_load_id,gss_generations_sha256,live_generation,rollback_generation,live_registry_sha256,rollback_registry_sha256,external_snapshot_sha256,endpoint_sha256 FROM collation_gen3_approvals WHERE hour_id=$1`, w.HourID).Scan(&b.Body, &b.SHA, &b.GSS.LoadID, &b.GSS.Generations, &b.GSS.Live, &b.GSS.Rollback, &b.GSS.Proof.LiveRegistrySHA, &b.GSS.Proof.RollbackRegistrySHA, &b.GSS.Proof.ExternalSnapshotSHA, &b.Endpoint); err != nil {
 		return b, err
 	}
 	if gen3Digest(b.Body) != b.SHA {
@@ -349,19 +415,30 @@ func loadGen3Approval(ctx context.Context, pool *pgxpool.Pool, w collation.HourW
 	}
 	return b, gen3ManifestMatchesWork(w, b.Manifest)
 }
-func gen3Publish(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b gen3Bundle, dir string) error {
+func gen3Publish(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b gen3Bundle, dir string, proof gen3GSS) error {
+	endpoint, err := gen3Endpoint(ctx, pool, client)
+	if err != nil || endpoint != b.Endpoint {
+		return errors.New("gen3 publication endpoint differs")
+	}
 	var drained bool
 	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE completed_at IS NULL)`).Scan(&drained); err != nil || !drained {
 		return errors.New("gen3 publish requires drained writer intents")
+	}
+	if err := gen3CustodyPreflight(ctx, pool, b.Work.Supersession.PredecessorID); err != nil {
+		return err
 	}
 	if err := gen3PredecessorUnserved(ctx, pool, b.Work.Supersession.PredecessorID); err != nil {
 		return err
 	}
 	g, err := gen3GSSState(ctx, pool)
-	if err != nil || g != b.GSS {
+	if err != nil || !gen3SameBase(g, b.GSS) || proof != b.GSS {
 		return errors.New("gen3 GSS evidence changed")
 	}
-	bound := client.ForCollationRecovery(b.Work.HourID)
+	bound, release, err := client.BeginCollationGen3Publication(ctx, b.Work.HourID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	for _, o := range b.Manifest.Outputs {
 		f, err := verifyGen3Local(filepath.Join(dir, filepath.FromSlash(o.ObjectKey)), o.SizeBytes, o.SHA256)
 		if err != nil {
@@ -376,7 +453,14 @@ func gen3Publish(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b g
 	_, _, err = bound.PutReaderIfAbsentVerified(ctx, collation.ManifestKey(b.Work.BatchID, b.Work.HourID), "application/json", bytes.NewReader(b.Body), int64(len(b.Body)), b.SHA)
 	return err
 }
-func gen3Register(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b gen3Bundle, apply bool) error {
+func gen3Register(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b gen3Bundle, apply bool, proof gen3GSS) error {
+	endpoint, err := gen3Endpoint(ctx, pool, client)
+	if err != nil || endpoint != b.Endpoint {
+		return errors.New("gen3 registration endpoint differs")
+	}
+	if proof != b.GSS {
+		return errors.New("gen3 external live/rollback proof changed")
+	}
 	m := b.Manifest
 	key := collation.ManifestKey(m.BatchID, m.HourID)
 	if _, err := client.VerifyCollationGen3Exact(ctx, key, int64(len(b.Body)), b.SHA); err != nil {
@@ -384,11 +468,14 @@ func gen3Register(ctx context.Context, pool *pgxpool.Pool, client *r2.Client, b 
 	}
 	times := make([]time.Time, len(m.Outputs))
 	for i, o := range m.Outputs {
-		t, err := client.VerifyCollationGen3Exact(ctx, o.ObjectKey, o.SizeBytes, o.SHA256)
+		_, err := client.VerifyCollationGen3Exact(ctx, o.ObjectKey, o.SizeBytes, o.SHA256)
 		if err != nil {
 			return err
 		}
-		times[i] = t
+		// Use the DB clock after successful exact readback, not a predated manifest time.
+		if err := pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&times[i]); err != nil {
+			return err
+		}
 	}
 	joins, splits := 0, 0
 	for _, s := range m.Seams {
@@ -482,6 +569,32 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 		log.Fatal("one exact local gen3 hour worklist required")
 	}
 	w := work[0]
+	if w.Supersession == nil {
+		log.Fatal("exact gen3 predecessor absent")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		log.Fatal(err)
+	}
+	release, err := acquireGen3GSSLock(filepath.Join(home, "stoarama-gss-freeze"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer release()
+	proof, err := gen3ExternalProof(ctx, pool, client, w.Supersession.PredecessorID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	publisher, err := os.ReadFile(filepath.Join(home, "stoarama-gss-freeze", "gss_gen.py"))
+	if err != nil {
+		log.Fatal("GSS publisher unavailable")
+	}
+	publisherSHA := gen3Digest(publisher)
+	if (*apply || command == "gen3-register") && publisherSHA != gen3PublisherSHA {
+		log.Fatal("reviewed GSS dependency-aware publisher not installed")
+	}
+	proof.Proof.ExternalSnapshotSHA = gen3Digest([]byte(proof.Proof.ExternalSnapshotSHA + publisherSHA))
+
 	switch command {
 	case "gen3-approve":
 		if *roster == "" || *ledger == "" || *dir == "" {
@@ -520,7 +633,7 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := gen3Preflight(ctx, pool, client, &b); err != nil {
+		if err := gen3Preflight(ctx, pool, client, &b, proof); err != nil {
 			log.Fatal(err)
 		}
 		if err := installGen3Approval(ctx, pool, b, *apply, *expected); err != nil {
@@ -538,7 +651,7 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 		if err != nil || local.SHA != b.SHA {
 			log.Fatal("local build differs from exact approval")
 		}
-		if err := gen3Publish(ctx, pool, client, b, *dir); err != nil {
+		if err := gen3Publish(ctx, pool, client, b, *dir, proof); err != nil {
 			log.Fatal(err)
 		}
 	case "gen3-register":
@@ -546,7 +659,7 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := gen3Register(ctx, pool, client, b, *apply); err != nil {
+		if err := gen3Register(ctx, pool, client, b, *apply, proof); err != nil {
 			log.Fatal(err)
 		}
 	default:

@@ -112,6 +112,72 @@ def staged(gen):
     return body
 
 
+def assembly_dependencies(reg):
+    # Same public growth.json dependency contract as DeliveryKeepSnapshot:
+    # a canonical numeric output alias is not an assembly, even when it also
+    # has a sha256 file ID. Otherwise every assembly must have exact inputs.
+    files = reg['files']
+    direct = {o['key'] for fid, o in files.items() if re.fullmatch(r'[1-9][0-9]*', fid)}
+    assemblies = {}
+    for fid, o in files.items():
+        if o['key'] in direct:
+            continue
+        if not re.fullmatch(r'sha256:[a-f0-9]{64}', fid) or fid[7:] != o['sha256']:
+            raise RuntimeError('unknown assembly identity')
+        if fid[7:] in assemblies and assemblies[fid[7:]] != o:
+            raise RuntimeError('assembly aliases differ')
+        assemblies[fid[7:]] = o
+    if not assemblies:
+        return []
+    growth = reg['assets']['/public/growth.json']
+    body, etag = get(growth['key'])
+    if (len(body) != growth['size_bytes'] or hashlib.sha256(body).hexdigest() != growth['sha256']
+            or etag.strip('"') != growth['etag'].strip('"')):
+        raise RuntimeError('exact assembly dependency metadata differs')
+    deps, seen = {}, set()
+    for repair in json.loads(body)['repairs']:
+        sha = repair['sha256']
+        if sha not in assemblies:
+            continue
+        o = assemblies[sha]
+        rid, ids = repair['recording_id'], repair['input_ids']
+        if (sha in seen or type(rid) is not int or rid <= 0 or rid != o['recording_id']
+                or repair['size_bytes'] != o['size_bytes'] or not ids or len(ids) != repair['input_parts']
+                or any(type(i) is not int or i <= 0 for i in ids) or len(set(ids)) != len(ids)):
+            raise RuntimeError('assembly dependency identity differs')
+        seen.add(sha)
+        for i in ids:
+            if deps.setdefault(i, rid) != rid:
+                raise RuntimeError('assembly input crosses recordings')
+    if seen != set(assemblies):
+        raise RuntimeError('assembly dependency closure incomplete')
+    return sorted(deps.items())
+
+
+def require_assembly_dependencies(reg, *, add=False):
+    deps = assembly_dependencies(reg)
+    if not deps:
+        return
+    values = ','.join('(%d,%d)' % x for x in deps)
+    # A held assembly's own key is not a hold on EACH of its inputs. Import
+    # them as a single exact additive transaction before staging the registry;
+    # the gen3 reverse guard refuses a superseded predecessor even in replica
+    # mode. Swap/rollback also recheck older staged candidates.
+    missing = ("SELECT count(*) FROM (VALUES " + values + ") d(output_id,recording_id) "
+               "LEFT JOIN recording_collation_outputs o ON o.id=d.output_id "
+               "LEFT JOIN recording_collation_hours h ON h.id=o.collation_hour_id "
+               "LEFT JOIN delivery_keep_output_dependencies k ON k.output_id=d.output_id AND k.recording_id=d.recording_id "
+               "WHERE k.output_id IS NULL OR h.recording_id IS DISTINCT FROM d.recording_id "
+               "OR EXISTS(SELECT 1 FROM recording_collation_hours newer WHERE newer.supersedes_collation_hour_id=h.id)")
+    if add:
+        pg("BEGIN; LOCK TABLE recording_collation_hours IN SHARE MODE NOWAIT; "
+           "INSERT INTO delivery_keep_output_dependencies(output_id,recording_id) VALUES " + values +
+           " ON CONFLICT DO NOTHING; DO $$ BEGIN IF (" + missing + ")<>0 THEN "
+           "RAISE EXCEPTION 'assembly input closure missing or superseded'; END IF; END $$; COMMIT;", write=True)
+    if pg(missing).strip() != '0':
+        raise RuntimeError('assembly input closure missing or superseded')
+
+
 def ledger_windows(path, expected, reg, windows):
     """Bind a reviewed Best-14 ledger's exact bytes to this generation.
 
@@ -237,7 +303,9 @@ def snapshot(allowed):
 
 def verify(gen):
     require_no_pending_write()
-    snapshot({gen: staged(gen)})
+    body=staged(gen)
+    require_assembly_dependencies(registry(body))
+    snapshot({gen: body})
     print('verified both pointers', gen)
 
 
@@ -456,6 +524,7 @@ def rollback(attempt, candidate, parent, *, initialize=None, ledger=None, digest
         return 8
     try:
         bodies = {candidate: staged(candidate), parent: staged(parent)}
+        require_assembly_dependencies(registry(bodies[parent]))
         if registry(bodies[candidate]).get('parent_generation') != parent:
             raise RuntimeError('candidate was not built from expected parent')
         initial = snapshot(bodies)
@@ -501,6 +570,8 @@ def swap(attempt, parent, candidate, *, ledger=None, digest=None):
         return 8
     try:
         bodies = {parent: staged(parent), candidate: staged(candidate)}
+        require_assembly_dependencies(registry(bodies[parent]))
+        require_assembly_dependencies(registry(bodies[candidate]))
         if registry(bodies[candidate]).get('parent_generation') != parent:
             raise RuntimeError('candidate was not built from expected parent')
         # The candidate's reviewed ledger and the pin writer that will record it
@@ -567,6 +638,7 @@ def stage(directory, digest):
     objs = list(reg['files'].values()) + list(reg['assets'].values())
     bad = [o['key'] for o in objs if held.get(o['key']) != (o['etag'].strip('"'), o['size_bytes'])]
     assert not bad, ('unheld objects', len(bad), bad[:3])
+    require_assembly_dependencies(reg,add=True)
     gk = P + '/generations/%s.json' % gen
     if not head(gk):
         s3('put-object', '--bucket', B, '--key', gk, '--body', d + '/registry.json.gz', '--content-type', 'application/gzip', '--if-none-match', '*')

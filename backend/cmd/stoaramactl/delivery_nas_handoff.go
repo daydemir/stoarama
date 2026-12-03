@@ -73,7 +73,8 @@ SELECT jsonb_build_object('bucket','stoarama','object_key',k.object_key,'size_by
  o.nas_relative_path,
  CASE
   WHEN r.account_id<>47 OR r.delivery<>'nas_pull' THEN 'recording is outside NAS delivery on account 47'
-  WHEN h.generation<>2 OR h.status<>'collated' OR o.size_bytes<>k.size_bytes
+  WHEN (h.generation<>2 AND NOT (h.generation=3 AND EXISTS(SELECT 1 FROM collation_gen3_approvals a
+     WHERE a.hour_id=h.hour_id AND a.predecessor_id=h.supersedes_collation_hour_id))) OR h.status<>'collated' OR o.size_bytes<>k.size_bytes
     OR k.sha256 NOT IN ('',o.sha256) OR o.sha256 !~ '^[a-f0-9]{64}$' THEN 'catalog and delivery hold identity differ'
   WHEN EXISTS(SELECT 1 FROM r2_object_retirements t WHERE t.kind='collated' AND t.source_id=o.id)
     THEN 'the R2 object is retired'
@@ -84,7 +85,9 @@ JOIN recording_collation_hours h ON h.id=o.collation_hour_id
 JOIN recordings r ON r.id=h.recording_id
 JOIN picks p ON p.stream_id=r.stream_id
 WHERE k.bucket='stoarama' AND k.kind='video_collated'
- AND (k.object_key LIKE 'joined/goodplus-%' OR k.object_key LIKE 'joined/nightly-collation-v2/%')
+ AND (k.object_key LIKE 'joined/goodplus-%' OR k.object_key LIKE 'joined/nightly-collation-v2/%'
+   OR (h.generation=3 AND k.object_key LIKE 'joined/recovery-keep20-gen3-20261203/%'
+       AND EXISTS(SELECT 1 FROM collation_gen3_approvals a WHERE a.hour_id=h.hour_id AND a.predecessor_id=h.supersedes_collation_hour_id)))
  AND o.start_at<p.we AND o.end_at>p.ws
 ORDER BY k.object_key
 `

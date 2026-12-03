@@ -25,7 +25,7 @@ import (
 // binding and stay gated by their own rows.
 func (c *Client) ForCollationRecovery(hourID string) *Client {
 	bound := *c
-	if strings.HasSuffix(hourID, "__generation-3") {
+	if isGen3Hour(hourID) {
 		bound = *c.strictRepairClient()
 	}
 	bound.collationRecoveryHourID = hourID
@@ -41,8 +41,10 @@ func (c *Client) ForCollationRecovery(hourID string) *Client {
 // read-back or completion failure after one, leaves the intent open for
 // SettleCollationRecoveryIntents.
 func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput, size int64, sha string) (ObjectHead, bool, error) {
+	if isGen3Hour(c.collationRecoveryHourID) {
+		return c.putGen3Recovery(ctx, in, size, sha)
+	}
 	key := aws.ToString(in.Key)
-	gen3 := strings.HasSuffix(c.collationRecoveryHourID, "__generation-3")
 	if c.writerDB == nil {
 		return ObjectHead{}, false, errors.New("collation recovery writes require database admission")
 	}
@@ -61,10 +63,7 @@ func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput
 	finish := func(cause error) error {
 		finishCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		if tag, err := c.writerDB.Exec(finishCtx, `UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1 AND completed_at IS NULL`, operationID); err != nil || (gen3 && tag.RowsAffected() != 1) {
-			if cause == nil {
-				return errors.New("gen3 intent completion not durable")
-			}
+		if _, err := c.writerDB.Exec(finishCtx, `UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1 AND completed_at IS NULL`, operationID); err != nil {
 			return fmt.Errorf("%w; intent retained", cause)
 		}
 		return cause
@@ -83,14 +82,6 @@ func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput
 	// session completes that row.
 	release := func() { _ = wire.Rollback(context.Background()) }
 	created, sent, err := c.headThenPut(ctx, in)
-	// If the wire database transaction was lost during a request, retain
-	// its intent rather than claiming completion.
-	if gen3 && sent {
-		if probeErr := wire.QueryRow(ctx, "SELECT 1").Scan(new(int)); probeErr != nil {
-			release()
-			return ObjectHead{}, false, errors.New("gen3 wire connection lost; intent retained")
-		}
-	}
 	release()
 	if err != nil {
 		if sent {
@@ -105,12 +96,6 @@ func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput
 		}
 		// Our PUT wrote nothing (present, or 412): the key holds other bytes.
 		return ObjectHead{}, false, finish(err)
-	}
-	if gen3 {
-		if err := finish(nil); err != nil {
-			return ObjectHead{}, false, err
-		}
-		return head, created, nil
 	}
 	finishCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -136,12 +121,6 @@ func (c *Client) headThenPut(ctx context.Context, in *s3.PutObjectInput) (create
 		return false, false, fmt.Errorf("collation recovery HEAD %s: %w", key, err)
 	}
 	if _, err := c.s3.PutObject(ctx, in); err != nil {
-		if strings.HasSuffix(c.collationRecoveryHourID, "__generation-3") {
-			if repairHTTPStatus(err, http.StatusPreconditionFailed) {
-				return false, false, nil
-			}
-			return false, true, fmt.Errorf("gen3 PUT ambiguous; intent retained: %w", err)
-		}
 		if isPreconditionFailed(err) {
 			return false, false, nil
 		}
@@ -247,54 +226,7 @@ func (c *Client) recoveryKeyState(ctx context.Context, key string, idents []reco
 	return "foreign", nil
 }
 
-// VerifyCollationGen3Exact proves the requested key's complete bytes without
-// redirects or SDK retry. The returned time is actual post-readback evidence.
-func (c *Client) VerifyCollationGen3Exact(ctx context.Context, key string, n int64, sha string) (time.Time, error) {
-	if _, err := c.strictRepairClient().readBackExact(ctx, key, n, sha); err != nil {
-		return time.Time{}, err
-	}
-	return time.Now().UTC(), nil
-}
+func isGen3Hour(hourID string) bool { return strings.HasSuffix(hourID, "__generation-3") }
 func (c *Client) IsCollationRecoveryFor(hourID string) bool {
 	return c.collationRecoveryHourID == hourID && c.repairRecoveryScopeID == 0
-}
-
-// SettleCollationGen3Intent verifies one exact operation, never absent or
-// unrelated operations. The row lock excludes a live wire transaction.
-func (c *Client) SettleCollationGen3Intent(ctx context.Context, id int64) error {
-	if c.writerDB == nil || id <= 0 {
-		return errors.New("gen3 intent identity required")
-	}
-	tx, err := c.writerDB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.Background())
-	var key, sha string
-	var n int64
-	if err := tx.QueryRow(ctx, `SELECT object_key,size_bytes,sha256 FROM r2_retirement_writer_operations
- WHERE id=$1 AND bucket=$2 AND collation_recovery_hour_id LIKE '%__generation-3' AND completed_at IS NULL
- FOR UPDATE NOWAIT`, id, c.bucket).Scan(&key, &n, &sha); err != nil {
-		return errors.New("gen3 intent missing or active")
-	}
-	if _, err := c.VerifyCollationGen3Exact(ctx, key, n, sha); err != nil {
-		return err
-	}
-	tag, err := tx.Exec(ctx, `UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1 AND completed_at IS NULL`, id)
-	if err != nil || tag.RowsAffected() != 1 {
-		return errors.New("gen3 verified intent completion failed")
-	}
-	return tx.Commit(ctx)
-}
-
-// CollationGen3Absent checks the requested key with no retries or redirects.
-func (c *Client) CollationGen3Absent(ctx context.Context, key string) (bool, error) {
-	_, err := c.strictRepairClient().Head(ctx, key)
-	if repairHTTPStatus(err, http.StatusNotFound) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return false, nil
 }

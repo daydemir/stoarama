@@ -176,6 +176,8 @@ class Record:
     parts: tuple
     source_clips: int = 0
     included_clips: int = 0
+    supersedes_id: int = 0
+    repair_affected: bool = False
 
     def complete(self):
         return bool(self.parts) and len({p.parts for p in self.parts}) == 1 and \
@@ -304,10 +306,11 @@ SELECT h.recording_id, h.local_date, h.delivery_hour, h.id AS hour_row_id, h.hou
      AND q.object_key=o.object_key AND q.sha256=o.sha256 AND q.size_bytes=o.size_bytes
      AND x.bucket='{BUCKET}' AND x.object_key=q.object_key AND x.sha256=q.sha256 AND x.size_bytes=q.size_bytes)) AS retired_collated,
  EXISTS (SELECT 1 FROM r2_retirement_reservations x WHERE x.kind='raw' AND x.source_id=ANY(o.source_clip_ids)) AS reserved_raw_source,
- EXISTS (SELECT 1 FROM r2_inverse_intents i WHERE i.source_id=ANY(o.source_clip_ids)) AS inverse_intent_source
+ EXISTS (SELECT 1 FROM r2_inverse_intents i WHERE i.source_id=ANY(o.source_clip_ids)) AS inverse_intent_source,
+ h.supersedes_collation_hour_id,
+ collation_gen3_target(h.hour_id,h.status,h.source_clip_count-h.included_clip_count) AS repair_affected
 FROM recording_collation_hours h JOIN d USING (recording_id, local_date)
 LEFT JOIN recording_collation_outputs o ON o.collation_hour_id=h.id
-WHERE NOT EXISTS (SELECT 1 FROM recording_collation_hours newer WHERE newer.supersedes_collation_hour_id=h.id)
 ORDER BY 1, 2, 3, 4, o.part;
 """
 
@@ -323,7 +326,7 @@ HOLDS_SQL = "SELECT object_key, etag, size_bytes FROM delivery_keep_holds WHERE 
 EXTRACT_COLUMNS = ('recording_id', 'local_date', 'delivery_hour', 'hour_row_id', 'hour_id', 'batch_id', 'status',
                    'registered_at', 'source_clip_count', 'included_clip_count', 'output_id', 'part', 'parts',
                    'object_key', 'nas_relative_path', 'size_bytes', 'sha256', 'start_at', 'end_at',
-                   'nas_restored', 'recovery_put') + CLOSURE_COLUMNS
+                   'nas_restored', 'recovery_put') + CLOSURE_COLUMNS + ('supersedes_collation_hour_id', 'repair_affected')
 
 
 def flag(v):
@@ -352,7 +355,8 @@ def read_extract(path):
         slot = (int(r['recording_id']), r['local_date'], int(r['delivery_hour']))
         row_id = int(r['hour_row_id'])
         m = (slot, r['hour_id'], r['batch_id'], r['status'], r['registered_at'],
-             int(r['source_clip_count'] or 0), int(r['included_clip_count'] or 0))
+             int(r['source_clip_count'] or 0), int(r['included_clip_count'] or 0),
+             int(r['supersedes_collation_hour_id'] or 0), flag(r['repair_affected']))
         if meta.setdefault(row_id, m) != m:
             raise LedgerError(f'{path}: hour row {row_id} disagrees with itself')
         if r['output_id']:
@@ -361,11 +365,11 @@ def read_extract(path):
                                      part_source(r['batch_id'], r['object_key'], flag(r['nas_restored']), flag(r['recovery_put'])),
                                      any(flag(r[c]) for c in CLOSURE_COLUMNS)))
     out = collections.defaultdict(list)
-    for row_id, (slot, hour_id, batch, status, registered_at, clips, included) in meta.items():
+    for row_id, (slot, hour_id, batch, status, registered_at, clips, included, supersedes, affected) in meta.items():
         parts = tuple(sorted(rows[row_id], key=lambda p: p.part))
         if (status == COLLATED) != bool(parts) or status not in NO_CAPTURE_STATES | {COLLATED}:
             raise LedgerError(f'hour {hour_id}: status {status} with {len(parts)} outputs')
-        out[slot].append(Record(row_id, hour_id, batch, status, registered_at, parts, clips, included))
+        out[slot].append(Record(row_id, hour_id, batch, status, registered_at, parts, clips, included, supersedes, affected))
     return dict(out)
 
 
@@ -594,6 +598,23 @@ def assembly_index(inputs):
     return by_input
 
 
+def effective_records(rs):
+    by_id = {r.row_id: r for r in rs}
+    hidden = set()
+    for r in rs:
+        if not r.supersedes_id:
+            continue
+        p = by_id.get(r.supersedes_id)
+        if (p is None or r.supersedes_id in hidden or p.supersedes_id
+                or r.status != COLLATED or not r.complete()
+                or not r.hour_id.endswith('__generation-3')
+                or not p.hour_id.endswith('__generation-2')
+                or r.source_clips != p.source_clips or r.source_clips != r.included_clips):
+            raise LedgerError(f'invalid effective generation pointer on {r.hour_id}')
+        hidden.add(r.supersedes_id)
+    return [r for r in rs if r.row_id not in hidden]
+
+
 def select(inputs):
     """One Hour per best-14 (recording_id, local_date, delivery_hour)."""
     by_input = assembly_index(inputs)
@@ -602,12 +623,18 @@ def select(inputs):
     for rid, (stream, days) in sorted(inputs.best14.items()):
         for date, codes in days:
             for dh in HOURS:
-                rs = inputs.records.get((rid, date, dh), [])
+                all_records = inputs.records.get((rid, date, dh), [])
+                rs = effective_records(all_records)
+                retired = {r.row_id for r in all_records} - {r.row_id for r in rs}
+                # Retain old parts when validating historical assembly
+                # evidence, but never silently serve a superseded input.
+                if any(p.output_id in by_input for r in all_records if r.row_id in retired for p in r.parts):
+                    raise LedgerError(f'recording {rid} {date} hour {dh}: assembly still uses superseded output')
                 collated = [r for r in rs if r.status == COLLATED]
                 if rs and len(collated) not in (0, len(rs)):
                     raise LedgerError(f'recording {rid} {date} hour {dh}: collated and no-capture records together')
                 if not collated:
-                    hours.append(Hour(rid, stream, date, dh, captured=not rs and codes[dh - 1] != '.',
+                    hours.append(Hour(rid, stream, date, dh, captured=(not rs and codes[dh - 1] != '.') or any(r.repair_affected and r.status == 'quarantine_only' for r in rs),
                                       record=rs[0] if rs else None))
                     continue
                 cands = []

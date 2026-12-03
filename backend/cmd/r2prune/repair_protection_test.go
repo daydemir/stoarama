@@ -16,7 +16,7 @@ func TestExactRepairProtectionRejectsStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if proof.permits([]string{"joined/recovery-keep20-gen3-20261203/objects/a.mp4"}) == nil || proof.permits([]string{"repaired/a"}) == nil || proof.permits([]string{"repaired/c"}) != nil {
+	if proof.permits([]string{"joined/recovery-keep20pad-20261202/objects/a.mp4"}) == nil || proof.permits([]string{"joined/recovery-keep20-gen3-20261203/objects/a.mp4"}) == nil || proof.permits([]string{"repaired/a"}) == nil || proof.permits([]string{"repaired/c"}) != nil {
 		t.Fatal("exact key hold not enforced")
 	}
 	for _, x := range []struct {

@@ -670,12 +670,25 @@ the two newly repaired failed rows reconciled from their exact independently
 verified receipts in a separate snapshot; never change the original SQLite
 ledger. Use existing PG* and R2 credentials strictly on Jelly. No credentials
 move to another host. Prove the GSS owner has paused pin movement and roster
-and hold import while approvals and registrations are in progress. The
-approval carries the actual current live/rollback load and index digest; a
-changed pin or load refuses registration. Before each approval, confirm no
-conflicting NAS copy/cleanup permit work and zero open writer intents, and
-review actual key/path collision and retirement checks. Unknown or changed
-proof stops. The deployed r2prune/ xdel lanes remain frozen until independently
+and hold import while approvals and registrations are in progress. Each
+approval, publish and registration takes Jelly's actual generation.lock,
+refuses an unresolved generation-transition.json, reads complete exact
+current/live and rollback registries and their growth/assembly dependencies
+with the API's existing registry validator, compares live/rollback hashes
+and sizes to the completed DB index, and checks every old output ID, key
+and byte alias. The approval binds that snapshot digest, the old registered
+part roster and the owner publisher's exact file SHA. The new dependency-aware
+gss_gen.py must be installed with an independent GSS-owner review after 0318,
+before any actual approve/publish/register. A pre-migration read-only dry-run
+may prove the old publisher, but the new publisher changes the proof digest:
+repeat the actual dry-run and obtain GO for that exact digest. Stage atomically
+imports assembly input holds before publishing a registry; swap/rollback
+refuse missing or superseded inputs. No prior staged candidate is silently
+reused. Changed pin, roster, registry, pending publication or custody proof
+refuses registration. Approval and registration also take the existing
+nonblocking day-lane, retirement, owner-keep and exclusive writer locks
+and SHARE NOWAIT locks on copy/cleanup/handoff/restore tables and recheck
+exact conflicting work. Unknown or changed proof stops. The deployed r2prune/ xdel lanes remain frozen until independently
 reviewed proof includes the permanent gen3 prefix and exact repair key holds.
 
 1. `collation-v2 gen3-plan --roster <pinned-tsv> --repair-ledger <snapshot>
@@ -689,34 +702,47 @@ reviewed proof includes the permanent gen3 prefix and exact repair key holds.
    --repair-ledger <snapshot>` re-plans and proves exact local bytes, dependency
    state and fresh batch/key/path identity. Read-only before the migration;
    it prints the manifest and approval digest. The approved per-hour roster
-   is the attempt: after GO and migrated schema, repeat with `--apply
+   is the attempt: after GO, migrated schema, GSS-owner publisher install
+   and freshly reviewed dry-run, repeat with `--apply
    --approval-sha256 <reviewed-digest>`. Existing gen2 predecessors are sealed
-   and the new fixed recovery prefix/keys are held before any upload.
+   and both the new fixed recovery prefix/keys and historical predecessor
+   keys are held before any upload. The old keep20 batch prefix was already
+   permanently held by 0262; the new owner keep prefix also reaches direct
+   r2prune's protection path.
 3. `gen3-publish --worklist <hour> --local-dir <local-dir> --apply` reads the
-   immutable approval, prehashes files, uses one conditional checksum-bound
-   PUT under the exact recovery scope, and full readback. No broad settlement
+   immutable approval, prehashes files, holds one pinned exclusive writer
+   session for the whole hour, commits each exact intent and its wire marker
+   separately, then uses one conditional checksum-bound PUT and full readback. No broad settlement
    or retries of ambiguous writes. `gen3-settle --intent-id N --apply` verifies
-   only a single exact extant object; an attempted but absent write remains
-   open. Never hand-edit the intent ledger. An unresolved intent stops work.
+   only a single exact extant object, or strict absence when no durable wire
+   marker exists; an attempted but absent write remains open. Never hand-edit the intent ledger. An unresolved intent stops work.
 4. `gen3-register --worklist <hour>` reads back every byte of manifest and
    every part. It exercises the complete transaction and rolls back unless
    `--apply`. After reviewed dry-run, register with `--apply`; DB checks the
    exact predecessor pointer, source union, immutable output roster, current
    generation dependencies and actual post-readback timestamps. The deferred
-   constraint requires all approved output rows in the same commit.
+   constraint independently compares every actual output row to the exact
+   approved roster and requires all parts in the same commit, including
+   replica-mode inserts. Verification timestamps use the DB clock after
+   successful full readback.
 5. Ordinary account and NAS copy readers select generation 3 only after that
    complete commit. Both old output and new output bytes/receipts persist
    under distinct NAS names; physical byte metrics intentionally count both.
-   Coverage uses the effective predecessor pointer for GSS, but historical
-   quarantine evidence for the pinned best-14 ranking does not change.
+   Coverage uses the effective predecessor pointer for GSS only at selection;
+   historical records remain available for assembly validation. The exact 19
+   repair-affected quarantine hours count as captured/incomplete in the next
+   reviewed publication, not no capture. Historical quarantine evidence for
+   the pinned best-14 ranking does not change.
    Existing NAS copy/ACK custody, no-source-deletion and safe swap rules
-   remain unchanged. GSS handoff remains gen2-only until a separate reviewed
-   GSS publication; do not relabel quarantine-only before that publication.
+   remain unchanged. GSS handoff admits only exact approved gen3 parts with
+   ordinary delivery hold, exact readback and custody predicates. Do not
+   publish the relabel or gen3 GSS page without the separate reviewed public
+   rollout and its regression gate.
 
 The reverse hold guards exclude a concurrent or later serving dependency on
-the old output; a GSS stage may have committed earlier hold chunks (safe:
-extra protection), but a refused import cannot complete its registry stage
-or serve unheld content. The DB registration holds the actual hold, source
+the old output. A GSS stage may have committed earlier asset hold chunks
+(safe: extra protection), but a refused complete assembly-input transaction
+cannot stage or publish that registry. The DB registration holds the actual hold, source
 roster and pin tables in SHARE mode and a non-blocking roster lock, so no
 phantom live/rollback dependency can be admitted between the check and
 registration. Source and old-part protection evidence is retained.

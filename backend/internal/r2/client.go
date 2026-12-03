@@ -48,6 +48,7 @@ type Client struct {
 	// fence (migration 0262).
 	collationRecoveryHourID string
 	repairRecoveryScopeID   int64
+	gen3WriterConn          *pgxpool.Conn
 }
 
 type Config struct {

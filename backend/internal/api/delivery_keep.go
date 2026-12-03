@@ -78,23 +78,38 @@ type DeliveryKeepStore interface {
 // path contract used by the serving API, including supporting assets and both
 // current and generation-pinned registry objects. Never infer a keep prefix.
 func ReadPublicDeliveryKeep(ctx context.Context, store DeliveryKeepStore) (DeliveryKeepSnapshot, error) {
-	return readPublicDeliveryKeep(ctx, store, false)
+	return readPublicDeliveryKeep(ctx, store, false, "")
 }
 
 // ReadPublicDeliveryKeepWithLinks adds each former URL to the checked snapshot
 // for the delivery NAS file-list export.
 func ReadPublicDeliveryKeepWithLinks(ctx context.Context, store DeliveryKeepStore) (DeliveryKeepSnapshot, error) {
-	return readPublicDeliveryKeep(ctx, store, true)
+	return readPublicDeliveryKeep(ctx, store, true, "")
 }
 
-func readPublicDeliveryKeep(ctx context.Context, store DeliveryKeepStore, includeLinks bool) (DeliveryKeepSnapshot, error) {
+// ReadPinnedDeliveryKeep checks a specific immutable public registry including
+// every direct file and assembly input. Used for live/rollback exclusion.
+func ReadPinnedDeliveryKeep(ctx context.Context, store DeliveryKeepStore, generation string) (DeliveryKeepSnapshot, error) {
+	if len(generation) != 32 || strings.ToLower(generation) != generation {
+		return DeliveryKeepSnapshot{}, errors.New("invalid pinned delivery generation")
+	}
+	if _, err := hex.DecodeString(generation); err != nil {
+		return DeliveryKeepSnapshot{}, errors.New("invalid pinned delivery generation")
+	}
+	return readPublicDeliveryKeep(ctx, store, false, generation)
+}
+func readPublicDeliveryKeep(ctx context.Context, store DeliveryKeepStore, includeLinks bool, pinnedGeneration string) (DeliveryKeepSnapshot, error) {
 	out := DeliveryKeepSnapshot{Objects: map[string]DeliveryKeepIdentity{}}
 	if includeLinks {
 		out.PublicFiles = map[string][]DeliveryPublicFile{}
 	}
 	const registryPointer = globalDeliveryPrefix + "public/current.json"
 	var current *globalDeliveryRegistry
-	for _, key := range []string{registryPointer, ""} {
+	registryKeys := []string{registryPointer, ""}
+	if pinnedGeneration != "" {
+		registryKeys = []string{globalDeliveryPrefix + "public/generations/" + pinnedGeneration + ".json"}
+	}
+	for _, key := range registryKeys {
 		if key == "" {
 			key = globalDeliveryPrefix + "public/generations/" + current.Generation + ".json"
 		}
@@ -119,6 +134,10 @@ func readPublicDeliveryKeep(ctx context.Context, store DeliveryKeepStore, includ
 		if json.Unmarshal(decoded, &registry) != nil || validateGlobalDeliveryRegistry(&registry) != nil || !registry.PublicDelivery || registry.SelectionScope != "available" || len(registry.Generation) != 32 {
 			return out, errors.New("delivery registry invalid")
 		}
+		if pinnedGeneration != "" && registry.Generation != pinnedGeneration {
+			return out, errors.New("pinned delivery registry generation differs")
+		}
+		out.PublicGeneration = registry.Generation
 		if current != nil {
 			a, _ := json.Marshal(current)
 			b, _ := json.Marshal(registry)

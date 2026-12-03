@@ -45,7 +45,7 @@ func (p repairScopeProof) permits(keys []string) error {
 		return errors.New("direct R2 deletion requires the complete reviewed repair protection export")
 	}
 	for _, key := range keys {
-		if strings.HasPrefix(key, "joined/recovery-keep20-gen3-20261203/") {
+		if strings.HasPrefix(key, "joined/recovery-keep20-gen3-20261203/") || strings.HasPrefix(key, "joined/recovery-keep20pad-20261202/") {
 			return errors.New("direct R2 deletion refused: permanent gen3 scope")
 		}
 		if p.keys[key] {

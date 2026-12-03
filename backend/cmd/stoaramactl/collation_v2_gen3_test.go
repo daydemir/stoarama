@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daydemir/stoarama/backend/internal/api"
 	"github.com/daydemir/stoarama/backend/internal/collation"
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/daydemir/stoarama/backend/internal/r2"
@@ -88,8 +89,8 @@ func TestGen3Supersession(t *testing.T) {
 	// Never override production pins: this isolated schema uses a two-source
 	// synthetic predecessor, while the separate test proves the production roster.
 	exec(`CREATE OR REPLACE FUNCTION collation_gen3_target(h text,s text,n int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT h='recovery-keep20pad-20261202__recording-31__date-2026-11-01__hour-01__generation-2' AND s='collated' AND n=1 $$`)
-	original := collation.Clip{ClipID: 1, RecordingID: 31, JobID: 1, Bucket: "stoarama", ObjectKey: "managed/acct-47/fixture/1.mp4", SizeBytes: 8, SHA256: repairTestSHA([]byte("original")), StartUTC: start, EndUTC: start.Add(time.Minute)}
-	safe := collation.Clip{ClipID: 5038, RecordingID: 31, JobID: 1, Bucket: "stoarama", ObjectKey: "managed/acct-47/fixture/5038.mp4", SizeBytes: 8, SHA256: repairTestSHA([]byte("old-safe")), StartUTC: start.Add(time.Minute), EndUTC: start.Add(2 * time.Minute)}
+	original := collation.Clip{ClipID: 1, RecordingID: 31, JobID: 0, Bucket: "stoarama", ObjectKey: "managed/acct-47/fixture/1.mp4", SizeBytes: 8, SHA256: repairTestSHA([]byte("original")), StartUTC: start, EndUTC: start.Add(time.Minute)}
+	safe := collation.Clip{ClipID: 5038, RecordingID: 31, JobID: 0, Bucket: "stoarama", ObjectKey: "managed/acct-47/fixture/5038.mp4", SizeBytes: 8, SHA256: repairTestSHA([]byte("old-safe")), StartUTC: start.Add(time.Minute), EndUTC: start.Add(2 * time.Minute)}
 	oldW := collation.HourWork{BatchID: gen3OldBatch, HourID: oldHour, RecordingID: 31, LocalDate: "2026-11-01", DeliveryHour: 1, Timezone: "Asia/Seoul", ScheduledStart: start, ScheduledEnd: start.Add(time.Hour)}
 	verification := collation.Verification{PayloadChainMatches: true, VideoTimingMatches: true, EdgeDecodeOK: true}
 	oldSHA := repairTestSHA([]byte("old output"))
@@ -98,6 +99,9 @@ func TestGen3Supersession(t *testing.T) {
 	broken.KnownBroken = true
 	oldM := collation.HourManifest{SchemaVersion: 1, Generation: 2, PolicyVersion: collation.PolicyVersion, SeamPolicy: collation.DefaultSeamPolicy(), Status: collation.StatusCollated, BatchID: oldW.BatchID, HourID: oldW.HourID, RecordingID: 31, LocalDate: oldW.LocalDate, DeliveryHour: 1, Timezone: oldW.Timezone, ScheduledStart: oldW.ScheduledStart, ScheduledEnd: oldW.ScheduledEnd, MediaTool: "fixture",
 		Clips: []collation.ClipDisposition{{Clip: broken, Disposition: "quarantined", Reason: "known_unplayable_no_moov"}, {Clip: safe, Disposition: "included", Part: 1}}, Outputs: []collation.Output{oldPart}}
+	// The full migration contains real historical delivery dependency IDs
+	// (including 1). Use an unused synthetic output-id range.
+	exec("SELECT setval(pg_get_serial_sequence('recording_collation_outputs','id'),9000000000)")
 	oldB, _ := json.Marshal(oldM)
 	if err := insertCollationHour(ctx, pool, oldW, oldM, collation.ManifestKey(oldW.BatchID, oldW.HourID), oldB); err != nil {
 		t.Fatal(err)
@@ -147,7 +151,11 @@ func TestGen3Supersession(t *testing.T) {
 	exec("INSERT INTO repair_recovery_closed DEFAULT VALUES")
 	// Install a complete synthetic GSS roster, using the ordinary persisted
 	// registry/roster evidence rather than bypassing its insertion triggers.
-	live, rollback := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	var live string
+	if err := pool.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin").Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	rollback := strings.Repeat("b", 32)
 	gens := []string{live, rollback}
 	gsha := strings.Repeat("c", 64)
 	objects := map[string]any{}
@@ -160,11 +168,11 @@ func TestGen3Supersession(t *testing.T) {
 	cs, _ := json.Marshal(counts)
 	exec(`INSERT INTO nas_cleanup_gss_generation_indexes(generations_sha256,generations,objects,expected) VALUES($1,$2,$3::jsonb,$4::jsonb)`, gsha, gens, string(ob), string(cs))
 	exec(`INSERT INTO nas_cleanup_gss_roster_loads(roster_sha256,generations_sha256,live_generation,rollback_generation,counts,rows_expected,rows_loaded,clips,added) VALUES($1,$2,$3,$4,$5::jsonb,2,2,2,0)`, strings.Repeat("e", 64), gsha, live, rollback, string(cs))
-	exec(`UPDATE gss_public_generation_pin SET generation=$1`, live)
 	gss, err := gen3GSSState(ctx, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
+	gss.Proof = gen3RegistryProof{LiveRegistrySHA: strings.Repeat("d", 64), RollbackRegistrySHA: strings.Repeat("d", 64), ExternalSnapshotSHA: strings.Repeat("e", 64)}
 
 	fixed := original
 	fixed.ObjectKey = "repaired/" + original.ObjectKey
@@ -220,7 +228,7 @@ func TestGen3Supersession(t *testing.T) {
 	if err := os.WriteFile(local, body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := gen3Preflight(ctx, pool, client, &b); err != nil {
+	if err := gen3Preflight(ctx, pool, client, &b, gss); err != nil {
 		t.Fatal(err)
 	}
 	// Wrong source union, output proof, incorrect predecessor fail independently of CLI.
@@ -251,12 +259,37 @@ func TestGen3Supersession(t *testing.T) {
 	}
 	// Old seal, held exact new bytes and no adjacent day admission.
 	check(`SELECT r2_owner_keep_held('stoarama',$1)`, true, key)
+	check(`SELECT r2_owner_keep_held('stoarama',$1)`, true, oldPart.ObjectKey)
 	check(`SELECT collation_v2_recovery_write('stoarama',$1,$2,$3,$4)`, true, w.HourID, m.Outputs[0].ObjectKey, m.Outputs[0].SizeBytes, m.Outputs[0].SHA256)
 	check(`SELECT collation_v2_recovery_write('stoarama',$1,$2,$3,$4)`, false, w.HourID, m.Outputs[0].ObjectKey, m.Outputs[0].SizeBytes, strings.Repeat("9", 64))
 	refuse(`INSERT INTO collation_v2_recovery_scope(batch_id,recording_id,local_date,reason) VALUES($1,31,'2026-11-01','not allowed')`, w.BatchID)
 	refuse(`UPDATE recording_collation_hours SET status='gap_only' WHERE id=$1`, predecessor)
 	refuse(`INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,end_at,source_clip_ids,r2_verified_at)
  SELECT $1,2,2,$2,'fixture/other.mp4',10,$3,$4,$5,ARRAY[1]::bigint[],now()`, predecessor, collation.ObjectKey(gen3OldBatch, strings.Repeat("f", 64)), strings.Repeat("f", 64), start, start.Add(time.Minute))
+	// A replica-mode caller can bypass a generic FK before the parent exists,
+	// but the deferred gen3 constraint independently proves all actual parts.
+	forged, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forged.Exec(ctx, "SET LOCAL session_replication_role=replica"); err != nil {
+		t.Fatal(err)
+	}
+	const forgedID int64 = 9100000000
+	for i := 1; i <= 2; i++ {
+		if _, err := forged.Exec(ctx, `INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,end_at,source_clip_ids,r2_verified_at)
+   VALUES($1,$2,2,$3,$4,10,$5,$6,$7,ARRAY[1]::bigint[],clock_timestamp())`, forgedID, i, collation.ObjectKey(w.BatchID, strings.Repeat("a", 64)), fmt.Sprintf("fixture/forged%d.mp4", i), strings.Repeat("a", 64), start, start.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertForged := strings.Replace(insertHour, "(hour_id,batch_id", "(id,hour_id,batch_id", 1)
+	insertForged = strings.Replace(insertForged, "VALUES($1,", "VALUES(9100000000,$1,", 1)
+	if _, err := forged.Exec(ctx, insertForged, w.HourID, w.BatchID, predecessor, key, b.SHA, b.Body); err != nil {
+		t.Fatal(err)
+	}
+	if err := forged.Commit(ctx); err == nil {
+		t.Fatal("replica forged output roster committed")
+	}
 	// A bare gen3 hour is rejected at transaction commit, not exposed to readers.
 	refuse(insertHour, w.HourID, w.BatchID, predecessor, key, b.SHA, b.Body)
 	// Ambiguous provider response must retain exactly one open intent;
@@ -265,20 +298,21 @@ func TestGen3Supersession(t *testing.T) {
 	fake.mu.Lock()
 	fake.fail[first.ObjectKey] = true
 	fake.mu.Unlock()
-	if err := gen3Publish(ctx, pool, client, b, dir); err == nil {
+	if err := gen3Publish(ctx, pool, client, b, dir, b.GSS); err == nil {
 		t.Fatal("ambiguous PUT passed")
 	}
 	var op int64
 	if err := pool.QueryRow(ctx, `SELECT id FROM r2_retirement_writer_operations WHERE object_key=$1 AND completed_at IS NULL`, first.ObjectKey).Scan(&op); err != nil {
 		t.Fatal(err)
 	}
-	if err := gen3Publish(ctx, pool, client, b, dir); err == nil {
+	if err := gen3Publish(ctx, pool, client, b, dir, b.GSS); err == nil {
 		t.Fatal("ambiguous retry passed")
 	}
 	var settled int
 	if err := pool.QueryRow(ctx, `SELECT collation_v2_recovery_settle('stoarama',$1)`, first.ObjectKey).Scan(&settled); err != nil || settled != 0 {
 		t.Fatal(settled, err)
 	}
+	refuse(`UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1`, op)
 	if err := client.SettleCollationGen3Intent(ctx, op); err == nil {
 		t.Fatal("attempted but absent intent settled")
 	}
@@ -295,7 +329,7 @@ func TestGen3Supersession(t *testing.T) {
 	if err := client.SettleCollationGen3Intent(ctx, op); err != nil {
 		t.Fatal(err)
 	}
-	if err := gen3Publish(ctx, pool, client, b, dir); err != nil {
+	if err := gen3Publish(ctx, pool, client, b, dir, b.GSS); err != nil {
 		t.Fatal(err)
 	}
 	fake.mu.Lock()
@@ -311,15 +345,33 @@ func TestGen3Supersession(t *testing.T) {
 	if _, err := dep.Exec(ctx, `INSERT INTO delivery_keep_output_dependencies(output_id,recording_id) VALUES($1,31)`, oldOutput); err != nil {
 		t.Fatal(err)
 	}
-	if err := gen3Register(ctx, pool, client, b, true); err == nil {
+	if err := gen3Register(ctx, pool, client, b, true, b.GSS); err == nil {
 		t.Fatal("registration crossed live dependency import")
 	}
 	dep.Rollback(ctx)
-	if err := gen3Register(ctx, pool, client, b, false); err != nil {
+	day, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := day.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gen3Register(ctx, pool, client, b, true, b.GSS); err == nil {
+		t.Fatal("registration crossed active day permit lock")
+	}
+	day.Rollback(ctx)
+	// Live catalog drift after approval is not a license to cover different
+	// raw bytes under the same clip ID. Only exact restoration is accepted.
+	exec("UPDATE recording_clips SET sha256=$1 WHERE id=5038", strings.Repeat("9", 64))
+	if err := gen3Register(ctx, pool, client, b, true, b.GSS); err == nil {
+		t.Fatal("changed original catalog identity accepted")
+	}
+	exec("UPDATE recording_clips SET sha256=$1 WHERE id=5038", safe.SHA256)
+	if err := gen3Register(ctx, pool, client, b, false, b.GSS); err != nil {
 		t.Fatal(err)
 	}
 	check(`SELECT EXISTS(SELECT 1 FROM recording_collation_hours WHERE hour_id=$1)`, false, w.HourID)
-	if err := gen3Register(ctx, pool, client, b, true); err != nil {
+	if err := gen3Register(ctx, pool, client, b, true, b.GSS); err != nil {
 		t.Fatal(err)
 	}
 	check(`SELECT EXISTS(SELECT 1 FROM recording_collation_hours WHERE id=$1)`, true, predecessor)
@@ -330,6 +382,18 @@ func TestGen3Supersession(t *testing.T) {
 	if err != nil || effective[1].hourID != w.HourID || effective[1].supersession == nil || len(effective[1].restore.Outputs) != 2 {
 		t.Fatal(effective, err)
 	}
+	var newOutput int64
+	if err := pool.QueryRow(ctx, `SELECT o.id FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id WHERE h.hour_id=$1 AND o.part=1`, w.HourID).Scan(&newOutput); err != nil {
+		t.Fatal(err)
+	}
+	part := m.Outputs[0]
+	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind,sha256,relative_path) VALUES('stoarama',$1,'fixture', $2,31,'video_collated',$3,$4)`, part.ObjectKey, part.SizeBytes, part.SHA256, part.NASRelativePath)
+	handoffSQL := `INSERT INTO delivery_nas_handoff_outputs(output_id,recording_id,roster_sha256,picks_sha256,bucket,object_key,etag,size_bytes,sha256,nas_relative_path)
+ VALUES($1,31,repeat('a',64),repeat('b',64),'stoarama',$2,'fixture',$3,$4,$5)`
+	refuse(handoffSQL, newOutput, part.ObjectKey, part.SizeBytes, part.SHA256, "different/path")
+	exec(handoffSQL, newOutput, part.ObjectKey, part.SizeBytes, part.SHA256, part.NASRelativePath)
+	exec(`INSERT INTO delivery_nas_handoff_mounts(roster_sha256,device,inode) VALUES(repeat('a',64),1,1)`)
+	check(`SELECT EXISTS(SELECT 1 FROM delivery_nas_handoff_copyable WHERE output_id=$1)`, true, newOutput)
 	// Restore source validation keeps exact repaired identity and refuses old raw.
 	ledger := map[int64]clipRepair{1: {status: repairDone, originalSHA: original.SHA256, key: fixed.ObjectKey, size: fixed.SizeBytes, sha: fixed.SHA256}}
 	if _, err := restoreClips(effective[1].clips, []collation.Clip{original, safe}, ledger); err != nil {
@@ -337,5 +401,58 @@ func TestGen3Supersession(t *testing.T) {
 	}
 	if _, err := restoreClips([]collation.Clip{original}, []collation.Clip{original, safe}, ledger); err == nil {
 		t.Fatal("old raw source substituted")
+	}
+}
+
+func TestGen3ExternalRegistryAndMutex(t *testing.T) {
+	root := t.TempDir()
+	if _, err := acquireGen3GSSLock(root); err == nil {
+		t.Fatal("missing actual publisher lock accepted")
+	}
+	if err := os.WriteFile(filepath.Join(root, "generation.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	release, err := acquireGen3GSSLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireGen3GSSLock(root); err == nil {
+		t.Fatal("concurrent publisher accepted")
+	}
+	release()
+	state := map[string]any{"attempt": strings.Repeat("a", 32), "parent": strings.Repeat("b", 32), "candidate": strings.Repeat("c", 32), "pending": "current"}
+	body, _ := json.Marshal(state)
+	if err := os.WriteFile(filepath.Join(root, "generation-transition.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireGen3GSSLock(root); err == nil {
+		t.Fatal("pending external write accepted")
+	}
+	state["pending"] = nil
+	body, _ = json.Marshal(state)
+	if err := os.WriteFile(filepath.Join(root, "generation-transition.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	release, err = acquireGen3GSSLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	parts := []gen3OldPart{{ID: 9, Key: "joined/old.mp4", SHA: strings.Repeat("a", 64), Size: 12}}
+	snap := api.DeliveryKeepSnapshot{Objects: map[string]api.DeliveryKeepIdentity{"joined/assembly.mp4": {Key: "joined/assembly.mp4", SHA256: strings.Repeat("b", 64), Size: 99}}, OutputDependencies: map[int64]int64{9: 31}}
+	if err := gen3RegistryExcludesParts(snap, parts); err == nil {
+		t.Fatal("indirect assembly dependency accepted")
+	}
+	snap.OutputDependencies = map[int64]int64{}
+	if err := gen3RegistryExcludesParts(snap, parts); err != nil {
+		t.Fatal(err)
+	}
+	snap.Objects["aliased"] = api.DeliveryKeepIdentity{Key: "aliased", SHA256: parts[0].SHA, Size: parts[0].Size}
+	if err := gen3RegistryExcludesParts(snap, parts); err == nil {
+		t.Fatal("same bytes alias accepted")
+	}
+	publisher, err := os.ReadFile("../../../ops/jelly/gss-generation/gss_gen.py")
+	if err != nil || gen3Digest(publisher) != gen3PublisherSHA {
+		t.Fatal("reviewed publisher pin differs", err)
 	}
 }
