@@ -169,13 +169,21 @@ BEGIN
 END $$;
 
 CREATE FUNCTION collation_gen3_source_check(p recording_collation_hours,m jsonb) RETURNS bigint[] LANGUAGE plpgsql AS $$
-DECLARE old_ids bigint[]; new_ids bigint[]; c jsonb; clip recording_clips; r repair_recovery_scope; oldclip jsonb;
+DECLARE old_ids bigint[]; new_ids bigint[]; live_ids bigint[]; c jsonb; clip recording_clips; r repair_recovery_scope; oldclip jsonb;
 BEGIN
+ -- Row locks alone cannot exclude a newly inserted clip in the scheduled
+ -- hour. Take the catalog's write-conflicting SHARE lock NOWAIT, then
+ -- repeat the same scheduled-hour membership predicate as the planner.
+ LOCK TABLE recording_clips IN SHARE MODE NOWAIT;
  SELECT array_agg((x->'clip'->>'clip_id')::bigint ORDER BY (x->'clip'->>'clip_id')::bigint)
  INTO old_ids FROM jsonb_array_elements(p.manifest->'clips') x;
  SELECT array_agg((x->'clip'->>'clip_id')::bigint ORDER BY (x->'clip'->>'clip_id')::bigint)
  INTO new_ids FROM jsonb_array_elements(m->'clips') x;
- IF old_ids IS NULL OR old_ids IS DISTINCT FROM new_ids OR cardinality(old_ids)<>p.source_clip_count
+ SELECT array_agg(id ORDER BY id) INTO live_ids FROM recording_clips
+ WHERE recording_id=p.recording_id
+ AND clip_start_at>=(p.manifest->>'scheduled_start_utc')::timestamptz
+ AND clip_start_at<(p.manifest->>'scheduled_end_utc')::timestamptz;
+ IF old_ids IS NULL OR old_ids IS DISTINCT FROM new_ids OR old_ids IS DISTINCT FROM live_ids OR cardinality(old_ids)<>p.source_clip_count
  OR cardinality(old_ids)<>(SELECT count(DISTINCT i) FROM unnest(old_ids) i)
  THEN RAISE EXCEPTION 'gen3 full predecessor source set differs'; END IF;
  FOR c IN SELECT value FROM jsonb_array_elements(m->'clips') LOOP
@@ -396,6 +404,8 @@ BEGIN
    OR EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE completed_at IS NULL)
    THEN RAISE EXCEPTION 'gen3 registration not admitted'; END IF;
   SELECT * INTO STRICT a FROM collation_gen3_approvals WHERE hour_id=NEW.hour_id;
+  IF NOT EXISTS(SELECT 1 FROM r2_retirement_writer_fences f WHERE f.bucket='stoarama' AND f.endpoint_sha256=a.endpoint_sha256)
+   THEN RAISE EXCEPTION 'gen3 registration exact endpoint fence changed'; END IF;
   SELECT * INTO STRICT p FROM recording_collation_hours WHERE id=a.predecessor_id;
   PERFORM collation_gen3_custody_check(p);
   PERFORM collation_gen3_source_check(p,a.manifest);

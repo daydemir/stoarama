@@ -81,7 +81,9 @@ func TestGen3Supersession(t *testing.T) {
  VALUES(31,47,1,'gen3','https://example.invalid','* * * * *','Asia/Seoul','paused',78,now())`)
 	start := time.Date(2026, 10, 31, 23, 0, 0, 0, time.UTC)
 	exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,fire_at,clip_start_at,clip_end_at,display_path)
- SELECT i,31,1,'https://example.invalid','stoarama','managed/acct-47/fixture/'||i||'.mp4',8,'fixture',$1,$2,$2,$2::timestamptz+interval '1 minute','fixture/'||i||'.mp4' FROM generate_series(1,5037)i`, repairTestSHA([]byte("original")), start)
+ SELECT i,31,1,'https://example.invalid','stoarama','managed/acct-47/fixture/'||i||'.mp4',8,'fixture',$1,
+ at,at,at+interval '1 minute','fixture/'||i||'.mp4' FROM generate_series(1,5037)i
+ CROSS JOIN LATERAL (SELECT $2::timestamptz+CASE WHEN i=1 THEN interval '0 seconds' ELSE interval '1 day' END AS at) t`, repairTestSHA([]byte("original")), start)
 	exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,fire_at,clip_start_at,clip_end_at,display_path)
  VALUES(5038,31,1,'https://example.invalid','stoarama','managed/acct-47/fixture/5038.mp4',8,'fixture',$1,$2,$2,$2::timestamptz+interval '1 minute','fixture/5038.mp4')`, repairTestSHA([]byte("old-safe")), start.Add(time.Minute))
 	oldHour, _ := collation.HourIDFor(gen3OldBatch, 31, "2026-11-01", 1)
@@ -367,6 +369,22 @@ func TestGen3Supersession(t *testing.T) {
 		t.Fatal("changed original catalog identity accepted")
 	}
 	exec("UPDATE recording_clips SET sha256=$1 WHERE id=5038", safe.SHA256)
+	// A clip that enters the hour AFTER approval is a membership change,
+	// not valid coverage. The full live catalog set must be rechecked.
+	exec("UPDATE recording_clips SET clip_start_at=$1,clip_end_at=$2 WHERE id=2", start.Add(2*time.Minute), start.Add(3*time.Minute))
+	if err := gen3Register(ctx, pool, client, b, true, b.GSS); err == nil {
+		t.Fatal("new scheduled-hour member accepted")
+	}
+	exec("UPDATE recording_clips SET clip_start_at=$1,clip_end_at=$2 WHERE id=2", start.Add(24*time.Hour), start.Add(24*time.Hour+time.Minute))
+	// Existing writer session on a wrong endpoint may not send anything.
+	wrong, err := r2.New(ctx, r2.Config{WriterDB: pool, AccessKey: "fixture", SecretKey: "fixture", Bucket: "stoarama", Endpoint: "https://wrong.example.invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gen3Register(ctx, pool, wrong, b, true, b.GSS); err == nil {
+		t.Fatal("wrong endpoint accepted")
+	}
+
 	if err := gen3Register(ctx, pool, client, b, false, b.GSS); err != nil {
 		t.Fatal(err)
 	}
