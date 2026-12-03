@@ -42,7 +42,7 @@ PUT_ATTEMPT_LINE = re.compile(
 
 VERIFY_ATTEMPT_LINE = re.compile(
     r"\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} repair_verify_attempt "
-    r"intent_id=([1-9][0-9]*) check=([1-9][0-9]*) attempt=([123]) phase=(head|get) "
+    r"intent_id=([1-9][0-9]*) check=([1-9][0-9]*) attempt=([12345]) phase=(head|get) "
     r"class=(ok|absent|timeout|connection_reset|http_5xx|http_403|get_404|identity_changed|redirect|mismatch|other) "
     r"elapsed_ms=([0-9]+)"
 )

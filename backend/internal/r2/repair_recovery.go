@@ -119,9 +119,11 @@ func completeRepairIntent(conn *pgxpool.Conn, op int64) error {
 const (
 	repairMaxAttempts     = 3
 	repairAttemptTimeout  = 2 * time.Minute
-	repairReadbackTimeout = 90 * time.Second
-	repairVerifyAttempts  = 3
-	repairVerifyBudget    = repairVerifyAttempts*repairReadbackTimeout + 3*time.Second
+	repairReadbackTimeout = 20 * time.Second
+	repairVerifyAttempts  = 5
+	// Preserve the reviewed total verification deadline and durable PUT
+	// reserve, while giving a stalled connection a shorter lifetime.
+	repairVerifyBudget = 273 * time.Second
 	// Reserve one full PUT and both possible checks before committing a
 	// durable attempt. Do not spend an attempt on an exhausted CLI budget.
 	repairWriteReserve = repairAttemptTimeout + 2*repairVerifyBudget + 5*time.Second
@@ -233,6 +235,10 @@ func transientRepairVerification(class repairVerifyClass) bool {
 // Changed identity, missing GET, redirects, mismatches and other errors
 // stop; a transient read failure never grants another PUT by itself.
 func (c *Client) repairDestinationExact(ctx context.Context, key string, size int64, sha string, op int64, checkNumber int) (ObjectHead, bool, error) {
+	transport, ok := c.deleteTransport.(*http.Transport)
+	if !ok || transport == nil {
+		return ObjectHead{}, false, errors.New("repair verification transport cannot isolate connections")
+	}
 	budget, cancelBudget := context.WithTimeout(ctx, repairVerifyBudget)
 	defer cancelBudget()
 	var head ObjectHead
@@ -241,7 +247,18 @@ func (c *Client) repairDestinationExact(ctx context.Context, key string, size in
 		if budget.Err() != nil {
 			break
 		}
+		// A fresh transport has no shared connection pool with the prior
+		// attempt or PUT. Do not reuse even this attempt's idle connection.
+		isolated := transport.Clone()
+		isolated.DisableKeepAlives = true
+		bound := *c
+		bound.deleteTransport = isolated
+		strict := bound.strictRepairClient()
 		read, cancel := context.WithTimeout(budget, repairReadbackTimeout)
+		cleanup := func() {
+			cancel()
+			isolated.CloseIdleConnections()
+		}
 		report := func(phase repairVerifyPhase, err error, start time.Time) repairVerifyClass {
 			class := classifyRepairVerification(phase, err)
 			log.Printf("repair_verify_attempt intent_id=%d check=%d attempt=%d phase=%s class=%s elapsed_ms=%d", op, checkNumber, attempt, phase, class, time.Since(start).Milliseconds())
@@ -250,13 +267,13 @@ func (c *Client) repairDestinationExact(ctx context.Context, key string, size in
 		var class repairVerifyClass
 		if !pinned {
 			start := time.Now()
-			h, err := c.Head(read, key)
+			h, err := strict.Head(read, key)
 			if err == nil && (h.ETag == "" || h.SizeBytes != size) {
 				err = errImmutableMismatch
 			}
 			class = report(verifyHead, err, start)
 			if class == verifyAbsent {
-				cancel()
+				cleanup()
 				return ObjectHead{}, true, nil
 			}
 			if err == nil {
@@ -266,14 +283,14 @@ func (c *Client) repairDestinationExact(ctx context.Context, key string, size in
 		}
 		if pinned {
 			start := time.Now()
-			h, err := c.readBackHeadExact(read, key, head, size, sha)
+			h, err := strict.readBackHeadExact(read, key, head, size, sha)
 			class = report(verifyGet, err, start)
 			if err == nil {
-				cancel()
+				cleanup()
 				return h, false, nil
 			}
 		}
-		cancel()
+		cleanup()
 		if !transientRepairVerification(class) || attempt == repairVerifyAttempts {
 			break
 		}

@@ -513,8 +513,9 @@ backoff and a fresh check. A 404 does **not** prove a preceding PUT cannot
 land late; identical conditional writes cannot overwrite it. Present
 different bytes, changed identity, redirects, forbidden or missing GET,
 lost DB session, or an exhausted intent remain stopped. Strict read-only
-verification may retry timeout, connection reset or HTTP 5xx up to three
-attempts within a total per-check and unchanged overall CLI deadline.
+verification may retry timeout, connection reset or HTTP 5xx up to five
+20-second attempts, each on an isolated transport without connection reuse.
+The total 273-second per-check and 16-minute CLI deadlines stay unchanged.
 An attempt marker is not committed unless the remaining CLI budget reserves
 a full PUT and both possible verification checks. After a successful HEAD, all retries use the same pinned ETag/version; failed GET
 is never absence and never grants another PUT. Keep the attempt history and
