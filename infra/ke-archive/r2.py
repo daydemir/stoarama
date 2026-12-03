@@ -16,8 +16,8 @@ already live; the worker sends and receives bytes over SSH only. Python 3.9, std
                         staged object. The URLs go to stdout only, never to argv, logs or files.
 
 Writes go only under PREFIX and never replace an object. There is no delete.
-Exit 3 means the source object is absent or changed (deterministic); other
-non-zero exits are transient.
+Exit 3 means the source object is absent or changed (deterministic); exit 4
+means a staged identity/guard contradiction (HALT); other non-zero exits are transient.
 """
 from __future__ import annotations
 
@@ -43,10 +43,27 @@ BUCKET = 'stoarama'
 UNSIGNED = 'UNSIGNED-PAYLOAD'
 CHUNK = 1 << 20
 EXIT_SOURCE = 3
+EXIT_CONTRADICTION = 4
 
 
 class SourceGone(Exception):
     pass
+
+
+class StageContradiction(RuntimeError):
+    """A staged object or create guard contradicted an exact identity, never a transport retry."""
+
+
+def staged_identity(size: int, sha: str, md5: str) -> dict:
+    return dict(size_bytes=size, etag=md5, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode(),
+                metadata_sha256=sha)
+
+
+def require_identity(key: str, got: dict | None, want: dict) -> None:
+    if got != want:
+        # Report fixed field names, never arbitrary provider header contents.
+        fields = [k for k, v in want.items() if got is None or got.get(k) != v]
+        raise StageContradiction(f'{key}: stored identity differs ({", ".join(fields)})')
 
 
 def quote(s: str, safe: str = '-_.~') -> str:
@@ -139,7 +156,7 @@ class HashingReader:
         b = self.raw.read(min(n, CHUNK))
         self.n += len(b)
         if self.n > self.size:
-            raise ValueError('body longer than declared')
+            raise StageContradiction('PUT stream longer than declared')
         if not b and self.n < self.size:
             raise ValueError('body shorter than declared')
         self.sha.update(b)
@@ -186,15 +203,36 @@ class Client:
         conn.request(method, target, body=body, headers=h)
         return conn.getresponse()
 
+    def staged_request(self, method: str, key: str, **kwargs) -> http.client.HTTPResponse:
+        """One authenticated request: malformed HTTP is not a transport hiccup."""
+        try:
+            r = self.request(method, key, **kwargs)
+        except OSError:  # includes RemoteDisconnected; keep transport failures transient
+            raise
+        except http.client.HTTPException:
+            raise StageContradiction(f'{key}: malformed {method} response') from None
+        if r.headers.defects:
+            r.close()
+            raise StageContradiction(f'{key}: malformed {method} headers')
+        return r
+
     def head(self, key: str) -> dict | None:
-        r = self.request('HEAD', key, headers={'x-amz-checksum-mode': 'ENABLED'})
-        r.read()
-        if r.status == 404:
-            return None
-        if r.status != 200:
-            raise RuntimeError(f'HEAD {key}: HTTP {r.status}')
-        return dict(size_bytes=int(r.getheader('content-length')), etag=r.getheader('etag', '').strip('"'),
-                    checksum_sha256=r.getheader('x-amz-checksum-sha256'), metadata_sha256=r.getheader('x-amz-meta-sha256'))
+        with self.staged_request('HEAD', key, headers={'x-amz-checksum-mode': 'ENABLED'}) as r:
+            if r.status == 404:
+                r.read()
+                return None
+            if r.status != 200:
+                exc = StageContradiction if 200 <= r.status < 300 or r.status in (400, 403, 412) else RuntimeError
+                raise exc(f'HEAD {key}: HTTP {r.status}')
+            length, etag = r.getheader('Content-Length'), r.getheader('ETag')
+            if (not re.fullmatch(r'[0-9]{1,16}', length or '') or
+                    not re.fullmatch(r'"[0-9a-f]{32}"', etag or '') or
+                    r.getheader('Transfer-Encoding') is not None or r.getheader('Content-Range') is not None):
+                raise StageContradiction(f'{key}: malformed HEAD identity')
+            r.read()
+            return dict(size_bytes=int(length), etag=etag[1:-1],
+                        checksum_sha256=r.getheader('x-amz-checksum-sha256'),
+                        metadata_sha256=r.getheader('x-amz-meta-sha256'))
 
     def get(self, key: str, etag: str, sink) -> None:
         r = self.request('GET', key, headers={'if-match': f'"{etag}"'})
@@ -208,39 +246,70 @@ class Client:
 
     def put_create_only(self, key: str, size: int, sha: str, md5: str, content_type: str, stream) -> dict:
         """Create key from stream, or accept an existing key whose identity is exactly this one."""
-        want = dict(size_bytes=size, etag=md5, checksum_sha256=base64.b64encode(bytes.fromhex(sha)).decode(),
-                    metadata_sha256=sha)
+        # Validate the create guard even if an existing key means no PUT is needed.
+        try:
+            headers = create_headers(key, size, sha, content_type)
+            if not re.fullmatch(r'[0-9a-f]{64}', sha) or not re.fullmatch(r'[0-9a-f]{32}', md5):
+                raise ValueError('invalid digest')
+        except (SystemExit, ValueError):
+            raise StageContradiction('invalid staged create guard') from None
+        want = staged_identity(size, sha, md5)
         existing = self.head(key)
         created = existing is None
         if created:
             body = HashingReader(stream, size)
-            r = self.request('PUT', key, headers=create_headers(key, size, sha, content_type), body=body, length=size)
-            r.read()
-            if (body.n, body.sha.hexdigest(), body.md5.hexdigest()) != (size, sha, md5):
-                raise RuntimeError('streamed body differs from its declared identity')
-            if r.status == 412:
+            try:
+                with self.staged_request('PUT', key, headers=headers, body=body, length=size) as r:
+                    status = r.status
+                    if status in (400, 403, 404):
+                        raise StageContradiction(f'PUT {key}: HTTP {status}')
+                    r.read()
+            finally:
+                # A fully consumed wrong local stream is a contradiction even
+                # if the connection then dropped before the PUT response.
+                if body.n == size and (body.sha.hexdigest(), body.md5.hexdigest()) != (sha, md5):
+                    raise StageContradiction(f'{key}: streamed PUT body differs from its declared identity')
+            if body.n < size:
+                raise RuntimeError(f'{key}: incomplete PUT stream {body.n}/{size} B')
+            if status == 412:
                 created = False
-            elif r.status != 200:
-                raise RuntimeError(f'PUT {key}: HTTP {r.status}')
+            elif status != 200:
+                raise RuntimeError(f'PUT {key}: HTTP {status}')
             existing = self.head(key)
-        if existing != want:
-            raise SystemExit(f'{key}: stored identity {existing} differs from {want}')
+        require_identity(key, existing, want)
         return dict(self.readback(key, size, sha, md5), created=created)
 
     def readback(self, key: str, size: int, sha: str, md5: str) -> dict:
-        h = hashlib.sha256()
-        n = 0
-
-        def sink(b):
-            nonlocal n
-            h.update(b)
-            n += len(b)
-        self.get(key, md5, sink)
-        if (n, h.hexdigest()) != (size, sha):
-            raise RuntimeError(f'read-back of {key} refused: {n}/{size} B, SHA match {h.hexdigest() == sha}')
+        """One exact conditional GET. A short body is transient; a contradiction is not."""
+        h, n = hashlib.sha256(), 0
+        want = staged_identity(size, sha, md5)
+        with self.staged_request('GET', key, headers={'if-match': f'"{md5}"'}) as r:
+            if r.status != 200:
+                exc = RuntimeError if 500 <= r.status < 600 else StageContradiction
+                raise exc(f'GET {key}: HTTP {r.status}')
+            length = r.getheader('Content-Length')
+            if (not re.fullmatch(r'[0-9]{1,16}', length or '') or int(length) != size or
+                    r.getheader('ETag') != f'"{md5}"' or r.getheader('Transfer-Encoding') is not None or
+                    r.getheader('Content-Range') is not None):
+                raise StageContradiction(f'{key}: read-back response identity differs')
+            # GET need not return these HEAD fields, but if it does they cannot contradict.
+            for header, field in (('x-amz-checksum-sha256', 'checksum_sha256'), ('x-amz-meta-sha256', 'metadata_sha256')):
+                value = r.getheader(header)
+                if value is not None and value != want[field]:
+                    raise StageContradiction(f'{key}: read-back {field} differs')
+            for b in iter(lambda: r.read(CHUNK), b''):
+                h.update(b)
+                n += len(b)
+                if n > size:
+                    raise StageContradiction(f'{key}: read-back exceeds expected size ({n}/{size} B)')
+        if n < size:
+            raise RuntimeError(f'{key}: incomplete read-back {n}/{size} B')
+        if h.hexdigest() != sha:
+            raise StageContradiction(f'{key}: full read-back SHA-256 differs (got {h.hexdigest()}, expected {sha})')
+        # The independent HEAD after the full GET must still agree on all fields.
         head = self.head(key)
-        return dict(key=key, size_bytes=n, sha256=sha, etag=head['etag'], checksum_sha256=head['checksum_sha256'],
-                    metadata_sha256=head['metadata_sha256'], verified_by='Jelly HEAD + streamed full GET')
+        require_identity(key, head, want)
+        return dict(key=key, sha256=sha, **head, verified_by='Jelly HEAD + streamed full GET')
 
     def list_keys(self, prefix: str) -> list:
         keys, token = [], None
@@ -279,12 +348,17 @@ def main(argv: list) -> int:
             return EXIT_SOURCE
         sys.stdout.buffer.flush()
         return 0
-    if cmd == 'put':
-        key, size, sha, md5, content_type = argv[1:]
-        print(json.dumps(c.put_create_only(key, int(size), sha, md5, content_type, sys.stdin.buffer), sort_keys=True))
-        return 0
-    if cmd == 'head':
-        print(json.dumps(c.head(staged_key(argv[1])), sort_keys=True))
+    if cmd in ('put', 'head'):
+        try:
+            if cmd == 'put':
+                key, size, sha, md5, content_type = argv[1:]
+                result = c.put_create_only(key, int(size), sha, md5, content_type, sys.stdin.buffer)
+            else:
+                result = c.head(staged_key(argv[1]))
+        except StageContradiction as e:
+            print(e, file=sys.stderr)
+            return EXIT_CONTRADICTION
+        print(json.dumps(result, sort_keys=True))
         return 0
     if cmd == 'presign':
         req = json.load(sys.stdin)
