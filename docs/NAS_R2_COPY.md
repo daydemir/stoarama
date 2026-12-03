@@ -137,6 +137,38 @@ for this boot's successful heartbeat and stable install so a pre-heartbeat
 retained receipt is acknowledged. A counts-only partial still
 halts the existing lane for reconciliation, and no R2 deletion is authorized.
 
+The background raw inventory uses the same durable local journal for a
+directory work queue and each exact completed visit. Linked sidecars and
+unmatched files are processed together in their directory; a restart resumes
+pending directories, then compares saved directory-entry identities without
+rereading unchanged sidecars or rehashing media. Final metadata confirmation
+starts fresh after a reboot (a previously checked prefix may have changed),
+but durable directory visits and payload hashes survive. It reprocesses
+changed directories (including additions, replacements and removals) and
+newer live observations, even if the namespace returned to the same names.
+Newer live observations stay individually timestamped and are never relabelled
+as scan-generation evidence. A stale buffered observation cannot overwrite
+a newer live receipt; pending live receipts are flushed in a bounded ordered
+sweep before completion, so continuous copy does not require a quiet gap.
+Directory and leaf access is anchored to no-follow descriptors, with mount
+and directory identity checked before observation batches and checkpoints.
+Symlinks are never traversed; linked media at a symlink
+is a mismatch, unmatched links stay outside the regular-file dataset.
+Checkpoints are bound to the generation and pass marker; a legacy rollback
+pass starts a fresh generation but reuses exact existing hashes. Each G row
+retains its exact upload-ack token so a legacy startup cannot consume an
+unacknowledged checkpointed observation as live. Copy publication snapshots
+its live token at the write, never a subsequently retagged scan row. Retained
+copy scratch names and vanished unmatched names are not inventory media.
+Directory checkpoint and the last observation batch
+commit together. Only a complete,
+zero-skip scan on the same mounted root may infer unseen rows missing; each
+directory's listing time protects newer live delivery observations. Existing
+hash timestamps still describe when bytes were actually verified. While a
+copy batch/legacy task is active, inventory yields about nine times each
+metadata or payload read's duration; it remains cancellable and resumes normal
+pace between copies. Cleanup priority and copy's own readback are unchanged.
+
 The NAS writes a no-follow resumable private partial, checks each range's
 Content-Range/ETag, verifies whole-file SHA/size, fsyncs and hardlinks the final
 without overwriting it. It hashes the committed file again, creates its normal

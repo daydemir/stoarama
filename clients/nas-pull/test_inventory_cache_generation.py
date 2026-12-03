@@ -15,6 +15,10 @@ pull = base.pull
 
 class InventoryGenerationCacheTests(unittest.TestCase):
     def setUp(self):
+        mounted = mock.patch.object(pull, "inventory_scan_root",
+            side_effect=lambda root: (root.stat().st_dev, root.stat().st_ino, "test-mount"))
+        mounted.start()
+        self.addCleanup(mounted.stop)
         disk = mock.patch.object(pull, "inventory_scratch_backing_fd",
             side_effect=lambda root, fd, device, mount_id: pull.InventoryScratchBacking(device, pull.InventoryScratchFilesystem.EXT4, mount_id))
         disk.start()
