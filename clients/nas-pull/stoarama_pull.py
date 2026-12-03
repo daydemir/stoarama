@@ -1355,6 +1355,7 @@ class Inventory:
             )
             added_columns = {
                 "scan_pass": "TEXT NOT NULL DEFAULT ''",
+                "scan_ack": "TEXT NOT NULL DEFAULT ''",
                 "file_ctime_ns": "INTEGER NOT NULL DEFAULT 0",
                 "file_inode": "INTEGER NOT NULL DEFAULT 0",
                 "file_device": "INTEGER NOT NULL DEFAULT 0",
@@ -1478,7 +1479,7 @@ class Inventory:
             return self.db.execute(
                 """SELECT clip_id,recording_id,relative_path,size_bytes,sha256,state,
                           verified_at,file_mtime_ns,client_updated_at,file_ctime_ns,file_inode,file_device,
-                          sidecar_relative_path,sidecar_size_bytes,sidecar_sha256
+                          sidecar_relative_path,sidecar_size_bytes,sidecar_sha256,seen_generation
                    FROM files WHERE %s ORDER BY clip_id LIMIT ?""" % where,
                 tuple(params) + (limit,),
             ).fetchall()
@@ -1503,10 +1504,21 @@ class Inventory:
     def _mark_clean(self, rows):
         with self.lock:
             self.db.executemany(
-                "UPDATE files SET dirty=0 WHERE clip_id=? AND client_updated_at=?",
-                [(row[0], row[8]) for row in rows],
+                """UPDATE files SET dirty=0,scan_ack=CASE WHEN seen_generation GLOB 'scan-*'
+                     THEN seen_generation||':'||client_updated_at ELSE '' END
+                   WHERE clip_id=? AND client_updated_at=? AND seen_generation=?""",
+                [(row[0], row[8], row[15]) for row in rows],
             )
             self.db.commit()
+
+    def record_copy_proof(self, clip, info, payload):
+        # Snapshot the actual live token in the same transaction as publication.
+        # A later scan may retag it; the old live request cannot clear that G token.
+        with self.lock:
+            self._upsert(clip, "present", utc_now_precise(), info.st_mtime_ns,
+                         file_identity=(info.st_ctime_ns, info.st_ino, info.st_dev),
+                         sidecar_evidence=(clip["relative_path"] + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
+            return self._rows("clip_id=? AND seen_generation='live'", (int(clip["clip_id"]),), 1)[0]
 
     def sync_clip_ids(self, cfg, clip_ids, generation="live"):
         if not clip_ids:
@@ -1596,7 +1608,7 @@ class Inventory:
                 return
             with self.lock:
                 rows = self.db.execute(
-                    f"""SELECT relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at
+                    f"""SELECT relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at,seen_generation
                        FROM unmatched_files
                        WHERE dirty=1 AND {scope} AND relative_path>? AND relative_path<=?
                          AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*'
@@ -1618,8 +1630,10 @@ class Inventory:
                 return
             with self.lock:
                 self.db.executemany(
-                    "UPDATE unmatched_files SET dirty=0 WHERE relative_path=? AND client_updated_at=?",
-                    [(row[0], row[5]) for row in rows],
+                    """UPDATE unmatched_files SET dirty=0,scan_ack=CASE WHEN seen_generation GLOB 'scan-*'
+                         THEN seen_generation||':'||client_updated_at ELSE '' END
+                       WHERE relative_path=? AND client_updated_at=? AND seen_generation=?""",
+                    [(row[0], row[5], row[6]) for row in rows],
                 )
                 self.db.commit()
             after_path = rows[-1][0]
@@ -1646,7 +1660,7 @@ class Inventory:
             return generation, started_at
         return None
 
-    def _linked_scan_row_is_current(self, clip, generation, scan_pass, path, sidecar_evidence, pending=None, directory_fd=None):
+    def _linked_scan_row_is_current(self, clip, generation, scan_pass, path, sidecar_evidence, pending=None, directory_fd=None, observation_cutoff=None):
         # NAS I/O must never hold the receipt journal mutex.
         query = """SELECT recording_id,relative_path,size_bytes,sha256,state,file_mtime_ns,seen_generation,
                           file_ctime_ns,file_inode,file_device,sidecar_relative_path,sidecar_size_bytes,sidecar_sha256,
@@ -1655,7 +1669,7 @@ class Inventory:
         params = (int(clip["clip_id"]),)
         with self.lock:
             row = self.db.execute(query, params).fetchone()
-        if row is None:
+        if row is None or (observation_cutoff is not None and row[16] > observation_cutoff):
             return False
         different_generation = row[6] != generation
         if different_generation:
@@ -1864,51 +1878,43 @@ class Inventory:
                 sidecar_relative = str(sidecar.relative_to(cfg.output_dir))
                 sidecar_evidence = (sidecar_relative, len(sidecar_bytes), hashlib.sha256(sidecar_bytes).hexdigest())
                 known_paths.add(scan_pass + "/" + str(relative))
-                self._retire_unmatched_linked_path(str(relative), generation, scan_pass, pending, observed_at)
-                observed_at = utc_now_precise()
+                file_pending = []
                 try:
                     stat = inventory_paced_read(stop_event, inventory_file_stat, path, directory_fd)
                 except FileNotFoundError:
                     stat = None
                 if stat is not None and not stat_module.S_ISREG(stat.st_mode):
-                    # A symlink is not regular media in this dataset. Preserve
-                    # an exact linked identity as mismatch, never hash its target.
-                    self._upsert(clip, "mismatch", None, 0, generation, pending=pending,
+                    # Never hash a linked symlink or non-regular target.
+                    self._upsert(clip, "mismatch", None, 0, generation, pending=file_pending,
                                  scan_pass=scan_pass, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
-                    scanned += 1
-                    if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                        require_visit()
-                        self._publish_scan_batch(cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending)
-                    continue
-                if inventory_paced_read(stop_event, self._linked_scan_row_is_current, clip, generation, scan_pass, path, sidecar_evidence, pending, directory_fd):
-                    scanned += 1
-                    if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                        require_visit()
-                        self._publish_scan_batch(
-                            cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending,
-                        )
-                    continue
-                if stat is not None:
-                    try:
-                        actual_size, actual_sha, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True, directory_fd=directory_fd)
-                    except FileNotFoundError:
+                elif not inventory_paced_read(stop_event, self._linked_scan_row_is_current, clip, generation, scan_pass,
+                                             path, sidecar_evidence, file_pending, directory_fd, observed_at):
+                    if stat is not None:
+                        try:
+                            actual_size, actual_sha, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True, directory_fd=directory_fd)
+                        except FileNotFoundError:
+                            state, verified_at, mtime_ns = "missing", None, 0
+                            identity = (0, 0, 0)
+                        except FileChangedDuringHash:
+                            inventory_require_sidecar(sidecar, directory_fd, _sidecar_stat)
+                            self._upsert(
+                                clip, "mismatch", None, 0, generation, pending=pending,
+                                scan_pass=scan_pass, file_identity=(0, 0, 0), observation_cutoff=observed_at,
+                            )
+                            raise
+                        else:
+                            state = "present" if actual_size == expected_size and actual_sha == expected_sha else "mismatch"
+                            verified_at = utc_now_precise() if state == "present" else None
+                            mtime_ns = stat.st_mtime_ns
+                            identity = (stat.st_ctime_ns, stat.st_ino, stat.st_dev)
+                    else:
                         state, verified_at, mtime_ns = "missing", None, 0
                         identity = (0, 0, 0)
-                    except FileChangedDuringHash:
-                        self._upsert(
-                            clip, "mismatch", None, 0, generation, pending=pending,
-                            scan_pass=scan_pass, file_identity=(0, 0, 0), observation_cutoff=observed_at,
-                        )
-                        raise
-                    else:
-                        state = "present" if actual_size == expected_size and actual_sha == expected_sha else "mismatch"
-                        verified_at = utc_now_precise() if state == "present" else None
-                        mtime_ns = stat.st_mtime_ns
-                        identity = (stat.st_ctime_ns, stat.st_ino, stat.st_dev)
-                else:
-                    state, verified_at, mtime_ns = "missing", None, 0
-                    identity = (0, 0, 0)
-                self._upsert(clip, state, verified_at, mtime_ns, generation, pending=pending, scan_pass=scan_pass, file_identity=identity, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
+                    self._upsert(clip, state, verified_at, mtime_ns, generation, pending=file_pending, scan_pass=scan_pass,
+                                 file_identity=identity, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
+                inventory_paced_read(stop_event, inventory_require_sidecar, sidecar, directory_fd, _sidecar_stat)
+                self._retire_unmatched_linked_path(str(relative), generation, scan_pass, file_pending, observed_at)
+                pending.extend(file_pending)
                 scanned += 1
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
                     require_visit()
@@ -1945,6 +1951,7 @@ class Inventory:
             try:
                 if (path.name.endswith(".stoarama.json")
                         or re.fullmatch(r".+\.part-\d+", path.name)
+                        or re.fullmatch(r"\..+\.r2-copy(?:-sidecar)?-[1-9][0-9]*\.part", path.name)
                         or re.fullmatch(r"\..+\.invalid-\d+-\d+", path.name)):
                     continue
                 relative = str(path.relative_to(cfg.output_dir))
@@ -1984,6 +1991,8 @@ class Inventory:
                     )
                 if cfg.inventory_scan_delay_ms:
                     stop_event.wait(cfg.inventory_scan_delay_ms / 1000.0)
+            except FileNotFoundError:
+                continue
             except InventoryScanStopped:
                 require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
@@ -2026,8 +2035,13 @@ class Inventory:
                     "scan_checkpoint": generation + ":" + pass_started_at,
                     "scan_rows_visited": "0", "scan_rows_skipped": "0", "scan_skip_reasons": "{}"}
             if not checkpointed:
-                # A fresh tree, changed root, or rollback invalidates visit authority.
-                # Keep a compatible generation but re-observe every row in it.
+                # A legacy pass may have consumed the old generation's dirty
+                # tokens under a live envelope. Re-observe into a fresh G;
+                # exact file fingerprints still reuse their payload hashes.
+                if resumed is not None and not root_changed:
+                    started_at = pass_started_at
+                    generation = "scan-%s-%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), os.urandom(4).hex())
+                    meta["scan_checkpoint"] = generation + ":" + pass_started_at
                 walk_started_at = pass_started_at
                 init.extend((("DELETE FROM inventory_scan_dirs", ()),
                              ("INSERT INTO inventory_scan_dirs(path) VALUES('')", ())))
@@ -2043,6 +2057,8 @@ class Inventory:
                 # metadata-only confirmation cannot: a checked prefix could
                 # have changed while the process was down.
                 init.append(("UPDATE inventory_scan_dirs SET checked=0", ()))
+                for table in ("files", "unmatched_files"):
+                    init.append((f"UPDATE {table} SET dirty=1 WHERE seen_generation=? AND scan_ack<>seen_generation||':'||client_updated_at", (generation,)))
                 # A legacy rollback may have written live observations before
                 # its inventory worker began a pass (and thus before changing
                 # scan_pass_started_at). Reconcile those exact recent paths too.
@@ -20561,8 +20577,19 @@ def inventory_cached_stat(path, descriptor):
     return None
 
 
+def inventory_require_sidecar(path, descriptor, observed):
+    try:
+        current = inventory_file_stat(path, descriptor)
+    except FileNotFoundError as exc:
+        raise FileChangedDuringHash("sidecar disappeared during media observation") from exc
+    if certification_identity(current) != certification_identity(observed):
+        raise FileChangedDuringHash("sidecar changed during media observation")
+
+
 def inventory_sidecar_bytes(path, descriptor):
-    return stable_regular_file_bytes(path.name, 1024 * 1024, descriptor)
+    body, observed = stable_regular_file_bytes(path.name, 1024 * 1024, descriptor)
+    inventory_require_sidecar(path, descriptor, observed)
+    return body, observed
 
 
 def inventory_scan_directory(root, relative, descriptor):
@@ -56377,10 +56404,7 @@ def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
                 result["stitch_receipt"] = dict(relative_path=item["relative_path"], sha256=item["sha256"],
                                                 size_bytes=size, identity=identity, fsynced=True)
             else:
-                inventory._upsert(task["clip"], "present", utc_now_precise(), info.st_mtime_ns,
-                                  file_identity=(info.st_ctime_ns, info.st_ino, info.st_dev),
-                                  sidecar_evidence=(item["relative_path"] + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
-                rows = inventory._rows("dirty=1 AND clip_id=?", (item["source_id"],), 1)
+                rows = [inventory.record_copy_proof(task["clip"], info, payload)]
                 control.request_json(R2CopyControlOperation.INVENTORY, "/account/connections/inventory", timeout=R2_COPY_TIMEOUT, body={
                     "generation": "live", "dataset_schema": INVENTORY_DATASET_SCHEMA,
                     "root_exclusions": list(INVENTORY_ROOT_EXCLUSIONS), "complete": False, "files": inventory._reports(rows)})
@@ -56946,6 +56970,7 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
             # new lease supersedes this one, so even a cut batch drains first.
             r2_fast_copy_drain(pending, workers, cut)
         try:
+            raw_proofs = []
             for future, task in pending.items():
                 item = task["item"]
                 result = {"id": task["id"], "token": task["token"]}
@@ -56955,9 +56980,7 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
                     if cleanup_identity(current) != cleanup_identity(info):
                         raise R2CopyBlocked(R2CopyBlockReason.PATH)
                     if item["kind"] == "raw":
-                        inventory._upsert(task["clip"], "present", utc_now_precise(), info.st_mtime_ns,
-                                          file_identity=(info.st_ctime_ns, info.st_ino, info.st_dev),
-                                          sidecar_evidence=(item["relative_path"] + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
+                        raw_proofs.append(inventory.record_copy_proof(task["clip"], info, payload))
                     else:
                         result["delivery_receipt"] = dict(relative_path=item["relative_path"], sha256=item["sha256"],
                             size_bytes=item["size_bytes"], identity=list(cleanup_identity(info)), fsynced=True)
@@ -56984,9 +57007,8 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
             if completed:
                 try:
                     free = r2_copy_resources(cfg, runtime, needed=16 * R2_COPY_RANGE)
-                    ids = tuple(task["item"]["source_id"] for task in completed.values() if task["item"]["kind"] == "raw")
-                    if ids:
-                        rows = inventory._rows("clip_id IN (%s)" % ",".join("?" for _ in ids), ids, len(ids))
+                    if raw_proofs:
+                        rows = raw_proofs
                         cleanup_timed(stats, "inventory_ms", control.request_json,
                                       R2CopyControlOperation.INVENTORY, "/account/connections/inventory",
                                       body={"generation": "live", "dataset_schema": INVENTORY_DATASET_SCHEMA,

@@ -155,7 +155,12 @@ and directory identity checked before observation batches and checkpoints.
 Symlinks are never traversed; linked media at a symlink
 is a mismatch, unmatched links stay outside the regular-file dataset.
 Checkpoints are bound to the generation and pass marker; a legacy rollback
-invalidates them. Directory checkpoint and the last observation batch
+pass starts a fresh generation but reuses exact existing hashes. Each G row
+retains its exact upload-ack token so a legacy startup cannot consume an
+unacknowledged checkpointed observation as live. Copy publication snapshots
+its live token at the write, never a subsequently retagged scan row. Retained
+copy scratch names and vanished unmatched names are not inventory media.
+Directory checkpoint and the last observation batch
 commit together. Only a complete,
 zero-skip scan on the same mounted root may infer unseen rows missing; each
 directory's listing time protects newer live delivery observations. Existing

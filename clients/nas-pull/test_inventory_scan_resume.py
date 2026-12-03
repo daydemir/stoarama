@@ -1,5 +1,6 @@
 """Synthetic resume/cursor and copy-pacing regression tests (no NAS or API writes)."""
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -193,8 +194,9 @@ class InventoryScanResumeTests(unittest.TestCase):
                 self.reboot()
                 self.inventory.full_scan(self.cfg, threading.Event())
                 self.assertEqual(self.states(), {1: "present", 2: "present"})
-                self.assertEqual(dict(self.inventory.db.execute("SELECT clip_id,seen_generation FROM files")), {1: generation, 2: generation})
-                self.assertEqual(self.completed()[-1]["generation"], generation)
+                fresh = self.completed()[-1]["generation"]
+                self.assertNotEqual(fresh, generation)
+                self.assertEqual(dict(self.inventory.db.execute("SELECT clip_id,seen_generation FROM files")), {1: fresh, 2: fresh})
                 self.pages.clear()
 
     def live(self, ident, relative):
@@ -492,6 +494,93 @@ class InventoryScanResumeTests(unittest.TestCase):
         self.assertIn((generation, 1), reported)
         self.assertIn((generation, 2), reported)
         self.assertNotIn(("live", 1), reported)
+
+    def test_legacy_startup_consumed_dirty_scan_token_is_republished(self):
+        self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("a")
+        generation = self.inventory.summary()["generation"]
+        # Legacy startup publishes this G row under a live envelope, then
+        # clears dirty without changing the checkpoint marker.
+        self.inventory.db.execute("UPDATE files SET dirty=0 WHERE clip_id=1")
+        self.inventory.db.commit()
+        self.reboot()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.completed()[-1]["generation"], generation)
+        self.assertTrue(any(page["generation"] == generation and any(row["clip_id"] == 1 for row in page.get("files", ()))
+                            for page in self.pages))
+        self.assertEqual(self.inventory.db.execute("SELECT dirty,scan_ack=seen_generation||':'||client_updated_at FROM files WHERE clip_id=1").fetchone(), (0, 1))
+
+    def test_copy_proof_snapshot_never_consumes_later_scan_generation_token(self):
+        path = self.clip(1, "a/clip.mp4")
+        clip = json.loads(pull.stitch_sidecar_path(path).read_text())
+        proof = self.inventory.record_copy_proof(clip, path.stat(), pull.stitch_sidecar_path(path).read_bytes())
+        self.assertEqual(proof[15], "live")
+        self.stop_at_checkpoint("a")
+        generation = self.inventory.summary()["generation"]
+        self.assertEqual(self.inventory.db.execute("SELECT dirty,seen_generation FROM files WHERE clip_id=1").fetchone(), (1, generation))
+        self.inventory._mark_clean([proof])
+        self.assertEqual(self.inventory.db.execute("SELECT dirty,seen_generation FROM files WHERE clip_id=1").fetchone(), (1, generation))
+        self.reboot()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertTrue(any(page["generation"] == generation and any(row["clip_id"] == 1 for row in page.get("files", ()))
+                            for page in self.pages))
+
+    def test_copy_temporary_names_and_vanishing_unmatched_do_not_wedge_scan(self):
+        path = self.clip(1, "a/clip.mp4")
+        files = [path.parent / ".new.mp4.r2-copy-17.part",
+                 path.parent / ".new.mp4.r2-copy-sidecar-17.part",
+                 path.parent / "notes.txt"]
+        for f in files:
+            f.write_bytes(b"scratch")
+        original = pull.inventory_scan_directory
+        removed = False
+        def listing(root, relative, descriptor):
+            nonlocal removed
+            result = original(root, relative, descriptor)
+            if relative == "a" and not removed:
+                files[1].unlink()
+                files[2].unlink()
+                files[0].write_bytes(b"still growing, retained copy scratch")
+                removed = True
+            return result
+        with mock.patch.object(pull, "inventory_scan_directory", side_effect=listing):
+            self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertTrue(removed)
+        self.assertEqual(len(self.completed()), 1)
+        self.assertEqual(self.inventory.db.execute("SELECT count(*) FROM unmatched_files").fetchone()[0], 0)
+        self.assertTrue(files[0].exists())
+
+    def test_replaced_sidecar_cannot_override_newer_live_receipt(self):
+        path = self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("b")
+        self.reboot()
+        (path.parent / "extra").write_bytes(b"force changed visit")
+        read = pull.inventory_sidecar_bytes
+        changed = False
+        def replace(sidecar, descriptor):
+            nonlocal changed
+            result = read(sidecar, descriptor)
+            if sidecar == pull.stitch_sidecar_path(path) and not changed:
+                changed = True
+                replacement = dict(clip_id=1, recording_id=1, relative_path="a/clip.mp4",
+                                   size_bytes=1, sha256=hashlib.sha256(b"y").hexdigest())
+                path.write_bytes(b"y")
+                pull.stitch_sidecar_path(path).unlink()
+                pull.write_stitch_sidecar(path, replacement)
+                self.inventory.record_verified(replacement)
+            return result
+        with mock.patch.object(pull, "inventory_sidecar_bytes", side_effect=replace):
+            with self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
+                self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertTrue(changed)
+        self.assertFalse(self.completed())
+        self.assertEqual(self.inventory.db.execute("SELECT state,sha256,seen_generation FROM files WHERE clip_id=1").fetchone(),
+                         ("present", hashlib.sha256(b"y").hexdigest(), "live"))
+        self.reboot()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "present", 2: "present"})
 
     def test_ancestor_symlink_after_listing_cannot_publish_wrong_path(self):
         path = self.clip(1, "a/clip.mp4")
