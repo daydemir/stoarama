@@ -12,9 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/daydemir/stoarama/backend/internal/r2"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func repairTestSHA(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
@@ -91,8 +93,98 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
  SELECT i,31,1,'https://example.invalid','stoarama','managed/acct-47/fixture/'||i||'.mp4',8,'fixture',$1,now(),now(),now()+interval '1 second','fixture/'||i||'.mp4' FROM generate_series(1,5037)i`, repairTestSHA([]byte("original")))
 
 	fake := &recoveryBucket{objects: map[string][]byte{}, fail: map[string]bool{}, headFail: map[string]bool{}, race: map[string][]byte{}, puts: map[string]int{}, checksummed: map[string]bool{}}
+	// Scripted provider failures use the same checksum/conditional fake and
+	// actual database migration chain. No production provider is contacted.
+	livePut, releasePut := make(chan struct{}), make(chan struct{})
+	failGET, redirectHead := true, true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = strings.Replace(r.URL.Path, "/stoarama/", "/bucket/", 1)
+		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		if r.Method == http.MethodPut {
+			if r.Header.Get("If-None-Match") != "*" || r.Header.Get("x-amz-checksum-sha256") == "" {
+				t.Error("wire attempt was not create-only and checksum-bound")
+			}
+			fake.mu.Lock()
+			first := fake.puts[key] == 0
+			fake.mu.Unlock()
+			switch {
+			case first && (strings.HasSuffix(key, "/fixture/10.mp4") || strings.HasSuffix(key, "/fixture/12.mp4")):
+				// First request really consumed the complete body and returned
+				// 5xx with no object. Retry must rewind and checksum it again.
+				fake.mu.Lock()
+				fake.fail[key] = true
+				fake.mu.Unlock()
+				fake.ServeHTTP(w, r)
+				fake.mu.Lock()
+				delete(fake.fail, key)
+				if strings.HasSuffix(key, "/fixture/12.mp4") {
+					fake.race[key] = []byte("repaired")
+				}
+				fake.mu.Unlock()
+				return
+			case first && strings.HasSuffix(key, "/fixture/11.mp4"):
+				rec := httptest.NewRecorder()
+				fake.ServeHTTP(rec, r)
+				if rec.Code != http.StatusOK {
+					t.Error("fixture write failed", rec.Code)
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			case first && strings.HasSuffix(key, "/fixture/13.mp4"):
+				fake.mu.Lock()
+				fake.race[key] = []byte("foreign!")
+				fake.fail[key] = true
+				fake.mu.Unlock()
+				fake.ServeHTTP(w, r)
+				return
+			case first && strings.HasSuffix(key, "/fixture/14.mp4"):
+				fake.mu.Lock()
+				fake.fail[key] = true
+				fake.mu.Unlock()
+				fake.ServeHTTP(w, r)
+				fake.mu.Lock()
+				fake.headFail[key] = true
+				fake.mu.Unlock()
+				return
+			case first && strings.HasSuffix(key, "/fixture/20.mp4"):
+				fake.mu.Lock()
+				fake.race[key] = []byte("foreign!")
+				fake.mu.Unlock()
+				fake.ServeHTTP(w, r)
+				return
+			case first && strings.HasSuffix(key, "/fixture/21.mp4"):
+				fake.mu.Lock()
+				fake.fail[key] = true
+				fake.mu.Unlock()
+				fake.ServeHTTP(w, r)
+				return
+			case first && strings.HasSuffix(key, "/fixture/18.mp4"):
+				close(livePut)
+				select {
+				case <-releasePut:
+				case <-time.After(5 * time.Second):
+					t.Error("fixture release timed out")
+				}
+			}
+		}
+		if r.Method == http.MethodHead && strings.HasSuffix(key, "/fixture/21.mp4") {
+			fake.mu.Lock()
+			redirect := redirectHead && fake.puts[key] > 0
+			fake.mu.Unlock()
+			if redirect {
+				http.Redirect(w, r, "/stoarama/foreign", http.StatusTemporaryRedirect)
+				return
+			}
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(key, "/fixture/15.mp4") {
+			fake.mu.Lock()
+			fail := failGET
+			fake.mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+		}
 		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/fixture/6.mp4") {
 			fake.mu.Lock()
 			fake.puts[strings.TrimPrefix(r.URL.Path, "/bucket/")]++
@@ -315,8 +407,8 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if _, err := write(rows[1]); err == nil {
 		t.Fatal("ambiguous PUT passed")
 	}
-	if fake.puts[rows[1].repairedKey] != 1 {
-		t.Fatal("PUT retried")
+	if fake.puts[rows[1].repairedKey] != 3 {
+		t.Fatal("exact attempt budget not exhausted")
 	}
 	var op int64
 	if err = pool.QueryRow(ctx, "SELECT id FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=2 AND completed_at IS NULL AND repair_wire_started_at IS NOT NULL").Scan(&op); err != nil {
@@ -325,8 +417,53 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if err = c.SettleRepairRecoveryIntent(ctx, op); err == nil {
 		t.Fatal("attempted absent settled")
 	}
-	if _, err = write(rows[1]); err == nil || fake.puts[rows[1].repairedKey] != 1 {
-		t.Fatal("duplicate open operation admitted")
+	if n := count("SELECT count(*) FROM repair_recovery_wire_retries WHERE intent_id=$1", op); n != 2 {
+		t.Fatal("retry history", n)
+	}
+	if n := count("SELECT count(*) FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=2"); n != 1 {
+		t.Fatal("new intent bypassed budget", n)
+	}
+	pinIntent := func(id int64) (*pgxpool.Conn, func()) {
+		t.Helper()
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{"SELECT pg_advisory_lock_shared(7343226011187)", "SELECT pg_advisory_lock_shared(7343226011230)"} {
+			if _, err = conn.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err = conn.Exec(ctx, "SELECT pg_advisory_lock(repair_recovery_intent_lock($1))", id); err != nil {
+			t.Fatal(err)
+		}
+		return conn, func() { _, _ = conn.Exec(ctx, "SELECT pg_advisory_unlock_all()"); conn.Release() }
+	}
+	refuse("SELECT repair_recovery_mark_retry($1,$2)", op, c.EndpointSHA256())
+	pinned, releasePinned := pinIntent(op)
+	if _, err = pinned.Exec(ctx, "SELECT repair_recovery_mark_retry($1,$2)", op, c.EndpointSHA256()); err == nil {
+		t.Fatal("fourth marker admitted")
+	}
+	releasePinned()
+	for _, q := range []string{
+		"UPDATE repair_recovery_wire_retries SET started_at=now()",
+		"DELETE FROM repair_recovery_wire_retries",
+		"TRUNCATE repair_recovery_wire_retries",
+	} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, "SET LOCAL session_replication_role=replica"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, q); err == nil {
+			t.Fatal("replica retry history mutation accepted", q)
+		}
+		tx.Rollback(ctx)
+	}
+	if _, err = write(rows[1]); err == nil || fake.puts[rows[1].repairedKey] != 3 {
+		t.Fatal("exhausted intent retried by a fresh call")
 	}
 	refuse("DELETE FROM r2_retirement_writer_fences")
 	refuse("UPDATE r2_retirement_writer_operations SET object_key='foreign' WHERE id=$1", op)
@@ -360,8 +497,8 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		t.Fatal(err)
 	}
 	// An error body claiming PreconditionFailed is not a definitive HTTP 412.
-	if _, err = write(rows[5]); err == nil || fake.puts[rows[5].repairedKey] != 1 {
-		t.Fatal("non-412 response settled or retried")
+	if _, err = write(rows[5]); err == nil || fake.puts[rows[5].repairedKey] != 3 {
+		t.Fatal("non-412 response settled or exceeded bounded attempts")
 	}
 	if err = pool.QueryRow(ctx, "SELECT id FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=6 AND completed_at IS NULL AND repair_wire_started_at IS NOT NULL").Scan(&op); err != nil {
 		t.Fatal(err)
@@ -386,6 +523,120 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	fake.mu.Unlock()
 	if created, err := write(rows[7]); err != nil || created || fake.puts[rows[7].repairedKey] != 1 {
 		t.Fatal("exact conditional 412", created, err)
+	}
+	// A 5xx with absent destination retries the same durable intent, and
+	// the complete body is rewound under its exact checksum.
+	if created, err := write(rows[9]); err != nil || !created || fake.puts[rows[9].repairedKey] != 2 {
+		t.Fatal("absent retry", created, err)
+	}
+	if n := count("SELECT count(*) FROM repair_recovery_wire_retries r JOIN r2_retirement_writer_operations o ON o.id=r.intent_id WHERE o.repair_recovery_scope_id=10 AND o.completed_at IS NOT NULL"); n != 1 {
+		t.Fatal("retry did not settle same intent", n)
+	}
+	if created, err := write(rows[10]); err != nil || created || fake.puts[rows[10].repairedKey] != 1 {
+		t.Fatal("landed despite error: no second PUT", created, err)
+	}
+	if created, err := write(rows[11]); err != nil || created || fake.puts[rows[11].repairedKey] != 2 {
+		t.Fatal("late conditional race", created, err)
+	}
+	// Present wrong bytes, unavailable HEAD and GET after successful HEAD
+	// must stop an attempted intent, not complete it or send another PUT.
+	for _, idx := range []int{12, 13, 14, 19, 20} {
+		row := rows[idx]
+		if _, err := write(row); err == nil || fake.puts[row.repairedKey] != 1 {
+			t.Fatal("unsafe retry or completion", row.clipID, err)
+		}
+		var stopped int64
+		if err := pool.QueryRow(ctx, "SELECT id FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=$1 AND completed_at IS NULL", row.clipID).Scan(&stopped); err != nil {
+			t.Fatal("attempt not retained", err)
+		}
+		// Reconcile synthetic fixture bytes only, to allow final closure test.
+		fake.mu.Lock()
+		fake.objects[row.repairedKey] = []byte("repaired")
+		delete(fake.headFail, row.repairedKey)
+		if idx == 14 {
+			failGET = false
+		}
+		if idx == 20 {
+			redirectHead = false
+		}
+		fake.mu.Unlock()
+		if err := c.SettleRepairRecoveryIntent(ctx, stopped); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newIntent := func(row repairManifestRow) int64 {
+		t.Helper()
+		var id int64
+		if err := pool.QueryRow(ctx, `INSERT INTO r2_retirement_writer_operations
+			(bucket,repair_endpoint_sha256,repair_recovery_scope_id,object_key,size_bytes,sha256)
+			VALUES('stoarama',$1,$2,$3,$4,$5) RETURNING id`, c.EndpointSHA256(), row.clipID, row.repairedKey, row.repairedSize, row.repairedSHA).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Exact 34581 shape: already-attempted marker on an old stopped
+	// backend, destination absent. The ordinary put adopts the SAME id,
+	// binds retry 2 to its new pinned session and never edits marker 1.
+	stopped := newIntent(rows[16])
+	pinned, releasePinned = pinIntent(stopped)
+	if _, err := pinned.Exec(ctx, "SELECT repair_recovery_mark_wire($1,$2)", stopped, c.EndpointSHA256()); err != nil {
+		t.Fatal(err)
+	}
+	var started, backendStart time.Time
+	var backendPID int
+	if err := pinned.QueryRow(ctx, "SELECT repair_wire_started_at,repair_wire_backend_pid,repair_wire_backend_start FROM r2_retirement_writer_operations WHERE id=$1", stopped).Scan(&started, &backendPID, &backendStart); err != nil {
+		t.Fatal(err)
+	}
+	// Closing this disposable fixture connection proves the original
+	// backend is gone; release then returns its dead connection to pgx.
+	if err := pinned.Conn().Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pinned.Release()
+	pinned, releasePinned = pinIntent(stopped)
+	if _, err := pinned.Exec(ctx, "SELECT repair_recovery_admit_wire($1,$2)", stopped, c.EndpointSHA256()); err == nil {
+		t.Fatal("new backend admitted without retry marker")
+	}
+	releasePinned()
+	refuse(`INSERT INTO repair_recovery_wire_retries(intent_id,attempt,started_at,backend_pid,backend_start)
+		VALUES($1,2,now(),pg_backend_pid(),now())`, stopped)
+	if created, err := write(rows[16]); err != nil || !created || fake.puts[rows[16].repairedKey] != 1 {
+		t.Fatal("stopped absent resume", created, err)
+	}
+	if n := count("SELECT count(*) FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=17 AND id=$1 AND completed_at IS NOT NULL AND repair_wire_started_at=$2 AND repair_wire_backend_pid=$3 AND repair_wire_backend_start=$4", stopped, started, backendPID, backendStart); n != 1 {
+		t.Fatal("stopped marker changed", n)
+	}
+	if n := count("SELECT count(*) FROM repair_recovery_wire_retries WHERE intent_id=$1 AND attempt=2", stopped); n != 1 {
+		t.Fatal("stopped retry absent", n)
+	}
+	if n := count("SELECT count(*) FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=17"); n != 1 {
+		t.Fatal("stopped resume minted new intent", n)
+	}
+	// A second concurrent caller cannot send while the pinned operation
+	// owns the intent. It must not consume an attempt or create a new id.
+	done := make(chan error, 1)
+	go func() { _, err := write(rows[17]); done <- err }()
+	select {
+	case <-livePut:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fixture wire not reached")
+	}
+	if _, err := write(rows[17]); err == nil {
+		t.Fatal("concurrent writer admitted")
+	}
+	close(releasePut)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if fake.puts[rows[17].repairedKey] != 1 || count("SELECT count(*) FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=18") != 1 {
+		t.Fatal("concurrent attempt duplicated")
+	}
+	unmarked := newIntent(rows[18])
+	if created, err := write(rows[18]); err != nil || !created || fake.puts[rows[18].repairedKey] != 1 {
+		t.Fatal("unmarked resume", created, err)
+	}
+	if n := count("SELECT count(*) FROM r2_retirement_writer_operations WHERE id=$1 AND repair_wire_started_at IS NOT NULL AND completed_at IS NOT NULL", unmarked); n != 1 {
+		t.Fatal("unmarked resume not settled", n)
 	}
 	// The actual PUT succeeds but the pinned DB backend dies mid-request.
 	if _, err = write(rows[3]); err == nil {

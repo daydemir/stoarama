@@ -288,8 +288,12 @@ func runRepairRecovery(ctx context.Context, cfg config.Config, args []string) {
 		}
 	}
 	if args[0] == "fetch" || args[0] == "put" || args[0] == "settle" {
+		budget := 210 * time.Second
+		if args[0] == "put" {
+			budget = r2.RepairRecoveryPutBudget
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 210*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
 	pool, err := repairPool(ctx)

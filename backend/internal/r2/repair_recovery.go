@@ -7,18 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Exact repair identities are bound to the requested key, not a redirect
 // target. The ordinary R2 client allows same-authority HTTPS redirects; this
-// scoped path refuses every redirect and retries no network attempt.
+// scoped path refuses every redirect and disables SDK retries.
 func (c *Client) repairHTTPClient() *http.Client {
 	return &http.Client{
 		Transport:     c.deleteTransport,
@@ -112,24 +116,102 @@ func completeRepairIntent(conn *pgxpool.Conn, op int64) error {
 	return nil
 }
 
+const (
+	repairMaxAttempts     = 3
+	repairAttemptTimeout  = 2 * time.Minute
+	repairReadbackTimeout = 90 * time.Second
+	// Three PUTs, up to six bounded HEAD/readbacks, short backoff and DB
+	// operations. The CLI owns this deadline; the Python child timeout is
+	// deliberately longer so it never kills a still-budgeted PUT.
+	RepairRecoveryPutBudget = 16 * time.Minute
+)
+
+type repairPutClass string
+
+const (
+	repairPutOK              repairPutClass = "ok"
+	repairPutTimeout         repairPutClass = "timeout"
+	repairPutConnectionReset repairPutClass = "connection_reset"
+	repairPutHTTP412         repairPutClass = "http_412"
+	repairPutHTTP5xx         repairPutClass = "http_5xx"
+	repairPutHTTP4xx         repairPutClass = "http_4xx"
+	repairPutOther           repairPutClass = "other"
+)
+
+func classifyRepairPut(err error) repairPutClass {
+	if err == nil {
+		return repairPutOK
+	}
+	var response *awshttp.ResponseError
+	if errors.As(err, &response) {
+		status := response.HTTPStatusCode()
+		switch {
+		case status == http.StatusPreconditionFailed:
+			return repairPutHTTP412
+		case status >= 500 && status < 600:
+			return repairPutHTTP5xx
+		case status >= 400 && status < 500:
+			return repairPutHTTP4xx
+		}
+	}
+	var network net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout()) {
+		return repairPutTimeout
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return repairPutConnectionReset
+	}
+	return repairPutOther
+}
+
+// Only a strict HEAD 404 counts as absent. A successful HEAD followed by
+// any failed GET, changed generation, wrong size or hash is unverified,
+// not an invitation to try a PUT.
+func (c *Client) repairDestinationExact(ctx context.Context, key string, size int64, sha string) (ObjectHead, bool, error) {
+	check, cancel := context.WithTimeout(ctx, repairReadbackTimeout)
+	defer cancel()
+	head, err := c.Head(check, key)
+	if repairHTTPStatus(err, http.StatusNotFound) {
+		return ObjectHead{}, true, nil
+	}
+	if err != nil {
+		return ObjectHead{}, false, errors.New("repair destination HEAD unverified")
+	}
+	head, err = c.readBackHeadExact(check, key, head, size, sha)
+	if err != nil {
+		return ObjectHead{}, false, errors.New("repair destination exact readback unverified")
+	}
+	return head, false, nil
+}
+
 func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, size int64, sha string) (ObjectHead, bool, error) {
-	if c.writerDB == nil || c.collationRecoveryHourID != "" || c.repairRecoveryScopeID <= 0 {
+	if c.writerDB == nil || c.collationRecoveryHourID != "" || c.repairRecoveryScopeID <= 0 ||
+		aws.ToString(in.IfNoneMatch) != "*" || aws.ToString(in.Bucket) != c.bucket || aws.ToInt64(in.ContentLength) != size {
 		return ObjectHead{}, false, errors.New("invalid exact repair writer binding")
+	}
+	body, ok := in.Body.(io.ReadSeeker)
+	if !ok {
+		return ObjectHead{}, false, errors.New("exact repair requires rewindable input")
 	}
 	key := aws.ToString(in.Key)
 	digest, err := hex.DecodeString(sha)
-	if err != nil {
+	if err != nil || len(digest) != 32 {
 		return ObjectHead{}, false, errors.New("invalid repair checksum")
 	}
 	in.ChecksumSHA256 = aws.String(base64.StdEncoding.EncodeToString(digest))
 	endpoint := c.EndpointSHA256()
 	var op int64
-	// Auto-commit before any PUT. A second open operation for the exact scope
-	// row is refused by SQL, even after process or connection loss.
-	if err := c.writerDB.QueryRow(ctx, `INSERT INTO r2_retirement_writer_operations
-		(bucket,repair_endpoint_sha256,repair_recovery_scope_id,object_key,size_bytes,sha256)
-		VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, c.bucket, endpoint,
-		c.repairRecoveryScopeID, key, size, sha).Scan(&op); err != nil {
+	// A stopped intent is the same operation, not a new retry budget.
+	// The unique open-scope index still excludes a concurrent insert.
+	err = c.writerDB.QueryRow(ctx, `SELECT id FROM r2_retirement_writer_operations
+		WHERE repair_recovery_scope_id=$1 AND completed_at IS NULL`, c.repairRecoveryScopeID).Scan(&op)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = c.writerDB.QueryRow(ctx, `INSERT INTO r2_retirement_writer_operations
+			(bucket,repair_endpoint_sha256,repair_recovery_scope_id,object_key,size_bytes,sha256)
+			VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, c.bucket, endpoint,
+			c.repairRecoveryScopeID, key, size, sha).Scan(&op)
+	}
+	if err != nil {
 		return ObjectHead{}, false, errors.New("repair intent admission refused")
 	}
 	conn, release, err := c.repairSession(ctx, op)
@@ -137,68 +219,118 @@ func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, s
 		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: admission unavailable", op)
 	}
 	defer release()
-	finishNoWrite := func(cause error) (ObjectHead, bool, error) {
-		if err := completeRepairIntent(conn, op); err != nil {
-			return ObjectHead{}, false, err
-		}
-		return ObjectHead{}, false, cause
+
+	// Recheck under the per-intent session lock, including the live scope,
+	// fence, original catalog identity and durable cumulative attempt count.
+	var attempts int
+	err = conn.QueryRow(ctx, `SELECT coalesce(
+		(SELECT max(r.attempt) FROM repair_recovery_wire_retries r WHERE r.intent_id=o.id),
+		CASE WHEN o.repair_wire_started_at IS NULL THEN 0 ELSE 1 END)
+		FROM r2_retirement_writer_operations o WHERE o.id=$1 AND o.completed_at IS NULL
+		AND o.bucket=$2 AND o.repair_endpoint_sha256=$3 AND o.repair_recovery_scope_id=$4
+		AND o.object_key=$5 AND o.size_bytes=$6 AND o.sha256=$7
+		AND repair_recovery_write(o.bucket,o.repair_endpoint_sha256,o.repair_recovery_scope_id,o.object_key,o.size_bytes,o.sha256)`,
+		op, c.bucket, endpoint, c.repairRecoveryScopeID, key, size, sha).Scan(&attempts)
+	if err != nil || attempts < 0 || attempts > repairMaxAttempts {
+		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: exact identity or attempt history refused", op)
 	}
-	if _, err := c.Head(ctx, key); err == nil {
-		head, err := c.readBackExact(ctx, key, size, sha)
+	retain := func(reason string) (ObjectHead, bool, error) {
+		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: %s", op, reason)
+	}
+	// Before any attempted marker, there cannot have been a wire request.
+	// Preserve the existing no-write completion on an initial failed check.
+	// After any marker, only exact byte readback can complete the intent.
+	failedCheck := func() (ObjectHead, bool, error) {
+		if attempts == 0 {
+			if err := completeRepairIntent(conn, op); err != nil {
+				return ObjectHead{}, false, err
+			}
+			return ObjectHead{}, false, errors.New("repair destination unverified; no PUT")
+		}
+		return retain("repair destination unverified")
+	}
+	confirmedCreated := false
+	for {
+		head, absent, err := c.repairDestinationExact(ctx, key, size, sha)
 		if err != nil {
-			return finishNoWrite(errors.New("existing repaired object differs or cannot be verified; no PUT"))
+			return failedCheck()
 		}
-		if err := completeRepairIntent(conn, op); err != nil {
-			return ObjectHead{}, false, err
+		if !absent {
+			if err := completeRepairIntent(conn, op); err != nil {
+				return ObjectHead{}, false, err
+			}
+			return head, confirmedCreated, nil
 		}
-		return head, false, nil
-	} else if !repairHTTPStatus(err, http.StatusNotFound) {
-		return finishNoWrite(errors.New("repair destination HEAD failed; no PUT"))
-	}
-	// This marker auto-commits in a separate statement on the pinned session.
-	// A later rollback/session loss cannot erase it.
-	if _, err := conn.Exec(ctx, "SELECT repair_recovery_mark_wire($1,$2)", op, endpoint); err != nil {
-		// Commit result may be unknown; leave open rather than infer absence.
-		return ObjectHead{}, false, fmt.Errorf("repair intent %d marker unverified; no PUT", op)
-	}
-	wire, err := conn.Begin(ctx)
-	if err != nil {
-		return finishNoWrite(errors.New("repair wire unavailable; no PUT"))
-	}
-	defer wire.Rollback(context.Background())
-	if _, err := wire.Exec(ctx, "SELECT repair_recovery_admit_wire($1,$2)", op, endpoint); err != nil {
-		_ = wire.Rollback(context.Background())
-		return finishNoWrite(errors.New("repair wire admission refused; no PUT"))
-	}
-	// One provider attempt, no redirect, no SDK retry. The same bytes are
-	// checksum-bound and the conditional header prevents replacement.
-	putCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	_, putErr := c.s3.PutObject(putCtx, in, func(o *s3.Options) {
-		o.Retryer = aws.NopRetryer{}
-		o.HTTPClient = c.repairHTTPClient()
-	})
-	cancel()
-	// Only an explicit 412 is reconciled here; any other response/timeout
-	// preserves the open intent. Never retry a possibly delivered PUT.
-	refused := repairHTTPStatus(putErr, http.StatusPreconditionFailed)
-	if putErr != nil && !refused {
-		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: PUT outcome uncertain", op)
-	}
-	head, err := c.readBackExact(ctx, key, size, sha)
-	if err != nil {
-		if refused {
-			_ = wire.Rollback(context.Background())
-			return finishNoWrite(errors.New("repair conditional PUT refused and destination unverified"))
+		if attempts >= repairMaxAttempts {
+			return retain("attempt budget exhausted; destination absent")
 		}
-		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: readback unverified", op)
+		if attempts > 0 {
+			// An earlier request may land after HEAD 404. Backoff, recheck,
+			// and still use If-None-Match with the same checksum on every PUT.
+			timer := time.NewTimer(time.Duration(attempts) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return retain("retry deadline")
+			case <-timer.C:
+			}
+			head, absent, err = c.repairDestinationExact(ctx, key, size, sha)
+			if err != nil {
+				return failedCheck()
+			}
+			if !absent {
+				if err := completeRepairIntent(conn, op); err != nil {
+					return ObjectHead{}, false, err
+				}
+				return head, confirmedCreated, nil
+			}
+		}
+		if offset, err := body.Seek(0, io.SeekStart); err != nil || offset != 0 {
+			return retain("repair input rewind failed")
+		}
+		// Commit each marker before the actual wire transaction. Attempt 1
+		// remains immutable; attempts 2/3 append durable bound-session rows.
+		if attempts == 0 {
+			_, err = conn.Exec(ctx, "SELECT repair_recovery_mark_wire($1,$2)", op, endpoint)
+		} else {
+			var marked int
+			err = conn.QueryRow(ctx, "SELECT repair_recovery_mark_retry($1,$2)", op, endpoint).Scan(&marked)
+			if err == nil && marked != attempts+1 {
+				err = errors.New("unexpected retry marker")
+			}
+		}
+		if err != nil {
+			return retain("attempt marker unverified; no PUT")
+		}
+		attempts++
+		wire, err := conn.Begin(ctx)
+		if err != nil {
+			return retain("wire unavailable; no PUT")
+		}
+		rollback := func() error {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return wire.Rollback(cleanup)
+		}
+		if _, err = wire.Exec(ctx, "SELECT repair_recovery_admit_wire($1,$2)", op, endpoint); err != nil {
+			_ = rollback()
+			return retain("wire admission refused; no PUT")
+		}
+		// One provider attempt per committed marker; the strict client
+		// refuses redirects and SDK retries. Check exact bytes even after an
+		// error, never infer a completed intent from a PUT response alone.
+		putCtx, cancel := context.WithTimeout(ctx, repairAttemptTimeout)
+		_, putErr := c.s3.PutObject(putCtx, in, func(o *s3.Options) {
+			o.Retryer = aws.NopRetryer{}
+			o.HTTPClient = c.repairHTTPClient()
+		})
+		cancel()
+		log.Printf("repair_put_attempt intent_id=%d attempt=%d class=%s", op, attempts, classifyRepairPut(putErr))
+		confirmedCreated = putErr == nil
+		if err := rollback(); err != nil {
+			return retain("wire session unverified")
+		}
 	}
-	if err := wire.Rollback(context.Background()); err != nil {
-		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: wire session unverified", op)
-	}
-	if err := completeRepairIntent(conn, op); err != nil {
-		return ObjectHead{}, false, err
-	}
-	return head, !refused, nil
 }
 
 // SettleRepairRecoveryIntent reconciles exactly one stopped operation. An

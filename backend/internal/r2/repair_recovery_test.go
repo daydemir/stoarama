@@ -2,9 +2,15 @@ package r2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
+	"time"
+
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"sync/atomic"
 	"testing"
 )
@@ -44,5 +50,31 @@ func TestExactRepairReadRefusesSameAuthorityRedirect(t *testing.T) {
 	}
 	if n := target.Load(); n != 0 {
 		t.Fatal("redirect target was contacted", n)
+	}
+}
+
+func TestExactRepairPutFailureClasses(t *testing.T) {
+	response := func(status int) error {
+		return &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}}, Err: errors.New("synthetic provider diagnostic")}}
+	}
+	for _, tc := range []struct {
+		err  error
+		want repairPutClass
+	}{
+		{nil, repairPutOK},
+		{fmt.Errorf("wrapped: %w", context.DeadlineExceeded), repairPutTimeout},
+		{fmt.Errorf("wrapped: %w", syscall.ECONNRESET), repairPutConnectionReset},
+		{response(412), repairPutHTTP412},
+		{response(503), repairPutHTTP5xx},
+		{response(403), repairPutHTTP4xx},
+		{response(307), repairPutOther},
+		{errors.New("PreconditionFailed"), repairPutOther},
+	} {
+		if got := classifyRepairPut(tc.err); got != tc.want {
+			t.Fatalf("class %s want %s", got, tc.want)
+		}
+	}
+	if RepairRecoveryPutBudget <= repairMaxAttempts*(repairAttemptTimeout+2*repairReadbackTimeout)+5*time.Second {
+		t.Fatal("outer budget cannot contain three bounded attempts and checks")
 	}
 }

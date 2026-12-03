@@ -32,11 +32,12 @@ class ExactRepairRecoveryTests(unittest.TestCase):
             calls.append(command)
             if command=='fetch':Path(path).write_bytes(b'original');return 'verified'
             self.assertEqual(Path(path).read_bytes(),b'repaired')
-            return f'repair_verified clip_id=1 bytes=8 sha256={SHA(b"repaired")} created=true'
+            return f'repair_verified clip_id=1 bytes=8 sha256={SHA(b"repaired")} created=true',[{'intent_id':1,'attempt':1,'class':'ok'}]
         with patch.object(rr,'FLOOR',0),patch.object(rr,'ctl_run',side_effect=ctl),patch.object(rr.repair,'reconstruct',side_effect=self.transform),patch.object(rr.repair,'presign',side_effect=AssertionError('legacy presign called')):
             rr.process(self.row,'fixture',str(self.root),self.lock,self.stop,self.receipts)
         self.assertEqual(calls,['fetch','put'])
         self.assertEqual(rr.verified_receipts(self.receipts,[self.row]),{1})
+        self.assertEqual(json.loads(self.receipts.read_text())['put_attempts'],[{'intent_id':1,'attempt':1,'class':'ok'}])
     def test_ambiguous_put_stops_dispatch(self):
         calls=[]
         def ctl(_,command,cid,option,path):
@@ -59,6 +60,39 @@ class ExactRepairRecoveryTests(unittest.TestCase):
         self.assertEqual(calls,['fetch'])
         self.assertTrue(self.stop.is_set())
 
+
+class RepairDiagnosticTests(unittest.TestCase):
+    def test_sanitized_attempt_classes_only(self):
+        stderr="arbitrary provider error with secret fixture\n"
+        stderr+="2026/12/03 17:00:00 repair_put_attempt intent_id=42 attempt=2 class=timeout\n"
+        stderr+="2026/12/03 17:00:02 repair_put_attempt intent_id=42 attempt=3 class=http_412\n"
+        self.assertEqual(rr.put_attempts_from_stderr(stderr),[
+            {'intent_id':42,'attempt':2,'class':'timeout'},
+            {'intent_id':42,'attempt':3,'class':'http_412'}])
+        self.assertEqual(rr.put_attempts_from_stderr("2026/12/03 17:00:00 repair_put_attempt intent_id=42 attempt=4 class=http_5xx"),[])
+        with self.assertRaises(rr.RepairCommandError):
+            rr.put_attempts_from_stderr(stderr+"2026/12/03 17:00:04 repair_put_attempt intent_id=43 attempt=3 class=ok")
+
+    def test_child_timeout_above_go_budget(self):
+        import subprocess
+        self.assertGreater(rr.PUT_TIMEOUT_SECONDS,17*60)
+        stderr=b"2026/12/03 17:00:00 repair_put_attempt intent_id=42 attempt=1 class=connection_reset\n"
+        with patch.object(rr.subprocess,'run',side_effect=subprocess.TimeoutExpired('fixture',rr.PUT_TIMEOUT_SECONDS,stderr=stderr)) as run:
+            with self.assertRaises(rr.RepairCommandError) as raised:
+                rr.ctl_run('fixture','put',42,'--input','file')
+        self.assertEqual(run.call_args.kwargs['timeout'],rr.PUT_TIMEOUT_SECONDS)
+        self.assertEqual(raised.exception.failure_class,'child_timeout')
+        self.assertEqual(raised.exception.attempts,[{'intent_id':42,'attempt':1,'class':'connection_reset'}])
+
+    def test_nonzero_retains_only_fixed_codes(self):
+        import subprocess
+        result=subprocess.CompletedProcess(['fixture'],1,'untrusted output',
+            "secret fixture\n2026/12/03 17:00:00 repair_put_attempt intent_id=42 attempt=1 class=http_5xx\n")
+        with patch.object(rr.subprocess,'run',return_value=result):
+            with self.assertRaises(rr.RepairCommandError) as raised:
+                rr.ctl_run('fixture','put',42,'--input','file')
+        self.assertEqual(raised.exception.failure_class,'child_exit')
+        self.assertEqual(raised.exception.attempts,[{'intent_id':42,'attempt':1,'class':'http_5xx'}])
 
 class CredentialShimTests(unittest.TestCase):
     def test_only_pg_env_go_child(self):
