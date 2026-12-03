@@ -435,6 +435,7 @@ func TestNASKEsurvivorsLoaderRefusesEveryUnprovenRow(t *testing.T) {
 		"a clip the row omits":               {line(out.coverRef(11)), 0, "covers clips 12 the row does not name"},
 		"a cover at another size":            {line(stale, out.coverRef(12)), 0, "is catalogued at 100 bytes"},
 		"a cover at another sha256":          {line(out.coverRef(11), wrongSHA), 0, "is catalogued at 200 bytes"},
+		"an archive-only output":             {keSurvivorLine("joined/ke-no-clock-e5-20261130/objects/"+strings.Repeat("e", 64)+".mp4", 900, strings.Repeat("1", 64), "", out.coverRefs()...), 0, "is not catalogued"},
 		"an uncatalogued output":             {keSurvivorLine("joined/goodplus-x/objects/"+strings.Repeat("e", 64)+".mp4", 900, strings.Repeat("1", 64), "", out.coverRefs()...), 0, "is not catalogued"},
 		"another size":                       {keSurvivorLine(out.key(), 899, out.sha(), "", out.coverRefs()...), 0, "is catalogued at 900 bytes"},
 		"another sha256":                     {keSurvivorLine(out.key(), 900, strings.Repeat("2", 64), "", out.coverRefs()...), 0, "is catalogued at 900 bytes"},
@@ -575,6 +576,15 @@ func TestNASBest14DaysParsesTheLedger(t *testing.T) {
 	} {
 		if _, err := parseNASBest14Days(strings.NewReader(body)); err == nil {
 			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+
+func TestKEArchiveExcludedFromInverseCollatedAllowlist(t *testing.T) {
+	for _, key := range []string{"joined/ke-no-clock-e5-20261130/objects/" + strings.Repeat("a", 64) + ".mp4", "joined/ke-no-clock-e5-20261130/proofs/" + strings.Repeat("a", 64) + ".json"} {
+		if inverseCollatedPrefixAllowed(key) {
+			t.Fatalf("archive key entered inverse delete lane: %s", key)
 		}
 	}
 }
