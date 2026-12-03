@@ -8,7 +8,7 @@ controls) with the rule in e5.screen(); its counts and per-join bound are its ow
 Mooney's ruling, 2026-12-02: "Cloud-built units carry their own measured bound: 0.081730% (90/414 skips joined, 37/47
 controls), recorded per unit together with the instrument id. Mac-built units keep 0.080094% (88/414, 37/47)."
 Condition (c): "The droplet instrument is pinned EXACTLY. Any change means a re-measure before staging."
-The Mac instrument (Homebrew ffmpeg 9.0.2_1) enters only once its own re-measure reproduces <=88/414 and >=37/47.
+The Mac instrument (Homebrew ffmpeg 9.0.2_1) reproduced <=88/414 and >=37/47 in its reviewed completed re-measure.
 
 A worker computes fingerprint() at every unit start and refuses to run unless it equals a registered fingerprint.
 e5win is e5win.go beside this file built as cmd/e5win in the v85r producer module (git tree a6b19f73, identical at
@@ -31,6 +31,7 @@ from pins import sha256_file  # noqa: E402
 
 class Instrument(enum.Enum):
     DROPLET_X86_20261202 = 'droplet-x86-20261202'
+    MAC_HOMEBREW_9_0_2_1 = 'mac-homebrew-9.0.2_1'
 
 
 FIELDS = ('platform', 'python', 'cpu_model', 'cpu_features_sha256',
@@ -60,6 +61,28 @@ REGISTRY = {
                         skip_cp95_upper_pct=25.3403, control_cp95_lower_pct=66.5873, per_join_upper_pct=0.08173),
         nomination_bound=dict(method=NOMINATION, skips_joined=104, skips=414, controls_joined=46, controls=47,
                               skip_cp95_upper_pct=28.8742, control_cp95_lower_pct=90.2999, per_join_upper_pct=0.068673)),
+    Instrument.MAC_HOMEBREW_9_0_2_1: dict(
+        fingerprint=dict(
+            platform='Darwin-arm64', python='3.15.2', cpu_model='Apple M1',
+            cpu_features_sha256='d28a751d6a5736ba9b0459d9dc20d11cbd76d3737d2e6c8eb04a579eec69a6f1',
+            ffmpeg_sha256='768609fb3f463ff9272bebac61478515f19e43c5343b0c60dde2e6230c40013e',
+            ffprobe_sha256='b8d6a076993f4269f71ed090af524093d38a810d4481b38bc9bc1853d91b4612',
+            e5win_sha256='c4dcd75b0cc37539fc39239803519b320c16566141db1e7bf2f36a1ba5083b6d',
+            e5_sha256=E5_SHA256),
+        provenance='Sunny, Apple M1, Homebrew FFmpeg 9.0.2_1, Python 3.15.2',
+        measurement='E5 labelled set re-measured 2026-12-02/03 on Sunny with unchanged runcls harness, every source '
+                    'verified by SHA-256. Original 461-row run FAIL retained (ctrl-407-001 import race); independent '
+                    'review accepted exactly one binding diagnostic repeat on the same pinned instrument and inputs, '
+                    '460 good rows unchanged byte-for-byte, completed 461 rows zero errors, identical to measured '
+                    'reference. Completed rows SHA-256 d4f289c29e822c2c4eaf54be01c150aba47c3ed4f9d911e44ada4a9e89527907; '
+                    'original failed rows SHA-256 789ced9e89655eeda8641fb611e3433ec3584985c2863b49491fb6ce33331399; '
+                    'diagnostic receipt SHA-256 59fb38321559e9c13f745d792db41578eb126297993b156f92b56099fddb70ec; '
+                    'testdata/e5-mac-homebrew-9.0.2_1-labelled.tsv',
+        labelled='testdata/e5-mac-homebrew-9.0.2_1-labelled.tsv',
+        rule_bound=dict(method=RULE, skips_joined=88, skips=414, controls_joined=37, controls=47,
+                        skip_cp95_upper_pct=24.8329, control_cp95_lower_pct=66.5873, per_join_upper_pct=0.080094),
+        nomination_bound=dict(method=NOMINATION, skips_joined=102, skips=414, controls_joined=46, controls=47,
+                              skip_cp95_upper_pct=28.3712, control_cp95_lower_pct=90.2999, per_join_upper_pct=0.067476)),
 }
 
 

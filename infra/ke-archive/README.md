@@ -142,11 +142,22 @@ harness, every source verified by SHA-256:
 | instrument | machine | skips joined | controls joined | per-join bound | approved method on this instrument (reference) |
 |---|---|---|---|---|---|
 | `droplet-x86-20261202` | DigitalOcean s-8vcpu-16gb-amd (AMD family 23 model 49), image 255376831, FFmpeg N-126239 | 90/414 | 37/47 | 0.081730% | 0.068673% |
+| `mac-homebrew-9.0.2_1` | Sunny, Apple M1, Homebrew FFmpeg 9.0.2_1, Python 3.15.2 | 88/414 | 37/47 | 0.080094% | 0.067476% |
 
-The Mac instrument (Sunny, Apple M1, Homebrew ffmpeg 9.0.2_1, the toolchain
-of the original measurement: 88/414, 37/47, 0.080094%) enters the registry
-only once its own re-measure reproduces at most 88/414 skips and at least
-37/47 controls joined. Until then the home path refuses to decide.
+Sunny's 2026-12-02/03 re-measure initially failed (88/414 skips, 36/47
+controls, 0.083011%): one control (`ctrl-407-001`) hit a proven concurrent
+classifier-import setup race, before a decision was made. The original is
+retained unchanged. Independent review authorized one binding retry of the
+setup fault with the same pinned code, instrument and frozen source bytes.
+All 460 good rows were retained byte-for-byte; that one control was
+recomputed and its frame evidence matched exactly. The completed labelled
+set has 461 unique rows and zero errors; every verdict and nomination
+reproduces the reference. [Mac labelled TSV](testdata/e5-mac-homebrew-9.0.2_1-labelled.tsv)
+records the original failed and completed row-set digests and the reviewed
+diagnostic receipt digest. The preserved evidence is in
+`records/finish-plan-20261117/parallel-savings-20261128/ke-stitch/sunny-remeasure-diagnostic-20261203/`.
+The Mac bound is only for the clockless KE archive,
+never for clocked stitching, delivery or Best-14.
 
 Mooney's ruling (2026-12-02): "Cloud-built units carry their own measured
 bound: 0.081730% (90/414 skips joined, 37/47 controls), recorded per unit

@@ -127,7 +127,14 @@ class MeasuredRuleTests(unittest.TestCase):
             self.assertEqual(bound(lambda r: r[3], instruments.NOMINATION), entry['nomination_bound'], inst)
             self.assertEqual(entry['fingerprint']['e5_sha256'], pins.sha256_file(e5.__file__), inst)
         self.assertEqual(ke_archive.JOIN_AUTHORITY['rule_source_sha256'], instruments.E5_SHA256)
-        self.assertEqual({e['rule_bound']['per_join_upper_pct'] for e in instruments.REGISTRY.values()}, {0.08173})
+        self.assertEqual({e['rule_bound']['per_join_upper_pct'] for e in instruments.REGISTRY.values()}, {0.08173, 0.080094})
+
+    def test_mac_completed_measurement_reproduced_every_reference_seam(self):
+        mac = instruments.REGISTRY[instruments.Instrument.MAC_HOMEBREW_9_0_2_1]
+        self.assertEqual(labelled(mac['labelled']), labelled())
+        self.assertEqual(mac['rule_bound']['per_join_upper_pct'], 0.080094)
+        self.assertIn('original failed rows SHA-256 789ced9e', mac['measurement'])
+        self.assertIn('diagnostic receipt SHA-256 59fb3832', mac['measurement'])
 
     def test_an_instrument_is_its_exact_fingerprint(self):
         for inst, entry in instruments.REGISTRY.items():
@@ -963,11 +970,14 @@ class CloudControllerTests(unittest.TestCase):
         unit = dict(unit_id='u', recording_id=418, stream_id=1, timezone='UTC', local_hour='h', candidate_seams=1,
                     input_bytes=1, clips=[clip(0, 0), clip(1, 60_000_000)])
         d = Path(tempfile.mkdtemp())
-        path = ke_archive.finish(unit, [], [[100, 101]], [], None, 'rev', TOOLS, {}, d)
-        self.assertEqual(json.loads(path.read_text())['instrument']['rule_bound']['per_join_upper_pct'], 0.08173)
-        obj = dict(key='k', sha256='0' * 64)
-        p = ke_archive.part_proof(unit, unit['clips'], [], obj, {}, 'rev', TOOLS, instruments.record(DROPLET))
-        self.assertEqual(p['join_authority']['instrument'], instruments.record(DROPLET))
+        for inst in instruments.Instrument:
+            tools = dict(instruments.REGISTRY[inst]['fingerprint'], instrument=inst.value, revision='rev', ffmpeg_version='v')
+            record = instruments.record(inst)
+            path = ke_archive.finish(unit, [], [[100, 101]], [], None, 'rev', tools, {}, d / inst.value)
+            self.assertEqual(json.loads(path.read_text())['instrument'], record)
+            obj = dict(key='k', sha256='0' * 64)
+            p = ke_archive.part_proof(unit, unit['clips'], [], obj, {}, 'rev', tools, record)
+            self.assertEqual(p['join_authority']['instrument'], record)
         self.assertNotIn('rule_bound', ke_archive.JOIN_AUTHORITY)  # no pooled or other-instrument bound anywhere
 
     def test_a_worker_naming_another_instrument_than_its_fingerprint_halts(self):
