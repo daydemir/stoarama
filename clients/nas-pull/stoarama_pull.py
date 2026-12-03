@@ -56013,6 +56013,15 @@ def r2_fast_copy_forget(inventory, item_id):
             inventory.db.commit()
 
 
+def r2_fast_copy_reset(inventory, task, fd, guard):
+    """Forget an owned descriptor only after its empty state is durable."""
+    guard.cleanup_first()
+    os.ftruncate(fd, 0)
+    guard.cleanup_first()
+    os.fsync(fd)
+    r2_fast_copy_forget(inventory, task["id"])
+
+
 def r2_fast_copy_bind(inventory, task, identity, offset, digest):
     """Write a row under inventory.lock; offset 0 owns the file, not its bytes."""
     item = task["item"]
@@ -56072,7 +56081,13 @@ def r2_fast_copy_discard(parent, partial, identity, guard):
             os.unlink(partial, dir_fd=parent)
             return True
         return identity is None or current[3:] != identity[3:]
-    return r2_copy_namespace(parent, guard, unlink)
+    done = r2_copy_namespace(parent, guard, unlink)
+    if done:
+        # Do not lose the locally durable claim while an unlink on the NAS
+        # could still roll back after a power cut.
+        guard.disk()
+        os.fsync(parent)
+    return done
 
 
 def r2_fast_copy_expire(cfg, runtime, inventory, stop):
@@ -56250,23 +56265,14 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
             R2_COPY_TELEMETRY.transferred(written)
     except R2FastCopyCut:
         raise  # The cut already saved a bounded durable prefix.
-    except R2FastCopyRestart:
-        # This GET owns the open descriptor. Reset here, not on a later lease
-        # that might find a different file at the private name.
-        guard.cleanup_first()
-        os.ftruncate(fd, 0)
-        r2_fast_copy_forget(inventory, task["id"])
-        raise
-    except R2CopyBlocked:
-        guard.cleanup_first()
-        os.ftruncate(fd, 0)
-        r2_fast_copy_forget(inventory, task["id"])
+    except (R2FastCopyRestart, R2CopyBlocked):
+        # Reset the owned descriptor now, not on a later lease that might
+        # find a different file at the private name.
+        r2_fast_copy_reset(inventory, task, fd, guard)
         raise
     except (R2CopyHold, OSError, http.client.HTTPException):
         if offset and not r2_fast_copy_keep(inventory, task, fd, offset, digest, guard):
-            guard.cleanup_first()
-            os.ftruncate(fd, 0)
-            r2_fast_copy_forget(inventory, task["id"])
+            r2_fast_copy_reset(inventory, task, fd, guard)
         raise
     info = os.fstat(fd)
     if info.st_size != size:
@@ -56320,9 +56326,7 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                         r2_fast_copy_keep(inventory, task, fd, item["size_bytes"], digest, guard)
                     size, digest, info = cleanup_timed(timings, "reread_ms", r2_copy_hash, fd, guard)
                     if size != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
-                        guard.cleanup_first()
-                        os.ftruncate(fd, 0)
-                        r2_fast_copy_forget(inventory, task["id"])
+                        r2_fast_copy_reset(inventory, task, fd, guard)
                         raise R2FastCopyRestart("copy resumed bytes mismatch") if offset else R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
             else:
                 resources.callback(os.close, fd)
@@ -56335,8 +56339,6 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                     if row is not None and r2_fast_copy_discard(parent, partial, r2_fast_copy_saved_identity(row[6]), guard):
                         r2_fast_copy_forget(inventory, task["id"])
                     r2_copy_remove_private(parent, partial, name, guard, sync_parent=False)
-                    if row is not None:
-                        r2_fast_copy_forget(inventory, task["id"])
             guard.disk()
             cleanup_timed(timings, "file_fsync_ms", os.fsync, fd)
             if from_partial:
@@ -56347,7 +56349,6 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                     os.link(partial, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
                     os.unlink(partial, dir_fd=parent)
                 cleanup_timed(timings, "publish_ms", r2_copy_namespace, parent, guard, publish)
-                r2_fast_copy_forget(inventory, task["id"])
                 committed = item["size_bytes"]
                 with R2_COPY_TELEMETRY.lock:
                     R2_COPY_TELEMETRY.committed += committed
@@ -56357,6 +56358,8 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                                         parent, name, task["clip"], guard, sync_parent=False)
             guard.disk()
             cleanup_timed(timings, "directory_fsync_ms", os.fsync, parent)
+            if not verify_only:
+                r2_fast_copy_forget(inventory, task["id"])
             # Link/unlink can change ctime. Size, mtime and inode must remain
             # those of the verified descriptor across publication.
             current = os.fstat(fd)

@@ -616,6 +616,66 @@ class FastCopyTests(unittest.TestCase):
                     self.assertIsInstance(held.exception, pull.R2FastCopyRestart)
                     self.assertIsNone(self.resume_row(task))
 
+    def test_reset_must_fsync_before_forgetting_its_claim(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        fsync = os.fsync
+        def fail_reset(fd):
+            info = os.fstat(fd)
+            if pull.stat_module.S_ISREG(info.st_mode) and info.st_size == 0:
+                raise OSError(errno.EIO, "reset durability failed")
+            return fsync(fd)
+        with self.opener(self.ranged(8, status=200, body=self.body)), mock.patch.object(pull.os, "fsync", side_effect=fail_reset):
+            with self.assertRaisesRegex(OSError, "reset durability failed"):
+                self.local(task)
+        self.assertIsNotNone(self.resume_row(task))
+        self.assertEqual(self.partial(task).read_bytes(), b"")
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
+
+    def test_publish_and_verified_final_discard_keep_claim_until_directory_fsync(self):
+        for n, in_place in enumerate((False, True), 1):
+            with self.subTest(in_place=in_place):
+                task = self.task(n)
+                self.path(task).parent.mkdir(parents=True, exist_ok=True)
+                if in_place:
+                    self.interrupt(task, 8)
+                    self.path(task).write_bytes(self.body)
+                fsync = os.fsync
+                def fail_dir(fd):
+                    if (pull.stat_module.S_ISDIR(os.fstat(fd).st_mode)
+                            and self.path(task).exists() and not self.partial(task).exists()):
+                        raise OSError(errno.EIO, "directory durability failed")
+                    return fsync(fd)
+                with self.opener(self.open), mock.patch.object(pull.os, "fsync", side_effect=fail_dir):
+                    with self.assertRaisesRegex(OSError, "directory durability failed"):
+                        self.local(task)
+                self.assertEqual(self.path(task).read_bytes(), self.body)
+                self.assertIsNotNone(self.resume_row(task))
+                with self.opener(mock.Mock(side_effect=AssertionError("verified in place"))):
+                    self.local(task)
+                self.assert_published(task)
+
+    def test_expiry_keeps_claim_until_unlink_is_durable(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        fsync = os.fsync
+        def fail_dir(fd):
+            if pull.stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "directory durability failed")
+            return fsync(fd)
+        with mock.patch.object(pull.os, "fsync", side_effect=fail_dir):
+            pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertFalse(self.partial(task).exists())
+        self.assertIsNotNone(self.resume_row(task))
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertIsNone(self.resume_row(task))
+
     def test_fresh_copy_held_before_publish_has_a_durable_owner(self):
         task = self.task()
         namespace = pull.r2_copy_namespace

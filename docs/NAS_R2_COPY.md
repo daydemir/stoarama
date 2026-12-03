@@ -681,12 +681,14 @@ exact-GET presign) and requires 206, `Content-Range: bytes N-(size-1)/size` and
 the same strong ETag. A nonempty partial with no resume row or a replacement
 inode latches a partial conflict without modifying it. Other resume mismatches
 or a refused Range (4xx but 429) reset the known partial through its open
-descriptor before the next lease.
+descriptor before the next lease. Its claim remains until the reset's file
+fsync succeeds.
 
 A resumed (or reread) file records its complete state, then is re-hashed whole
 from its descriptor before publication; an interrupted read-back verifies the
 complete partial locally next lease, and a mismatch restarts it whole rather
-than latching `checksum_mismatch`. The row is forgotten only after publication.
+than latching `checksum_mismatch`. Publication or unlink forgets its claim
+only after the parent directory fsync succeeds.
 A final verified in place unlinks a kept partial only while it is still exactly
 the recorded file (any other file there keeps the `partial_conflict` latch), and
 before each lease rows older than `R2_FAST_COPY_RESUME_DAYS` (7) are forgotten
