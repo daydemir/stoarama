@@ -438,7 +438,7 @@ func TestNASCleanupDayKEInsideKeep20Stays(t *testing.T) {
 	ctx := context.Background()
 	for _, day := range []string{"2026-09-01", "2026-09-13"} {
 		if _, _, err := cleanupDayCheck(ctx, f.pool, nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureKE, dayDate(day)),
-			LocalDate: day, StreamID: 78}, f.store, cleanupDayKEProof{}); err == nil {
+			LocalDate: day, StreamID: 78}, f.store, cleanupDayGSSProof{}); err == nil {
 			t.Errorf("KE day %s inside the pinned window qualified", day)
 		}
 	}
