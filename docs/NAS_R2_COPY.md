@@ -141,9 +141,14 @@ The background raw inventory uses the same durable local journal for a
 directory work queue and each exact completed visit. Linked sidecars and
 unmatched files are processed together in their directory; a restart resumes
 pending directories, then compares saved directory-entry identities without
-rereading unchanged sidecars or rehashing media. It reprocesses changed
-directories (including additions, replacements and removals). Directory
-checkpoint and the last observation batch commit together. Only a complete,
+rereading unchanged sidecars or rehashing media. Final metadata confirmation
+starts fresh after a reboot (a previously checked prefix may have changed),
+but durable directory visits and payload hashes survive. It reprocesses
+changed directories (including additions, replacements and removals) and
+newer live observations, even if the namespace returned to the same names.
+Checkpoints are bound to the generation and pass marker; a legacy rollback
+invalidates them. Directory checkpoint and the last observation batch
+commit together. Only a complete,
 zero-skip scan on the same mounted root may infer unseen rows missing; each
 directory's listing time protects newer live delivery observations. Existing
 hash timestamps still describe when bytes were actually verified. While a

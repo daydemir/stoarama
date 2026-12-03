@@ -148,6 +148,180 @@ class InventoryScanResumeTests(unittest.TestCase):
         self.assertEqual(len(self.completed()), 1)
         self.assertEqual(self.states(), {1: "present", 2: "present"})
 
+    def test_reboot_during_validation_rechecks_previously_checked_prefix(self):
+        path = self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        stop = threading.Event()
+        original = self.inventory._commit_scan_batch
+
+        def checkpoint(progress=None, pending=None):
+            checked = [params[0] for sql, params in pending or () if "SET checked=1 WHERE path=" in sql]
+            original(progress, pending)
+            if "a" in checked:
+                stop.set()
+
+        with mock.patch.object(self.inventory, "_commit_scan_batch", side_effect=checkpoint):
+            self.inventory.full_scan(self.cfg, stop)
+        generation = self.inventory.summary()["generation"]
+        self.assertEqual(self.inventory.db.execute("SELECT checked FROM inventory_scan_dirs WHERE path='a'").fetchone()[0], 1)
+        self.assertFalse(self.completed())
+        self.reboot()
+        path.unlink()
+        pull.stitch_sidecar_path(path).unlink()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "missing", 2: "present"})
+        self.assertEqual(self.completed()[0]["generation"], generation)
+
+    def test_legacy_rollback_pass_invalidates_checkpoint_even_in_same_generation(self):
+        for changed_generation in (False, True):
+            with self.subTest(changed_generation=changed_generation):
+                # Each subtest uses a newly completed prior generation then
+                # an interrupted checkpointed generation.
+                self.clip(1, "a/clip.mp4")
+                self.clip(2, "b/clip.mp4")
+                self.stop_at_checkpoint("a")
+                old_generation = self.inventory.summary()["generation"]
+                generation = "scan-legacy-new-generation" if changed_generation else old_generation
+                # Legacy scanner rewrites scan_pass and pass timestamp but does
+                # not know inventory_scan_dirs or its checkpoint binding.
+                self.inventory.db.execute("UPDATE files SET scan_pass='legacy-pass',client_updated_at='2000-01-01T00:00:00Z' WHERE clip_id=1")
+                self.inventory.db.commit()
+                meta = {"generation": generation, "scan_pass_started_at": pull.utc_now_precise(), "scan_completed_at": ""}
+                if changed_generation:
+                    meta["scan_started_at"] = pull.utc_now_precise()
+                self.inventory._meta_set(meta)
+                self.reboot()
+                self.inventory.full_scan(self.cfg, threading.Event())
+                self.assertEqual(self.states(), {1: "present", 2: "present"})
+                self.assertEqual(dict(self.inventory.db.execute("SELECT clip_id,seen_generation FROM files")), {1: generation, 2: generation})
+                self.assertEqual(self.completed()[-1]["generation"], generation)
+                self.pages.clear()
+
+    def live(self, ident, relative):
+        path = self.clip(ident, relative)
+        self.inventory.record_verified(dict(clip_id=ident, recording_id=1, relative_path=relative,
+                                            size_bytes=1, sha256=hashlib.sha256(b"x").hexdigest()))
+        return path
+
+    def test_live_delivery_then_removal_invalidates_even_identical_fingerprint(self):
+        (self.cfg.output_dir / "a").mkdir()
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("a")
+        before = self.inventory.db.execute("SELECT fingerprint FROM inventory_scan_dirs WHERE path='a'").fetchone()[0]
+        self.reboot()
+        path = self.live(1, "a/clip.mp4")
+        path.unlink()
+        pull.stitch_sidecar_path(path).unlink()
+        original = pull.inventory_scan_directory
+        def same_tick(root, relative):
+            dirs, paths, fingerprint = original(root, relative)
+            return dirs, paths, before if relative == "a" else fingerprint
+        with mock.patch.object(pull, "inventory_scan_directory", side_effect=same_tick):
+            self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "missing", 2: "present"})
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_legacy_live_write_without_scan_pass_or_revision_is_reconciled(self):
+        (self.cfg.output_dir / "a").mkdir()
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("a")
+        before = self.inventory.db.execute("SELECT fingerprint FROM inventory_scan_dirs WHERE path='a'").fetchone()[0]
+        self.reboot()
+        path = self.live(1, "a/clip.mp4")
+        # Model a legacy client that wrote the live row but knows nothing of
+        # checkpoint revisions and shut down before its first inventory pass.
+        self.inventory.db.execute("UPDATE inventory_scan_dirs SET live_revision=observed_revision WHERE path='a'")
+        self.inventory.db.commit()
+        path.unlink()
+        pull.stitch_sidecar_path(path).unlink()
+        original = pull.inventory_scan_directory
+        def same_tick(root, relative):
+            dirs, paths, fingerprint = original(root, relative)
+            return dirs, paths, before if relative == "a" else fingerprint
+        with mock.patch.object(pull, "inventory_scan_directory", side_effect=same_tick):
+            self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "missing", 2: "present"})
+
+    def test_live_reverification_of_unchanged_present_path_is_not_marked_missing(self):
+        self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("a")
+        generation = self.inventory.summary()["generation"]
+        self.reboot()
+        # The live proof changes the DB but not the filesystem.
+        self.inventory.record_verified(dict(clip_id=1, recording_id=1, relative_path="a/clip.mp4",
+                                            size_bytes=1, sha256=hashlib.sha256(b"x").hexdigest()))
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "present", 2: "present"})
+        self.assertEqual(self.inventory.db.execute("SELECT seen_generation FROM files WHERE clip_id=1").fetchone()[0], generation)
+
+    def test_live_new_directory_removed_before_walk_is_reconciled(self):
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("")
+        self.reboot()
+        path = self.live(1, "new/clip.mp4")
+        path.unlink()
+        pull.stitch_sidecar_path(path).unlink()
+        path.parent.rmdir()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "missing", 2: "present"})
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_changed_scratch_backing_during_metadata_only_validation_refuses_completion(self):
+        self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("b")
+        self.reboot()
+        original = pull.inventory_scan_directory
+        backing = pull.inventory_scratch_backing_fd
+        switched = False
+        def directory(*args):
+            nonlocal switched
+            result = original(*args)
+            switched = True
+            return result
+        def verify(*args, **kwargs):
+            if switched:
+                raise pull.InventoryProgressError("synthetic scratch backing changed")
+            return backing(*args, **kwargs)
+        with mock.patch.object(pull, "inventory_scan_directory", side_effect=directory), mock.patch.object(
+                pull, "inventory_scratch_backing_fd", side_effect=verify):
+            with self.assertRaisesRegex(pull.InventoryProgressError, "scratch backing changed"):
+                self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertFalse(self.completed())
+        self.assertEqual(self.states(), {1: "present", 2: "present"})
+
+    def test_queued_directory_replaced_by_regular_file_does_not_wedge_scan(self):
+        path = self.live(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.stop_at_checkpoint("")
+        self.reboot()
+        path.unlink()
+        pull.stitch_sidecar_path(path).unlink()
+        path.parent.rmdir()
+        path.parent.write_bytes(b"ordinary file")
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(self.states(), {1: "missing", 2: "present"})
+        self.assertEqual(self.inventory.db.execute("SELECT state FROM unmatched_files WHERE relative_path='a'").fetchone()[0], "present")
+        self.assertEqual(len(self.completed()), 1)
+
+    def test_symlink_file_isolated_without_freezing_later_directory(self):
+        self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        self.clip(3, "c/clip.mp4")
+        external = Path(self.temp.name) / "outside.mp4"
+        external.write_bytes(b"outside")
+        link = self.cfg.output_dir / "b/bad.mp4"
+        link.symlink_to(external)
+        with self.assertRaisesRegex(RuntimeError, "inventory scan incomplete"):
+            self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertFalse(self.completed())
+        self.assertEqual(self.states(), {1: "present", 2: "present", 3: "present"})
+        link.unlink()
+        self.reboot()
+        self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertEqual(len(self.completed()), 1)
+
     def test_directory_checkpoint_rolls_back_with_uncommitted_rows(self):
         self.clip(1, "a/clip.mp4")
         # Failure after observation INSERT, before cursor UPDATE commits.
