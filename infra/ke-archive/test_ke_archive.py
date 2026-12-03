@@ -715,6 +715,7 @@ class R2Tests(unittest.TestCase):
     def setUp(self):
         FakeR2.store.clear()
         FakeR2.puts.clear()
+        FakeR2.ranges.clear()
 
     def put(self, body, key=None):
         sha = hashlib.sha256(body).hexdigest()
@@ -751,14 +752,14 @@ class R2Tests(unittest.TestCase):
         sha = hashlib.sha256(body).hexdigest()
         FakeR2.store[f'{r2.PREFIX}objects/{sha}.mp4'] = dict(body=b'other', headers={
             'ETag': '"%s"' % hashlib.md5(b'other').hexdigest(), 'x-amz-checksum-sha256': 'x', 'x-amz-meta-sha256': 'x'})
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(r2.StageContradiction):
             self.put(body)
         self.assertEqual(FakeR2.puts, [])
 
     def test_writes_outside_the_staging_prefix_or_misnamed_refuse(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(r2.StageContradiction):
             self.put(b'x', key='managed/acct-47/raw.mp4')
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(r2.StageContradiction):
             self.put(b'x', key=f'{r2.PREFIX}objects/{"0" * 64}.mp4')
         self.assertEqual(FakeR2.puts, [])
 
@@ -769,6 +770,146 @@ class R2Tests(unittest.TestCase):
             self.client.put_create_only(f'{r2.PREFIX}objects/{sha}.mp4', len(body), sha,
                                         hashlib.md5(body).hexdigest(), 'video/mp4', io.BytesIO(body[:3]))
         self.assertNotIn(f'{r2.PREFIX}objects/{sha}.mp4', FakeR2.store)
+
+    def stored(self, body, key=None):
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        key = key or f'{r2.PREFIX}objects/{sha}.mp4'
+        want = r2.staged_identity(len(body), sha, md5)
+        FakeR2.store[key] = dict(body=body, headers={'ETag': f'"{md5}"', 'x-amz-checksum-sha256': want['checksum_sha256'],
+                                                   'x-amz-meta-sha256': sha})
+        return key, want
+
+    def test_each_initial_head_identity_mismatch_is_a_contradiction_without_put_or_get(self):
+        body = b'part'
+        for name, wrong in [('ETag', '"' + '0' * 32 + '"'), ('x-amz-checksum-sha256', 'wrong'),
+                            ('x-amz-meta-sha256', 'wrong'), ('body', b'longer')]:
+            with self.subTest(name=name):
+                key, _ = self.stored(body)
+                if name == 'body':
+                    FakeR2.store[key]['body'] = wrong
+                else:
+                    FakeR2.store[key]['headers'][name] = wrong
+                with self.assertRaises(r2.StageContradiction):
+                    self.put(body)
+                self.assertEqual((FakeR2.puts, FakeR2.ranges), ([], []))
+
+    def test_short_readback_is_transport_but_full_wrong_bytes_halt_and_neither_repeats_get(self):
+        body = b'part bytes'
+        key, _ = self.stored(body)
+        FakeR2.store[key]['cuts'] = [3]
+        with self.assertRaises(RuntimeError) as e:
+            self.put(body)
+        self.assertNotIsInstance(e.exception, r2.StageContradiction)
+        self.assertEqual((FakeR2.puts, FakeR2.ranges), ([], [None]))
+        FakeR2.ranges.clear()
+        # Exact declared length, ETag and HEAD metadata, but wrong full-body SHA.
+        FakeR2.store[key]['body'] = b'x' * len(body)
+        with self.assertRaisesRegex(r2.StageContradiction, 'full read-back SHA-256 differs'):
+            self.put(body)
+        self.assertEqual((FakeR2.puts, FakeR2.ranges), ([], [None]))
+
+    def test_precondition_race_reuses_only_verified_existing_bytes(self):
+        body = b'part'
+        key, expected = self.stored(body)
+        # The initial HEAD missed an object created just before our one guarded PUT.
+        with mock.patch.object(self.client, 'head', side_effect=[None, expected, expected]):
+            result = self.put(body)
+        self.assertFalse(result['created'])
+        self.assertEqual((len(FakeR2.puts), FakeR2.ranges), (1, [None]))
+        self.assertEqual(FakeR2.puts[0]['if-none-match'], '*')
+        self.assertEqual(FakeR2.store[key]['body'], body)
+
+    def test_readback_status_shape_and_identity_fail_without_retry(self):
+        body = b'part'
+        key, expected = self.stored(body)
+        real = self.client.request
+        for status, headers, exc in (
+                (200, {'Content-Length': '3'}, r2.StageContradiction),
+                (200, {'Content-Length': '5'}, r2.StageContradiction),
+                (200, {'ETag': '"' + '0'*32 + '"'}, r2.StageContradiction),
+                (200, {'Content-Range': 'bytes 0-3/4'}, r2.StageContradiction),
+                (200, {'Transfer-Encoding': 'chunked'}, r2.StageContradiction),
+                (200, {'x-amz-checksum-sha256': 'wrong'}, r2.StageContradiction),
+                (200, {'x-amz-meta-sha256': 'wrong'}, r2.StageContradiction),
+                (404, {}, r2.StageContradiction), (412, {}, r2.StageContradiction),
+                (403, {}, r2.StageContradiction), (503, {}, RuntimeError)):
+            with self.subTest(status=status, headers=headers):
+                requests = []
+
+                def request(method, key, **kwargs):
+                    requests.append(method)
+                    r = real(method, key, **kwargs)
+                    if method == 'GET':
+                        r.status = status
+                        for name, value in headers.items():
+                            if name in r.headers:
+                                r.headers.replace_header(name, value)
+                            else:
+                                r.headers[name] = value
+                    return r
+                with mock.patch.object(self.client, 'request', request), self.assertRaises(exc) as e:
+                    self.put(body)
+                self.assertIs(type(e.exception), exc)
+                self.assertEqual(requests, ['HEAD', 'GET'])
+                self.assertEqual(FakeR2.puts, [])
+
+    def test_post_readback_head_must_still_match_every_field_or_be_present(self):
+        body = b'part'
+        key, expected = self.stored(body)
+        for changed in (None, dict(expected, size_bytes=5), dict(expected, etag='0'*32),
+                        dict(expected, checksum_sha256='wrong'), dict(expected, metadata_sha256='wrong')):
+            with self.subTest(changed=changed), mock.patch.object(self.client, 'head', side_effect=[expected, changed]):
+                with self.assertRaises(r2.StageContradiction):
+                    self.put(body)
+        self.assertEqual(FakeR2.puts, [])
+        self.assertEqual(FakeR2.ranges, [None] * 5)
+
+    def test_proof_collision_halts_without_replacing_or_reading_it(self):
+        key = f'{r2.PREFIX}proofs/{"a"*64}.json'
+        self.stored(b'{"old":true}', key)
+        with self.assertRaises(r2.StageContradiction):
+            self.client.put_create_only(key, len(b'{"new":true}'), hashlib.sha256(b'{"new":true}').hexdigest(),
+                                        hashlib.md5(b'{"new":true}').hexdigest(), 'application/json',
+                                        io.BytesIO(b'{"new":true}'))
+        self.assertEqual(FakeR2.store[key]['body'], b'{"old":true}')
+        self.assertEqual((FakeR2.puts, FakeR2.ranges), ([], []))
+
+    def test_full_wrong_put_stream_is_contradiction_even_if_connection_drops_after_reading_it(self):
+        body = b'part'
+        sha, md5 = hashlib.sha256(body).hexdigest(), hashlib.md5(body).hexdigest()
+        key = f'{r2.PREFIX}objects/{sha}.mp4'
+        with self.assertRaises(r2.StageContradiction):
+            self.client.put_create_only(key, len(body), sha, md5, 'video/mp4', io.BytesIO(b'wrong'[:len(body)]))
+        self.assertNotIn(key, FakeR2.store)
+        self.assertEqual(len(FakeR2.puts), 1)
+
+        def drop(method, key, **kwargs):
+            if method == 'HEAD':
+                return None
+            kwargs['body'].read()
+            raise OSError('reset')
+        with mock.patch.object(self.client, 'head', return_value=None), mock.patch.object(self.client, 'staged_request', drop):
+            with self.assertRaises(r2.StageContradiction):
+                self.client.put_create_only(key, len(body), sha, md5, 'video/mp4', io.BytesIO(b'xxxx'))
+            with self.assertRaises(OSError):
+                self.client.put_create_only(key, len(body), sha, md5, 'video/mp4', io.BytesIO(body))
+
+    def test_cli_reports_typed_exit_for_put_and_head_but_not_transport(self):
+        body = b'part'
+        key, expected = self.stored(body)
+        FakeR2.store[key]['headers']['x-amz-checksum-sha256'] = 'wrong'
+        argv = ['put', key, str(len(body)), expected['metadata_sha256'], expected['etag'], 'video/mp4']
+        with (mock.patch.object(r2.Client, 'from_env', return_value=self.client),
+                mock.patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(body))),
+                mock.patch.object(sys, 'stdout', io.StringIO()) as out, mock.patch.object(sys, 'stderr', io.StringIO()) as err):
+            self.assertEqual(r2.main(argv), r2.EXIT_CONTRADICTION)
+            self.assertEqual(out.getvalue(), '')
+            self.assertIn('checksum_sha256', err.getvalue())
+            FakeR2.store[key]['headers']['ETag'] = 'malformed'
+            self.assertEqual(r2.main(['head', key]), r2.EXIT_CONTRADICTION)
+            with mock.patch.object(self.client, 'head', side_effect=OSError('reset')):
+                with self.assertRaises(OSError):
+                    r2.main(['head', key])
 
     def test_no_delete_exists(self):
         for name in ('r2.py', 'ke_archive.py'):
@@ -1190,6 +1331,105 @@ class CloudControllerTests(unittest.TestCase):
             with self.assertRaises(ke_archive.Halt):  # a contradiction is never retried as a hiccup
                 ke_archive.stage_remote('h', dict(unit_id='u'), dict(file='p', size_bytes=4, sha256=sha, md5=md5),
                                         f'{r2.PREFIX}objects/{sha}.mp4')
+
+    def test_jelly_receipt_requires_every_exact_identity_field_and_keeps_transport_retryable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'proof.json'
+            path.write_bytes(b'{}')
+            ident = worker.file_identity(path)
+            key = f'{r2.PREFIX}proofs/{"a"*64}.json'
+            want = dict(key=key, sha256=ident['sha256'],
+                        **r2.staged_identity(ident['size_bytes'], ident['sha256'], ident['md5']))
+            with mock.patch.object(ke_archive, 'r2_cmd', lambda *a: a):
+                for name in want:
+                    bad = dict(want, **{name: 'wrong'})
+                    with self.subTest(field=name), mock.patch.object(subprocess, 'run', return_value=
+                            subprocess.CompletedProcess([], 0, json.dumps(bad), '')), self.assertRaises(ke_archive.Halt):
+                        ke_archive.stage(key, str(path), 'application/json')
+                for rc, stdout, exc in ((0, 'bad JSON', ke_archive.Halt), (0, 'null', ke_archive.Halt),
+                                        (r2.EXIT_CONTRADICTION, '', ke_archive.Halt),
+                                        (1, '', ke_archive.Transient), (255, '', ke_archive.Transient)):
+                    with (mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], rc, stdout, '')),
+                            self.assertRaises(exc)):
+                        ke_archive.stage(key, str(path), 'application/json')
+                with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('cmd', 1)):
+                    with self.assertRaises(ke_archive.Transient):
+                        ke_archive.stage(key, str(path), 'application/json')
+                    with self.assertRaises(ke_archive.Transient):
+                        ke_archive.jelly_head(key)
+
+    def test_jelly_stage_contradictions_latch_halt_on_home_and_cloud_paths(self):
+        for cloud, fault in ((False, 'media_receipt'), (False, 'proof_exit'), (True, 'head_exit'),
+                             (True, 'proof_receipt'), (True, 'proof_exit'),
+                             (False, 'transport'), (True, 'transport')):
+            with self.subTest(cloud=cloud, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / 'REVISION').write_text('rev\n')
+                path = d / 'part.mp4'
+                path.write_bytes(b'part')
+                part = dict(file='part.mp4', members=[100, 101], verify={'ok': True}, **worker.file_identity(path))
+                sha, md5, size = part['sha256'], part['md5'], part['size_bytes']
+                want = r2.staged_identity(size, sha, md5)
+                unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='UTC', local_hour='h',
+                            candidate_seams=1, input_bytes=8, clips=[clip(0, 0), clip(1, 60_000_000)])
+                called = []
+
+                def relay(cmd, **kwargs):
+                    op, key = cmd[:2]
+                    called.append((op, key))
+                    if op == 'head':
+                        if fault == 'head_exit':
+                            return subprocess.CompletedProcess(cmd, r2.EXIT_CONTRADICTION, '', 'malformed HEAD identity')
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(want), '')
+                    if op != 'put':
+                        raise AssertionError(op)
+                    sz, sh, md, _ = cmd[2:]
+                    is_proof = '/proofs/' in key
+                    if is_proof and fault in ('proof_exit', 'transport'):
+                        rc = r2.EXIT_CONTRADICTION if fault == 'proof_exit' else 255
+                        return subprocess.CompletedProcess(cmd, rc, '', 'relay failure')
+                    result = dict(key=key, sha256=sh, **r2.staged_identity(int(sz), sh, md), created=True,
+                                  verified_by='Jelly HEAD + streamed full GET')
+                    if (is_proof and fault == 'proof_receipt') or (not is_proof and fault == 'media_receipt'):
+                        result['checksum_sha256'] = 'wrong'
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(result), '')
+
+                def call(host, command, req):
+                    if command == 'build':
+                        return dict(seams=[], groups=[[100, 101]], parts=[part], tools=TOOLS, seconds={})
+                    if command == 'stage':
+                        return dict(staged=[dict(sha256=sha, created=True,
+                                                 readback=dict(size_bytes=size, sha256=sha, etag=md5))])
+                    if command == 'clean':
+                        return {}
+                    raise AssertionError(command)
+
+                a = argparse.Namespace(worker=['h'] if cloud else [], build_only=False, recordings=(349,),
+                                       order=ke_archive.Order.GIVEN, units=1)
+                with (mock.patch.multiple(ke_archive, exclusive=lambda: None, HALT=d/'HALT', OBJECTS=d/'journal',
+                                          RECEIPTS=d/'receipts', INDEX=d/'index', PREWARM_S=0, UNIT_WORKERS=1,
+                                          prewarm=lambda batch: 0, plan=lambda r: [unit], still_eligible=lambda u: True,
+                                          identify_worker=lambda *a: DROPLET.value, prove_guards=lambda *a, **k: None,
+                                          storage_ok=lambda: True, r2_cmd=lambda *a: a, worker_call=call,
+                                          presign=lambda reqs, ttl: [dict(url='test')] * len(reqs),
+                                          fetch=lambda *a: None),
+                        mock.patch.object(pins, 'ROOT', d), mock.patch.object(pins, 'mismatches', return_value=[]),
+                        mock.patch.object(pins, 'load', return_value=(CJ, RUNNER)),
+                        mock.patch.object(e5, 'Classifier', return_value=None),
+                        mock.patch.object(worker, 'tools', return_value=TOOLS),
+                        mock.patch.object(worker, 'build_unit', return_value=([], [[100, 101]],
+                                                                           [([100, 101], str(path), {'ok': True})], {})),
+                        mock.patch.object(subprocess, 'run', side_effect=relay)):
+                    rc = ke_archive.cmd_run(a)
+                self.assertEqual(rc, 75 if fault == 'transport' else 2)
+                self.assertEqual((d / 'HALT').exists(), fault != 'transport')
+                if fault != 'transport':
+                    self.assertIn('u:', (d / 'HALT').read_text())
+                self.assertFalse((d/'index').exists() or (d/'receipts').exists())
+                journal = [json.loads(line)['state'] for line in (d/'journal').read_text().splitlines()]
+                media_failed = fault in ('media_receipt', 'head_exit')
+                self.assertEqual(journal, ['putting'] if media_failed else ['putting', 'staged'])
+                self.assertEqual(sum('/proofs/' in key for op, key in called), 0 if media_failed else 1)
 
     def test_the_journal_names_an_object_before_its_upload_starts(self):
         unit = dict(unit_id='u', recording_id=349, stream_id=1, timezone='Asia/Tokyo', local_hour='h', input_bytes=1,

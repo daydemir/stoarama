@@ -57,6 +57,15 @@ file per local hour comes out, and real gaps stay separate files.
    `objects/<sha256>.mp4` and its proof to `proofs/<sha256>.json`. Every staged
    object is journaled in `~/ke-archive/staged-objects.jsonl` before its proof
    goes up, so an object whose proof upload failed can be found.
+   The relay requires exact size, ETag, checksum and metadata both before and
+   after the full read-back; its successful receipt must also match the local
+   file. A proven staged identity or create-guard contradiction (including a
+   conflicting immutable proof) exits 4 and latches HALT for either the home or
+   cloud path. Transport failures and correctly declared short reads remain
+   transient; no extra PUT or GET is attempted inside the relay. A failed proof
+   writes no unit receipt or index entry. Existing stored-proof lineage
+   exclusions are unchanged; reconcile unresolved objects and proofs before
+   reviewing any HALT clearance.
 6. **Receipt** per unit in `~/ke-archive/receipts/<recording>/<unit>.json`,
    indexed in `~/ke-archive/receipts/index.jsonl`.
 

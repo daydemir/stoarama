@@ -353,6 +353,18 @@ def fetch(clip: dict, path: str) -> None:
         raise Refused(f'source {clip["clip_id"]} differs from its catalog identity')
 
 
+def relay_result(p: subprocess.CompletedProcess, operation: str):
+    """A typed relay contradiction halts; failed transport remains retryable."""
+    if p.returncode:
+        detail = worker.SIGNATURE.sub('X-Amz-<redacted>', p.stderr.strip()[-300:])
+        exc = Halt if p.returncode == r2.EXIT_CONTRADICTION else Transient
+        raise exc(f'{operation}: {detail}')
+    try:
+        return json.loads(p.stdout)
+    except json.JSONDecodeError:
+        raise Halt(f'{operation}: invalid relay receipt') from None
+
+
 def stage(key: str, path: str, content_type: str) -> dict:
     size = os.path.getsize(path)
     sha, md5 = hashlib.sha256(), hashlib.md5()
@@ -360,14 +372,16 @@ def stage(key: str, path: str, content_type: str) -> dict:
         for b in iter(lambda: f.read(1 << 20), b''):
             sha.update(b)
             md5.update(b)
-    with open(path, 'rb') as f:
-        p = subprocess.run(r2_cmd('put', key, str(size), sha.hexdigest(), md5.hexdigest(), content_type), stdin=f,
-                           capture_output=True, text=True, timeout=7200)
-    if p.returncode:
-        raise Transient(f'stage {key}: {p.stderr.strip()[-300:]}')
-    got = json.loads(p.stdout)
-    if (got['key'], got['size_bytes'], got['sha256'], got['etag']) != (key, size, sha.hexdigest(), md5.hexdigest()):
-        raise RuntimeError(f'{key}: read-back receipt differs from the local file')
+    try:
+        with open(path, 'rb') as f:
+            p = subprocess.run(r2_cmd('put', key, str(size), sha.hexdigest(), md5.hexdigest(), content_type), stdin=f,
+                               capture_output=True, text=True, timeout=7200)
+    except subprocess.TimeoutExpired:
+        raise Transient(f'stage {key}: relay timed out') from None
+    got = relay_result(p, f'stage {key}')
+    want = dict(key=key, sha256=sha.hexdigest(), **r2.staged_identity(size, sha.hexdigest(), md5.hexdigest()))
+    if not isinstance(got, dict) or type(got.get('size_bytes')) is not int or any(got.get(k) != v for k, v in want.items()):
+        raise Halt(f'{key}: read-back receipt differs from the local file')
     return got
 
 
@@ -577,10 +591,11 @@ def prewarm(units: list) -> int:
 
 
 def jelly_head(key: str) -> dict | None:
-    p = subprocess.run(r2_cmd('head', key), capture_output=True, text=True, timeout=300)
-    if p.returncode:
-        raise Transient(f'head {key}: {p.stderr.strip()[-300:]}')
-    return json.loads(p.stdout)
+    try:
+        p = subprocess.run(r2_cmd('head', key), capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise Transient(f'head {key}: relay timed out') from None
+    return relay_result(p, f'head {key}')
 
 
 def guard_probe() -> tuple:
