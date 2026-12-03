@@ -12,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/db"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -250,6 +252,98 @@ func keLoaderConfig(t *testing.T, pool *pgxpool.Pool, endpoint string) config.Co
 	}
 	return config.Config{DatabaseURL: dsn, R2AccountID: "account", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
 		R2Region: "auto", R2Bucket: "bucket", R2Endpoint: endpoint}
+}
+
+func keHeadStore(t *testing.T, endpoint string) *r2.Client {
+	t.Helper()
+	store, err := r2.New(context.Background(), r2.Config{AccountID: "account", AccessKey: "key",
+		SecretKey: "secret", Region: "auto", Bucket: "bucket", Endpoint: endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func keHeadRows(n int) []nasKESurvivorRow {
+	rows := make([]nasKESurvivorRow, n)
+	for i := range rows {
+		rows[i] = nasKESurvivorRow{Key: fmt.Sprintf("joined/test/objects/%064x.mp4", i+1),
+			Size: 7, ETag: strings.Repeat("a", 32)}
+	}
+	return rows
+}
+
+func TestNASKESurvivorHeadsBoundedParallelComplete(t *testing.T) {
+	var active, peak, checked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodHead {
+			t.Errorf("unexpected request %s", req.Method)
+		}
+		n := active.Add(1)
+		defer active.Add(-1)
+		checked.Add(1)
+		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		}
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Length", "7")
+		w.Header().Set("ETag", `"`+strings.Repeat("a", 32)+`"`)
+	}))
+	defer srv.Close()
+	rows := keHeadRows(48)
+	if err := nasKESurvivorHeads(context.Background(), keHeadStore(t, srv.URL), rows); err != nil {
+		t.Fatal(err)
+	}
+	if got := checked.Load(); got != int32(len(rows)) {
+		t.Fatalf("checked %d of %d rows", got, len(rows))
+	}
+	if got := peak.Load(); got < 2 || got > 16 {
+		t.Fatalf("HEAD concurrency %d, expected between 2 and 16", got)
+	}
+}
+
+func TestNASKESurvivorHeadsAnyMismatchRefuses(t *testing.T) {
+	for name, bad := range map[string]func(http.ResponseWriter){
+		"size":    func(w http.ResponseWriter) { w.Header().Set("Content-Length", "8") },
+		"etag":    func(w http.ResponseWriter) { w.Header().Set("ETag", strings.Repeat("b", 32)) },
+		"missing": func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := keHeadRows(32)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Length", "7")
+				w.Header().Set("ETag", `"`+strings.Repeat("a", 32)+`"`)
+				if strings.HasSuffix(req.URL.Path, rows[17].Key) {
+					bad(w)
+				}
+			}))
+			defer srv.Close()
+			if err := nasKESurvivorHeads(context.Background(), keHeadStore(t, srv.URL), rows); err == nil {
+				t.Fatal("HEAD pass with one mismatched output accepted")
+			}
+		})
+	}
+}
+
+func TestNASKESurvivorHeadsCancellationRefusesIncomplete(t *testing.T) {
+	var checked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		checked.Add(1)
+		select {
+		case <-req.Context().Done():
+		case <-time.After(time.Second):
+		}
+	}))
+	defer srv.Close()
+	store := keHeadStore(t, srv.URL)
+	rows := keHeadRows(64)
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if err := nasKESurvivorHeads(ctx, store, rows); err == nil {
+		t.Fatal("incomplete cancelled HEAD pass accepted")
+	}
+	if got := checked.Load(); got >= int32(len(rows)) {
+		t.Fatalf("cancelled pass checked all %d rows unexpectedly", got)
+	}
 }
 
 // TestNASBest14DaysDigestIsMandatory: the Best-14 ledger load refuses a missing,

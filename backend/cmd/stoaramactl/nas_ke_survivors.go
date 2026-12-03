@@ -19,6 +19,7 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/errgroup"
 )
 
 // nas_cleanup_ke_survivors (0286) records the Keep Everything stitched outputs
@@ -253,8 +254,13 @@ func nasKEManagedKey(key string) bool {
 	return strings.HasPrefix(key, "managed/") && len(key) > len("managed/") && len(key) <= 1024
 }
 
-// nasKESurvivorHeadTimeout bounds one object's HEAD probe.
-const nasKESurvivorHeadTimeout = 30 * time.Second
+// Keep the entire HEAD phase inside the loader's 300s idle-in-transaction
+// timeout, without relaxing the exact per-object proof or saturating R2.
+const (
+	nasKESurvivorHeadTimeout = 30 * time.Second
+	nasKESurvivorHeadBudget  = 4 * time.Minute
+	nasKESurvivorHeadWorkers = 16
+)
 
 // nasStitchedOutputKey is the catalogued stitched output key shape (0158's
 // CHECK): joined/<batch>/objects/<sha256>.mp4.
@@ -615,26 +621,41 @@ func nasKESurvivorCoverProblems(ctx context.Context, tx pgx.Tx) ([]string, error
 // only the size is compared, exactly as the server's own proof does. Each probe
 // is bounded, so one hung key cannot hold the import transaction open.
 func nasKESurvivorHeads(ctx context.Context, store *r2.Client, rows []nasKESurvivorRow) error {
-	var problems []string
+	budget, cancel := context.WithTimeout(ctx, nasKESurvivorHeadBudget)
+	defer cancel()
+	group, probeCtx := errgroup.WithContext(budget)
+	group.SetLimit(nasKESurvivorHeadWorkers)
+	submitted := 0
 	for _, row := range rows {
-		headCtx, cancel := context.WithTimeout(ctx, nasKESurvivorHeadTimeout)
-		head, err := store.HeadRefusingRedirect(headCtx, row.Key)
-		cancel()
-		singlePart := nasKELowerHex(row.ETag, 16)
-		switch {
-		case err != nil:
-			problems = append(problems, fmt.Sprintf("output %s is not present in R2", row.Key))
-		case head.SizeBytes != row.Size:
-			problems = append(problems, fmt.Sprintf("output %s is %d bytes, the row names %d", row.Key, head.SizeBytes, row.Size))
-		case singlePart && !strings.EqualFold(strings.Trim(head.ETag, `"`), row.ETag):
-			problems = append(problems, fmt.Sprintf("output %s R2 generation differs", row.Key))
-		}
-		if len(problems) >= 10 {
+		if probeCtx.Err() != nil {
 			break
 		}
+		group.Go(func() error {
+			if probeCtx.Err() != nil {
+				return errors.New("KE survivors refused: HEAD pass incomplete")
+			}
+			headCtx, cancelHead := context.WithTimeout(probeCtx, nasKESurvivorHeadTimeout)
+			defer cancelHead()
+			head, err := store.HeadRefusingRedirect(headCtx, row.Key)
+			singlePart := nasKELowerHex(row.ETag, 16)
+			switch {
+			case err != nil:
+				return fmt.Errorf("KE survivors refused: output %s is not present in R2", row.Key)
+			case head.SizeBytes != row.Size:
+				return fmt.Errorf("KE survivors refused: output %s is %d bytes, the row names %d", row.Key, head.SizeBytes, row.Size)
+			case singlePart && !strings.EqualFold(strings.Trim(head.ETag, `"`), row.ETag):
+				return fmt.Errorf("KE survivors refused: output %s R2 generation differs", row.Key)
+			default:
+				return nil
+			}
+		})
+		submitted++
 	}
-	if len(problems) > 0 {
-		return fmt.Errorf("KE survivors refused: %s", strings.Join(problems, "; "))
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if budget.Err() != nil || submitted != len(rows) {
+		return errors.New("KE survivors refused: HEAD pass incomplete")
 	}
 	return nil
 }
