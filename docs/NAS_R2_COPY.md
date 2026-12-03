@@ -146,9 +146,13 @@ starts fresh after a reboot (a previously checked prefix may have changed),
 but durable directory visits and payload hashes survive. It reprocesses
 changed directories (including additions, replacements and removals) and
 newer live observations, even if the namespace returned to the same names.
-A raced live revision prevents completion and a stale buffered observation
-cannot overwrite the newer live receipt. The final upload is also checked
-before completion. Symlinks are never traversed; linked media at a symlink
+Newer live observations stay individually timestamped and are never relabelled
+as scan-generation evidence. A stale buffered observation cannot overwrite
+a newer live receipt; pending live receipts are flushed in a bounded ordered
+sweep before completion, so continuous copy does not require a quiet gap.
+Directory and leaf access is anchored to no-follow descriptors, with mount
+and directory identity checked before observation batches and checkpoints.
+Symlinks are never traversed; linked media at a symlink
 is a mismatch, unmatched links stay outside the regular-file dataset.
 Checkpoints are bound to the generation and pass marker; a legacy rollback
 invalidates them. Directory checkpoint and the last observation batch

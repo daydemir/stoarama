@@ -233,6 +233,10 @@ class InventoryProgressError(RuntimeError):
     pass
 
 
+class InventoryDirectoryChanged(InventoryProgressError):
+    pass
+
+
 class InventoryScanStopped(RuntimeError):
     pass
 
@@ -1331,7 +1335,7 @@ class Inventory:
                     observed_revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS inventory_scan_visit ON inventory_scan_dirs(visit,path);
-                CREATE INDEX IF NOT EXISTS inventory_scan_unchecked ON inventory_scan_dirs(path) WHERE visit<>'' AND (checked=0 OR live_revision<>observed_revision);
+                CREATE INDEX IF NOT EXISTS inventory_scan_unchecked ON inventory_scan_dirs(path) WHERE visit<>'' AND checked=0;
                 CREATE TABLE IF NOT EXISTS unmatched_files (
                     relative_path TEXT PRIMARY KEY,
                     size_bytes INTEGER NOT NULL,
@@ -1407,12 +1411,11 @@ class Inventory:
                 # A live update may leave the namespace exactly as it was (for
                 # example a copy landed and was removed in the same tick).
                 # A revision in the existing transaction invalidates that visit.
-                # The root row exists only during an unfinished checkpointed walk.
+                # Later live observations remain in generation=live. They
+                # cannot invalidate a complete timestamped visit forever.
                 if parent is not None:
                     self._scan_write(pending, """
-                        INSERT INTO inventory_scan_dirs(path,live_revision)
-                        SELECT ?,1 WHERE EXISTS (SELECT 1 FROM inventory_scan_dirs WHERE path='')
-                        ON CONFLICT(path) DO UPDATE SET live_revision=live_revision+1,checked=0
+                        UPDATE inventory_scan_dirs SET live_revision=live_revision+1 WHERE path=?
                         """, (parent,))
             if commit and pending is None:
                 self.db.commit()
@@ -1508,14 +1511,16 @@ class Inventory:
     def sync_clip_ids(self, cfg, clip_ids, generation="live"):
         if not clip_ids:
             return
-        where = "dirty=1 AND clip_id IN (%s)" % ",".join("?" for _ in clip_ids)
-        rows = self._rows(where, tuple(clip_ids), len(clip_ids))
+        scope = "seen_generation IN (?, '')" if generation == "live" else "seen_generation=?"
+        where = "dirty=1 AND %s AND clip_id IN (%s)" % (scope, ",".join("?" for _ in clip_ids))
+        params = (generation,) + tuple(clip_ids)
+        rows = self._rows(where, params, len(clip_ids))
         paths = sorted({row[2] for row in rows})
         with ExitStack() as owned:
             for path in paths:
                 owned.enter_context(NAS_COPY_PATHS.own(path, wait=True))
             # Copy may have completed while ownership was being acquired.
-            rows = self._rows(where, tuple(clip_ids), len(clip_ids))
+            rows = self._rows(where, params, len(clip_ids))
             if any(row[2] not in paths for row in rows):
                 raise RuntimeError("inventory publication paths changed")
             if not rows:
@@ -1527,6 +1532,9 @@ class Inventory:
             self._mark_clean(rows)
 
     def sync_dirty(self, cfg, generation="live", scan_started_at=None, stop_event=None):
+        # Empty-generation legacy rows have no scan authority. Publish them as
+        # live; never consume an unfinished scan's dirty tokens in a live page.
+        scope = "seen_generation IN (?, '')" if generation == "live" else "seen_generation=?"
         # Establish a full-scan generation even when every local row is already
         # clean (or the NAS contains only excluded roots).
         if generation != "live" and not post_inventory_scan_page(cfg, {
@@ -1562,10 +1570,16 @@ class Inventory:
                                           OR relative_path='#recycle' OR relative_path GLOB '#recycle/*')"""
                 )
                 self.db.commit()
-        while True:
+            # A finite ordered sweep cannot be held open by concurrent copy
+            # receipts. Exact dirty tokens leave newer observations for their
+            # delivery worker or the next sweep.
+            last_clip = self.db.execute(f"SELECT max(clip_id) FROM files WHERE dirty=1 AND {scope}", (generation,)).fetchone()[0]
+            last_path = self.db.execute(f"SELECT max(relative_path) FROM unmatched_files WHERE dirty=1 AND {scope}", (generation,)).fetchone()[0]
+        after_clip = -1
+        while last_clip is not None:
             if stop_event is not None and stop_event.is_set():
                 return
-            rows = self._rows("dirty=1 AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*'")
+            rows = self._rows(f"dirty=1 AND {scope} AND clip_id>? AND clip_id<=? AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*'", (generation, after_clip, last_clip))
             if not rows:
                 break
             if not post_inventory_scan_page(cfg, {
@@ -1575,17 +1589,20 @@ class Inventory:
             }, stop_event):
                 return
             self._mark_clean(rows)
-        while True:
+            after_clip = rows[-1][0]
+        after_path = ""
+        while last_path is not None:
             if stop_event is not None and stop_event.is_set():
                 return
             with self.lock:
                 rows = self.db.execute(
-                    """SELECT relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at
+                    f"""SELECT relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at
                        FROM unmatched_files
-                       WHERE dirty=1 AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*'
+                       WHERE dirty=1 AND {scope} AND relative_path>? AND relative_path<=?
+                         AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*'
                          AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*'
                        ORDER BY relative_path LIMIT ?""",
-                    (INVENTORY_SYNC_BATCH,),
+                    (generation, after_path, last_path, INVENTORY_SYNC_BATCH),
                 ).fetchall()
             if not rows:
                 return
@@ -1605,6 +1622,7 @@ class Inventory:
                     [(row[0], row[5]) for row in rows],
                 )
                 self.db.commit()
+            after_path = rows[-1][0]
 
     def _meta_set(self, values):
         with self.lock:
@@ -1628,7 +1646,7 @@ class Inventory:
             return generation, started_at
         return None
 
-    def _linked_scan_row_is_current(self, clip, generation, scan_pass, path, sidecar_evidence, pending=None):
+    def _linked_scan_row_is_current(self, clip, generation, scan_pass, path, sidecar_evidence, pending=None, directory_fd=None):
         # NAS I/O must never hold the receipt journal mutex.
         query = """SELECT recording_id,relative_path,size_bytes,sha256,state,file_mtime_ns,seen_generation,
                           file_ctime_ns,file_inode,file_device,sidecar_relative_path,sidecar_size_bytes,sidecar_sha256,
@@ -1655,14 +1673,17 @@ class Inventory:
         if row[2] != int(clip["size_bytes"]) or row[3] != str(clip["sha256"]).lower():
             return False
         try:
-            stat = self._cached_regular_stat(str(clip["relative_path"])) if different_generation else path.stat()
+            if directory_fd is not None:
+                stat = inventory_cached_stat(path, directory_fd) if different_generation else inventory_file_stat(path, directory_fd)
+            else:
+                stat = self._cached_regular_stat(str(clip["relative_path"])) if different_generation else path.stat()
         except FileNotFoundError:
             stat = None
         if stat is None:
             current = row[4] == "missing" and row[5] == 0
         else:
             current = (
-                row[4] in ("present", "mismatch") and row[5] == stat.st_mtime_ns
+                stat_module.S_ISREG(stat.st_mode) and row[4] in ("present", "mismatch") and row[5] == stat.st_mtime_ns
                 and row[7] != 0 and row[7] == stat.st_ctime_ns
                 and row[8] != 0 and row[8] == stat.st_ino
                 and row[9] != 0 and row[9] == stat.st_dev
@@ -1709,7 +1730,7 @@ class Inventory:
                 os.close(descriptor)
         return None
 
-    def _unmatched_scan_row_is_current(self, relative_path, generation, scan_pass, stat, pending=None):
+    def _unmatched_scan_row_is_current(self, relative_path, generation, scan_pass, stat, pending=None, directory_fd=None):
         # NAS I/O must never hold the receipt journal mutex.
         query = """SELECT size_bytes,state,file_mtime_ns,seen_generation,file_ctime_ns,file_inode,file_device,sha256,client_updated_at
                    FROM unmatched_files WHERE relative_path=?"""
@@ -1718,7 +1739,8 @@ class Inventory:
             row = self.db.execute(query, params).fetchone()
         different_generation = row is not None and row[3] != generation
         if different_generation:
-            stat = self._cached_regular_stat(relative_path)
+            stat = (inventory_cached_stat(Path(relative_path), directory_fd) if directory_fd is not None
+                    else self._cached_regular_stat(relative_path))
         current = (
             row is not None and stat is not None and row[1] == "present"
             and re.fullmatch(r"[0-9a-f]{64}", row[7]) is not None
@@ -1785,12 +1807,12 @@ class Inventory:
             summary["scan_skip_reasons"] = skip_reasons
         return summary
 
-    def _digest_and_counts(self):
+    def _digest_and_counts(self, generation):
         digest = hashlib.sha256()
         clips = total_bytes = mismatches = unmatched = 0
         with self.lock:
             rows = self.db.execute(
-                "SELECT clip_id,relative_path,size_bytes,sha256,state FROM files WHERE relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*' AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' ORDER BY clip_id"
+                "SELECT clip_id,relative_path,size_bytes,sha256,state FROM files WHERE seen_generation=? AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*' AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' ORDER BY clip_id", (generation,)
             )
             for clip_id, path, size_bytes, sha256, state in rows:
                 digest.update(("%d\0%s\0%d\0%s\0%s\n" % (clip_id, path, size_bytes, sha256, state)).encode("utf-8"))
@@ -1800,7 +1822,7 @@ class Inventory:
                 elif state == "mismatch":
                     mismatches += 1
             for path, size_bytes, sha256, state in self.db.execute(
-                "SELECT relative_path,size_bytes,sha256,state FROM unmatched_files WHERE relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*' AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' ORDER BY relative_path"
+                "SELECT relative_path,size_bytes,sha256,state FROM unmatched_files WHERE seen_generation=? AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*' AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' ORDER BY relative_path", (generation,)
             ):
                 digest.update(("unmatched\0%s\0%d\0%s\0%s\n" % (path, size_bytes, sha256, state)).encode("utf-8"))
                 if state == "present":
@@ -1812,21 +1834,22 @@ class Inventory:
             return self._full_scan_locked(cfg, stop_event)
 
     def _scan_directory_files(self, cfg, stop_event, generation, started_at, scan_pass,
-                              paths, known_paths, progress, pending, require_root, observed_at):
+                              paths, known_paths, progress, pending, require_visit, directory_fd):
         scanned, skipped, skip_reasons = progress
         for sidecar in paths:
             if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
-                require_root()
+                require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             if not sidecar.name.endswith(".stoarama.json"):
                 continue
             if stop_event.is_set():
-                require_root()
+                require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             try:
-                sidecar_bytes, _sidecar_stat = inventory_paced_read(stop_event, stable_regular_file_bytes, sidecar, 1024 * 1024)
+                observed_at = utc_now_precise()
+                sidecar_bytes, _sidecar_stat = inventory_paced_read(stop_event, inventory_sidecar_bytes, sidecar, directory_fd)
                 clip = json.loads(sidecar_bytes.decode("utf-8"))
                 relative = valid_relative_path(clip)
                 if str(relative) != str(clip.get("relative_path", "")):
@@ -1842,31 +1865,32 @@ class Inventory:
                 sidecar_evidence = (sidecar_relative, len(sidecar_bytes), hashlib.sha256(sidecar_bytes).hexdigest())
                 known_paths.add(scan_pass + "/" + str(relative))
                 self._retire_unmatched_linked_path(str(relative), generation, scan_pass, pending, observed_at)
-                if inventory_paced_read(stop_event, path.is_symlink):
+                observed_at = utc_now_precise()
+                try:
+                    stat = inventory_paced_read(stop_event, inventory_file_stat, path, directory_fd)
+                except FileNotFoundError:
+                    stat = None
+                if stat is not None and not stat_module.S_ISREG(stat.st_mode):
                     # A symlink is not regular media in this dataset. Preserve
                     # an exact linked identity as mismatch, never hash its target.
                     self._upsert(clip, "mismatch", None, 0, generation, pending=pending,
                                  scan_pass=scan_pass, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
                     scanned += 1
                     if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                        require_root()
+                        require_visit()
                         self._publish_scan_batch(cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending)
                     continue
-                if inventory_paced_read(stop_event, self._linked_scan_row_is_current, clip, generation, scan_pass, path, sidecar_evidence, pending):
+                if inventory_paced_read(stop_event, self._linked_scan_row_is_current, clip, generation, scan_pass, path, sidecar_evidence, pending, directory_fd):
                     scanned += 1
                     if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                        require_root()
+                        require_visit()
                         self._publish_scan_batch(
                             cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending,
                         )
                     continue
-                try:
-                    stat = inventory_paced_read(stop_event, path.stat)
-                except FileNotFoundError:
-                    stat = None
                 if stat is not None:
                     try:
-                        actual_size, actual_sha, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True)
+                        actual_size, actual_sha, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True, directory_fd=directory_fd)
                     except FileNotFoundError:
                         state, verified_at, mtime_ns = "missing", None, 0
                         identity = (0, 0, 0)
@@ -1887,14 +1911,14 @@ class Inventory:
                 self._upsert(clip, state, verified_at, mtime_ns, generation, pending=pending, scan_pass=scan_pass, file_identity=identity, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
                 scanned += 1
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                    require_root()
+                    require_visit()
                     self._publish_scan_batch(
                         cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending,
                     )
                 if cfg.inventory_scan_delay_ms:
                     stop_event.wait(cfg.inventory_scan_delay_ms / 1000.0)
             except InventoryScanStopped:
-                require_root()
+                require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             except sqlite3.Error as exc:
@@ -1907,15 +1931,15 @@ class Inventory:
                 skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
                 log("WARN", f"inventory skipped reason={reason} count={skip_reasons[reason]}")
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                    require_root()
+                    require_visit()
                     self._publish_scan_batch(cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending)
         for path in paths:
             if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
-                require_root()
+                require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             if stop_event.is_set():
-                require_root()
+                require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             try:
@@ -1926,20 +1950,19 @@ class Inventory:
                 relative = str(path.relative_to(cfg.output_dir))
                 if scan_pass + "/" + relative in known_paths:
                     continue
-                if inventory_paced_read(stop_event, path.is_symlink):
+                observed_at = utc_now_precise()
+                stat = inventory_paced_read(stop_event, inventory_file_stat, path, directory_fd)
+                if not stat_module.S_ISREG(stat.st_mode):
                     continue  # Unmatched links are outside the regular-file dataset.
-                if not inventory_paced_read(stop_event, path.is_file):
-                    continue
-                stat = inventory_paced_read(stop_event, path.stat)
-                if inventory_paced_read(stop_event, self._unmatched_scan_row_is_current, relative, generation, scan_pass, stat, pending):
+                if inventory_paced_read(stop_event, self._unmatched_scan_row_is_current, relative, generation, scan_pass, stat, pending, directory_fd):
                     scanned += 1
                     if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                        require_root()
+                        require_visit()
                         self._publish_scan_batch(
                             cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending,
                         )
                     continue
-                size_bytes, sha256, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True)
+                size_bytes, sha256, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True, directory_fd=directory_fd)
                 updated_at = utc_now_precise()
                 with self.lock:
                     self._scan_write(pending,
@@ -1955,14 +1978,14 @@ class Inventory:
                     )
                 scanned += 1
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                    require_root()
+                    require_visit()
                     self._publish_scan_batch(
                         cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending,
                     )
                 if cfg.inventory_scan_delay_ms:
                     stop_event.wait(cfg.inventory_scan_delay_ms / 1000.0)
             except InventoryScanStopped:
-                require_root()
+                require_visit()
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             except sqlite3.Error as exc:
@@ -1975,7 +1998,7 @@ class Inventory:
                 skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
                 log("WARN", f"inventory skipped reason={reason} count={skip_reasons[reason]}")
                 if (scanned + skipped) % INVENTORY_SYNC_BATCH == 0:
-                    require_root()
+                    require_visit()
                     self._publish_scan_batch(cfg, generation, started_at, (scanned, skipped, skip_reasons), stop_event, pending)
         return scanned, skipped, skip_reasons
 
@@ -2061,71 +2084,79 @@ class Inventory:
                         if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' LIMIT 1").fetchone():
                             break  # A failed directory is retried on the next invocation.
                         row = self.db.execute(
-                            "SELECT path,visit,fingerprint,live_revision,observed_revision FROM inventory_scan_dirs WHERE visit<>'' AND (checked=0 OR live_revision<>observed_revision) AND attempt<>? ORDER BY path LIMIT 1",
+                            "SELECT path,visit,fingerprint,live_revision,observed_revision FROM inventory_scan_dirs WHERE visit<>'' AND checked=0 AND attempt<>? ORDER BY path LIMIT 1",
                             (attempt,),
                         ).fetchone()
                     if row is None:
                         break
                 relative, old_visit, old_fingerprint, revision, observed_revision = row
                 observed_at = utc_now_precise()
+                descriptor = None
                 try:
-                    dirs, paths, fingerprint = inventory_paced_read(stop_event, inventory_scan_directory, cfg.output_dir, relative)
+                    descriptor = inventory_scan_directory_fd(cfg.output_dir, relative)
+                    identity = inventory_directory_identity(descriptor)
+                    def require_visit():
+                        require_root()
+                        reopened = inventory_scan_directory_fd(cfg.output_dir, relative)
+                        try:
+                            if inventory_directory_identity(reopened) != identity:
+                                raise InventoryDirectoryChanged("inventory directory changed during visit")
+                        finally:
+                            if reopened is not None:
+                                os.close(reopened)
+                    dirs, paths, fingerprint = inventory_paced_read(stop_event, inventory_scan_directory, cfg.output_dir, relative, descriptor)
+                    require_visit()
+                    if old_visit and fingerprint == old_fingerprint and revision == observed_revision:
+                        # Metadata-only confirmation of an unchanged, durable visit.
+                        self._commit_scan_batch(pending=[
+                            ("UPDATE inventory_scan_dirs SET checked=1,attempt='' WHERE path=?", (relative,))
+                        ])
+                        continue
+                    visit = os.urandom(16).hex()
+                    before_skips = progress[1]
+                    result = self._scan_directory_files(cfg, stop_event, generation, started_at, visit,
+                                                       paths, known_paths, progress, pending, require_visit, descriptor)
+                    if result is None:
+                        return
+                    progress = result
+                    require_visit()
+                    if stop_event.is_set():
+                        self._commit_scan_batch(progress, pending)
+                        return
+                    known_paths.checkpoint()
+                    successful = progress[1] == before_skips
+                    with self.lock:
+                        for child in dirs:
+                            self._scan_write(pending, """
+                                INSERT INTO inventory_scan_dirs(path) VALUES(?)
+                                ON CONFLICT(path) DO UPDATE SET visit='',observed_at='',fingerprint='',checked=0,attempt=''
+                                WHERE inventory_scan_dirs.fingerprint='absent'
+                                """, (child,))
+                        self._scan_write(pending, """
+                            UPDATE inventory_scan_dirs
+                            SET visit=?,observed_at=?,fingerprint=?,checked=?,attempt=?,observed_revision=? WHERE path=?
+                            """, (visit if successful else "", observed_at, fingerprint,
+                                  int(bool(old_visit) and successful), "" if successful else attempt, revision, relative))
+                        # The directory token/cursor and final row batch commit together.
+                        self._commit_scan_batch(progress, pending)
                 except InventoryScanStopped:
                     return
-                except OSError as exc:
-                    # An entry disappearing during scandir is NOT an absent directory.
-                    # Isolate the failed visit and let unrelated directories advance.
+                except (OSError, InventoryDirectoryChanged) as exc:
+                    # An entry vanishing or directory reparenting is NOT a completed
+                    # visit. Do not publish an uncommitted batch from the wrong path.
                     require_root()
+                    pending.clear()
                     scanned, skipped, reasons = progress
-                    reason = inventory_skip_reason(exc, sidecar=False)
+                    reason = "changed_during_hash" if isinstance(exc, InventoryDirectoryChanged) else inventory_skip_reason(exc, sidecar=False)
                     reasons[reason] = reasons.get(reason, 0) + 1
                     progress = (scanned, skipped + 1, reasons)
                     log("WARN", f"inventory skipped directory reason={reason} count={reasons[reason]}")
                     self._commit_scan_batch(progress, pending=[
                         ("UPDATE inventory_scan_dirs SET visit='',checked=0,attempt=? WHERE path=?", (attempt, relative))
                     ])
-                    continue
-                require_root()
-                if old_visit and fingerprint == old_fingerprint and revision == observed_revision:
-                    # Metadata-only reconciliation of the saved traversal. Never reread or
-                    # rehash the sidecars of an unchanged, already committed directory.
-                    self._commit_scan_batch(pending=[
-                        ("UPDATE inventory_scan_dirs SET checked=1,attempt='' WHERE path=? AND live_revision=?", (relative, revision))
-                    ])
-                    continue
-                visit = os.urandom(16).hex()
-                before_skips = progress[1]
-                progress = self._scan_directory_files(cfg, stop_event, generation, started_at, visit,
-                                                     paths, known_paths, progress, pending, require_root, observed_at)
-                if progress is None:
-                    return
-                if stop_event.is_set():
-                    self._commit_scan_batch(progress, pending)
-                    return
-                require_root()
-                known_paths.checkpoint()
-                # Failed paths never count as a completed directory, but the other
-                # directories keep advancing. A resumed attempt retries this one.
-                successful = progress[1] == before_skips
-                with self.lock:
-                    for child in dirs:
-                        self._scan_write(pending, """
-                            INSERT INTO inventory_scan_dirs(path) VALUES(?)
-                            ON CONFLICT(path) DO UPDATE SET visit='',observed_at='',fingerprint='',checked=0,attempt=''
-                            WHERE inventory_scan_dirs.fingerprint='absent'
-                            """, (child,))
-                    self._scan_write(pending, """
-                        UPDATE inventory_scan_dirs
-                        SET visit=?,observed_at=?,fingerprint=?,
-                            checked=CASE WHEN live_revision=? THEN ? ELSE 0 END,
-                            attempt=CASE WHEN ? OR (? AND live_revision<>?) THEN ? ELSE '' END,
-                            observed_revision=? WHERE path=?
-                        """, (visit if successful else "", observed_at, fingerprint,
-                              revision, int(bool(old_visit) and successful),
-                              not successful, bool(old_visit), revision, attempt, revision, relative))
-                    # The directory token/cursor and its final observation batch are
-                    # one SQLite commit. Earlier batches are only positive evidence.
-                    self._commit_scan_batch(progress, pending)
+                finally:
+                    if descriptor is not None:
+                        os.close(descriptor)
             if stop_event.is_set():
                 return
             require_root()
@@ -2135,14 +2166,14 @@ class Inventory:
             if stop_event.is_set():
                 return
             with self.lock:
-                incomplete = self.db.execute("SELECT count(*) FROM inventory_scan_dirs WHERE visit='' OR checked=0 OR live_revision<>observed_revision").fetchone()[0]
+                incomplete = self.db.execute("SELECT count(*) FROM inventory_scan_dirs WHERE visit='' OR checked=0").fetchone()[0]
             if incomplete or progress[1]:
                 raise RuntimeError("inventory scan incomplete: %d directory(s), %d skipped path(s)" % (incomplete, progress[1]))
             require_root()
             completed_at = utc_now_precise()
             with self.lock:
                 try:
-                    if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 OR live_revision<>observed_revision LIMIT 1").fetchone():
+                    if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 LIMIT 1").fetchone():
                         raise InventoryProgressError("inventory scan incomplete: another directory was queued")
                     # Only the final complete traversal may infer absence. A row
                     # from a completed directory belongs to its exact latest visit.
@@ -2163,17 +2194,21 @@ class Inventory:
                     self.db.rollback()
                     raise
             self.sync_dirty(cfg, generation, started_at, stop_event=stop_event)
+            # If a live receipt superseded a buffered scan observation, publish
+            # its real live timestamp before the server's generation sweep.
+            # The bounded sweep does not demand a globally quiet copy queue.
+            self.sync_dirty(cfg, stop_event=stop_event)
             if stop_event.is_set():
                 return
             require_root()
             known_paths.checkpoint()
             with self.lock:
-                # The last upload may have included a new live row and queued
-                # another directory. Do not certify or clear an incomplete queue.
-                if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 OR live_revision<>observed_revision LIMIT 1").fetchone():
+                # Do not certify or clear an incomplete structural queue.
+                # Later live receipts remain live, never scan-generation proof.
+                if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 LIMIT 1").fetchone():
                     raise InventoryProgressError("inventory scan incomplete: live observations changed during final sync")
                 completed_at = utc_now_precise()
-                digest, clips, total_bytes, mismatches, unmatched = self._digest_and_counts()
+                digest, clips, total_bytes, mismatches, unmatched = self._digest_and_counts(generation)
             if stop_event.is_set():
                 return
             if not post_inventory_scan_page(cfg, {
@@ -20496,36 +20531,66 @@ def inventory_scan_directory_fd(root, relative):
             os.close(descriptor)
 
 
-def inventory_scan_directory(root, relative):
-    descriptor = inventory_scan_directory_fd(root, relative)
+def inventory_directory_identity(descriptor):
+    if descriptor is None:
+        return None
+    info = os.fstat(descriptor)
+    return info.st_dev, info.st_ino
+
+
+def inventory_file_stat(path, descriptor):
+    return os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+
+
+def inventory_cached_stat(path, descriptor):
+    fd = None
+    try:
+        before = inventory_file_stat(path, descriptor)
+        if not stat_module.S_ISREG(before.st_mode):
+            return None
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=descriptor)
+        opened = os.fstat(fd)
+        after = inventory_file_stat(path, descriptor)
+        if certification_identity(before) == certification_identity(opened) == certification_identity(after):
+            return after
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return None
+
+
+def inventory_sidecar_bytes(path, descriptor):
+    return stable_regular_file_bytes(path.name, 1024 * 1024, descriptor)
+
+
+def inventory_scan_directory(root, relative, descriptor):
     if descriptor is None:
         return [], [], "absent"
-    try:
-        digest = hashlib.sha256()
-        info = os.fstat(descriptor)
-        digest.update(repr(certification_identity(info)).encode("ascii"))
-        dirs, files = [], []
-        with os.scandir(descriptor) as entries:
-            for entry in sorted(entries, key=lambda entry: os.fsencode(entry.name)):
-                name = entry.name
-                st = entry.stat(follow_symlinks=False)
-                directory = stat_module.S_ISDIR(st.st_mode)
-                if not relative and inventory_raw_root_excluded(name, directory):
-                    continue
-                child = relative + "/" + name if relative else name
-                # Child directory timestamps change when its contents change; its
-                # own queued visit checks them. Parent proof covers name and inode.
-                identity = (st.st_mode, st.st_dev, st.st_ino) if directory else certification_identity(st)
-                digest.update(os.fsencode(name) + b"\0" + repr(identity).encode("ascii") + b"\n")
-                if directory:
-                    dirs.append(child)
-                else:
-                    # No symlink is traversed. Linked media becomes mismatch;
-                    # unmatched links are ignored instead of hashing targets.
-                    files.append(root / child)
-        return dirs, files, digest.hexdigest()
-    finally:
-        os.close(descriptor)
+    digest = hashlib.sha256()
+    info = os.fstat(descriptor)
+    digest.update(repr(certification_identity(info)).encode("ascii"))
+    dirs, files = [], []
+    with os.scandir(descriptor) as entries:
+        for entry in sorted(entries, key=lambda entry: os.fsencode(entry.name)):
+            name = entry.name
+            st = entry.stat(follow_symlinks=False)
+            directory = stat_module.S_ISDIR(st.st_mode)
+            if not relative and inventory_raw_root_excluded(name, directory):
+                continue
+            child = relative + "/" + name if relative else name
+            # Child directory timestamps change when its contents change; its
+            # own queued visit checks them. Parent proof covers name and inode.
+            identity = (st.st_mode, st.st_dev, st.st_ino) if directory else certification_identity(st)
+            digest.update(os.fsencode(name) + b"\0" + repr(identity).encode("ascii") + b"\n")
+            if directory:
+                dirs.append(child)
+            else:
+                # No symlink is traversed. Linked media becomes mismatch;
+                # unmatched links are ignored instead of hashing targets.
+                files.append(root / child)
+    return dirs, files, digest.hexdigest()
 
 
 def walk_raw_files(root):
@@ -20582,11 +20647,11 @@ def inventory_paced_read(stop_event, read, *args):
     return result
 
 
-def sha256_file_throttled(path, megabytes_per_sec, stop_event, *, inventory_paced=False):
+def sha256_file_throttled(path, megabytes_per_sec, stop_event, *, inventory_paced=False, source_fd=None):
     digest = hashlib.sha256()
     size = 0
     target_bytes_per_sec = megabytes_per_sec * 1024 * 1024
-    with open(path, "rb") as source:
+    with (open(path, "rb") if source_fd is None else os.fdopen(os.dup(source_fd), "rb")) as source:
         while True:
             # A scan may already be hashing a multi-GB file when cleanup
             # reserves the lane; yield between reads, not just between files.
@@ -20611,13 +20676,31 @@ def file_identity(stat):
     return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_dev)
 
 
-def sha256_file_throttled_stable(path, megabytes_per_sec, stop_event, *, inventory_paced=False):
-    before = inventory_paced_read(stop_event, path.stat) if inventory_paced else path.stat()
-    size, digest = sha256_file_throttled(path, megabytes_per_sec, stop_event, inventory_paced=inventory_paced)
-    after = inventory_paced_read(stop_event, path.stat) if inventory_paced else path.stat()
-    if file_identity(before) != file_identity(after) or size != after.st_size:
-        raise FileChangedDuringHash("inventory file changed while it was being hashed")
-    return size, digest, after
+def sha256_file_throttled_stable(path, megabytes_per_sec, stop_event, *, inventory_paced=False, directory_fd=None):
+    if directory_fd is None:
+        before = inventory_paced_read(stop_event, path.stat) if inventory_paced else path.stat()
+        size, digest = sha256_file_throttled(path, megabytes_per_sec, stop_event, inventory_paced=inventory_paced)
+        after = inventory_paced_read(stop_event, path.stat) if inventory_paced else path.stat()
+        if file_identity(before) != file_identity(after) or size != after.st_size:
+            raise FileChangedDuringHash("inventory file changed while it was being hashed")
+        return size, digest, after
+    fd = None
+    try:
+        before = inventory_paced_read(stop_event, inventory_file_stat, path, directory_fd)
+        if not stat_module.S_ISREG(before.st_mode):
+            raise FileChangedDuringHash("inventory media is no longer a regular file")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+        opened = os.fstat(fd)
+        if certification_identity(before) != certification_identity(opened):
+            raise FileChangedDuringHash("inventory file changed before hashing")
+        size, digest = sha256_file_throttled(path, megabytes_per_sec, stop_event, inventory_paced=inventory_paced, source_fd=fd)
+        after = inventory_paced_read(stop_event, inventory_file_stat, path, directory_fd)
+        if not (certification_identity(before) == certification_identity(os.fstat(fd)) == certification_identity(after)) or size != after.st_size:
+            raise FileChangedDuringHash("inventory file changed while it was being hashed")
+        return size, digest, after
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def stable_regular_file_bytes(path, max_bytes, directory_fd=None):

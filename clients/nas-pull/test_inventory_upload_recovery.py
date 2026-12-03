@@ -98,24 +98,25 @@ class InventoryUploadRecoveryTests(unittest.TestCase):
     def test_lost_ack_keeps_dirty_token_until_exact_page_is_acknowledged(self):
         cfg, inventory = self.fixture()
         clip = self.add_clip(cfg)
-        inventory._upsert(clip, "present", pull.utc_now_precise(), 1)
+        inventory._upsert(clip, "present", pull.utc_now_precise(), 1, generation="scan-test")
         pages = []
         def publish(*args, **kwargs):
             self.assertEqual(inventory.db.execute("SELECT dirty FROM files").fetchone()[0], 1)
             pages.append(json.loads(json.dumps(kwargs["body"])))
-            if len(pages) == 1:
+            if kwargs["body"]["files"] and sum(bool(page["files"]) for page in pages) == 1:
                 raise urllib.error.URLError("response lost")
             return {}
         stop = threading.Event()
         with mock.patch.object(pull, "request_json", side_effect=publish), mock.patch.object(stop, "wait", return_value=False):
             inventory.sync_dirty(cfg, "scan-test", stop_event=stop)
-        self.assertEqual(pages[0], pages[1])
+        self.assertEqual(pages[1], pages[2])
+        self.assertTrue(pages[1]["files"])
         self.assertEqual(inventory.db.execute("SELECT dirty FROM files").fetchone()[0], 0)
 
     def test_shutdown_during_retry_preserves_unacknowledged_row(self):
         cfg, inventory = self.fixture()
         clip = self.add_clip(cfg)
-        inventory._upsert(clip, "present", pull.utc_now_precise(), 1)
+        inventory._upsert(clip, "present", pull.utc_now_precise(), 1, generation="scan-test")
         stop = threading.Event()
         def cancel(delay):
             stop.set()
@@ -128,7 +129,7 @@ class InventoryUploadRecoveryTests(unittest.TestCase):
 
     def test_permanent_rejection_is_not_retried_or_marked_clean(self):
         cfg, inventory = self.fixture()
-        inventory._upsert(self.add_clip(cfg), "present", pull.utc_now_precise(), 1)
+        inventory._upsert(self.add_clip(cfg), "present", pull.utc_now_precise(), 1, generation="scan-test")
         stop = threading.Event()
         error = urllib.error.HTTPError("https://api.invalid", 403, "denied", {}, None)
         with mock.patch.object(pull, "request_json", side_effect=error) as request, mock.patch.object(stop, "wait") as wait:
@@ -140,19 +141,20 @@ class InventoryUploadRecoveryTests(unittest.TestCase):
 
     def test_unmatched_page_retries_without_losing_its_dirty_row(self):
         cfg, inventory = self.fixture()
-        inventory.db.execute("INSERT INTO unmatched_files(relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at,dirty) VALUES(?,?,?,?,?,?,1)",
-                             ("unknown.mp4", 7, "a" * 64, "present", 1, pull.utc_now_precise()))
+        inventory.db.execute("INSERT INTO unmatched_files(relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at,seen_generation,dirty) VALUES(?,?,?,?,?,?,?,1)",
+                             ("unknown.mp4", 7, "a" * 64, "present", 1, pull.utc_now_precise(), "scan-test"))
         inventory.db.commit()
         pages = []
         def publish(*args, **kwargs):
             pages.append(json.loads(json.dumps(kwargs["body"])))
-            if len(pages) == 1:
+            if kwargs["body"]["unmatched_files"] and sum(bool(page["unmatched_files"]) for page in pages) == 1:
                 raise ConnectionResetError("reset")
             return {}
         stop = threading.Event()
         with mock.patch.object(pull, "request_json", side_effect=publish), mock.patch.object(stop, "wait", return_value=False):
             inventory.sync_dirty(cfg, "scan-test", stop_event=stop)
-        self.assertEqual(pages[0], pages[1])
+        self.assertEqual(pages[1], pages[2])
+        self.assertTrue(pages[1]["unmatched_files"])
         self.assertEqual(inventory.db.execute("SELECT dirty FROM unmatched_files").fetchone()[0], 0)
 
     def test_completion_page_retries_same_digest_before_local_completion(self):
