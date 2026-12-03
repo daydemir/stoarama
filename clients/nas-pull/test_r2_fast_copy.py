@@ -616,6 +616,97 @@ class FastCopyTests(unittest.TestCase):
                     self.assertIsInstance(held.exception, pull.R2FastCopyRestart)
                     self.assertIsNone(self.resume_row(task))
 
+    def test_concurrent_prefix_keeps_cannot_exceed_the_retention_cap(self):
+        self.patch("R2_FAST_COPY_RESUME_MAX_BYTES", 12)
+        barrier = threading.Barrier(2)
+        guard = SimpleNamespace(cleanup_first=lambda: barrier.wait(timeout=5))
+        def keep(task):
+            path = self.partial(task)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w+b") as fd:
+                fd.write(self.body[:8])
+                fd.flush()
+                return pull.r2_fast_copy_keep(self.inventory, task, fd.fileno(), 8,
+                                              hashlib.sha256(self.body[:8]), guard)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(keep, [self.task(1), self.task(2)]))
+        self.assertEqual(sorted(results), [False, True])
+        with self.inventory.lock:
+            self.assertEqual(self.inventory.db.execute(
+                "SELECT sum(partial_bytes) FROM r2_fast_copy_resume").fetchone()[0], 8)
+
+    def test_expired_replaced_parent_and_busy_path_do_not_block_other_rows(self):
+        tasks = [self.task(n) for n in range(1, 4)]
+        for n, task in enumerate(tasks):
+            relative = "p-%d/clip.mp4" % n
+            task["item"]["relative_path"] = task["clip"]["relative_path"] = relative
+            self.interrupt(task, 8)
+        old, busy, free = tasks
+        old_dir = self.partial(old).parent
+        moved = old_dir.with_name("moved")
+        old_dir.rename(moved)
+        old_dir.write_bytes(b"unrelated file")
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        with pull.NAS_COPY_PATHS.own(busy["item"]["relative_path"]):
+            pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertIsNone(self.resume_row(old))
+        self.assertEqual(old_dir.read_bytes(), b"unrelated file")
+        self.assertEqual((moved / self.partial(old).name).read_bytes(), self.body[:8])
+        self.assertIsNotNone(self.resume_row(busy))
+        self.assertEqual(self.partial(busy).read_bytes(), self.body[:8])
+        self.assertIsNone(self.resume_row(free))
+        self.assertFalse(self.partial(free).exists())
+
+    def test_malformed_expired_resume_identity_never_unlinks_its_file(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?,partial_identity=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1, "bad"))
+            self.inventory.db.commit()
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertIsNone(self.resume_row(task))
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:8])
+
+    def test_straggler_without_retention_capacity_finishes_instead_of_restarting(self):
+        fast, slow = self.task(1), self.task(2)
+        self.patch("R2_FAST_COPY_RESUME_MAX_BYTES", 0)
+        self.patch("R2_FAST_COPY_STRAGGLER_SEC", 0.05)
+        def trickle(request, timeout):
+            if request.full_url != slow["url"]:
+                return self.open(request, timeout)
+            response = self.response(200, b"", {"Content-Length": str(len(self.body))})
+            sent = 0
+            def read1(n):
+                nonlocal sent
+                time.sleep(0.05)
+                block = self.body[sent:sent + 1]
+                sent += len(block)
+                return block
+            response.read1 = read1
+            return response
+        with self.opener(trickle):
+            self.assertFalse(self.run_batch([fast, slow]))
+        self.assert_published(fast)
+        self.assert_published(slow)
+
+    def test_absent_final_does_not_truncate_a_replaced_resume_inode(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        previous = self.partial(task).with_name("previous.part")
+        self.partial(task).rename(previous)
+        self.partial(task).write_bytes(b"foreign bytes")
+        with self.opener(mock.Mock(side_effect=AssertionError("foreign partial must not be opened for GET"))):
+            with self.assertRaises(pull.R2CopyBlocked) as blocked:
+                self.local(task)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.PARTIAL)
+        self.assertEqual(previous.read_bytes(), self.body[:8])
+        self.assertEqual(self.partial(task).read_bytes(), b"foreign bytes")
+        self.assertFalse(self.path(task).exists())
+
     def test_retained_prefix_bytes_are_bounded_and_old_rows_expire(self):
         old, replaced, fresh = self.task(1), self.task(2), self.task(3)
         for task in (old, replaced, fresh):
@@ -632,6 +723,13 @@ class FastCopyTests(unittest.TestCase):
         self.assertEqual(ids, [fresh["id"]])
         self.assertEqual(set(self.inventory.fast_copy_digests), {fresh["id"]})
         self.assertFalse(self.partial(old).exists())
+        self.assertEqual(self.partial(replaced).read_bytes(), b"someone else's bytes")
+        # Forgetting a stale binding during expiry must not turn its foreign
+        # nonempty file into a truncatable partial on a later lease.
+        with self.opener(mock.Mock(side_effect=AssertionError("unrecorded partial must not download"))):
+            with self.assertRaises(pull.R2CopyBlocked) as blocked:
+                self.local(replaced)
+        self.assertEqual(blocked.exception.reason, pull.R2CopyBlockReason.PARTIAL)
         self.assertEqual(self.partial(replaced).read_bytes(), b"someone else's bytes")
         self.assertEqual(self.partial(fresh).read_bytes(), self.body[:8])
         # Past the bound a failed GET keeps nothing and empties its own partial.
