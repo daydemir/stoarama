@@ -102,12 +102,30 @@ func loadAccountHTML() ([]byte, error) {
 	return loadHTMLPage("account.html")
 }
 
+// A failed database lookup is not proof that a credential is invalid.
+var errAccountAuthUnavailable = errors.New("account authentication unavailable")
+
+func accountAuthLookupError(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	return errAccountAuthUnavailable
+}
+
+func writeAccountAuthFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, errAccountAuthUnavailable) {
+		util.WriteError(w, http.StatusServiceUnavailable, "authentication temporarily unavailable")
+		return
+	}
+	util.WriteError(w, http.StatusUnauthorized, "unauthorized")
+}
+
 func (s *Server) requireAccountAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		principal, err := s.authenticateAccountRequest(r)
 		if err != nil {
-			util.WriteError(w, http.StatusUnauthorized, "unauthorized")
+			writeAccountAuthFailure(w, err)
 			return
 		}
 		ctx := context.WithValue(r.Context(), accountRequestStartedContextKey, started)
@@ -120,7 +138,7 @@ func (s *Server) requireAccountSessionAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, err := s.authenticateAccountSessionRequest(r)
 		if err != nil {
-			util.WriteError(w, http.StatusUnauthorized, "unauthorized")
+			writeAccountAuthFailure(w, err)
 			return
 		}
 		ctx := context.WithValue(r.Context(), accountPrincipalContextKey, principal)
@@ -223,7 +241,7 @@ func (s *Server) lookupAccountSession(ctx context.Context, raw string) (accountP
 		  AND o.status='active'
 	`, hash).Scan(&p.AccountID, &p.UserID, &p.Email, &p.Name, &isOperator, &p.MemberRole, &sessionID, &memberEmail)
 	if err != nil {
-		return accountPrincipal{}, err
+		return accountPrincipal{}, accountAuthLookupError(err)
 	}
 	// requireAdminAuth keys on Role=="admin"; drive it from the platform operator
 	// flag so operator access is preserved after the users move.
@@ -257,7 +275,7 @@ func (s *Server) lookupAccountAPIKey(ctx context.Context, raw string) (accountPr
 		  AND a.status='active'
 	`, hash, stitchHash).Scan(&p.AccountID, &p.Email, &p.Name, &p.Role, &keyID, &p.KeyScopes, &dedicatedHash)
 	if err != nil {
-		return accountPrincipal{}, err
+		return accountPrincipal{}, accountAuthLookupError(err)
 	}
 	if len(p.KeyScopes) != 1 {
 		return accountPrincipal{}, errors.New("invalid stored account key scope")
