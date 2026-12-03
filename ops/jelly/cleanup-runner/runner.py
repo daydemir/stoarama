@@ -13,6 +13,7 @@ import hashlib
 import html
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -713,6 +714,27 @@ PREPARE_TIMEOUT_SEC = 1800  # keep-window preparation on large streams exceeds s
 STREAM_SUMMARY_TTL_SEC = 7 * 24 * 3600  # Ranking hints only; refreshes run with master OFF.
 PREPARER = 'backend/scripts/nas-cleanup/prepare_keep28_plans.py'
 COMMAND_FAILURE_LOG = Path.home() / 'stoarama-cleanup-runner' / 'command-failures.log'
+
+
+# Diagnostic only: an owner-approved external IPv4, not deletion authority.
+# Probe on the existing failure/alert path, never while issuing a permit.
+def db_egress_change():
+    expected = os.environ.get('STOARAMA_DB_EXPECTED_IPV4')
+    if not expected:
+        return ''
+    try:
+        expected = ipaddress.IPv4Address(expected)
+        seen = []
+        for url in ('https://api.ipify.org', 'https://checkip.amazonaws.com'):
+            response = subprocess.run(['/usr/bin/curl', '--fail', '--silent', '--max-time', '3',
+                                       '--max-filesize', '64', '--proto', '=https', url],
+                                      capture_output=True, check=True, timeout=4, env={})
+            seen.append(ipaddress.IPv4Address(response.stdout.decode('ascii').strip()))
+        if seen[0] == seen[1] and seen[0] != expected:
+            return ' — DB external egress changed: expected %s, observed %s; review Render allow-list' % (expected, seen[0])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # An unavailable or inconsistent IP probe must not mask the original failure.
+    return ''
 
 
 def command(argv, timeout=COMMAND_TIMEOUT_SEC, **kwargs):
@@ -2435,7 +2457,7 @@ class Runner:
 
     def fail(self, error):
         if not self.owner_validated or self.ownership_unreadable or self.status.get('last_error'):
-            self.alert('STOPPED: existing failure requires owner review')
+            self.alert('STOPPED: existing failure requires owner review' + db_egress_change())
             return
         self.status.update(phase='failed', last_error=error)
         try:
@@ -2443,7 +2465,7 @@ class Runner:
         except Exception:
             critical('failure latch write failed')
         self.contain()
-        self.alert('STOPPED: owner review required')
+        self.alert('STOPPED: owner review required' + db_egress_change())
         try:
             if self.status['current_plan']:
                 self.drain(self.status['current_plan'])
