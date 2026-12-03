@@ -450,13 +450,15 @@ def day_stream_rows(w, psql, swap_only=False, no_swaps=False):
   """ + gss + """,""" + swap_held + """)),'[]')
   FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
   LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  AND NOT nas_cleanup_day_receipted_absent(13,c.display_path,f.size_bytes,f.verified_at)
   WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''),
  'collated',""" + ("'[]'::json" if swap_only else """(SELECT coalesce(json_agg(json_build_array('joined/'||o.nas_relative_path,o.start_at,o.end_at,
   (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources s WHERE s.clip_id=ANY(o.source_clip_ids))),o.size_bytes,o.id,
   EXISTS(SELECT 1 FROM recording_collation_output_acks a
-   WHERE a.output_id=o.id AND a.connection_id=13 AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes)
+   WHERE a.output_id=o.id AND a.connection_id=13 AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes
+     AND NOT nas_cleanup_day_receipted_absent(13,'joined/'||o.nas_relative_path,o.size_bytes,a.verified_at))
   AND NOT EXISTS(SELECT 1 FROM nas_r2_copy_items q WHERE q.connection_id=13 AND q.kind='collated' AND q.source_id=o.id AND q.state<>'verified')
   AND o.id NOT IN (SELECT (e.v->>'source_id')::bigint
    FROM nas_cleanup_plans p CROSS JOIN LATERAL jsonb_array_elements(p.manifest) WITH ORDINALITY e(v,n)
@@ -489,6 +491,7 @@ def day_stream_rows(w, psql, swap_only=False, no_swaps=False):
   FROM nas_cleanup_day_window(""" + str(sid) + """) w JOIN recordings r ON r.account_id=47 AND r.stream_id=""" + str(sid) + """
   JOIN recording_clips c ON c.recording_id=r.id
   JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  AND NOT nas_cleanup_day_receipted_absent(13,c.display_path,f.size_bytes,f.verified_at)
   WHERE c.clip_start_at<w.end_at+interval '3 days' AND c.clip_end_at>w.start_at-interval '3 days')) v""", psql)
     return facts
 

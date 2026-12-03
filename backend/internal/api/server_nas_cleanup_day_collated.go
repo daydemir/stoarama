@@ -120,11 +120,14 @@ func cleanupDayCollatedCheck(ctx context.Context, q cleanupDayQuerier, u nasClea
 	var copying bool
 	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) i
  WHERE EXISTS(SELECT 1 FROM nas_r2_copy_items c WHERE c.connection_id=13 AND c.kind='collated' AND c.source_id=i AND c.state<>'verified')
-  OR nas_cleanup_file_reserved('collated',i))`, namedIDs).Scan(&copying); err != nil {
+  OR nas_cleanup_file_reserved('collated',i)
+  OR EXISTS(SELECT 1 FROM recording_collation_outputs o LEFT JOIN recording_collation_output_acks a ON a.output_id=o.id AND a.connection_id=13
+    AND a.nas_relative_path=o.nas_relative_path AND a.size_bytes=o.size_bytes WHERE o.id=i
+    AND nas_cleanup_day_receipted_absent(13,'joined/'||o.nas_relative_path,o.size_bytes,a.verified_at)))`, namedIDs).Scan(&copying); err != nil {
 		return nil, err
 	}
 	if copying {
-		return nil, errors.New("a named collated output is in copy or reserved by per-file cleanup")
+		return nil, errors.New("a named collated output is in copy, reserved by per-file cleanup or already receipted absent")
 	}
 	if w.KeepEverything {
 		if store == nil {

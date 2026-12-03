@@ -98,7 +98,7 @@ FILE_EXCLUSIONS, DAY_EXCLUSIONS = 'excluded_streams', 'day_excluded_streams'
 DAY_RECONCILED = 'day_reconciled_units'
 DAY_INVENTORY_LABEL = re.compile('[a-z0-9][a-z0-9._-]{0,79}')  # nas_day_inventory_units.label's CHECK
 EXCLUSIONS = (FILE_EXCLUSIONS, DAY_EXCLUSIONS)
-DAY_TERMINAL = {'deleted', 'refused', 'client_refused', 'retired'}
+DAY_TERMINAL = {'deleted', 'refused', 'client_refused', 'retired', 'accounted'}
 # SQL CTEs over u (dir, d, sid, names): n, one row per Keep Everything name; k, each name's catalogued clips of
 # that path and size, whether the clip's own raw R2 object is live (the preparer's r2_live_raw on alias rc), and
 # the catalogued and present NAS inventory sha256 (null when unrecorded).
@@ -110,7 +110,8 @@ KE_NAME_COPIES = """n AS (SELECT u.dir,u.d,u.sid,x->>'name' name,(x->>'size_byte
             FROM n JOIN recordings r ON r.account_id=47 AND r.stream_id=n.sid
             JOIN recording_clips rc ON rc.recording_id=r.id AND rc.display_path=n.dir||'/'||n.name AND rc.size_bytes=n.size
             LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=rc.id AND f.state='present'
-              AND f.relative_path=rc.display_path)"""
+              AND f.relative_path=rc.display_path
+              AND NOT nas_cleanup_day_receipted_absent(13,rc.display_path,f.size_bytes,f.verified_at))"""
 _MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July',
            'August', 'September', 'October', 'November', 'December')
 _WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
@@ -529,7 +530,7 @@ def day_unfinished(u, reconciled):
     not deleted, not an absent refusal, not a swap refused at its re-check (the swap lane's own halt),
     and not a partial an operator reconciled. Closing its plan would lift that halt, so no plan holding
     one is ever closed."""
-    return u['attempt'] > 0 and not (u['state'] == 'deleted' or u['state'] == 'client_refused' and day_absent(u)
+    return u['attempt'] > 0 and not (u['state'] in ('deleted', 'accounted') or u['state'] == 'client_refused' and day_absent(u)
                                      or u['state'] == 'refused' and (u.get('refusal') or '').startswith(DAY_SWAP_HALT_REFUSAL)
                                      or day_reconciled(u, reconciled))
 
@@ -1030,13 +1031,15 @@ class Runner:
                                                  'tz': self.timezones[u['stream_id']]} for u in units]).encode()).decode()
         days = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
-          r AS (SELECT DISTINCT c.recording_id rid,u.d FROM u JOIN recordings rec ON rec.account_id=47 AND rec.stream_id=u.sid
+          r AS (SELECT DISTINCT c.recording_id rid,u.d,u.dir,u.sid FROM u JOIN recordings rec ON rec.account_id=47 AND rec.stream_id=u.sid
             JOIN recording_clips c ON c.recording_id=rec.id
             WHERE c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
               AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0),
           q AS (SELECT r.* FROM r WHERE NOT EXISTS(SELECT 1 FROM nas_day_inventory_units ub WHERE ub.connection_id=13
             AND ub.recording_id=r.rid AND ub.local_date=r.d AND ub.state='completed'
-            AND ub.completed_at>now()-interval '""" + DAY_INVENTORY_FRESH + """'))"""
+            AND ub.completed_at>now()-interval '""" + DAY_INVENTORY_FRESH + """'
+            AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_units prior WHERE prior.state='accounted' AND prior.stream_id=r.sid
+              AND prior.local_date=r.d AND prior.relative_dir=r.dir AND (ub.leased_at IS NULL OR prior.updated_at>=ub.leased_at))))"""
         label = 'runner-day-%d-%s' % (plan['id'], utcnow().strftime('%Y%m%dt%H%M%S'))
         reason = 'cleanup runner: exact NAS inventory before day plan %d enable (read-only; no restore queued)' % plan['id']
         self.write(days + " INSERT INTO nas_restore_day_scope(recording_id,local_date,reason) SELECT rid,d,'" + reason
@@ -2010,7 +2013,8 @@ class Runner:
         ke_live = self.query(units + """
           SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
           WHERE EXISTS(SELECT 1 FROM nas_inventory_files f JOIN recording_clips rc ON rc.id=f.clip_id
-            WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=rc.display_path)""",
+            WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=rc.display_path
+            AND NOT nas_cleanup_day_receipted_absent(13,rc.display_path,f.size_bytes,f.verified_at))""",
                              'day KE survivor query') or []
         ke_held = self.day_ke_held([clip for _dir, _day, clip in ke_live])
         ke_held_by_day = defaultdict(set)
@@ -2312,7 +2316,7 @@ class Runner:
                 # Only a swap left open pauses the stream's swaps (saved, so a restart
                 # keeps it); a stalled collated or KE plan leaves its swaps running. A
                 # stream gone from the keep windows is never picked, so it needs no pause.
-                if any(u['state'] != 'deleted' and u['stream_id'] in self.windows and self.day_swap(u) for u in p['units']):
+                if any(u['state'] not in ('deleted', 'accounted') and u['stream_id'] in self.windows and self.day_swap(u) for u in p['units']):
                     stalled = dict(self.status.get('day_stalled') or {}, **{str(p['units'][0]['stream_id']): time.time()})
                     self.save(self.status.get('phase', 'day_running'), day_stalled=stalled)
                 self.day_finish(p)

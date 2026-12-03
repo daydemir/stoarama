@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	_ "embed"
@@ -69,7 +70,7 @@ const (
 	// lane. A swap refused by its permit-time re-check halts the swap lane only
 	// (nas_cleanup_day_swap_halts, 0306), even when it was resumed.
 	nasCleanupDayHaltSQL = `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
- WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired')
+ WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired','accounted')
   AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id)
  ORDER BY u.plan_id,u.ordinal LIMIT 1`
 	nasCleanupDayPilotBlock = "day cleanup pilot bound is exhausted"
@@ -430,9 +431,12 @@ type cleanupDayQuerier interface {
 // holds every day of the recording, and evaluating it per directory clip made
 // a 13-unit enable take ~130 s.
 const cleanupDayUnitSQL = `SELECT c.id,c.display_path,c.clip_start_at,c.clip_end_at,r.stream_id,
- coalesce(f.size_bytes,-1),f.sidecar_relative_path,f.sidecar_size_bytes,c.size_bytes
+ coalesce(f.size_bytes,-1),
+ CASE WHEN nas_cleanup_day_receipted_absent(13,f.sidecar_relative_path,f.sidecar_size_bytes,f.verified_at)
+  THEN NULL ELSE f.sidecar_relative_path END,f.sidecar_size_bytes,c.size_bytes
  FROM recordings r JOIN recording_clips c ON c.recording_id=r.id
  LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=c.display_path
+  AND NOT nas_cleanup_day_receipted_absent(13,c.display_path,f.size_bytes,f.verified_at)
  WHERE r.account_id=47 AND c.display_path LIKE $2 AND strpos(substr(c.display_path,length($1)+2),'/')=0
  ORDER BY c.display_path`
 
@@ -489,6 +493,25 @@ type nasCleanupDayEntry struct {
 	Sidecar   bool   `json:"sidecar"`
 }
 
+// JSON's zero values are not evidence: require every field of an exact entry.
+func (e *nasCleanupDayEntry) UnmarshalJSON(raw []byte) error {
+	var v struct {
+		Name      *string `json:"name"`
+		SizeBytes *int64  `json:"size_bytes"`
+		Sidecar   *bool   `json:"sidecar"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return err
+	}
+	if v.Name == nil || v.SizeBytes == nil || v.Sidecar == nil {
+		return errors.New("exact day entry fields required")
+	}
+	*e = nasCleanupDayEntry{Name: *v.Name, SizeBytes: *v.SizeBytes, Sidecar: *v.Sidecar}
+	return nil
+}
+
 // cleanupDayMedia totals the media (not sidecar) entries.
 func cleanupDayMedia(entries []nasCleanupDayEntry) (files, bytes int64) {
 	for _, e := range entries {
@@ -522,6 +545,9 @@ func cleanupDayInventory(ctx context.Context, q cleanupDayQuerier, u nasCleanupD
 	err := q.QueryRow(ctx, `SELECT ub.id,ub.completed_at FROM nas_day_inventory_units ub
  WHERE ub.connection_id=13 AND ub.state='completed' AND ub.completed_at IS NOT NULL AND ub.local_date=$1::date
   AND EXISTS(SELECT 1 FROM recordings r WHERE r.id=ub.recording_id AND r.stream_id=$2)
+  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_units d
+    WHERE d.state='accounted' AND d.stream_id=$2 AND d.local_date=$1::date AND d.relative_dir=$3
+      AND (ub.leased_at IS NULL OR d.updated_at>=ub.leased_at))
  ORDER BY EXISTS(SELECT 1 FROM nas_day_inventory_files f WHERE f.unit_id=ub.id AND f.kind='raw'
    AND left(f.relative_path,length($3)+1)=$3||'/') DESC, ub.completed_at DESC, ub.id DESC
  LIMIT 1`, u.LocalDate, u.StreamID, u.RelativeDir).Scan(&unitID, &completed)
@@ -1751,8 +1777,16 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		if until.Before(expires) {
 			expires = until
 		}
+		var permitEntries []byte
+		if req.ClientVersion == nasDayAccountedClientVersion {
+			permitEntries, err = json.Marshal(entries)
+			if err != nil || len(permitEntries) > 4<<20 {
+				util.WriteError(w, 409, "day permit exact receipt manifest exceeds its bound")
+				return
+			}
+		}
 		if err = tx.QueryRow(ctx, `UPDATE nas_cleanup_day_units SET state='permitted',attempt=attempt+1,permit_token_sha256=$2,
- permit_expires_at=$3,dropped_names=$4,updated_at=now() WHERE id=$1 RETURNING attempt,permit_expires_at`, unitID, cleanupSHA([]byte(permit.Token)), expires, permit.DroppedNames).Scan(&permit.Attempt, &permit.ExpiresAt); err != nil {
+ permit_expires_at=$3,dropped_names=$4,permit_entries=$5::jsonb,updated_at=now() WHERE id=$1 RETURNING attempt,permit_expires_at`, unitID, cleanupSHA([]byte(permit.Token)), expires, permit.DroppedNames, permitEntries).Scan(&permit.Attempt, &permit.ExpiresAt); err != nil {
 			util.WriteError(w, 500, "day cleanup permit failed")
 			return
 		}
@@ -1816,15 +1850,17 @@ func cleanupDayCommittedBytes(ctx context.Context, q cleanupDayQuerier, planID, 
 }
 
 type nasCleanupDayReceipt struct {
-	Attempt        int                  `json:"attempt"`
-	Outcome        nasCleanupDayOutcome `json:"outcome"`
-	MediaFiles     int64                `json:"media_files"`
-	MediaBytes     int64                `json:"media_bytes"`
-	SidecarFiles   int64                `json:"sidecar_files"`
-	SidecarBytes   int64                `json:"sidecar_bytes"`
-	RemainingFiles int64                `json:"remaining_files"`
-	Refusal        string               `json:"refusal"`
-	ClientVersion  string               `json:"client_version"`
+	Attempt        int                   `json:"attempt"`
+	Outcome        nasCleanupDayOutcome  `json:"outcome"`
+	MediaFiles     int64                 `json:"media_files"`
+	MediaBytes     int64                 `json:"media_bytes"`
+	SidecarFiles   int64                 `json:"sidecar_files"`
+	SidecarBytes   int64                 `json:"sidecar_bytes"`
+	RemainingFiles int64                 `json:"remaining_files"`
+	Refusal        string                `json:"refusal"`
+	ClientVersion  string                `json:"client_version"`
+	Removed        *[]nasCleanupDayEntry `json:"removed,omitempty"`
+	Remaining      *[]nasCleanupDayEntry `json:"remaining,omitempty"`
 }
 
 func (rc nasCleanupDayReceipt) valid() bool {
@@ -1834,12 +1870,23 @@ func (rc nasCleanupDayReceipt) valid() bool {
 	case nasCleanupDayDeleted:
 		return counts && rc.RemainingFiles == 0 && rc.Refusal == ""
 	case nasCleanupDayPartial:
-		return counts && rc.RemainingFiles > 0
+		// A first mismatch can leave every selected name absent (e.g. an
+		// external disappearance of the last name). Preserve the refusal,
+		// never report clean deletion or account it as terminal.
+		return counts && (rc.RemainingFiles > 0 ||
+			rc.ClientVersion == nasDayAccountedClientVersion && rc.RemainingFiles == 0 && rc.Refusal != "")
 	case nasCleanupDayRefused:
 		return counts && rc.MediaFiles == 0 && rc.SidecarFiles == 0 && rc.Refusal != ""
 	default:
 		return false
 	}
+}
+
+// Use the same persisted-partition validator as the storage survivor fence.
+func cleanupDayExactReceipt(ctx context.Context, q cleanupDayQuerier, permit, receipt []byte, namesMode bool) (bool, error) {
+	var exact bool
+	err := q.QueryRow(ctx, `SELECT nas_cleanup_day_exact_receipt_valid($1::jsonb,$2::jsonb,$3)`, permit, receipt, namesMode).Scan(&exact)
+	return exact, err
 }
 
 // nasCleanupDayStatusUnit is a unit as the status read returns it.
@@ -1919,12 +1966,13 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 	var state string
 	var attempt int
 	var tokenSHA *string
-	var duplicate, conflict bool
-	err = tx.QueryRow(ctx, `SELECT u.state,u.attempt,u.permit_token_sha256,
+	var duplicate, conflict, namesMode bool
+	var permitEntries []byte
+	err = tx.QueryRow(ctx, `SELECT u.state,u.attempt,u.permit_token_sha256,u.permit_entries,u.names IS NOT NULL,
  EXISTS(SELECT 1 FROM jsonb_array_elements(u.receipts) e WHERE e=$3::jsonb),
  EXISTS(SELECT 1 FROM jsonb_array_elements(u.receipts) e WHERE (e->>'attempt')::int=$4)
  FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
- WHERE u.id=$1 AND p.connection_id=$2 FOR UPDATE OF u`, req.UnitID, cid, string(receipt), req.Attempt).Scan(&state, &attempt, &tokenSHA, &duplicate, &conflict)
+ WHERE u.id=$1 AND p.connection_id=$2 FOR UPDATE OF u`, req.UnitID, cid, string(receipt), req.Attempt).Scan(&state, &attempt, &tokenSHA, &permitEntries, &namesMode, &duplicate, &conflict)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		util.WriteError(w, http.StatusServiceUnavailable, "day cleanup receipt unavailable")
 		return
@@ -1944,6 +1992,31 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 	next := map[nasCleanupDayOutcome]string{nasCleanupDayDeleted: "deleted", nasCleanupDayRefused: "client_refused", nasCleanupDayPartial: "pending"}[req.Outcome]
 	if next == "pending" && state == "retired" {
 		next = "retired"
+	}
+	exact := false
+	if req.ClientVersion == nasDayAccountedClientVersion && (req.Outcome == nasCleanupDayPartial || req.Outcome == nasCleanupDayDeleted) {
+		exact, err = cleanupDayExactReceipt(ctx, tx, permitEntries, receipt, namesMode)
+		if err != nil {
+			util.WriteError(w, 503, "day cleanup exact receipt unavailable")
+			return
+		}
+		if req.Outcome == nasCleanupDayDeleted && !exact {
+			util.WriteError(w, 409, "day cleanup exact terminal receipt does not match permit")
+			return
+		}
+	}
+	if state == "permitted" && next == "pending" && exact {
+		// An accounted partial is terminal without changing the original
+		// permit, digest or charge. Survivors go through a fresh plan.
+		removed, _ := json.Marshal(*req.Removed)
+		if _, err = tx.Exec(ctx, `INSERT INTO nas_cleanup_day_removals(unit_id,attempt,connection_id,relative_path,size_bytes,sidecar)
+ SELECT u.id,$2,$3,u.relative_dir||'/'||e.name,e.size_bytes,e.sidecar
+ FROM nas_cleanup_day_units u CROSS JOIN jsonb_to_recordset($4::jsonb) AS e(name text,size_bytes bigint,sidecar boolean)
+ WHERE u.id=$1`, req.UnitID, req.Attempt, cid, removed); err != nil {
+			util.WriteError(w, 500, "day cleanup exact removal registration failed")
+			return
+		}
+		next = "accounted"
 	}
 	if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state=$2,receipts=receipts||jsonb_build_array($3::jsonb),
  refusal=CASE WHEN $2='client_refused' THEN $4 ELSE refusal END,permit_expires_at=NULL,updated_at=now() WHERE id=$1`,

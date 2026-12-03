@@ -208,7 +208,16 @@ func TestStorageSurvivorNASInterlock(t *testing.T) {
 	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_maintenance`)
 	survivorRequireRefusal(t, err, "prevents maintenance fence release")
 	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_units`)
-	survivorRequireRefusal(t, err, "cleanup audit is immutable")
+	survivorRequireRefusal(t, err, "foreign key constraint")
+	// FK references now refuse a bare truncate before its original audit
+	// trigger. Cascade must still refuse via one of the immutable history guards.
+	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_units CASCADE`)
+	if err == nil || (!strings.Contains(err.Error(), "cleanup audit is immutable") &&
+		!strings.Contains(err.Error(), "NAS day removal proof is append-only")) {
+		t.Fatalf("cascade could truncate audit: %v", err)
+	}
+	_, err = pool.Exec(ctx, `TRUNCATE nas_cleanup_day_removals`)
+	survivorRequireRefusal(t, err, "NAS day removal proof is append-only")
 	// Non-authorizing observations and receipt state may still be recorded.
 	exec(`UPDATE nas_cleanup_items SET state='would_delete' WHERE id=800`)
 }
@@ -395,5 +404,60 @@ func TestStorageSurvivorNASReconciledDayHistory(t *testing.T) {
 	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
 	if _, err := pool.Exec(ctx, survivorNASFixture); err != nil {
 		t.Fatalf("complete database receipt history refused: %v", err)
+	}
+}
+
+func TestStorageSurvivorNASAccountedDayHistory(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	ctx := context.Background()
+	survivorNASFixturePlans(t, pool)
+	exec(strings.Replace(survivorDayPermitSQL, "WHERE id=801", `,permit_entries='[{"name":"clip.mp4","size_bytes":20,"sidecar":false}]' WHERE id=801`, 1))
+	receipt := `[{"attempt":1,"outcome":"partial","media_files":0,"media_bytes":0,"sidecar_files":1,"sidecar_bytes":2,"remaining_files":1,"refusal":"","client_version":"r2-copy-v8-day-accounted","removed":[{"name":"clip.mp4.stoarama.json","size_bytes":2,"sidecar":true}],"remaining":[{"name":"clip.mp4","size_bytes":20,"sidecar":false}]}]`
+	_, err := pool.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt)
+	survivorRequireRefusal(t, err, "identity and receipts are append-only")
+	exec(`INSERT INTO nas_cleanup_day_removals(unit_id,attempt,connection_id,relative_path,size_bytes,sidecar) VALUES (801,1,13,'fixture/clip.mp4.stoarama.json',2,true)`)
+	absent := func(path string, size int64) bool {
+		var found bool
+		if err := pool.QueryRow(ctx, `SELECT nas_cleanup_day_receipted_absent(13,$1,$2,NULL)`, path, size).Scan(&found); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if absent("fixture/clip.mp4.stoarama.json", 2) {
+		t.Fatal("unfinalized removal became absence")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='accounted',receipts=$1::jsonb,permit_expires_at=NULL WHERE id=801`, receipt); err != nil {
+		t.Fatal(err)
+	}
+	extra := `INSERT INTO nas_cleanup_day_removals(unit_id,attempt,connection_id,relative_path,size_bytes,sidecar) VALUES (801,1,13,'fixture/clip.mp4',20,false)`
+	race, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer race.Rollback(ctx)
+	if _, err = race.Exec(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = race.Exec(ctx, extra)
+	survivorRequireBusy(t, err)
+	if err = race.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, extra)
+	survivorRequireRefusal(t, err, "bound to the current permit")
+	if !absent("fixture/clip.mp4.stoarama.json", 2) || absent("fixture/clip.mp4", 20) {
+		t.Fatal("exact finalized sidecar/remaining media scope differs")
+	}
+	exec(`UPDATE nas_cleanup_maintenance SET active=true,reason='fixture',started_at=now() WHERE singleton`)
+	if _, err = pool.Exec(ctx, survivorNASFixture); err != nil {
+		t.Fatalf("exact accounted history refused: %v", err)
 	}
 }

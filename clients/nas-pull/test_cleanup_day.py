@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 spec = importlib.util.spec_from_file_location('pull', Path(__file__).with_name('stoarama_pull.py'))
 pull = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pull)
+ORIGINAL_CLEANUP_API_RETRY = pull.cleanup_api_retry
 
 UTC = datetime.timezone.utc
 DAY = datetime.date(2026, 9, 12)  # Saturday
@@ -57,12 +58,14 @@ class DayCleanupTests(unittest.TestCase):
         self.addCleanup(api.stop)
         self.next_permit = None
 
-    def api(self, cfg, path, body):
+    def api(self, cfg, path, body, **kwargs):
         self.sent.append((path, json.loads(json.dumps(body))))
         if path == pull.CLEANUP_DAY_PERMIT_PATH:
             return {'unit': self.next_permit}
         # The server's acknowledgement states, as the receipt endpoint maps outcomes.
-        return {'unit_id': body['unit_id'], 'state': {'deleted': 'deleted', 'refused': 'client_refused', 'partial': 'pending'}[body['outcome']]}
+        return {'unit_id': body['unit_id'], 'state': ('accounted' if body['outcome'] == 'partial' and
+            body.get('removed') is not None and not body['refusal'] else
+            {'deleted': 'deleted', 'refused': 'client_refused', 'partial': 'pending'}[body['outcome']])}
 
     def permit(self, **fields):
         permit = dict(unit_id=7, plan_id=2, plan_sha256='b' * 64, attempt=1, permit_token='c' * 64,
@@ -508,6 +511,279 @@ class DayCleanupTests(unittest.TestCase):
             self.assertEqual(self.receipts(), [])
             self.assertEqual(pull.cleanup_day_journal(self.inventory, None), pending)
             self.assertEqual(second.exists(), directory_exists)
+
+    def accounted_permit(self):
+        start, end, _ = self.pins["windows"][3]
+        first = self.write(plaza(DAY, "103000"), b"abc")
+        second = self.write(plaza(DAY, "113000"), b"defg")
+        sidecar = self.write(first.name + pull.CLEANUP_DAY_SIDECAR, b"{}")
+        entries = [dict(name=x.name, size_bytes=x.stat().st_size, sidecar=x == sidecar) for x in (first, second, sidecar)]
+        self.next_permit = self.permit(entries=entries, keep_start_at=start.isoformat(), keep_end_at=end.isoformat())
+        return first, sidecar, second
+
+    def mock_accounted_release(self):
+        version = mock.patch.object(pull, "CLIENT_VERSION", pull.DAY_ACCOUNTED_CLIENT_VERSION)
+        version.start()
+        self.addCleanup(version.stop)
+        mount = mock.patch.object(pull.os.path, "ismount", return_value=True)
+        mount.start()
+        self.addCleanup(mount.stop)
+
+    def test_accounted_stop_after_issued_permit_finishes_current_unit(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        stop = threading.Event()
+        unlink = os.unlink
+        def stop_after_first(name, dir_fd):
+            unlink(name, dir_fd=dir_fd)
+            stop.set()
+        with mock.patch.object(pull.os, "unlink", side_effect=stop_after_first):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertFalse(any(x.exists() for x in (first, sidecar, second)))
+        [receipt] = self.receipts()
+        self.assertEqual((receipt["outcome"], receipt["media_files"], receipt["sidecar_files"]), ("deleted", 2, 1))
+        self.assertEqual(len(receipt["removed"]), 3)
+        self.assertEqual(receipt["remaining"], [])
+        before = len(self.sent)
+        self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertEqual(len(self.sent), before)
+
+    def test_accounted_crash_replays_exact_original_intent_before_permit(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def fail_second(name, dir_fd):
+            if name == second.name:
+                raise RuntimeError("crash mid-day")
+            unlink(name, dir_fd=dir_fd)
+        with mock.patch.object(pull.os, "unlink", side_effect=fail_second):
+            with self.assertRaisesRegex(RuntimeError, "crash mid-day"):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        self.assertFalse(first.exists() or sidecar.exists())
+        self.assertTrue(second.exists())
+        [(unit, phase, _)] = pull.cleanup_day_journal(self.inventory, None)
+        self.assertEqual((unit, phase), (7, "intent"))
+        self.next_permit = None
+        before = len(self.sent)
+        self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+        self.assertEqual(len(self.sent), before)
+        with mock.patch.object(pull.os.path, "ismount", return_value=False):
+            with self.assertRaises(pull.CleanupResponseError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        self.assertEqual(self.receipts(), [])
+        self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        [receipt] = self.receipts()
+        self.assertEqual(receipt["outcome"], "partial")
+        self.assertEqual(receipt["removed"], [{"name": first.name, "size_bytes": 3, "sidecar": False},
+                                              {"name": sidecar.name, "size_bytes": 2, "sidecar": True}])
+        self.assertEqual(receipt["remaining"], [{"name": second.name, "size_bytes": 4, "sidecar": False}])
+        self.assertEqual(receipt["refusal"], "")
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+        self.assertEqual([path for path, _ in self.sent][-2:], [pull.CLEANUP_DAY_RECEIPT_PATH, pull.CLEANUP_DAY_PERMIT_PATH])
+
+    def test_accounted_survivor_changed_before_unlink_keeps_mismatch_latch(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def replace(name, dir_fd):
+            unlink(name, dir_fd=dir_fd)
+            if name == first.name:
+                second.write_bytes(b"changed")
+        with mock.patch.object(pull.os, "unlink", side_effect=replace):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        [receipt] = self.receipts()
+        self.assertEqual(receipt["outcome"], "partial")
+        self.assertTrue(receipt["refusal"])
+        self.assertEqual(second.read_bytes(), b"changed")
+
+    def test_accounted_vanished_name_stops_later_unlinks_and_persists_mismatch(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def vanish(name, dir_fd):
+            unlink(name, dir_fd=dir_fd)
+            if name == first.name:
+                unlink(sidecar)
+        real_fsync = os.fsync
+        def fail_directory_fsync(fd):
+            if os.fstat(fd).st_ino == self.dir.stat().st_ino:
+                raise OSError("crash before receipt")
+            return real_fsync(fd)
+        with mock.patch.object(pull.os, "unlink", side_effect=vanish), mock.patch.object(pull.os, "fsync", side_effect=fail_directory_fsync):
+            with self.assertRaises(OSError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        self.assertTrue(second.exists())
+        [(uid, phase, body)] = pull.cleanup_day_journal(self.inventory, None)
+        self.assertEqual((uid, phase), (7, "intent"))
+        self.assertIn("disappeared", json.loads(body)["refusal"])
+        # Even restoration of the previously missing sidecar cannot erase
+        # the already-observed mismatch and advance the day lane.
+        sidecar.write_bytes(b"{}")
+        self.next_permit = None
+        self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        [receipt] = self.receipts()
+        self.assertEqual(receipt["outcome"], "partial")
+        self.assertIn("disappeared", receipt["refusal"])
+
+    def test_accounted_dir_keeps_orphan_sidecar_and_reports_exact_full_partition(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        orphan = self.write(plaza(DAY, "123000") + pull.CLEANUP_DAY_SIDECAR, b"{}")
+        self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertTrue(orphan.exists())
+        self.assertFalse(any(x.exists() for x in (first, sidecar, second)))
+        [receipt] = self.receipts()
+        self.assertEqual(receipt["outcome"], "deleted")
+        self.assertEqual({e["name"] for e in receipt["removed"]}, {first.name, sidecar.name, second.name})
+        self.assertEqual(receipt["remaining"], [])
+
+    def test_accounted_nested_mount_is_refused_before_any_unlink(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        inode = self.dir.stat().st_ino
+        with mock.patch.object(pull, "directory_descriptor_mount_id", side_effect=lambda fd, dev: "foreign" if os.fstat(fd).st_ino == inode else "root"):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertTrue(all(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(self.receipts()[0]["outcome"], "refused")
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_accounted_update_does_not_exec_with_unacknowledged_receipt(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def fail_second(name, dir_fd):
+            if name == second.name:
+                raise RuntimeError("interrupted")
+            unlink(name, dir_fd=dir_fd)
+        with mock.patch.object(pull.os, "unlink", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        runtime = SimpleNamespace(heartbeat_succeeded=False, stable_marked=False)
+        self.assertFalse(pull.cleanup_day_update_safe(self.cfg, self.inventory, runtime))
+        runtime.heartbeat_succeeded = runtime.stable_marked = True
+        with mock.patch.object(pull, "cleanup_api_retry", side_effect=OSError("transport")):
+            self.assertFalse(pull.cleanup_day_update_safe(self.cfg, self.inventory, runtime))
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None)[0][1], "receipt")
+        before = len(self.sent)
+        self.assertTrue(pull.cleanup_day_update_safe(self.cfg, self.inventory, runtime))
+        self.assertEqual([path for path, _ in self.sent[before:]], [pull.CLEANUP_DAY_RECEIPT_PATH])
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+        self.assertTrue(second.exists())
+
+    def test_accounted_container_restart_reuses_durable_volume_identity_not_mount_id(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def fail_second(name, dir_fd):
+            if name == second.name:
+                raise RuntimeError("interrupted")
+            unlink(name, dir_fd=dir_fd)
+        with mock.patch.object(pull, "directory_descriptor_mount_id", return_value="old-namespace"), mock.patch.object(pull.os, "unlink", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        self.next_permit = None
+        with mock.patch.object(pull, "directory_descriptor_mount_id", return_value="new-namespace"):
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertEqual(self.receipts()[0]["outcome"], "partial")
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+        self.assertTrue(second.exists())
+
+    def test_accounted_last_disappeared_name_is_durable_refusal_not_clean_delete(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def vanish(name, dir_fd):
+            unlink(name, dir_fd=dir_fd)
+            if name == sidecar.name:
+                unlink(second)
+        with mock.patch.object(pull.os, "unlink", side_effect=vanish):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        [receipt] = self.receipts()
+        self.assertEqual((receipt["outcome"], receipt["remaining_files"]), ("partial", 0))
+        self.assertIn("disappeared", receipt["refusal"])
+        self.assertEqual(receipt["remaining"], [])
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_accounted_preflight_disappearance_records_refusal_without_unlink(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        with mock.patch.object(pull, "cleanup_day_select", side_effect=FileNotFoundError):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
+        self.assertTrue(all(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(self.receipts()[0]["outcome"], "refused")
+        self.assertIn("selection changed", self.receipts()[0]["refusal"])
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_accounted_stop_during_mount_probe_does_not_request_permit(self):
+        self.mock_accounted_release()
+        self.accounted_permit()
+        stop = threading.Event()
+        def probe(root):
+            stop.set()
+            return [1, 1, "mount"]
+        with mock.patch.object(pull, "cleanup_day_mount_root", side_effect=probe):
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertEqual(self.sent, [])
+
+    def test_accounted_permit_transport_retry_stops_before_new_post(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        stop = threading.Event()
+        sent = []
+        def transport(cfg, path, body, **kwargs):
+            sent.append((path, stop.is_set(), kwargs["retry_stale"]))
+            stop.set()
+            raise TimeoutError("request failed before issuance")
+        with mock.patch.object(pull, "cleanup_api_retry", ORIGINAL_CLEANUP_API_RETRY), mock.patch.object(pull, "restore_api", side_effect=transport):
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertEqual(sent, [(pull.CLEANUP_DAY_PERMIT_PATH, False, False)])
+        self.assertTrue(all(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
+
+    def test_accounted_inflight_permit_success_after_stop_still_drains(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        stop = threading.Event()
+        calls = []
+        def transport(cfg, path, body, **kwargs):
+            calls.append((path, kwargs["retry_stale"]))
+            if path == pull.CLEANUP_DAY_PERMIT_PATH:
+                stop.set()  # The server issued this already-in-flight permit.
+                return {"unit": self.next_permit}
+            return self.api(cfg, path, body)
+        with mock.patch.object(pull, "cleanup_api_retry", ORIGINAL_CLEANUP_API_RETRY), mock.patch.object(pull, "restore_api", side_effect=transport):
+            self.assertTrue(pull.cleanup_day_cycle(self.cfg, self.inventory, stop, recovery_ready=True))
+        self.assertEqual(calls, [(pull.CLEANUP_DAY_PERMIT_PATH, False), (pull.CLEANUP_DAY_RECEIPT_PATH, True)])
+        self.assertFalse(any(x.exists() for x in (first, sidecar, second)))
+        self.assertEqual(self.receipts()[0]["outcome"], "deleted")
+
+    def test_accounted_staged_update_defers_copy_stop_on_transient_but_not_terminal_latch(self):
+        self.mock_accounted_release()
+        first, sidecar, second = self.accounted_permit()
+        unlink = os.unlink
+        def fail_second(name, dir_fd):
+            if name == second.name:
+                raise RuntimeError("interrupted")
+            unlink(name, dir_fd=dir_fd)
+        with mock.patch.object(pull.os, "unlink", side_effect=fail_second):
+            with self.assertRaises(RuntimeError):
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
+        update_ready, inv_stop, join_stop, day_stop = (threading.Event() for _ in range(4))
+        runtime = SimpleNamespace(heartbeat_succeeded=True, stable_marked=True)
+        with mock.patch.object(pull, "stage_update", return_value="candidate"):
+            pull.update_loop(self.cfg, runtime, threading.Event(), inv_stop, update_ready, join_stop, day_stop)
+        self.assertTrue(update_ready.is_set() and day_stop.is_set())
+        self.assertFalse(inv_stop.is_set() or join_stop.is_set())
+        dead_worker = SimpleNamespace(is_alive=lambda: False)
+        with mock.patch.object(pull, "cleanup_api_retry", side_effect=OSError("transport")):
+            pull.cleanup_day_prepare_update(self.cfg, self.inventory, runtime, update_ready, dead_worker, inv_stop, join_stop)
+        self.assertFalse(inv_stop.is_set() or join_stop.is_set())
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None)[0][1], "receipt")
+        with mock.patch.object(pull, "cleanup_api_retry", side_effect=pull.urllib.error.HTTPError("fixture",409,"conflict",{},None)):
+            pull.cleanup_day_prepare_update(self.cfg, self.inventory, runtime, update_ready, dead_worker, inv_stop, join_stop)
+        self.assertTrue(inv_stop.is_set() and join_stop.is_set())
+        self.assertEqual(pull.cleanup_day_journal(self.inventory, None)[0][1], "rejected")
+        self.assertTrue(second.exists())
 
     def test_day_release_is_on_the_cleanup_line(self):
         self.assertIn(pull.FAST_COPY_CLIENT_VERSION, pull.LOW_MEMORY_CLEANUP_VERSIONS)
