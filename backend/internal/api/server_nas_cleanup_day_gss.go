@@ -53,9 +53,10 @@ const (
 // writes say which one. An empty Phase writes no receipt (a read-only
 // pre-filter, which is not delete authority).
 type cleanupDayGSSProof struct {
-	Phase  string
-	PlanID int64
-	UnitID int64
+	Phase   string
+	PlanID  int64
+	UnitID  int64
+	Attempt int
 }
 
 // cleanupDayGSSOutput is one live or rollback stitched output a clip sources,

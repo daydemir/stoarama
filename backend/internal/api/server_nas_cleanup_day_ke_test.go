@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -215,7 +215,7 @@ func TestNASCleanupDayKEHappyPathIsCoveredAndLive(t *testing.T) {
 	f.bucket.put(out.key, out.body)
 
 	u := f.keUnit(11, 12)
-	entries, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "permit", UnitID: 99})
+	entries, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayGSSProof{Phase: "permit", UnitID: 99})
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("a covered KE unit was refused: %v %v", entries, err)
 	}
@@ -254,7 +254,7 @@ func TestNASCleanupDayKERefusesWithoutASurvivor(t *testing.T) {
 	f.keCatalogue(t, covered)
 	f.keSurvivors(t, covered)
 	f.bucket.put(covered.key, covered.body)
-	_, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayKEProof{Phase: "enable", UnitID: 98})
+	_, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayGSSProof{Phase: "enable", UnitID: 98})
 	if err == nil || !strings.Contains(err.Error(), nasCleanupKECoverBlock) || !strings.Contains(err.Error(), "12") {
 		t.Fatalf("an uncovered KE clip qualified: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestNASCleanupDayKERefusesAPartialCover(t *testing.T) {
 	f.keCatalogue(t, partial)
 	f.keSurvivors(t, partial)
 	f.bucket.put(partial.key, partial.body)
-	if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayKEProof{}); err == nil ||
+	if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11, 12), f.store, cleanupDayGSSProof{}); err == nil ||
 		!strings.Contains(err.Error(), nasCleanupKECoverBlock) {
 		t.Fatalf("a partial cover qualified: %v", err)
 	}
@@ -331,12 +331,12 @@ func TestNASCleanupDayKEHeldOnEveryUnprovenOutput(t *testing.T) {
 		t.Fatalf("a confirmed mismatch read as unanswered: %v %v %v", held, unanswered, err)
 	}
 	for _, c := range []struct {
-		label   string
-		body    []byte
-		status  int
+		label    string
+		body     []byte
+		status   int
 		redirect string
-		etag    string
-		want    string
+		etag     string
+		want     string
 	}{
 		{"404", nil, 0, "", "", cleanupDayKEMissing},
 		{"wrong size", bytes.Repeat([]byte{7}, 800), 0, "", "", cleanupDayKESize},
@@ -398,11 +398,11 @@ func TestNASCleanupDayKEPermitRefusedWhenTheCoverVanishes(t *testing.T) {
 	f.keSurvivors(t, out)
 	f.bucket.put(out.key, out.body)
 	u := f.keUnit(11)
-	if _, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "enable", PlanID: 5, UnitID: 96}); err != nil {
+	if _, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayGSSProof{Phase: "enable", PlanID: 5, UnitID: 96}); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
 	delete(f.bucket.objects, out.key)
-	if _, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayKEProof{Phase: "permit", PlanID: 5, UnitID: 96}); err == nil ||
+	if _, _, err := cleanupDayCheck(ctx, f.pool, u, f.store, cleanupDayGSSProof{Phase: "permit", PlanID: 5, UnitID: 96}); err == nil ||
 		!strings.Contains(err.Error(), nasCleanupKECoverBlock) {
 		t.Fatalf("a vanished cover was still permitted: %v", err)
 	}

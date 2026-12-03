@@ -2056,15 +2056,16 @@ class Runner:
         # survivor; only the server's own HEAD proof may say which have none, so
         # ask read-only and hold every clip it names (or every clip on failure).
         ke_live = self.query(units + """
-          SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
+          SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id,c.swap)),'[]') FROM c
           WHERE EXISTS(SELECT 1 FROM nas_inventory_files f JOIN recording_clips rc ON rc.id=f.clip_id
             WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present' AND f.relative_path=rc.display_path
             AND NOT nas_cleanup_day_receipted_absent(13,rc.display_path,f.size_bytes,f.verified_at))""",
                              'day KE survivor query') or []
-        ke_held = self.day_ke_held([clip for _dir, _day, clip in ke_live])
+        ke_held = self.day_ke_held([clip for _dir, _day, clip, swap in ke_live if not swap])
+        ke_swap_held = self.day_ke_held([clip for _dir, _day, clip, swap in ke_live if swap], stitched_only=True)
         ke_held_by_day = defaultdict(set)
-        for directory, day, clip in ke_live:
-            if clip in ke_held:
+        for directory, day, clip, swap in ke_live:
+            if clip in (ke_swap_held if swap else ke_held):
                 ke_held_by_day[directory, day].add(clip)
         for row in catalog:
             row['gss'] = len(gss_by_day.get((row['relative_dir'], row['local_date']), ()))
@@ -2088,7 +2089,7 @@ class Runner:
         except (Halt, ReadFailure, MutationUnconfirmed, RequestConflict, KeyError, TypeError, ValueError):
             return set(clips)
 
-    def day_ke_held(self, clips):
+    def day_ke_held(self, clips, stitched_only=False):
         """The clips with no live Keep Everything stitched survivor, from the server's own read-only
         HEAD proof (0286). A pre-filter failure holds every clip, so a transient error never plans a
         unit the server would refuse. The server stays the authority."""
@@ -2096,7 +2097,7 @@ class Runner:
         if not clips:
             return set()
         try:
-            body = self.call('POST', 'day-ke-held', {'clips': clips})
+            body = self.call('POST', 'day-ke-held', {'clips': clips, 'stitched_only': stitched_only})
             held = body['held']
             if not isinstance(held, list) or any(type(c) is not int or c not in set(clips) for c in held):
                 return set(clips)

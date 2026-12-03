@@ -981,6 +981,13 @@ func (r *rules) loadDBProtect(src sourceFile) error {
 				cl = protectLiveSite
 			}
 			r.addKey(c[1], keyRule{cl, "db:" + c[0], windowOnlyReasons[c[0]]})
+		case "r2_survivor_key":
+			// Permanent custody dependency, independent of owner picks or
+			// KE status. The wire still checks the current DB directly.
+			if c[1] == "" || strings.ContainsAny(c[1], "\t\r\n") {
+				return errors.New("invalid exact R2 survivor hold")
+			}
+			r.addKey(c[1], keyRule{protectKeepEverything, "db:r2_survivor_key", false})
 		case "owner_keep_key":
 			if keys[c[1]] || !strings.HasPrefix(c[1], "repaired/") || strings.ContainsAny(c[1], "\t\r\n") {
 				return errors.New("invalid or duplicate exact repaired hold")

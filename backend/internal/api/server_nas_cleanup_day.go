@@ -808,8 +808,9 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		size, ok := named[f.media.Name]
 		return ok && size == f.media.SizeBytes
 	}
-	// A Keep Everything unit's survivor is the stitched output whose lineage
-	// manifest covers the clip, verified live in R2 (0286). Every NAS-present
+	// A Keep Everything unit needs a live stitched survivor (0286), or for
+	// an ordinary outside-window unit an approved exact raw reservation (0320).
+	// Every NAS-present
 	// clip of the day - named or not - needs one; an uncovered or unproven clip
 	// refuses the whole unit, because the owner's rule is "unknown = keep". It
 	// runs last, after every check the catalogue and the NAS decide, so an
@@ -825,7 +826,7 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		for _, f := range files {
 			present = append(present, f.id)
 		}
-		keHeld, unanswered, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID})
+		keHeld, unanswered, err := cleanupDayKEHeld(ctx, q, store, present, cleanupDayKEProof{Phase: proof.Phase, PlanID: proof.PlanID, UnitID: proof.UnitID, StitchedOnly: swap, LocalDate: u.LocalDate, Attempt: proof.Attempt})
 		switch {
 		case err != nil:
 			return err
@@ -1607,16 +1608,17 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		var until time.Time
 		var names []nasCleanupDayName
 		var admitted int64
+		var nextAttempt int
 		var gssIndex string
 		// A Keep Everything unit never qualifies here (it is refused below).
 		err = tx.QueryRow(ctx, `SELECT u.id,u.plan_id,p.plan_sha256,u.stream_id,u.relative_dir,u.local_date::text,u.files,u.bytes,u.names,p.approved_until,
-  coalesce(p.admitted_bytes,p.bytes),p.gss_index_sha256
+  coalesce(p.admitted_bytes,p.bytes),p.gss_index_sha256,u.attempt+1
  FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
  WHERE p.mode='enabled' AND p.approved_until>clock_timestamp()+interval '1 minute' AND p.connection_id=$1
   AND (u.state='pending' OR (u.state='permitted' AND u.permit_expires_at<=clock_timestamp())) AND p.gss_index_sha256<>''
   AND u.id<>ALL($2)
  ORDER BY u.plan_id,u.ordinal LIMIT 1 FOR UPDATE OF u SKIP LOCKED FOR SHARE OF p`, cid, deferred).Scan(&unitID, &permit.PlanID, &permit.PlanSHA,
-			&permit.StreamID, &permit.RelativeDir, &permit.LocalDate, &permit.Files, &permit.Bytes, &names, &until, &admitted, &gssIndex)
+			&permit.StreamID, &permit.RelativeDir, &permit.LocalDate, &permit.Files, &permit.Bytes, &names, &until, &admitted, &gssIndex, &nextAttempt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			break
 		}
@@ -1685,7 +1687,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		}
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
-		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID})
+		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID, Attempt: nextAttempt})
 		if err != nil && swapUnit && cleanupDayTransient(err) {
 			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
 				util.WriteError(w, 500, "day cleanup swap check unavailable")

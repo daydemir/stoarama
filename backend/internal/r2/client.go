@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -665,10 +667,19 @@ func (c *Client) Head(ctx context.Context, key string) (ObjectHead, error) {
 // followed redirect can describe a different object than the key this proof is
 // about.
 func (c *Client) HeadRefusingRedirect(ctx context.Context, key string) (ObjectHead, error) {
-	return c.HeadWithOptions(ctx, key, ReadOptions{
+	read := ReadOptions{
 		HTTPClient: &http.Client{Transport: c.deleteTransport, CheckRedirect: refuseRetirementRedirect},
 		Retryer:    aws.NopRetryer{},
-	})
+	}
+	out, err := c.s3.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(key)}, read.apply)
+	if err != nil {
+		return ObjectHead{}, fmt.Errorf("head object %s: %w", key, err)
+	}
+	raw, ok := awsmiddleware.GetRawResponse(out.ResultMetadata).(*smithyhttp.Response)
+	if !ok || raw == nil || raw.Response == nil || raw.StatusCode != http.StatusOK || out.ContentLength == nil {
+		return ObjectHead{}, errors.New("delete-authority HEAD did not prove an exact HTTP 200 and length")
+	}
+	return objectHead(out), nil
 }
 
 // HeadExact resolves one immutable generation and refuses a changed ETag.

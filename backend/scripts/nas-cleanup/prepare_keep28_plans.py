@@ -524,7 +524,7 @@ def day_gss_held(api, clips):
         return set(clips)
 
 
-def day_ke_held(api, clips):
+def day_ke_held(api, clips, stitched_only=False):
     """The clips with no live Keep Everything stitched survivor: the server's own read-only HEAD proof
     (POST /service/nas-cleanup/day-ke-held) over the latest completed survivor load. It is not delete
     authority. Any failure holds every clip, so a transient server or R2 error never plans a unit the server
@@ -533,7 +533,7 @@ def day_ke_held(api, clips):
     if not clips:
         return set()
     try:
-        body = service(api, 'POST', 'day-ke-held', {'clips': clips})
+        body = service(api, 'POST', 'day-ke-held', {'clips': clips, 'stitched_only': stitched_only})
         held = body['held']
         if (not isinstance(body, dict) or not isinstance(held, list)
                 or any(type(c) is not int or c not in set(clips) for c in held)):
@@ -541,6 +541,24 @@ def day_ke_held(api, clips):
         return set(held)
     except (*TRANSPORT_ERRORS, RuntimeError, KeyError, TypeError, ValueError):
         return set(clips)
+
+
+def day_ke_proofs(api, facts):
+    """Split read-only KE proof by the same local day/guard as the unit builder.
+    Inside-window swaps must keep their original stitched-only proof."""
+    clips = [c for c in facts.get('clips') or () if c[4] >= 0 and not (c[3] and c[8])]
+    window = facts.get('window')
+    if not isinstance(window, dict):
+        return {c[5] for c in clips}
+    zone = zoneinfo.ZoneInfo(window['timezone'])
+    start = pg_timestamp(window['start_at']) if isinstance(window['start_at'], str) else datetime.datetime.fromisoformat(str(window['start_at']))
+    end = pg_timestamp(window['end_at']) if isinstance(window['end_at'], str) else datetime.datetime.fromisoformat(str(window['end_at']))
+    ordinary, stitched = [], []
+    for c in clips:
+        directory, _, name = c[0].rpartition('/')
+        date = day_file_date(directory, name, zone)
+        (ordinary if date is not None and day_outside(zone, start, end, date) else stitched).append(c[5])
+    return day_ke_held(api, ordinary) | day_ke_held(api, stitched, stitched_only=True)
 
 
 def r2_live_raw(clip, bucket):
@@ -602,10 +620,9 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None, swap_only=False):
     because the same directory holds every day of its recording. This mirrors the NAS client's
     cleanup_day_refusal.
 
-    A Keep Everything unit is names mode too, and its survivor is not the raw's own R2 object: the owner's
-    rule is "keep everything stitched (on r2)" and "stitched copy is enough", so every NAS-present clip of
-    the day must be covered by a stitched output of the latest completed survivor load (0286) that R2 holds
-    live. `ke_held` is the server's read-only KE proof of which clips have no live cover; None (no proof
+    A Keep Everything unit is names mode too. Every NAS-present clip of the day needs a live stitched
+    survivor (0286), or for ordinary outside-window days an explicitly approved permanent exact raw
+    reservation (0320). Swaps retain the stitched-only proof. `ke_held` is the server's read-only KE proof of which clips have no live cover; None (no proof
     taken) holds every clip, and any clip it names refuses its unit. A KE stream is only prepared when a
     completed survivor load exists.
 
@@ -861,7 +878,7 @@ def day_main(a, policy):
         ke_held = set()
         if ke:
             # A held clip stays whatever the proof says, so only unheld ones are asked about.
-            ke_held = day_ke_held(a.api, [c[5] for c in facts.get('clips') or () if c[4] >= 0 and not (c[3] and c[8])])
+            ke_held = day_ke_proofs(a.api, facts)
         part, missing = day_units(policy[sid], folders, facts, gss_held, ke_held if ke else None, a.swap_only)
         units += part
         excluded = {k: excluded.get(k, 0) + missing[k] for k in missing}
