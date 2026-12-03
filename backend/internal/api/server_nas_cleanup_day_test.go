@@ -870,7 +870,16 @@ COMMIT`, clip, u.RelativeDir))
 	if _, _, err := dayCheck(ctx, q, u); err == nil || !strings.Contains(err.Error(), "delivery path hold") {
 		t.Fatalf("delivery path hold did not keep a non-KE directory-day: %v", err)
 	}
-	exec(fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_keep_holds WHERE object_key='delivery/%d'; COMMIT`, clip))
+	dayFixtureRemoveDeliveryHold(exec, fmt.Sprintf(`DELETE FROM delivery_keep_holds WHERE object_key='delivery/%d'`, clip))
+}
+
+// dayFixtureRemoveDeliveryHold removes only synthetic test evidence in the
+// isolated dayTestPool schema between assertions. Since 0318 the identity
+// trigger runs even in replica mode; restore it in the same transaction.
+func dayFixtureRemoveDeliveryHold(exec func(string, ...any), sql string) {
+	exec(`BEGIN; SET LOCAL session_replication_role=replica;
+ALTER TABLE delivery_keep_holds DISABLE TRIGGER delivery_hold_identity; ` + sql + `;
+ALTER TABLE delivery_keep_holds ENABLE ALWAYS TRIGGER delivery_hold_identity; COMMIT`)
 }
 
 // dayOtherHolds puts the non-incident, non-delivery holds 0241 counted on clip:

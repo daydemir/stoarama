@@ -406,6 +406,24 @@ func TestGen3Supersession(t *testing.T) {
 	}
 	part := m.Outputs[0]
 	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind,sha256,relative_path) VALUES('stoarama',$1,'fixture', $2,31,'video_collated',$3,$4)`, part.ObjectKey, part.SizeBytes, part.SHA256, part.NASRelativePath)
+	// The migration's real hold immutability must still reject replica-mode
+	// changes; old fixture tests may only mutate their own isolated evidence.
+	for _, query := range []string{
+		`UPDATE delivery_keep_holds SET etag='changed' WHERE object_key=$1`,
+		`DELETE FROM delivery_keep_holds WHERE object_key=$1`,
+	} {
+		holdTx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = holdTx.Exec(ctx, "SET LOCAL session_replication_role=replica"); err == nil {
+			_, err = holdTx.Exec(ctx, query, part.ObjectKey)
+		}
+		holdTx.Rollback(ctx)
+		if err == nil || !strings.Contains(err.Error(), "delivery keep hold requires separately reviewed release/migration") {
+			t.Fatalf("replica hold mutation: %v", err)
+		}
+	}
 	handoffSQL := `INSERT INTO delivery_nas_handoff_outputs(output_id,recording_id,roster_sha256,picks_sha256,bucket,object_key,etag,size_bytes,sha256,nas_relative_path)
  VALUES($1,31,repeat('a',64),repeat('b',64),'stoarama',$2,'fixture',$3,$4,$5)`
 	refuse(handoffSQL, newOutput, part.ObjectKey, part.SizeBytes, part.SHA256, "different/path")

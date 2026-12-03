@@ -202,7 +202,7 @@ func TestR2NonrawExemptionAdmitsOnlyExactIdentity(t *testing.T) {
 	}
 	// A page row whose identity drifts (only a separately reviewed migration can
 	// rewrite one) is held again.
-	f.fixture(`UPDATE delivery_keep_holds SET etag='rewritten' WHERE object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET etag='rewritten' WHERE object_key=$1`, f.key)
 	if f.exempt(t, f.key) {
 		t.Fatal("exemption survived a page identity change")
 	}
@@ -671,7 +671,7 @@ func TestR2NonrawPageStreamDivergesFromOutputStream(t *testing.T) {
  VALUES(4,'test','4','pageke','pageke','https://test.invalid','off','Asia/Tokyo','hls','video_manifest','video_live','continuous_video',30)`)
 	f.fixture(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
  VALUES(31,47,1,'pageke','https://test.invalid','* * * * *','Asia/Tokyo','paused',4,now())`)
-	f.fixture(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
 	if err := os.WriteFile(f.picks, mustPickJSON(t, f.windows[3], map[string]r2RetirePick{"4": {Choice: "all"}}), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -998,7 +998,7 @@ func TestR2NonrawSeedDecisionBindsThePageStream(t *testing.T) {
  VALUES(158,'test','158','pageside','pageside','https://test.invalid','off','Asia/Seoul','hls','video_manifest','video_live','continuous_video',30)`)
 	f.fixture(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
  VALUES(31,47,1,'pageside','https://test.invalid','* * * * *','Asia/Seoul','paused',158,now())`)
-	f.fixture(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
 	pageWindow, ok := f.windows[pageStream]
 	if !ok || pageWindow.Start.Equal(f.windows[3].Start) {
 		t.Fatalf("stream %d has no distinct pinned window", pageStream)
@@ -1116,7 +1116,7 @@ func TestR2NonrawExemptionRepairKeepsKeFolder(t *testing.T) {
 	// Put a KE folder name in the repair's stored relative path. The seed's own
 	// classifier must now hold it, so validate and seed both refuse.
 	keFolder := "KE_Repair_Folder"
-	f.fixture(`UPDATE delivery_keep_holds SET relative_path=$1 WHERE bucket='stoarama' AND object_key=$2`,
+	f.mutateHold(`UPDATE delivery_keep_holds SET relative_path=$1 WHERE bucket='stoarama' AND object_key=$2`,
 		keFolder+"/June/Monday/30_hour_01_part_01.mp4", exemptRepairKey)
 	// Make the folder a KE folder by naming it on a keep-everything stream's
 	// catalog path; the fixture's stream 3 is decided "none", so add a KE stream.
@@ -1367,7 +1367,7 @@ func TestR2NonrawExemptionRefusesPageContentMismatch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newNonrawFixture(t, "exempt_content_"+name)
 			f.withPageKeys()
-			f.fixture(`UPDATE delivery_keep_holds SET sha256=$2 WHERE bucket='stoarama' AND object_key=$1`, f.key, pageSHA)
+			f.mutateHold(`UPDATE delivery_keep_holds SET sha256=$2 WHERE bucket='stoarama' AND object_key=$1`, f.key, pageSHA)
 			picks, err := loadR2RetirePicks(f.picks)
 			if err != nil {
 				t.Fatal(err)
@@ -1402,7 +1402,7 @@ func TestR2NonrawExemptionRefusesAmbiguousPageWindow(t *testing.T) {
  VALUES(94,'test','94','pageside','pageside','https://test.invalid','off','America/Los_Angeles','hls','video_manifest','video_live','continuous_video',30)`)
 	f.fixture(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
  VALUES(31,47,1,'pageside','https://test.invalid','* * * * *','America/Los_Angeles','paused',94,now())`)
-	f.fixture(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
 	pageWindow, ok := f.windows[pageStream]
 	if !ok || pageWindow.Start.Equal(f.windows[3].Start) {
 		t.Fatalf("stream %d has no distinct pinned window", pageStream)
@@ -1425,9 +1425,9 @@ func TestR2NonrawExemptionRefusesAmbiguousPageWindow(t *testing.T) {
 	// A page stream with NO pinned window cannot prove "outside" either, even
 	// with a positive decision for its own stream.
 	const noWindowStream = 4
-	f.fixture(`UPDATE delivery_keep_holds SET recording_id=30 WHERE bucket='stoarama' AND object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET recording_id=30 WHERE bucket='stoarama' AND object_key=$1`, f.key)
 	f.fixture(`UPDATE recordings SET stream_id=$1 WHERE id=31`, noWindowStream)
-	f.fixture(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
 	if _, known := f.windows[noWindowStream]; known {
 		t.Skipf("stream %d unexpectedly has a pinned window", noWindowStream)
 	}
@@ -1449,7 +1449,7 @@ func (f *nonrawFixture) pageStreamFixture(t *testing.T, pageStream int64, start,
   VALUES(158,'test','158','pageside','pageside','https://test.invalid','off','Asia/Seoul','hls','video_manifest','video_live','continuous_video',30)`)
 	f.fixture(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)
   VALUES(31,47,1,'pageside','https://test.invalid','* * * * *','Asia/Seoul','paused',$1,now())`, pageStream)
-	f.fixture(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
+	f.mutateHold(`UPDATE delivery_keep_holds SET recording_id=31 WHERE bucket='stoarama' AND object_key=$1`, f.key)
 	f.fixture(`UPDATE recording_collation_outputs SET start_at=$1,end_at=$2 WHERE id=$3`, start, end, f.outputID)
 	if err := os.WriteFile(f.picks, mustPickJSON(t, f.windows[3], map[string]r2RetirePick{fmt.Sprint(pageStream): {
 		Choice: "none", KeepStartUTC: f.windows[pageStream].Start.Format(time.RFC3339), KeepEndUTC: f.windows[pageStream].End.Format(time.RFC3339)}}), 0600); err != nil {
@@ -1701,7 +1701,7 @@ func TestR2NonrawExemptionStrictIdentityRepresentations(t *testing.T) {
 	}
 	// The page row's sha256 is upper-case: the folded comparison would have
 	// matched the catalog, so validate, approve and seed must each refuse.
-	f.fixture(`UPDATE delivery_keep_holds SET sha256=upper($2) WHERE bucket='stoarama' AND object_key=$1`, f.key, nonrawOutputSHA)
+	f.mutateHold(`UPDATE delivery_keep_holds SET sha256=upper($2) WHERE bucket='stoarama' AND object_key=$1`, f.key, nonrawOutputSHA)
 	if err := insertExemption(rows[0].ETag); err == nil || !strings.Contains(err.Error(), "carry the catalog sha256") {
 		t.Fatalf("SQL admission accepted an upper-case page sha256: %v", err)
 	}
@@ -1717,7 +1717,7 @@ func TestR2NonrawExemptionStrictIdentityRepresentations(t *testing.T) {
 	// Restore the content hash and quote the page ETag. The exemption admission
 	// trigger compares h.etag verbatim, so a quoted stored value is not the page
 	// identity the SQL binds.
-	f.fixture(`UPDATE delivery_keep_holds SET sha256=$2,etag='"'||etag||'"' WHERE bucket='stoarama' AND object_key=$1`, f.key, nonrawOutputSHA)
+	f.mutateHold(`UPDATE delivery_keep_holds SET sha256=$2,etag='"'||etag||'"' WHERE bucket='stoarama' AND object_key=$1`, f.key, nonrawOutputSHA)
 	quoted := rows[0]
 	quoted.ETag = `"collated-etag"`
 	if n, vErr := validateDeliveryExemptions(f.ctx, f.pool, deliveryExemptOutsideWindow, []deliveryExemptionRow{quoted}, picks); vErr == nil || n != 0 {
@@ -1737,7 +1737,7 @@ func TestR2NonrawExemptionStrictIdentityRepresentations(t *testing.T) {
 	}
 	padded := rows[0]
 	padded.ETag += "\u00a0"
-	f.fixture(`UPDATE delivery_keep_holds SET etag=$2 WHERE bucket='stoarama' AND object_key=$1`, f.key, padded.ETag)
+	f.mutateHold(`UPDATE delivery_keep_holds SET etag=$2 WHERE bucket='stoarama' AND object_key=$1`, f.key, padded.ETag)
 	if n, err := validateDeliveryExemptions(f.ctx, f.pool, deliveryExemptOutsideWindow, []deliveryExemptionRow{padded}, picks); err == nil || n != 0 {
 		t.Fatalf("Go admission accepted a matching Unicode-padded ETag: %d %v", n, err)
 	}
@@ -1745,7 +1745,7 @@ func TestR2NonrawExemptionStrictIdentityRepresentations(t *testing.T) {
 		t.Fatalf("SQL admission accepted a matching Unicode-padded ETag: %v", err)
 	}
 	// The canonical identity is still exactly what the guards accept.
-	f.fixture(`UPDATE delivery_keep_holds SET etag=$2 WHERE bucket='stoarama' AND object_key=$1`, f.key, "collated-etag")
+	f.mutateHold(`UPDATE delivery_keep_holds SET etag=$2 WHERE bucket='stoarama' AND object_key=$1`, f.key, "collated-etag")
 	if n, vErr := validateDeliveryExemptions(f.ctx, f.pool, deliveryExemptOutsideWindow, rows, picks); vErr != nil || n != 1 {
 		t.Fatalf("the canonical identity was refused: %d %v", n, vErr)
 	}

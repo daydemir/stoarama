@@ -21,7 +21,8 @@ const swapDay = "2026-09-25"
 
 // daySwapOutput catalogues one collated output of swapDay covering clips at
 // size, and returns its joined/ relative path. acked records the NAS ACK at
-// that exact path and size.
+// that exact path and size. Distinct synthetic gen2 hour slots model
+// adversarial overlapping cover claims without inventing unsupported generations.
 func daySwapOutput(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, size int64, acked bool, clips ...int64) string {
 	t.Helper()
 	d := dayDate(swapDay)
@@ -39,7 +40,7 @@ func daySwapOutput(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, si
 		{`SET LOCAL session_replication_role=replica`, nil},
 		{`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,manifest_object_key,
  manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
- VALUES($1::bigint,'b__recording-30__date-2026-09-25__hour-10__generation-'||$1::text,'b',$1::bigint,30,'2026-09-25',10,'collated','m'||$1::text,repeat('a',64),'{}',1,1,0,0,0)`, []any{id}},
+ VALUES($1::bigint,'b__recording-30__date-2026-09-25__hour-'||lpad($1::text,2,'0')||'__generation-2','b',2,30,'2026-09-25',$1::smallint,'collated','m'||$1::text,repeat('a',64),'{}',1,1,0,0,0)`, []any{id}},
 		{`INSERT INTO recording_collation_outputs(id,collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,end_at,source_clip_ids,r2_verified_at)
  VALUES($1::bigint,$1::bigint,1,1,'joined/b/objects/'||repeat('c',63)||$1::text||'.mp4',$2,$3,repeat('c',63)||$1::text,$4,$5,$6,now())`, []any{id, rel, size, at, at.Add(10 * time.Minute), clips}},
 	} {
@@ -176,7 +177,7 @@ COMMIT`, covered))
 		fmt.Sprint(covers) != fmt.Sprint([]nasCleanupDayCover{{RelativePath: covered, SizeBytes: 150}}) {
 		t.Fatalf("a held output did not cover: %v %v", covers, err)
 	}
-	exec(`BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM delivery_keep_holds WHERE object_key='held/7'; COMMIT`)
+	dayFixtureRemoveDeliveryHold(exec, `DELETE FROM delivery_keep_holds WHERE object_key='held/7'`)
 	// An output a collated day unit names may leave the NAS: it covers nothing.
 	exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,gss_index_sha256)
  VALUES(90,47,13,'collated-claim',$1,repeat('f',64),1,1,150,'')`, cleanupPolicySHA)
@@ -552,7 +553,7 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	if !held(1, false) {
 		t.Fatal("a delivery hold at another size than its stitched copy was waived")
 	}
-	replica(`DELETE FROM delivery_keep_holds WHERE bucket='other'`)
+	dayFixtureRemoveDeliveryHold(exec, `DELETE FROM delivery_keep_holds WHERE bucket='other'`)
 	// A contributor that is the raw clip's own object refuses (it is itself
 	// delivered, nas_cleanup_day_delivery_held, and no collated copy).
 	replica(`UPDATE recording_clips SET bucket='fixture',object_key='raw/1-own' WHERE id=1`)
@@ -560,7 +561,7 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	if !held(1, false) {
 		t.Fatal("a delivery source hold caused by the raw object itself was waived")
 	}
-	replica(`DELETE FROM delivery_keep_holds WHERE object_key='raw/1-own'`)
+	dayFixtureRemoveDeliveryHold(exec, `DELETE FROM delivery_keep_holds WHERE object_key='raw/1-own'`)
 	if held(1, false) {
 		t.Fatal("fixture: clip 1 should be waived again")
 	}
@@ -582,7 +583,7 @@ func TestNASCleanupDaySwapClipHeld(t *testing.T) {
 	if !held(1, false) {
 		t.Fatal("a raw clip that is itself delivered was waived")
 	}
-	replica(`DELETE FROM delivery_keep_holds WHERE object_key='raw/1'`)
+	dayFixtureRemoveDeliveryHold(exec, `DELETE FROM delivery_keep_holds WHERE object_key='raw/1'`)
 	if held(1, false) {
 		t.Fatal("fixture: clip 1 should be waived again")
 	}
