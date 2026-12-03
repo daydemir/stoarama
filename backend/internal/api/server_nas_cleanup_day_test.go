@@ -874,7 +874,7 @@ COMMIT`, clip, u.RelativeDir))
 }
 
 // dayFixtureRemoveDeliveryHold removes only synthetic test evidence in the
-// isolated dayTestPool schema between assertions. Since 0318 the identity
+// isolated dayTestPool schema between assertions. Since 0319 the identity
 // trigger runs even in replica mode; restore it in the same transaction.
 func dayFixtureRemoveDeliveryHold(exec func(string, ...any), sql string) {
 	exec(`BEGIN; SET LOCAL session_replication_role=replica;

@@ -138,7 +138,7 @@ func (f *nonrawFixture) fixture(query string, args ...any) {
 
 // mutateFixtureDeliveryHold deliberately changes synthetic hold evidence in an
 // isolated joinedPurgeTestPool schema, between assertions of other guards.
-// 0318 enforces permanent hold identity even in replica mode. Disable just
+// 0319 enforces permanent hold identity even in replica mode. Disable just
 // that trigger for this fixture statement and restore it before committing.
 func mutateFixtureDeliveryHold(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) {
 	tx, err := pool.Begin(ctx)
