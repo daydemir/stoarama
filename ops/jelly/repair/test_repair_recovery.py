@@ -67,7 +67,8 @@ class CredentialShimTests(unittest.TestCase):
             pg=local/'recording-supervisor.env'
             pg.write_text('DATABASE_URL=postgres://fixture:synthetic@localhost/stoarama?sslmode=require\n')
             pg.chmod(0o600)
-            (local/'render.env').write_text('R2_ACCOUNT_ID=fixture\nR2_BUCKET=stoarama\nR2_REGION=auto\nR2_ACCESS_KEY_ID=synthetic\nR2_SECRET_ACCESS_KEY=synthetic\n')
+            r2file=local/'render.env';r2file.write_text('R2_ACCOUNT_ID=fixture\nR2_BUCKET=stoarama\nR2_REGION=auto\nR2_ACCESS_KEY_ID=synthetic\nR2_SECRET_ACCESS_KEY=synthetic\n')
+            r2file.chmod(0o600)
             script=root/'repairctl.py';binary=root/'stoaramactl.bin';binary.write_bytes(b'fixture')
             calls=[]
             def receive(path,args,env):calls.append((path,args,env))

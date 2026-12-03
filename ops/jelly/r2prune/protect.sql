@@ -18,5 +18,7 @@ COPY (SELECT 'owner_keep_prefix',prefix FROM r2_owner_keep_prefixes WHERE bucket
 COPY (SELECT 'page_exempt',x.object_key FROM r2_delivery_exemptions x WHERE x.bucket='stoarama' AND r2_delivery_exempt(x.bucket,x.object_key)) TO STDOUT;
 
 -- Exact immutable repair recovery holds; sentinel is absent until the full pin is installed, closed and drained.
-COPY (SELECT owner_keep_key,repaired_key FROM repair_recovery_scope WHERE bucket=stoarama ORDER BY repaired_key COLLATE "C") TO STDOUT;
-COPY (SELECT owner_keep_scope,repair_recovery_manifest_pin()||:||count(*)::text FROM repair_recovery_scope WHERE bucket=stoarama HAVING count(*)=5037) TO STDOUT;
+COPY (SELECT 'owner_keep_key',repaired_key FROM repair_recovery_scope WHERE bucket='stoarama' ORDER BY repaired_key COLLATE "C") TO STDOUT;
+COPY (SELECT 'owner_keep_scope',repair_recovery_manifest_pin()||':'||count(*)::text FROM repair_recovery_scope WHERE bucket='stoarama'
+ HAVING count(*)=5037 AND EXISTS(SELECT 1 FROM repair_recovery_closed)
+ AND NOT EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL AND completed_at IS NULL)) TO STDOUT;

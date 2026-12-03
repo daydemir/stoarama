@@ -39,3 +39,30 @@ func TestExactRepairProtectionRejectsStale(t *testing.T) {
 		t.Fatal("permanent exact hold permitted wire")
 	}
 }
+
+func TestExactRepairProtectionLoaderRefusesOldOrIncompleteExport(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		wantErr bool
+	}{
+		{"owner_keep_prefix\traw/stream/1/\n", false},
+		{"owner_keep_key\trepaired/a\n", true},
+		{"owner_keep_scope\t" + repairManifestSHA + ":5037\n", true},
+		{"owner_keep_scope\t" + repairManifestSHA + ":5037\nowner_keep_key\trepaired/a\n", true},
+		{"owner_keep_key\trepaired/a\nowner_keep_key\trepaired/a\n", true},
+	} {
+		path := writeFile(t, t.TempDir(), "protect.tsv", tc.body)
+		src, err := newInputSet().file(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := &rules{Keys: map[string]keyRule{}}
+		err = r.loadDBProtect(src)
+		if (err != nil) != tc.wantErr {
+			t.Fatal("unexpected loader outcome", err)
+		}
+		if r.repairProof.permits(nil) == nil {
+			t.Fatal("stale export admitted provider deletion")
+		}
+	}
+}

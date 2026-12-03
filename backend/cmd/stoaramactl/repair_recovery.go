@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/r2"
@@ -166,13 +167,9 @@ func lookupRepairScope(ctx context.Context, pool *pgxpool.Pool, c *r2.Client, cl
 }
 
 func fetchRepairOriginal(ctx context.Context, c *r2.Client, row repairManifestRow, out string) error {
-	head, err := c.Head(ctx, row.originalKey)
-	if err != nil || head.SizeBytes != row.originalSize || head.ETag == "" {
-		return errors.New("original HEAD identity unavailable")
-	}
-	rc, err := c.OpenExact(ctx, row.originalKey, head.ETag, head.VersionID)
+	rc, err := c.OpenExactRepairSource(ctx, row.originalKey, row.originalSize)
 	if err != nil {
-		return errors.New("original exact GET unavailable")
+		return err
 	}
 	defer rc.Close()
 	f, err := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -289,6 +286,11 @@ func runRepairRecovery(ctx context.Context, cfg config.Config, args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
+	}
+	if args[0] == "fetch" || args[0] == "put" || args[0] == "settle" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 210*time.Second)
+		defer cancel()
 	}
 	pool, err := repairPool(ctx)
 	if err != nil {

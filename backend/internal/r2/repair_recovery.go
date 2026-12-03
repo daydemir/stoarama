@@ -6,13 +6,55 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// Exact repair identities are bound to the requested key, not a redirect
+// target. The ordinary R2 client allows same-authority HTTPS redirects; this
+// scoped path refuses every redirect and retries no network attempt.
+func (c *Client) repairHTTPClient() *http.Client {
+	return &http.Client{
+		Transport:     c.deleteTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func (c *Client) strictRepairClient() *Client {
+	bound := *c
+	bound.s3 = s3.New(c.s3.Options(), func(o *s3.Options) {
+		o.Retryer = aws.NopRetryer{}
+		o.HTTPClient = c.repairHTTPClient()
+	})
+	bound.presigner = s3.NewPresignClient(bound.s3)
+	return &bound
+}
+
+func repairHTTPStatus(err error, status int) bool {
+	var responseErr *awshttp.ResponseError
+	return errors.As(err, &responseErr) && responseErr.HTTPStatusCode() == status
+}
+
+// OpenExactRepairSource opens a HEAD-pinned original generation with no
+// redirects. The controller must hash every byte before local reconstruction.
+func (c *Client) OpenExactRepairSource(ctx context.Context, key string, size int64) (io.ReadCloser, error) {
+	strict := c.strictRepairClient()
+	head, err := strict.Head(ctx, key)
+	if err != nil || head.SizeBytes != size || head.ETag == "" {
+		return nil, errors.New("original HEAD identity unavailable")
+	}
+	rc, err := strict.OpenExact(ctx, key, head.ETag, head.VersionID)
+	if err != nil {
+		return nil, errors.New("original exact GET unavailable")
+	}
+	return rc, nil
+}
 
 // ForRepairRecovery binds the existing conditional writer to one immutable
 // repair scope row. It cannot be combined with collation recovery.
@@ -20,9 +62,9 @@ func (c *Client) ForRepairRecovery(clipID int64) (*Client, error) {
 	if clipID <= 0 || c.repairRecoveryScopeID != 0 || c.collationRecoveryHourID != "" || c.writerDB == nil {
 		return nil, errors.New("invalid exact repair writer binding")
 	}
-	bound := *c
+	bound := c.strictRepairClient()
 	bound.repairRecoveryScopeID = clipID
-	return &bound, nil
+	return bound, nil
 }
 
 // repairSession pins one connection and the admission and per-intent session
@@ -110,7 +152,7 @@ func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, s
 			return ObjectHead{}, false, err
 		}
 		return head, false, nil
-	} else if !IsNotFound(err) {
+	} else if !repairHTTPStatus(err, http.StatusNotFound) {
 		return finishNoWrite(errors.New("repair destination HEAD failed; no PUT"))
 	}
 	// This marker auto-commits in a separate statement on the pinned session.
@@ -133,15 +175,12 @@ func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, s
 	putCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	_, putErr := c.s3.PutObject(putCtx, in, func(o *s3.Options) {
 		o.Retryer = aws.NopRetryer{}
-		o.HTTPClient = &http.Client{
-			Transport:     c.deleteTransport,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		o.HTTPClient = c.repairHTTPClient()
 	})
 	cancel()
 	// Only an explicit 412 is reconciled here; any other response/timeout
 	// preserves the open intent. Never retry a possibly delivered PUT.
-	refused := isPreconditionFailed(putErr)
+	refused := repairHTTPStatus(putErr, http.StatusPreconditionFailed)
 	if putErr != nil && !refused {
 		return ObjectHead{}, false, fmt.Errorf("repair intent %d retained: PUT outcome uncertain", op)
 	}
@@ -168,6 +207,7 @@ func (c *Client) SettleRepairRecoveryIntent(ctx context.Context, op int64) error
 	if c.writerDB == nil || op <= 0 {
 		return errors.New("repair settlement requires exact intent and database")
 	}
+	c = c.strictRepairClient()
 	conn, release, err := c.repairSession(ctx, op)
 	if err != nil {
 		return err
@@ -185,7 +225,7 @@ func (c *Client) SettleRepairRecoveryIntent(ctx context.Context, op int64) error
 	if err != nil {
 		return errors.New("repair settlement identity refused")
 	}
-	if _, err := c.Head(ctx, key); IsNotFound(err) {
+	if _, err := c.Head(ctx, key); repairHTTPStatus(err, http.StatusNotFound) {
 		if attempted {
 			return errors.New("attempted repaired PUT is absent; intent retained")
 		}

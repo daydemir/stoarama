@@ -170,6 +170,7 @@ ALTER TABLE r2_retirement_writer_operations ENABLE ALWAYS TRIGGER repair_recover
 CREATE FUNCTION repair_recovery_intent_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP='TRUNCATE' THEN
+  IF current_setting('transaction_isolation')<>'read committed' THEN RAISE EXCEPTION 'repair history truncate requires READ COMMITTED'; END IF;
   IF EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL) THEN
    RAISE EXCEPTION 'repair recovery intent history is immutable';
   END IF;
@@ -180,6 +181,7 @@ BEGIN
   RETURN OLD;
  END IF;
  IF OLD.repair_recovery_scope_id IS NULL AND NEW.repair_recovery_scope_id IS NULL THEN RETURN NEW; END IF;
+ IF current_setting('transaction_isolation')<>'read committed' OR NOT repair_recovery_session_locked(OLD.id) THEN RAISE EXCEPTION 'repair intent update requires its pinned READ COMMITTED session'; END IF;
  IF NOT pg_try_advisory_xact_lock(repair_recovery_intent_lock(OLD.id)) THEN RAISE EXCEPTION 'repair intent is in flight'; END IF;
  IF OLD.repair_recovery_scope_id IS NULL OR NEW.repair_recovery_scope_id IS NULL OR OLD.completed_at IS NOT NULL
  OR (to_jsonb(NEW)-ARRAY['completed_at','repair_wire_started_at','repair_wire_backend_pid','repair_wire_backend_start'])<>
@@ -243,18 +245,26 @@ BEGIN
  PERFORM storage_survivor_guard_r2_write(b,k);
 END $$;
 
--- Existing generic fence transition stays unchanged. A separate ALWAYS
--- guard prevents release while a repair operation remains unresolved.
+-- Existing generic fence transition stays unchanged. Separate ALWAYS
+-- guards prevent any fence mutation while repair admission is open, or an
+-- unresolved repair intent exists. The fence remains immutable in replica
+-- mode after a scope has been installed.
 CREATE FUNCTION repair_recovery_fence_release_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+ IF current_setting('transaction_isolation')<>'read committed' THEN RAISE EXCEPTION 'repair fence transition requires READ COMMITTED'; END IF;
  IF NOT pg_try_advisory_xact_lock(7343226011187) THEN RAISE EXCEPTION 'R2 writer admission busy'; END IF;
- IF EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL AND completed_at IS NULL) THEN
-  RAISE EXCEPTION 'unresolved repair intent prevents writer fence release';
+ IF EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL AND completed_at IS NULL)
+ OR (EXISTS(SELECT 1 FROM repair_recovery_scope) AND NOT EXISTS(SELECT 1 FROM repair_recovery_closed)) THEN
+  RAISE EXCEPTION 'active repair admission or unresolved repair intent prevents writer fence release';
+ END IF;
+ IF TG_OP='UPDATE' THEN
+  IF EXISTS(SELECT 1 FROM repair_recovery_scope) THEN RAISE EXCEPTION 'repair-bound writer fence is immutable'; END IF;
+  RETURN NEW;
  END IF;
  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
  RETURN NULL;
 END $$;
-CREATE TRIGGER repair_recovery_fence_no_delete BEFORE DELETE ON r2_retirement_writer_fences
+CREATE TRIGGER repair_recovery_fence_no_delete BEFORE UPDATE OR DELETE ON r2_retirement_writer_fences
  FOR EACH ROW EXECUTE FUNCTION repair_recovery_fence_release_guard();
 CREATE TRIGGER repair_recovery_fence_no_truncate BEFORE TRUNCATE ON r2_retirement_writer_fences
  FOR EACH STATEMENT EXECUTE FUNCTION repair_recovery_fence_release_guard();

@@ -60,7 +60,7 @@ def load_manifest(path, ledger):
                     raise RuntimeError(f'clip {cid} historical repair identity mismatch')
             elif row['kind']!='new_repair' or cid not in (767377,770514) or status!='failed':
                 raise RuntimeError(f'clip {cid} unapproved new repair')
-            row['target_fps']=tfps or ''
+            row['target_fps']=str(tfps or '')
     return rows
 
 def verified_receipts(path,rows):

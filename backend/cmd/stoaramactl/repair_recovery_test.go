@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -91,7 +93,25 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	fake := &recoveryBucket{objects: map[string][]byte{}, fail: map[string]bool{}, headFail: map[string]bool{}, race: map[string][]byte{}, puts: map[string]int{}, checksummed: map[string]bool{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = strings.Replace(r.URL.Path, "/stoarama/", "/bucket/", 1)
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/fixture/6.mp4") {
+			fake.mu.Lock()
+			fake.puts[strings.TrimPrefix(r.URL.Path, "/bucket/")]++
+			fake.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, "<Error><Code>PreconditionFailed</Code></Error>")
+			return
+		}
 		fake.ServeHTTP(w, r)
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/fixture/4.mp4") {
+			// Disposable local PG only: the provider accepted exact bytes, but
+			// the pinned writer DB session is lost before completion.
+			var killed bool
+			err := pool.QueryRow(ctx, `SELECT pg_terminate_backend(repair_wire_backend_pid) FROM r2_retirement_writer_operations
+			  WHERE repair_recovery_scope_id=4 AND completed_at IS NULL`).Scan(&killed)
+			if err != nil || !killed {
+				t.Error("fixture connection loss failed", err)
+			}
+		}
 	}))
 	defer server.Close()
 	makeClient := func(endpoint string) *r2.Client {
@@ -110,6 +130,56 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Run the actual new COPY queries in BOTH tracked protect files against
+	// this migrated PG17 schema, not a hand-written approximation.
+	checkExport := func(wantKeys int, wantSentinel bool) {
+		t.Helper()
+		for _, path := range []string{"../../../backend/cmd/r2prune/sql/protect.sql", "../../../ops/jelly/r2prune/protect.sql"} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Execute the entire actual protect.sql, stripping only SQL comments
+			// before splitting its COPY statements.
+			var body strings.Builder
+			for _, line := range strings.Split(string(data), "\n") {
+				if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+					body.WriteString(line + "\n")
+				}
+			}
+			tail := body.String()
+			conn, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			for _, q := range strings.Split(tail, ";") {
+				if strings.TrimSpace(q) == "" {
+					continue
+				}
+				if _, err = conn.Conn().PgConn().CopyTo(ctx, &buf, strings.TrimSpace(q)); err != nil {
+					conn.Release()
+					t.Fatal(path, err)
+				}
+			}
+			conn.Release()
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			n := 0
+			sentinel := false
+			for _, line := range lines {
+				if strings.HasPrefix(line, "owner_keep_key\t") {
+					n++
+				}
+				if line == "owner_keep_scope\t"+pin+":5037" {
+					sentinel = true
+				}
+			}
+			if n != wantKeys || sentinel != wantSentinel {
+				t.Fatal(path, n, sentinel, wantKeys, wantSentinel)
+			}
+		}
+	}
+	checkExport(0, false)
 	if err := installRepairScope(ctx, pool, c, rows, false); err == nil {
 		t.Fatal("unreviewed production scope accepted")
 	}
@@ -154,6 +224,31 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if n := count("SELECT count(*) FROM repair_recovery_scope"); n != exactRepairCount {
 		t.Fatal(n)
 	}
+	checkExport(exactRepairCount, false)
+	for _, q := range []string{"UPDATE r2_retirement_writer_fences SET endpoint_sha256=repeat('0',64)", "DELETE FROM r2_retirement_writer_fences", "TRUNCATE r2_retirement_writer_fences"} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, "SET LOCAL session_replication_role=replica"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, q); err == nil {
+			t.Fatal("replica active repair fence mutation")
+		}
+		tx.Rollback(ctx)
+	}
+	rr, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = rr.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = rr.Exec(ctx, "TRUNCATE r2_retirement_writer_operations"); err == nil {
+		t.Fatal("stale snapshot history truncate accepted")
+	}
+	rr.Rollback(ctx)
 	refuse("INSERT INTO r2_retirement_writer_operations(bucket) VALUES('stoarama')")
 	refuse("UPDATE repair_recovery_scope SET repaired_size=9 WHERE clip_id=1")
 	refuse("DELETE FROM repair_recovery_scope WHERE clip_id=1")
@@ -235,6 +330,8 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	}
 	refuse("DELETE FROM r2_retirement_writer_fences")
 	refuse("UPDATE r2_retirement_writer_operations SET object_key='foreign' WHERE id=$1", op)
+	refuse("UPDATE r2_retirement_writer_operations SET completed_at=now() WHERE id=$1", op) // plain SQL cannot settle
+
 	fake.objects[rows[1].repairedKey] = []byte("repaired")
 	if err = c.SettleRepairRecoveryIntent(ctx, op); err != nil {
 		t.Fatal("exact readback settle", err)
@@ -248,6 +345,55 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if err = c.SettleRepairRecoveryIntent(ctx, op); err != nil {
 		t.Fatal(err)
 	}
+	// A failed durable-marker transaction cannot send a provider request.
+	exec(`CREATE FUNCTION fixture_fail_marker() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+	 IF NEW.repair_recovery_scope_id=5 AND NEW.repair_wire_started_at IS NOT NULL THEN RAISE EXCEPTION 'fixture marker failure'; END IF; RETURN NEW; END $$;
+	 CREATE TRIGGER fixture_fail_marker BEFORE UPDATE ON r2_retirement_writer_operations FOR EACH ROW EXECUTE FUNCTION fixture_fail_marker()`)
+	if _, err = write(rows[4]); err == nil || fake.puts[rows[4].repairedKey] != 0 {
+		t.Fatal("failed marker sent PUT")
+	}
+	if err = pool.QueryRow(ctx, "SELECT id FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=5 AND completed_at IS NULL AND repair_wire_started_at IS NULL").Scan(&op); err != nil {
+		t.Fatal(err)
+	}
+	exec("DROP TRIGGER fixture_fail_marker ON r2_retirement_writer_operations")
+	if err = c.SettleRepairRecoveryIntent(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	// An error body claiming PreconditionFailed is not a definitive HTTP 412.
+	if _, err = write(rows[5]); err == nil || fake.puts[rows[5].repairedKey] != 1 {
+		t.Fatal("non-412 response settled or retried")
+	}
+	if err = pool.QueryRow(ctx, "SELECT id FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=6 AND completed_at IS NULL AND repair_wire_started_at IS NOT NULL").Scan(&op); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.SettleRepairRecoveryIntent(ctx, op); err == nil {
+		t.Fatal("attempted absent settled")
+	}
+	fake.mu.Lock()
+	fake.objects[rows[5].repairedKey] = []byte("repaired")
+	fake.objects[rows[6].repairedKey] = []byte("foreign!")
+	fake.mu.Unlock()
+	if err = c.SettleRepairRecoveryIntent(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = write(rows[6]); err == nil || fake.puts[rows[6].repairedKey] != 0 {
+		t.Fatal("foreign existing object overwritten")
+	}
+	// A real conditional race yields HTTP 412; an exact pre-existing
+	// generation is accepted only after full readback, never overwritten.
+	fake.mu.Lock()
+	fake.race[rows[7].repairedKey] = []byte("repaired")
+	fake.mu.Unlock()
+	if created, err := write(rows[7]); err != nil || created || fake.puts[rows[7].repairedKey] != 1 {
+		t.Fatal("exact conditional 412", created, err)
+	}
+	// The actual PUT succeeds but the pinned DB backend dies mid-request.
+	if _, err = write(rows[3]); err == nil {
+		t.Fatal("lost wire session reported complete")
+	}
+	if err = pool.QueryRow(ctx, "SELECT id FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id=4 AND completed_at IS NULL AND repair_wire_started_at IS NOT NULL").Scan(&op); err != nil {
+		t.Fatal("durable marker lost on disconnect", err)
+	}
 	lock, err = pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +405,12 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	_, _ = lock.Exec(ctx, "SELECT pg_advisory_unlock_shared(7343226011230)")
 	lock.Release()
 	exec("INSERT INTO repair_recovery_closed(singleton) VALUES(true)")
-	if _, err = write(rows[3]); err == nil {
+	checkExport(exactRepairCount, false) // closed but unresolved intent
+	if err = c.SettleRepairRecoveryIntent(ctx, op); err != nil {
+		t.Fatal("exact readback after disconnect", err)
+	}
+	checkExport(exactRepairCount, true) // only closed AND drained
+	if _, err = write(rows[8]); err == nil {
 		t.Fatal("closed repair scope admitted")
 	}
 	if n := count("SELECT count(*) FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL AND completed_at IS NULL"); n != 0 {
@@ -267,5 +418,33 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	}
 	if n := count("SELECT count(*) FROM repair_recovery_scope WHERE r2_owner_keep_held(bucket,repaired_key)"); n != exactRepairCount {
 		t.Fatal("closure lost holds", n)
+	}
+}
+
+func TestExactRepairSourceAndPrehashRefuseMismatch(t *testing.T) {
+	ctx := context.Background()
+	row := repairManifestRow{clipID: 1, originalKey: "raw.mp4", originalSize: 8, originalSHA: repairTestSHA([]byte("original")),
+		repairedKey: "repaired/raw.mp4", repairedSize: 8, repairedSHA: repairTestSHA([]byte("repaired"))}
+	fake := &recoveryBucket{objects: map[string][]byte{"raw.mp4": []byte("foreign!")}, fail: map[string]bool{}, headFail: map[string]bool{}, race: map[string][]byte{}, puts: map[string]int{}, checksummed: map[string]bool{}}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	c, err := r2.New(ctx, r2.Config{AccessKey: "fixture", SecretKey: "fixture", Bucket: "bucket", Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "source.mp4")
+	if err = fetchRepairOriginal(ctx, c, row, out); err == nil {
+		t.Fatal("wrong original accepted")
+	}
+	if _, err = os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("unverified scratch retained")
+	}
+	input := filepath.Join(t.TempDir(), "repair.mp4")
+	if err = os.WriteFile(input, []byte("foreign!"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// nil client proves mismatched local bytes fail before any client call.
+	if err = putRepairFile(ctx, nil, row, input); err == nil {
+		t.Fatal("wrong prehash accepted")
 	}
 }

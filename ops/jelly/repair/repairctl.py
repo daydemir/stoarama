@@ -40,7 +40,9 @@ def main():
             raise ValueError
         query=dict(parse_qsl(u.query,strict_parsing=True)) if u.query else {}
         if set(query)-{'sslmode','connect_timeout'}:raise ValueError
-        r2=env_file(local/'render.env')
+        r2file=local/'render.env'
+        if r2file.stat().st_mode & 0o077:raise ValueError
+        r2=env_file(r2file)
         if r2['R2_BUCKET']!='stoarama':raise ValueError
         env={k:v for k,v in os.environ.items() if k in ('HOME','PATH','TMPDIR','LANG','LC_ALL','LC_CTYPE','TZ')}
         env.update(PGHOST=u.hostname,PGPORT=str(u.port or 5432),PGUSER=unquote(u.username),
