@@ -127,13 +127,24 @@ in nyc1 (`worker.py`). A droplet holds no R2 or database credential.
    - it also proves that the fixed probe refuses a second create (412) and a stale
      `If-Match` (412), and reads back exactly.
 
-   Every proof is logged in `~/ke-archive/guard-proofs.jsonl` with its keys. Any
-   other answer, an identity mismatch, or a worker contradiction
-   (`readback_mismatch`, an HTTP refusal of a create or read-back) writes
-   `~/ke-archive/HALT`. No run starts again until a person reviews it and removes
-   that file. Each upload is journaled (`putting`, then `staged`) in
-   `~/ke-archive/staged-objects.jsonl` before its proof, so an orphan is always
-   findable.
+   Every guard proof is logged in `~/ke-archive/guard-proofs.jsonl` with its keys.
+   The fixed-object guard read is one shot. For a staged media part only, a
+   correctly declared short body or dropped connection may resume at the exact
+   byte reached under the same signed If-Match (at most three GETs, before the
+   capability expires; never another PUT). All responses must carry the exact
+   ETag, Content-Length and, for a resume, 206 and the exact Content-Range.
+   Any returned SHA-256 checksum or metadata header must also match the
+   expected object. Only the full expected size and SHA-256 plus Jelly's independent HEAD allow
+   staging. Short reads exhausted within that budget or server/network failures
+   are transient, with no proof or receipt for the failed part. Wrong response
+   shape, full-length wrong digest, a non-5xx read-back refusal or a contradictory
+   create guard writes `~/ke-archive/HALT`. No run starts again until a person
+   reviews it and removes that file. Each upload is journaled (`putting`, then
+   `staged`) in `~/ke-archive/staged-objects.jsonl` before its proof, so an orphan
+   is always findable. Read-back failures and retries record expected identity,
+   HTTP statuses, declared length, safe ETag, byte counts and SHA-256 of the
+   bytes the worker received, without storing signed URLs. Diagnostic rows do
+   not establish coverage or permit orphan adoption.
 7. `run --build-only` does everything except stage. Its receipts go under
    `~/ke-archive/dry/` and are never indexed, so they decide nothing.
 

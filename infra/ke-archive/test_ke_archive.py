@@ -9,6 +9,10 @@ import json
 from fractions import Fraction
 import os
 import subprocess
+import socket
+import ssl
+import struct
+import shutil
 import sys
 import tempfile
 import threading
@@ -624,6 +628,7 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
     store = {}
     puts = []
     ranges = []
+    replies = []
 
     def log_message(self, *a):
         pass
@@ -669,17 +674,38 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         rng = self.headers.get('range')
+        # Record the request before responding: a client may reject headers
+        # and close without reading anything, before the server writes its body.
+        self.ranges.append(rng)
         start = int(rng.removeprefix('bytes=').rstrip('-')) if rng else 0
         body = obj['body'][start:]
-        self.send_response(206 if rng else 200)
-        self.send_header('ETag', obj['headers']['ETag'])
+        # Faults are response-only: the stored object and its signed guard stay intact.
+        status = 206 if rng else 200
+        headers = {'ETag': obj['headers']['ETag'], 'Content-Length': str(len(body))}
         if rng:
-            self.send_header('Content-Range', f'bytes {start}-{len(obj["body"]) - 1}/{len(obj["body"])}')
-        self.send_header('Content-Length', str(len(body)))
+            headers['Content-Range'] = f'bytes {start}-{len(obj["body"]) - 1}/{len(obj["body"])}'
+        fault = self.replies.pop(0) if self.replies else {}
+        if fault.get('malformed'):
+            self.wfile.write(b'not an HTTP response\r\n\r\n')
+            self.close_connection = True
+            return
+        if fault:
+            status = fault.get('status', status)
+            headers.update(fault.get('headers', {}))
+            body = fault.get('body', body)
+        cuts = obj.setdefault('cuts', [])  # select this response before a client can reject its headers
+        body = body[:cuts.pop(0)] if cuts else body
+        self.send_response(status)
+        for name, value in headers.items():
+            if value is not None:
+                self.send_header(name, value)
+        if fault.get('malformed_header'):
+            self._headers_buffer.append(b'not a valid header\r\n')
         self.end_headers()
-        cuts = obj.setdefault('cuts', [])  # a cold R2 read: the connection drops after this many bytes
-        self.ranges.append(rng)
-        self.wfile.write(body[:cuts.pop(0)] if cuts else body)
+        self.wfile.write(body)
+        if fault.get('reset'):
+            # TCP RST, not an orderly HTTP-body EOF.
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         self.close_connection = True
 
     def do_PUT(self):
@@ -938,12 +964,22 @@ class PresignTests(unittest.TestCase):
             r2.capability(c, ok, r2.MAX_PRESIGN_S + 1)
 
 
+class ResettableHTTPServer(http.server.ThreadingHTTPServer):
+    def shutdown_request(self, request):
+        # SO_LINGER(1, 0) is deliberate in the RST fixture; bypass the normal
+        # TCPServer graceful shutdown so closing the socket really sends RST.
+        if struct.unpack('ii', request.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)) == (1, 0):
+            self.close_request(request)
+            return
+        super().shutdown_request(request)
+
+
 class WorkerTests(unittest.TestCase):
     """The credential-less worker against a fake R2 that checks query signatures and body checksums."""
 
     @classmethod
     def setUpClass(cls):
-        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeR2)
+        cls.server = ResettableHTTPServer(('127.0.0.1', 0), FakeR2)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.client = r2.Client(f'http://127.0.0.1:{cls.server.server_port}', 'AK', 'SK')
 
@@ -954,6 +990,8 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         FakeR2.store.clear()
         FakeR2.puts.clear()
+        FakeR2.ranges.clear()
+        FakeR2.replies.clear()
         self.work = Path(tempfile.mkdtemp())
         for name, path in (('WORK', self.work), ('LOCKS', self.work / 'locks')):
             p = mock.patch.object(worker, name, path)
@@ -1003,6 +1041,206 @@ class WorkerTests(unittest.TestCase):
         again = worker.cmd_stage(dict(unit_id='u', parts=[part]))['staged'][0]
         self.assertEqual((first['created'], again['created']), (True, False))
         self.assertEqual(len(FakeR2.store), 1)
+
+    def stage_faults(self, body, cuts=(), replies=()):
+        key, sha, md5, part = self.part(body)
+        real_put = worker.put
+
+        def put(*a, **kw):
+            status = real_put(*a, **kw)
+            FakeR2.store[key]['cuts'] = list(cuts)
+            FakeR2.replies[:] = replies
+            return status
+        FakeR2.puts.clear()
+        FakeR2.ranges.clear()
+        with mock.patch.object(worker, 'put', put):
+            text = self.reply('stage', dict(unit_id='u', parts=[part]))
+        self.assertEqual(len(FakeR2.puts), 1, text)
+        self.assertNotIn('X-Amz-', text)
+        self.assertNotIn('http://', text)
+        return json.loads(text)
+
+    def test_stage_resumes_a_correctly_declared_short_get_without_another_put(self):
+        body = bytes(range(256)) * 40
+        reply = self.stage_faults(body, cuts=[4000, 3000])
+        stage = reply['staged'][0]
+        self.assertTrue(stage['created'])
+        self.assertEqual(stage['readback'], dict(size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest(),
+                                                etag=hashlib.md5(body).hexdigest()))
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=4000-', 'bytes=7000-'])
+        info = stage['readback_retries']
+        self.assertEqual(info['put_status'], 200)
+        self.assertEqual([(a['status'], a['declared_bytes'], a['response_bytes'], a['received_bytes']) for a in info['attempts']],
+                         [(200, len(body), 4000, 4000), (206, len(body)-4000, 3000, 7000),
+                          (206, len(body)-7000, len(body)-7000, len(body))])
+        self.assertEqual(info['attempts'][-1]['outcome'], 'readback_verified')
+        self.assertEqual(info['attempts'][1]['received_sha256'], hashlib.sha256(body[:7000]).hexdigest())
+        # Same immutable object: the only new PUT is refused, verified GET still succeeds.
+        again = self.stage_faults(body, cuts=[1000])
+        self.assertFalse(again['staged'][0]['created'])
+        self.assertEqual(again['staged'][0]['readback_retries']['put_status'], 412)
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=1000-'])
+
+    def test_stage_short_read_followed_by_tcp_reset_still_requires_exact_digest(self):
+        body = b'x' * 4096
+        reply = self.stage_faults(body, cuts=[100], replies=[dict(reset=True)])
+        self.assertEqual(reply['staged'][0]['readback']['sha256'], hashlib.sha256(body).hexdigest())
+        self.assertEqual(len(FakeR2.ranges), 2)
+        self.assertIn(FakeR2.ranges[1], (None, 'bytes=100-'))
+
+    @unittest.skipUnless(shutil.which('openssl'), 'ephemeral loopback TLS certificate requires openssl')
+    def test_stage_resumes_ragged_tls_eof_under_the_same_conditional_get(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert, key = str(Path(tmp) / 'cert.pem'), str(Path(tmp) / 'key.pem')
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
+                            '-keyout', key, '-out', cert],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeR2) as server:
+                server.socket = context.wrap_socket(server.socket, server_side=True)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    tls_client = r2.Client(f'https://127.0.0.1:{server.server_port}', 'AK', 'SK')
+                    # Trust our ephemeral certificate with the real worker TLS verification.
+                    with mock.patch.object(self, 'client', tls_client), mock.patch.dict(os.environ, SSL_CERT_FILE=cert):
+                        body = b'x' * 4096
+                        result = self.stage_faults(body, cuts=[100])
+                    self.assertEqual(result['staged'][0]['readback']['sha256'], hashlib.sha256(body).hexdigest())
+                    self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'])
+                finally:
+                    server.shutdown()
+                    thread.join()
+
+    def test_stage_short_get_exhaustion_is_transient_with_exact_observations(self):
+        body = b'x' * 4096
+        r = self.stage_faults(body, cuts=[100] * worker.READBACK_ATTEMPTS)
+        self.assertEqual(r['failure'], 'readback_incomplete')
+        self.assertNotIn('staged', r)
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=100-', 'bytes=200-'])
+        info = r['readback_failure']
+        self.assertEqual(info['put_status'], 200)
+        self.assertEqual(len(info['attempts']), 3)
+        last = info['attempts'][-1]
+        self.assertEqual(last, dict(attempt=3, status=206, declared_bytes=3896,
+                                    response_etag=hashlib.md5(body).hexdigest(), response_bytes=100,
+                                    response_sha256=hashlib.sha256(body[:100]).hexdigest(), received_bytes=300,
+                                    received_sha256=hashlib.sha256(body[:300]).hexdigest(), outcome='readback_incomplete'))
+
+    def test_stage_rejects_wrong_full_body_and_wrong_response_shape_without_retry(self):
+        body = b'x' * 4096
+        faults = [
+            dict(body=b'y' * len(body)), dict(headers={'Content-Length': '4095'}),
+            dict(headers={'Content-Length': '4097'}), dict(headers={'Content-Length': None}),
+            dict(headers={'ETag': '"00000000000000000000000000000000"'}),
+            dict(headers={'ETag': None}), dict(headers={'ETag': 'https://example.invalid/?X-Amz-Signature=secret'}),
+            dict(headers={'Transfer-Encoding': 'chunked'}), dict(headers={'Content-Range': 'bytes 0-4095/4096'}),
+        ]
+        for fault in faults:
+            with self.subTest(fault=fault):
+                r = self.stage_faults(body, replies=[fault])
+                self.assertEqual(r['failure'], 'readback_mismatch')
+                self.assertEqual(len(r['readback_failure']['attempts']), 1)
+                self.assertEqual(FakeR2.ranges, [None])
+        r = self.stage_faults(body, replies=[dict(body=b'y' * len(body))])
+        self.assertEqual(r['readback_failure']['attempts'][0]['received_sha256'], hashlib.sha256(b'y' * len(body)).hexdigest())
+
+    def test_stage_refuses_wrong_range_response_and_http_errors_without_retry(self):
+        body = b'x' * 4096
+        for fault, code in [
+            (dict(status=200), 'readback_mismatch'),
+            (dict(headers={'Content-Range': 'bytes 0-3995/4096'}), 'readback_mismatch'),
+            (dict(headers={'Content-Range': 'bytes 100-4095/4097'}), 'readback_mismatch'),
+            (dict(status=412), 'readback_http_412'),
+            (dict(status=403), 'readback_http_403'),
+            (dict(status=503), 'readback_http_503'),
+        ]:
+            with self.subTest(fault=fault):
+                r = self.stage_faults(body, cuts=[100], replies=[{}, fault])
+                self.assertEqual(r['failure'], code)
+                self.assertEqual(len(r['readback_failure']['attempts']), 2)
+                self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'])
+                self.assertEqual(r['readback_failure']['attempts'][-1]['received_bytes'], 100)
+
+    def test_stage_rejects_optional_checksum_or_metadata_contradictions_even_on_resume(self):
+        body = b'x' * 4096
+        sha = hashlib.sha256(body).hexdigest()
+        expected = {'x-amz-checksum-sha256': base64.b64encode(bytes.fromhex(sha)).decode(),
+                    'x-amz-meta-sha256': sha}
+        good = dict(headers=expected)
+        result = self.stage_faults(body, cuts=[100], replies=[good, good])
+        self.assertEqual(result['staged'][0]['readback']['sha256'], sha)
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'])
+        for header in expected:
+            for resumed in (False, True):
+                with self.subTest(header=header, resumed=resumed):
+                    bad = dict(headers=dict(expected, **{header: 'https://example.invalid/?X-Amz-Signature=redact'}))
+                    r = self.stage_faults(body, cuts=[100] if resumed else [], replies=[good, bad] if resumed else [bad])
+                    self.assertEqual(r['failure'], 'readback_mismatch')
+                    info = r['readback_failure']
+                    self.assertEqual(info['reason'], f'{header}_contradiction')
+                    self.assertEqual(len(info['attempts']), 2 if resumed else 1)
+                    self.assertEqual(info['attempts'][-1]['response_bytes'], 0)
+                    self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'] if resumed else [None])
+                    self.assertNotIn('example.invalid', json.dumps(r))
+
+    def test_stage_malformed_http_response_is_a_contradiction_not_a_retry(self):
+        for fault in (dict(malformed=True), dict(malformed_header=True)):
+            with self.subTest(fault=fault):
+                r = self.stage_faults(b'x' * 4096, cuts=[100], replies=[fault])
+                self.assertEqual(r['failure'], 'readback_mismatch')
+                self.assertEqual(r['readback_failure']['reason'], 'malformed_http_response')
+                self.assertEqual(len(r['readback_failure']['attempts']), 1)
+                self.assertEqual(FakeR2.ranges, [None])
+
+    def test_stage_does_not_get_after_the_capability_deadline(self):
+        key, sha, md5, part = self.part(b'part bytes')
+        with mock.patch.object(worker, 'readback_deadline', return_value=0.0):
+            r = json.loads(self.reply('stage', dict(unit_id='u', parts=[part])))
+        self.assertEqual(r['failure'], 'readback_network')
+        self.assertEqual(r['readback_failure'], dict(attempts=[], reason='capability_expired', put_status=200))
+        self.assertEqual((len(FakeR2.puts), FakeR2.ranges), (1, []))
+
+    def test_stage_does_not_start_a_retry_after_first_get_consumes_capability_lifetime(self):
+        key, sha, md5, part = self.part(b'x' * 4096)
+        called = []
+        real = worker.send
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        clock.time.return_value = 0
+
+        def send(cap, *a, **kw):
+            r = real(cap, *a, **kw)
+            if cap['method'] == 'PUT':
+                FakeR2.store[key]['cuts'] = [100]
+            else:
+                called.append(cap['method'])
+                clock.monotonic.return_value = 100
+            return r
+        with (mock.patch.object(worker, 'readback_deadline', return_value=100),
+                mock.patch.object(worker, 'time', clock), mock.patch.object(worker, 'send', send)):
+            r = json.loads(self.reply('stage', dict(unit_id='u', parts=[part])))
+        self.assertEqual(r['failure'], 'readback_incomplete')
+        self.assertEqual(r['readback_failure']['reason'], 'capability_expired')
+        self.assertEqual((len(FakeR2.puts), called, FakeR2.ranges), (1, ['GET'], [None]))
+
+    def test_guard_fixed_readback_is_one_shot_on_short_or_wrong_bytes(self):
+        fixed = os.urandom(64)
+        key = f'{r2.PREFIX}guard-probe/{hashlib.sha256(fixed).hexdigest()}.bin'
+        _, req = self.guard_req(os.urandom(64), fixed, key, True)
+        worker.cmd_guard(req)
+        for cuts, replies, code in (([32], [], 'readback_incomplete'),
+                                    ([], [dict(body=b'z' * 64)], 'readback_mismatch')):
+            _, req = self.guard_req(os.urandom(64), fixed, key, False)
+            FakeR2.store[key]['cuts'] = cuts
+            FakeR2.replies[:] = replies
+            FakeR2.ranges.clear()
+            with self.assertRaises(worker.Failure) as e:
+                worker.cmd_guard(req)
+            self.assertEqual(e.exception.code, code)
+            self.assertEqual(FakeR2.ranges, [None])
 
     def test_a_dropped_cold_read_resumes_from_the_byte_it_reached(self):
         body = bytes(range(256)) * 40
@@ -1158,7 +1396,7 @@ class CloudControllerTests(unittest.TestCase):
                 mock.patch.object(pins, 'load', lambda: (CJ, RUNNER)):
             with mock.patch.object(worker, 'E5WIN', d / 'e5win'):
                 self.assertEqual(worker.cmd_identify({})['instrument'], DROPLET.value)
-            with mock.patch.object(worker, 'E5WIN', d / 'other'):
+            with mock.patch.object(worker, 'E5WIN', d / 'other'), mock.patch.object(worker, 'LOCKS', d / 'locks'):
                 self.assertIsNone(worker.cmd_identify({})['instrument'])
                 with mock.patch.object(worker, 'fetch_all', side_effect=AssertionError('fetched')), \
                         mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(dict(unit=unit, sources={})))), \
@@ -1215,6 +1453,62 @@ class CloudControllerTests(unittest.TestCase):
             with self.assertRaises(SystemExit):  # the fixed probe is created once, never again
                 ke_archive.prove_guards('h', create_fixed=True)
         self.assertEqual([json.loads(x)['ok'] for x in (d / 'log.jsonl').read_text().splitlines()], [True, False])
+
+    def test_readback_failure_journals_exact_identity_without_staged_proof_or_receipt(self):
+        unit = dict(unit_id='u', clips=[clip(0, 0), clip(1, 60_000_000)])
+        p = dict(file='p.mp4', members=[100, 101], verify={'ok': True}, size_bytes=4096, sha256='a'*64, md5='b'*32)
+        cap = dict(url='https://example.invalid/read?X-Amz-Signature=test')
+        info = dict(put_status=200, attempts=[dict(attempt=1, status=200, declared_bytes=4096,
+                                                  response_etag=p['md5'], response_bytes=100,
+                                                  response_sha256='c'*64, received_bytes=100,
+                                                  received_sha256='c'*64, outcome='readback_incomplete')])
+        for code, exc in (('readback_incomplete', ke_archive.Transient), ('readback_network', ke_archive.Transient),
+                          ('readback_http_503', ke_archive.Transient), ('readback_mismatch', ke_archive.Halt),
+                          ('readback_http_403', ke_archive.Halt), ('readback_http_412', ke_archive.Halt),
+                          ('readback_http_429', ke_archive.Halt)):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                journal = Path(tmp) / 'journal'
+                with (mock.patch.object(ke_archive, 'OBJECTS', journal),
+                        mock.patch.object(ke_archive, 'HALT', Path(tmp) / 'HALT'),
+                        mock.patch.object(ke_archive, 'still_eligible', return_value=True),
+                        mock.patch.object(ke_archive, 'presign', return_value=[cap, cap]),
+                        mock.patch.object(ke_archive, 'worker_call', return_value=dict(failure=code, readback_failure=info)),
+                        mock.patch.object(ke_archive, 'jelly_head', side_effect=AssertionError('HEAD after failure')),
+                        mock.patch.object(ke_archive, 'stage', side_effect=AssertionError('proof')),
+                        mock.patch.object(ke_archive, 'write_receipt', side_effect=AssertionError('receipt'))):
+                    with self.assertRaises(exc) as error:
+                        ke_archive.finish(unit, [], [[100, 101]], [p],
+                                          lambda part, key: ke_archive.stage_remote('h', unit, part, key), 'rev', TOOLS, {})
+                self.assertIn(code, str(error.exception))
+                self.assertIn('received_bytes', str(error.exception))
+                lines = journal.read_text()
+                self.assertNotIn('X-Amz-', lines)
+                self.assertNotIn('https://', lines)
+                intent, fail = map(json.loads, lines.splitlines())
+                self.assertEqual((intent['state'], fail['state']), ('putting', 'readback_failure'))
+                self.assertEqual((fail['failure'], fail['readback']), (code, info))
+                self.assertEqual((fail['size_bytes'], fail['sha256'], fail['md5_etag']), (4096, p['sha256'], p['md5']))
+
+    def test_readback_diagnostic_write_failure_halts_before_proof_or_receipt(self):
+        unit = dict(unit_id='u', clips=[clip(0, 0), clip(1, 60_000_000)])
+        p = dict(file='p.mp4', members=[100, 101], verify={'ok': True}, size_bytes=4096, sha256='a'*64, md5='b'*32)
+        cap = dict(url='https://example.invalid/read?X-Amz-Signature=test')
+        info = dict(put_status=200, attempts=[])
+        for code in ('readback_mismatch', 'readback_incomplete'):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                log = mock.Mock(side_effect=[None, OSError('disk full')])
+                with (mock.patch.object(ke_archive, 'journal', log),
+                        mock.patch.object(ke_archive, 'HALT', Path(tmp) / 'HALT'),
+                        mock.patch.object(ke_archive, 'still_eligible', return_value=True),
+                        mock.patch.object(ke_archive, 'presign', return_value=[cap, cap]),
+                        mock.patch.object(ke_archive, 'worker_call', return_value=dict(failure=code, readback_failure=info)),
+                        mock.patch.object(ke_archive, 'jelly_head', side_effect=AssertionError('HEAD after failure')),
+                        mock.patch.object(ke_archive, 'stage', side_effect=AssertionError('proof')),
+                        mock.patch.object(ke_archive, 'write_receipt', side_effect=AssertionError('receipt'))):
+                    with self.assertRaisesRegex(ke_archive.Halt, code):
+                        ke_archive.finish(unit, [], [[100, 101]], [p],
+                                          lambda part, key: ke_archive.stage_remote('h', unit, part, key), 'rev', TOOLS, {})
+                self.assertEqual([c.args[0]['state'] for c in log.call_args_list], ['putting', 'readback_failure'])
 
     def test_a_failed_cleanup_never_masks_a_halt(self):
         calls = []
