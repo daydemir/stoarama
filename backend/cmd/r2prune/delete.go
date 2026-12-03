@@ -89,6 +89,9 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 	if err != nil {
 		return nil, nil, err
 	}
+	if out == nil {
+		return nil, nil, errors.New("direct R2 delete returned no wire result")
+	}
 	// A 200 is the only answer that means the batch may have happened. Anything
 	// else is reported as a failure for every key, never read from an empty body.
 	if status, statusErr := rawStatus(out.ResultMetadata); statusErr != nil || status != http.StatusOK {

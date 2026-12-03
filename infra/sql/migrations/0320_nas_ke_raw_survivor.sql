@@ -60,7 +60,7 @@ RETURNS boolean LANGUAGE sql STABLE AS $$
   AND f.state='present' AND f.verified_at>=statement_timestamp()-interval '24 hours'
   AND f.verified_at<=statement_timestamp()
   AND NOT nas_cleanup_day_receipted_absent(13,p,n,f.verified_at)
-  AND NOT EXISTS(SELECT 1 FROM recording_clips other WHERE other.object_key=k AND other.id<>cid)
+  -- The exact bucket/key is unique in recording_clips (0051).
   AND EXISTS(SELECT 1 FROM r2_retirement_writer_fences x WHERE x.bucket=b AND x.endpoint_sha256=e)
  )
 $$;

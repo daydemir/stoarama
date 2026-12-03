@@ -251,7 +251,10 @@ retired single-object/delete/stitch methods stay retired.
 
 **No R2 deletion thaw is authorized.** The active writer fence must have
 drained before a raw reservation can be inserted and the existing reservation
-guard prevents its release thereafter. The repo cannot fence an arbitrary
+guard prevents its release thereafter. While the fence exists (as it does for
+the repair recovery), the only supported wire delete route refuses every
+batch, even unrelated keys. Any future R2 deletion needs a separately reviewed
+change that preserves the permanent dependencies; this PR cannot thaw R2. The repo cannot fence an arbitrary
 external provider credential, an older installed binary or a removed external
 xdel script. Before the first live use, independently prove those stay
 disabled/drained; never restore the frozen pending-xdel path, or route any
