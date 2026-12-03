@@ -28,8 +28,8 @@ import (
 )
 
 const collationV2Usage = `usage:
-  stoaramactl collation-v2 plan --scope backfill|nightly --out worklist.jsonl [--broken-ids FILE] [--recordings 1,2] [--hour-ids FILE] [--date YYYY-MM-DD | --days N]
-  stoaramactl collation-v2 plan --scope days --day-list FILE --out worklist.jsonl [--broken-ids FILE] [--recovery-batch recovery-NAME] [--repair-ledger FILE]
+  stoaramactl collation-v2 plan --scope backfill|nightly --out worklist.jsonl --repair-ledger FILE [--broken-ids FILE] [--recordings 1,2] [--hour-ids FILE] [--date YYYY-MM-DD | --days N]
+  stoaramactl collation-v2 plan --scope days --day-list FILE --out worklist.jsonl [--broken-ids FILE] [--recovery-batch recovery-NAME] --repair-ledger FILE
     FILE lines: recording_id,YYYY-MM-DD[,delivery_hour]; any recording status.
     An hour already registered is planned as a restore of its exact registered
     outputs (its batch, content-addressed keys); run republishes them only if
@@ -38,6 +38,9 @@ const collationV2Usage = `usage:
     with a purged source is reported unavailable and not planned.
     --recovery-batch (days scope only) names only unregistered hours; under the
     writer fence a new hour is admitted only in a fresh recovery- batch.
+    Every plan requires an authoritative --repair-ledger FILE snapshot.
+    An exact restore is refused if its registered source identities differ
+    from the catalog and repair ledger; restore never changes its sources.
   stoaramactl collation-v2 run --worklist FILE|r2:KEY|r2prefix:PREFIX --scratch DIR --results FILE [--hour-workers N --cpu N --net N --publish-dir DIR --keep-scratch --recovery-scope]
   stoaramactl collation-v2 register --worklist FILE|r2:KEY|r2prefix:PREFIX [--dry-run]
   stoaramactl collation-v2 settle-recovery [--apply]
@@ -59,7 +62,7 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		dayList := fs.String("day-list", "", "days: file of recording_id,YYYY-MM-DD[,delivery_hour] lines")
 		out := fs.String("out", "", "worklist output path")
 		broken := fs.String("broken-ids", "", "file of known-unplayable clip ids (one per line)")
-		repairLedger := fs.String("repair-ledger", "", "TSV export of the Jelly repair ledger (clip_id, status, orig_sha256, repaired_key, repaired_size, repaired_sha256): a new hour reads each repaired clip's repaired/ copy")
+		repairLedger := fs.String("repair-ledger", "", "required: authoritative TSV export of the Jelly repair ledger (clip_id, status, orig_sha256, repaired_key, repaired_size, repaired_sha256)")
 		recordings := fs.String("recordings", "", "optional comma-separated recording ids")
 		hourIDs := fs.String("hour-ids", "", "optional file of hour ids to keep")
 		date := fs.String("date", "", "nightly: local date to plan (default: the last --days closed days in each recording's timezone)")
@@ -70,6 +73,9 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 			(*scope == "days" && (*recordings != "" || *hourIDs != "" || *date != "")) ||
 			(*recoveryBatch != "" && (*scope != "days" || !collation.IsRecoveryBatch(*recoveryBatch))) {
 			log.Fatal(collationV2Usage)
+		}
+		if *repairLedger == "" {
+			log.Fatal("collation planning requires --repair-ledger FILE")
 		}
 		pool := mustCollationPool(ctx, cfg)
 		defer pool.Close()
@@ -475,6 +481,9 @@ type collationRecording struct {
 // hours of any recording, restoring hours that are already registered.
 func planCollation(ctx context.Context, pool *pgxpool.Pool, opts collationPlanOptions) (collationPlan, error) {
 	var plan collationPlan
+	if opts.repairs == nil {
+		return plan, fmt.Errorf("collation planning requires --repair-ledger FILE")
+	}
 	var days []collationDay
 	switch opts.scope {
 	case "days":
@@ -646,11 +655,10 @@ func planCollation(ctx context.Context, pool *pgxpool.Pool, opts collationPlanOp
 					}
 				}
 				if isRegistered {
-					// A restore rebuilds the registered clip set exactly; only
-					// purge state comes from the current catalog. Registered
-					// hours were built from their catalogued keys, never from
-					// repaired/ copies, so a restore never reads one.
-					if w.Clips, err = restoreClips(reg.clips, clips); err != nil {
+					// A restore rebuilds only the exact registered sources.
+					// Refuse old raw identities that now require repair;
+					// never substitute repaired bytes into a registered rebuild.
+					if w.Clips, err = restoreClips(reg.clips, clips, opts.repairs); err != nil {
 						return plan, fmt.Errorf("%s: %w", hourID, err)
 					}
 				} else if w.Clips, err = repairedSources(w.Clips, opts.repairs); err != nil {
@@ -688,9 +696,6 @@ const (
 	// repairDone: the original is an unfinalized MP4 (no moov) and a decoded,
 	// full-decode-checked copy is at repaired/<original key>.
 	repairDone repairStatus = "done"
-	// repairSkippedSignature: the original's header is not a no-moov relay
-	// clip; the original stands.
-	repairSkippedSignature repairStatus = "skipped_signature"
 )
 
 // clipRepair is one ledger row: the original's sha256 and its repaired copy.
@@ -704,13 +709,15 @@ type clipRepair struct {
 
 // readRepairLedger reads a TSV export of the repair ledger, e.g.
 //
-//	sqlite3 -readonly -header -separator $'\t' 'file:ledger.sqlite?immutable=1' \
+//	sqlite3 -readonly -header -separator $'\t' 'file:ledger.sqlite?mode=ro' \
 //	  'SELECT clip_id,status,orig_sha256,repaired_key,repaired_size,repaired_sha256 FROM clips'
 func readRepairLedger(path string) (map[int64]clipRepair, error) {
-	out := map[int64]clipRepair{}
+	// nil means no authoritative ledger was supplied, unlike a valid
+	// explicitly empty TSV. New-hour planning must preserve that distinction.
 	if path == "" {
-		return out, nil
+		return nil, nil
 	}
+	out := map[int64]clipRepair{}
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -749,35 +756,43 @@ var collationSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // repaired/ copy: that copy's key, size and sha256, so run downloads and
 // verifies exactly those bytes. The clip id and timing stay the catalog's. A
 // repair must be of the clip's own catalogued bytes. A clip the ledger lists
-// without a repaired copy has no decodable source: the plan fails unless the
-// clip is quarantined by --broken-ids.
+// without a verified repaired copy must not be planned; --broken-ids may
+// quarantine other clips but cannot bypass the repair ledger.
 func repairedSources(clips []collation.Clip, repairs map[int64]clipRepair) ([]collation.Clip, error) {
+	if repairs == nil {
+		return nil, fmt.Errorf("new collation hour requires --repair-ledger FILE")
+	}
 	var unrepaired []int64
 	for i, c := range clips {
 		r, listed := repairs[c.ClipID]
 		switch {
-		case !listed || r.status == repairSkippedSignature:
+		case !listed:
 		case r.status == repairDone:
+			if c.KnownBroken {
+				return nil, fmt.Errorf("clip %d has a completed repair but is listed in --broken-ids", c.ClipID)
+			}
 			if r.originalSHA != c.SHA256 || r.key != "repaired/"+c.ObjectKey {
 				return nil, fmt.Errorf("repair of clip %d is not of its catalogued bytes", c.ClipID)
 			}
 			c.ObjectKey, c.SizeBytes, c.SHA256, c.ETag, c.Purged = r.key, r.size, r.sha, "", false
 			clips[i] = c
-		case c.KnownBroken:
 		default:
 			unrepaired = append(unrepaired, c.ClipID)
 		}
 	}
 	if len(unrepaired) > 0 {
-		return nil, fmt.Errorf("clips %v have no decodable source (repair ledger: not repaired); list them in --broken-ids to quarantine", unrepaired)
+		return nil, fmt.Errorf("clips %v have no verified repaired source (repair ledger: not repaired); resolve the ledger or exclude those hours", unrepaired)
 	}
 	return clips, nil
 }
 
-// restoreClips is a registered hour's manifest clip set with each clip's
-// current purge state; a clip whose catalog row is gone or changed identity
-// fails the plan.
-func restoreClips(registered, catalog []collation.Clip) ([]collation.Clip, error) {
+// restoreClips preserves a registered hour's exact stored source identity.
+// The authoritative ledger can require a repaired source, but never permits
+// substituting its bytes into an old registered manifest.
+func restoreClips(registered, catalog []collation.Clip, repairs map[int64]clipRepair) ([]collation.Clip, error) {
+	if repairs == nil {
+		return nil, fmt.Errorf("registered restore requires --repair-ledger FILE")
+	}
 	byID := make(map[int64]collation.Clip, len(catalog))
 	for _, c := range catalog {
 		byID[c.ClipID] = c
@@ -785,10 +800,19 @@ func restoreClips(registered, catalog []collation.Clip) ([]collation.Clip, error
 	out := make([]collation.Clip, len(registered))
 	for i, c := range registered {
 		now, ok := byID[c.ClipID]
-		if !ok || now.Bucket != c.Bucket || now.ObjectKey != c.ObjectKey || now.SizeBytes != c.SizeBytes || now.SHA256 != c.SHA256 {
+		if !ok {
 			return nil, fmt.Errorf("registered clip %d differs from the catalog", c.ClipID)
 		}
-		c.Purged = now.Purged
+		now.KnownBroken = now.KnownBroken || c.KnownBroken
+		sources, err := repairedSources([]collation.Clip{now}, repairs)
+		if err != nil {
+			return nil, fmt.Errorf("registered clip %d: %w", c.ClipID, err)
+		}
+		want := sources[0]
+		if want.Bucket != c.Bucket || want.ObjectKey != c.ObjectKey || want.SizeBytes != c.SizeBytes || want.SHA256 != c.SHA256 {
+			return nil, fmt.Errorf("registered clip %d differs from the required catalog/repair-ledger source; supersession required", c.ClipID)
+		}
+		c.Purged = want.Purged
 		out[i] = c
 	}
 	return out, nil

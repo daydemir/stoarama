@@ -75,7 +75,10 @@ INSERT INTO recording_clips(id,recording_id,recording_job_id,clip_start_at,clip_
 		return days
 	}
 	now := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
-	plan, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01"), now: now})
+	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01"), now: now}); err == nil || !strings.Contains(err.Error(), "--repair-ledger") {
+		t.Fatalf("new hour planned without repair ledger: %v", err)
+	}
+	plan, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01"), now: now, repairs: map[int64]clipRepair{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +105,7 @@ INSERT INTO recording_clips(id,recording_id,recording_job_id,clip_start_at,clip_
 		t.Fatal(err)
 	}
 	const recoveryBatch = "recovery-best14-20261125"
-	recovered, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01"), now: now, recoveryBatch: recoveryBatch})
+	recovered, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01"), now: now, recoveryBatch: recoveryBatch, repairs: map[int64]clipRepair{}})
 	if err != nil || len(recovered.work) != len(plan.work) {
 		t.Fatalf("recovery plan %+v %v", recovered, err)
 	}
@@ -114,30 +117,33 @@ INSERT INTO recording_clips(id,recording_id,recording_job_id,clip_start_at,clip_
 		t.Fatalf("new hour under --recovery-batch: %+v", f)
 	}
 
-	// A repaired clip: a new hour reads its repaired/ copy; the registered hour
-	// restores from its catalogued keys even when the ledger repaired them.
+	// A repaired clip: a new hour reads its repaired/ copy; the registered raw hour
+	// refuses a conflicting repair identity rather than silently serving it.
 	repairSHA := strings.Repeat("9", 64)
 	repairs := map[int64]clipRepair{
 		301: {status: repairDone, originalSHA: strings.Repeat("5", 64), key: "repaired/raw/301.mp4", size: 12, sha: repairSHA},
 		101: {status: repairDone, originalSHA: strings.Repeat("1", 64), key: "repaired/raw/101.mp4", size: 12, sha: repairSHA},
 	}
-	repaired, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01"), now: now, recoveryBatch: recoveryBatch, repairs: repairs})
-	if err != nil || len(repaired.work) != len(plan.work) {
+	repaired, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,3"), now: now, recoveryBatch: recoveryBatch, repairs: repairs})
+	if err != nil || len(repaired.work) != 1 {
 		t.Fatalf("repaired plan %+v %v", repaired, err)
 	}
-	if c := repaired.work[1].Clips[0]; c.ClipID != 301 || c.ObjectKey != "repaired/raw/301.mp4" || c.SizeBytes != 12 || c.SHA256 != repairSHA || c.ETag != "" || c.Purged {
+	if c := repaired.work[0].Clips[0]; c.ClipID != 301 || c.ObjectKey != "repaired/raw/301.mp4" || c.SizeBytes != 12 || c.SHA256 != repairSHA || c.ETag != "" || c.Purged {
 		t.Fatalf("new hour did not read the repaired copy: %+v", c)
 	}
-	if c := repaired.work[0].Clips[0]; c.ClipID != 101 || c.ObjectKey != "raw/101.mp4" || c.SHA256 != strings.Repeat("1", 64) {
-		t.Fatalf("restore left its registered sources: %+v", c)
+	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,1"), now: now, repairs: repairs}); err == nil || !strings.Contains(err.Error(), "supersession required") {
+		t.Fatalf("old raw registered restore accepted despite repair ledger: %v", err)
 	}
-	// A clip the ledger could not repair fails the plan, unless quarantined.
+	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,3"), now: now, repairs: repairs, broken: map[int64]bool{301: true}}); err == nil || !strings.Contains(err.Error(), "completed repair") {
+		t.Fatalf("known broken conflicted with completed repair: %v", err)
+	}
+	// A ledger clip without a verified repair fails even with --broken-ids.
 	repairs[301] = clipRepair{status: "failed"}
-	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,3"), now: now, repairs: repairs}); err == nil || !strings.Contains(err.Error(), "no decodable source") {
+	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,3"), now: now, repairs: repairs}); err == nil || !strings.Contains(err.Error(), "no verified repaired source") {
 		t.Fatalf("unrepaired clip planned: %v", err)
 	}
-	if q, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,3"), now: now, repairs: repairs, broken: map[int64]bool{301: true}}); err != nil || !q.work[0].Clips[0].KnownBroken {
-		t.Fatalf("quarantined unrepaired clip: %+v %v", q, err)
+	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,3"), now: now, repairs: repairs, broken: map[int64]bool{301: true}}); err == nil || !strings.Contains(err.Error(), "no verified repaired source") {
+		t.Fatalf("broken IDs bypassed repair ledger: %v", err)
 	}
 	// A repair of other bytes than the catalogued clip is refused.
 	repairs[301] = clipRepair{status: repairDone, originalSHA: strings.Repeat("0", 64), key: "repaired/raw/301.mp4", size: 12, sha: repairSHA}
@@ -145,14 +151,14 @@ INSERT INTO recording_clips(id,recording_id,recording_job_id,clip_start_at,clip_
 		t.Fatalf("repair of other bytes planned: %v", err)
 	}
 
-	one, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,1"), now: now})
+	one, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,1"), now: now, repairs: map[int64]clipRepair{}})
 	if err != nil || len(one.work) != 1 || one.work[0].HourID != hour1 {
 		t.Fatalf("single hour plan %+v %v", one, err)
 	}
 	for name, opts := range map[string]collationPlanOptions{
-		"duplicate": {scope: "days", dayList: dayList("5,2026-10-01", "5,2026-10-01,3"), now: now},
-		"window":    {scope: "days", dayList: dayList("6,2026-10-01"), now: now},
-		"open day":  {scope: "days", dayList: dayList("5,2026-10-01"), now: time.Date(2026, 10, 1, 19, 0, 0, 0, time.UTC)},
+		"duplicate": {scope: "days", dayList: dayList("5,2026-10-01", "5,2026-10-01,3"), now: now, repairs: map[int64]clipRepair{}},
+		"window":    {scope: "days", dayList: dayList("6,2026-10-01"), now: now, repairs: map[int64]clipRepair{}},
+		"open day":  {scope: "days", dayList: dayList("5,2026-10-01"), now: time.Date(2026, 10, 1, 19, 0, 0, 0, time.UTC), repairs: map[int64]clipRepair{}},
 	} {
 		if _, err := planCollation(ctx, pool, opts); err == nil {
 			t.Fatalf("%s planned", name)
@@ -161,7 +167,7 @@ INSERT INTO recording_clips(id,recording_id,recording_job_id,clip_start_at,clip_
 	if _, err := pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=11 WHERE id=102`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,1"), now: now}); err == nil {
+	if _, err := planCollation(ctx, pool, collationPlanOptions{scope: "days", dayList: dayList("5,2026-10-01,1"), now: now, repairs: map[int64]clipRepair{}}); err == nil {
 		t.Fatal("restore planned over a changed registered clip")
 	}
 

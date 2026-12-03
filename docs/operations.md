@@ -390,17 +390,24 @@ cleanup plan waits for that plan.
 
 Keep Everything raw clips relayed as unfinalized MP4s (no `moov`) do not
 decode. Their decodable copies are at `repaired/<original key>`, catalogued
-only in the Jelly repair ledger (`~/stoarama-repair/ledger.sqlite`). Pass
-`collation-v2 plan --repair-ledger FILE` a TSV export of it:
+only in the Jelly repair ledger (`~/stoarama-repair/ledger.sqlite`). Every
+plan (backfill, nightly, or day recovery/restore) requires an explicit
+`collation-v2 plan --repair-ledger FILE` TSV snapshot of the authoritative
+ledger. Export all rows before planning; a missing flag is not an empty ledger.
+The checked-in nightly ops script exports the live ledger before planning;
+deploy that script with the new binary. Manual operators export the same snapshot:
 
-    sqlite3 -readonly -header -separator $'\t' "file:$HOME/stoarama-repair/ledger.sqlite?immutable=1" \
-      'SELECT clip_id,status,orig_sha256,repaired_key,repaired_size,repaired_sha256 FROM clips'
+    sqlite3 -readonly -header -separator $'\t' "file:$HOME/stoarama-repair/ledger.sqlite?mode=ro" \
+      'SELECT clip_id,status,orig_sha256,repaired_key,repaired_size,repaired_sha256 FROM clips' > repair-ledger.tsv
 
 A new hour then reads each repaired clip's copy, verified by that copy's size
 and sha256, and the repair must be of the clip's own catalogued sha256. A clip
-the ledger lists without a repaired copy fails the plan unless `--broken-ids`
-quarantines it. Restores keep their registered sources: registered hours were
-built from catalogued keys. Sources are reads: the 0262 admission and
+the ledger lists without a verified repaired copy (including failed or
+skipped-signature rows) fails the plan even if `--broken-ids` names it; resolve its ledger or exclude
+that hour. A valid explicitly empty snapshot is distinct from no ledger.
+Restores preserve their registered source identities and refuse if those
+identities conflict with the catalog or required repaired source; supersession
+is a separate operation. Sources are reads: the 0262 admission and
 `repaired/`'s retirement protection are unchanged.
 
 New account and admin S3 destination verification/provisioning is retired
