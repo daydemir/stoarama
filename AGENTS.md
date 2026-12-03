@@ -19,5 +19,9 @@ root (`../scripts/test-db` from `backend/`). For local Python/Go suite commands,
 manual databases and cleanup, see README.md's “Local tests”. CI keeps its service
 container and explicit `STOARAMA_TEST_DATABASE_URL`.
 
-Keep credentials out of output and Git. Production env edits are single-key;
+Keep credentials out of argv, output and Git: production psql uses decoded PG*
+environment or a mode-600 pgpass file, never a DSN argument. Process diagnostics
+use known PID/job IDs and executable names only, never command/args output.
+Read Render connection info in memory; print only nonsecret counts/status.
+Production env edits are single-key;
 preserve the existing `STORAGE_CRED_KEY` and encrypted destination data.
