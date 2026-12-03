@@ -56819,7 +56819,11 @@ def r2_fast_copy_keep(inventory, task, fd, offset, digest, guard):
     os.ftruncate(fd, offset)
     guard.cleanup_first()
     os.fsync(fd)
-    identity = cleanup_identity(os.fstat(fd))
+    return r2_fast_copy_record_durable(inventory, task, cleanup_identity(os.fstat(fd)), offset, digest)
+
+
+def r2_fast_copy_record_durable(inventory, task, identity, offset, digest):
+    """Bind an already-fsynced exact prefix without another media write."""
     with inventory.lock:
         retained = inventory.db.execute("SELECT coalesce(sum(partial_bytes),0) FROM r2_fast_copy_resume WHERE item_id!=?",
                                         (task["id"],)).fetchone()[0]
@@ -56883,6 +56887,16 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
                 parent = r2_copy_parent(cfg, relative, guard, create=False)
                 try:
                     if not r2_fast_copy_discard(parent, partial, identity, guard):
+                        # Same owned inode, but no exact resumable prefix.
+                        # Preserve the claim for a later safe reset; its stale
+                        # byte count must not occupy the shared prefix budget.
+                        with inventory.lock:
+                            inventory.fast_copy_digests.pop(item_id, None)
+                            changed = inventory.db.execute(
+                                "UPDATE r2_fast_copy_resume SET partial_bytes=0,partial_sha256=? WHERE item_id=? AND partial_bytes<>0",
+                                (hashlib.sha256().hexdigest(), item_id)).rowcount
+                            if changed:
+                                inventory.db.commit()
                         continue
                 finally:
                     os.close(parent)
@@ -57115,6 +57129,11 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
             guard.disk()
             cleanup_timed(timings, "file_fsync_ms", os.fsync, fd)
             if from_partial:
+                if not reread and item["kind"] == "raw" and not offset and cleanup_identity(os.fstat(fd)) == cleanup_identity(info):
+                    # The ordinary raw download already verified its complete
+                    # stream and is now durable. A late publish hold can reuse
+                    # it on the next lease (which will rehash the whole file).
+                    r2_fast_copy_record_durable(inventory, task, cleanup_identity(info), item["size_bytes"], digest)
                 def publish():
                     local = os.stat(partial, dir_fd=parent, follow_symlinks=False)
                     if cleanup_identity(local) != cleanup_identity(info) or local.st_nlink != 1:

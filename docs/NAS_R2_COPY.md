@@ -768,14 +768,20 @@ fsync succeeds.
 
 A resumed (or reread) file records its complete state, then is re-hashed whole
 from its descriptor before publication; an interrupted read-back verifies the
-complete partial locally next lease, and a mismatch restarts it whole rather
+complete partial locally next lease. An ordinary raw stream that already
+verified its whole download also records the complete prefix immediately after
+its required file fsync (no extra media write), so a late publication hold can
+verify locally next lease. A mismatch restarts it whole rather
 than latching `checksum_mismatch`. Publication or unlink forgets its claim
 only after the parent directory fsync succeeds.
 A final verified in place unlinks a kept partial only while it is still exactly
 the recorded file (any other file there keeps the `partial_conflict` latch), and
 before each lease rows older than `R2_FAST_COPY_RESUME_DAYS` (7) are forgotten
 the same way. A busy path, transient I/O failure, or owned inode with
-unrecorded changes keeps its claim without blocking unrelated leases.
+unrecorded changes keeps its claim without blocking unrelated leases. An
+expired owned inode with unrecorded changes has no resumable byte truth: its
+claim remains, but its stale prefix budget and cached digest are released. No
+bytes are erased by that budget change.
 
 Release `r2-copy-v8-range-resume` carries the Range resume and the straggler
 cut. It is `r2-copy-v8-delivery-serve` plus these two changes; every version

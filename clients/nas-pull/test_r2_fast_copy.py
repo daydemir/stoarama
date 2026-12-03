@@ -676,7 +676,7 @@ class FastCopyTests(unittest.TestCase):
         pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
         self.assertIsNone(self.resume_row(task))
 
-    def test_fresh_copy_held_before_publish_has_a_durable_owner(self):
+    def test_fresh_copy_held_before_publish_has_a_durable_full_prefix(self):
         task = self.task()
         namespace = pull.r2_copy_namespace
         def hold_publish(parent, guard, mutate):
@@ -687,9 +687,9 @@ class FastCopyTests(unittest.TestCase):
             with self.assertRaisesRegex(pull.R2CopyHold, "copy namespace yields to cleanup"):
                 self.local(task)
         self.assertEqual(self.partial(task).read_bytes(), self.body)
-        self.assertEqual(self.resume_row(task)[0], 0)
+        self.assertEqual(self.resume_row(task), (len(self.body), hashlib.sha256(self.body).hexdigest()))
         self.assertFalse(self.path(task).exists())
-        with self.opener(self.open):
+        with self.opener(lambda *_a, **_kw: self.fail("durable full prefix should verify locally")):
             self.local(task)
         self.assert_published(task)
 
@@ -812,6 +812,25 @@ class FastCopyTests(unittest.TestCase):
         self.assertEqual(self.partial(busy).read_bytes(), self.body[:8])
         self.assertIsNone(self.resume_row(free))
         self.assertFalse(self.partial(free).exists())
+
+    def test_expiry_releases_stale_owned_prefix_budget_without_unlinking(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with self.partial(task).open("ab") as fd:
+            fd.write(self.body[8:12])  # Interrupted resumed GET's unrecorded tail.
+            fd.flush()
+            os.fsync(fd.fileno())
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+        self.assertEqual(self.resume_row(task), (0, hashlib.sha256().hexdigest()))
+        self.assertNotIn(task["id"], self.inventory.fast_copy_digests)
+        self.assertEqual(self.partial(task).read_bytes(), self.body[:12])
+        with self.opener(self.open):
+            self.local(task)
+        self.assert_published(task)
 
     def test_malformed_expired_resume_identity_never_unlinks_its_file(self):
         task = self.task()
