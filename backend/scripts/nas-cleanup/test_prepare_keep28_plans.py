@@ -558,6 +558,24 @@ class DayPlanTests(unittest.TestCase):
         facts = self.facts(clip(other, 5, cid=3, gss_live=True))
         self.assertEqual(self.units(self.policy[3], facts, gss_held=frozenset({3})), [])
 
+    def test_exact_ke_scope_uses_ke_proof_and_keeps_every_other_hold(self):
+        day = self.d(2026, 10, 10)
+        one = clip(day, 10, cid=1, folder=SEOUL, gss_live=True)
+        two = clip(day, 20, cid=2, folder=SEOUL, hhmmss='113000')
+        args = dict(window=self.WINDOW78, best14=[d.isoformat() for d in self.LEDGER78])
+        # Empty scope: preserve the existing KE pre-filter behavior.
+        self.assertEqual(self.units(self.policy[78], self.facts(one, **args), {1}, set()), [])
+        # Exact scope requires base eligibility AND the server's KE proof.
+        scoped = self.facts(one, ke_source_scope=[1], **args)
+        units = self.units(self.policy[78], scoped, {1}, set())
+        self.assertEqual([(u['files'], u['bytes']) for u in units], [(1, 10)])
+        self.assertEqual(self.units(self.policy[78], scoped, {1}, {1}), [])
+        held_one = list(one)
+        held_one[3] = True
+        self.assertEqual(self.units(self.policy[78], self.facts(held_one, ke_source_scope=[1], **args), {1}, set()), [])
+        # An additional NAS-present clip is never included in the scoped day.
+        self.assertEqual(self.units(self.policy[78], self.facts(one, two, ke_source_scope=[1], **args), {1}, set()), [])
+
     def test_the_gss_prefilter_holds_every_clip_on_any_failure(self):
         # A 5xx, transport error or malformed body holds every clip, so a
         # transient failure never plans a unit the server would refuse.

@@ -135,6 +135,8 @@ func main() {
 		runNASGSSSourceHolds(ctx, cfg, os.Args[2:])
 	case "nas-ke-survivors":
 		runNASKESurvivors(ctx, cfg, os.Args[2:])
+	case "nas-ke-source-scope":
+		runNASKEExactScope(ctx, cfg, os.Args[2:])
 	case "nas-best14-days":
 		runNASBest14Days(ctx, cfg, os.Args[2:])
 	case "nas-cleanup-day-pilot":
@@ -309,6 +311,7 @@ func usage() {
 	  stoaramactl ke-archive prepare --index FILE --journal FILE --recording ID --local-date YYYY-MM-DD [--unit ID] --endpoint-sha256 SHA --out FILE
 	  stoaramactl ke-archive register --bundle FILE --expected-sha256 SHA [--apply --review-ref REF] (archive-only, default read-only)
 	  stoaramactl nas-ke-survivors load --survivors FILE --expected-sha256 SHA [--json] | status [--json]
+  stoaramactl nas-ke-source-scope load --roster FILE --expected-sha256 SHA --keep-keys FILE --expected-keep-sha256 SHA --dry-run | --apply --expected-dry-run-sha256 SHA
 	  stoaramactl nas-best14-days cutover --days TSV --expected-sha256 SHA --from GEN --to GEN [--json] | load --days TSV --expected-sha256 SHA [--generation GEN] [--json] | status [--json]
 	  stoaramactl nas-cleanup-day-pilot show [--json] | raise --max-units N --max-bytes N --actor NAME --reason TEXT [--json]
 	  stoaramactl r2-retirement-restoration record --retirement-id N --operator NAME --reason TEXT [--apply]

@@ -761,11 +761,32 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// its covers (cleanupDaySwapCovers): a GSS or delivery source hold leaves
 	// only while every stitched copy of the clip stays on the NAS.
 	if !swap {
-		if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,$2))`, dated, w.KeepEverything).Scan(&held); err != nil {
+		// A scoped KE day cannot gain authority over an extra, unapproved
+		// NAS-present clip just because its neighbours' source holds were
+		// waived. The dated set includes clips not named by the plan.
+		presentIDs := make([]int64, 0, len(files))
+		for _, f := range files {
+			presentIDs = append(presentIDs, f.id)
+		}
+		var scoped, outsideScope bool
+		if err := q.QueryRow(ctx, `SELECT CASE WHEN $2 THEN EXISTS(SELECT 1 FROM nas_cleanup_day_ke_clips_held($1::bigint[]))
+ ELSE EXISTS(SELECT 1 FROM unnest($1::bigint[]) id WHERE nas_cleanup_day_clip_held_base(id,false)) END,
+ $2 AND EXISTS(SELECT 1 FROM nas_cleanup_ke_source_scope WHERE clip_id=ANY($1::bigint[])),
+ $2 AND NOT nas_cleanup_ke_source_scope_day_ok($1,$3)`, dated, w.KeepEverything, presentIDs).Scan(&held, &scoped, &outsideScope); err != nil {
 			return nil, nil, err
 		}
 		if held {
 			return nil, nil, errors.New("catalogued clip is held")
+		}
+		if outsideScope {
+			return nil, nil, errors.New("scoped KE day contains NAS media outside the approved roster")
+		}
+		if scoped {
+			for _, f := range files {
+				if f.media.SizeBytes != f.catalogued || nameRows[f.media.Name] != 1 {
+					return nil, nil, errors.New("scoped KE day has a resized or ambiguous NAS clip")
+				}
+			}
 		}
 	}
 	if !w.KeepEverything && !swap {
