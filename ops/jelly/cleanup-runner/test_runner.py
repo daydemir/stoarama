@@ -2153,6 +2153,9 @@ class DayVerifyTests(unittest.TestCase):
         self.assertEqual(r.day_state(plan, NOW + timedelta(hours=2), frozenset()), 'expired')
         plan['units'][0]['state'] = 'deleted'
         self.assertEqual(r.day_state(plan, NOW, frozenset()), 'done')
+        plan['units'][0].update(state='accounted', attempt=1, receipts=[dict(outcome='partial', refusal='')])
+        self.assertFalse(r.day_unfinished(plan['units'][0], frozenset()))
+        self.assertEqual(r.day_state(plan, NOW, frozenset()), 'done')
         plan['units'][0]['state'] = 'client_refused'
         self.assertEqual(r.day_state(plan, NOW, frozenset()), 'anomaly')
 
@@ -2421,6 +2424,8 @@ class DayLoopTests(unittest.TestCase):
             self.assertTrue(r.Runner.day_inventories(job, plan))
             self.assertEqual(len(writes), 1)
             self.assertIn('INSERT INTO nas_restore_day_scope', writes[0])
+            self.assertIn("prior.state='accounted'", writes[0])
+            self.assertIn('prior.updated_at>=ub.leased_at', writes[0])
             self.assertIn("SELECT 13,'runner-day-77-", writes[0])
             self.assertEqual(answers, [])
             answers[:] = [dict(missing=1, failed=1)]

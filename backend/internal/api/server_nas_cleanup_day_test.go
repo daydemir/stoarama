@@ -1963,3 +1963,115 @@ func TestNASCleanupDayRecoveryReceiptKeepsOriginalVersionAndPermitIdentity(t *te
 		t.Fatalf("contradictory receipt accepted: %d", w.Code)
 	}
 }
+
+// A partial acquires no new deletion authority. The exact original permit
+// partition is recorded, only the NAS day planner treats receipted names as
+// absent, and a fresh read-only day scan must confirm the survivors.
+func TestNASCleanupDayAccountedPartialReplansOnlySurvivors(t *testing.T) {
+	pool, exec, insert := dayFixture(t)
+	ctx := context.Background()
+	for i, hour := range []string{"103000", "113000"} {
+		at := dayAt("2026-09-12", hour)
+		insert(int64(i+1), "2026-09-12", hour, int64(i+1)*100, at, at.Add(time.Minute))
+	}
+	at := dayAt("2026-10-10", "103000")
+	insert(3, "2026-10-10", "103000", 500, at, at.Add(time.Minute))
+	day12 := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-09-12")), LocalDate: "2026-09-12", StreamID: 3, Files: 2, Bytes: 300}
+	day10 := nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, dayDate("2026-10-10")), LocalDate: "2026-10-10", StreamID: 3, Files: 1, Bytes: 500}
+	daySeedInventories(t, ctx, pool, exec, day12, day10)
+	dayGSSRoster(t, exec, 1)
+	s := &Server{pool: pool, cfg: config.Config{NASCleanupDayNonKEEnabled: true, R2Bucket: "fixture"}}
+	units := []nasCleanupDayUnit{day12, day10}
+	digest := cleanupDayDigest(units)
+	w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{
+		"label": "accounted-fixture", "policy_sha256": cleanupPolicySHA, "plan_sha256": digest,
+		"files": 3, "bytes": 800, "units": units,
+	})
+	var admitted struct{ ID int64 }
+	if json.Unmarshal(w.Body.Bytes(), &admitted) != nil || w.Code != 200 {
+		t.Fatalf("plan admission: %d %s", w.Code, w.Body)
+	}
+	exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasDayAccountedClientVersion)
+	w = dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(admitted.ID), map[string]any{
+		"plan_sha256": digest, "mode": "enabled", "reason": "fixture", "approval_hours": 1,
+	})
+	if w.Code != 200 {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	call := func(handler http.HandlerFunc, body any) *httptest.ResponseRecorder {
+		return cleanupCall(t, handler, 47, 47, "", "", body, "fixture-boot "+nasDayAccountedClientVersion)
+	}
+	permit := func() *nasCleanupDayPermit {
+		w := call(s.handleAccountNASCleanupDayPermit, map[string]any{"client_version": nasDayAccountedClientVersion})
+		var p struct {
+			Unit *nasCleanupDayPermit `json:"unit"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &p) != nil || w.Code != 200 || p.Unit == nil {
+			t.Fatalf("permit: %d %s", w.Code, w.Body)
+		}
+		return p.Unit
+	}
+	p := permit()
+	if p.RelativeDir != day12.RelativeDir || len(p.Entries) != 2 {
+		t.Fatalf("exact directory permit: %+v", p)
+	}
+	removed := []nasCleanupDayEntry{p.Entries[0]}
+	remaining := []nasCleanupDayEntry{p.Entries[1]}
+	rc := nasCleanupDayReceipt{Attempt: p.Attempt, Outcome: nasCleanupDayPartial, MediaFiles: 1,
+		MediaBytes: removed[0].SizeBytes, RemainingFiles: 1, ClientVersion: nasDayAccountedClientVersion,
+		Removed: &removed, Remaining: &remaining}
+	raw, _ := json.Marshal(p.Entries)
+	if !cleanupDayExactReceipt(rc, raw, false) {
+		t.Fatal("exact receipt did not partition permit")
+	}
+	for _, bad := range []nasCleanupDayReceipt{
+		{Attempt: p.Attempt, Outcome: nasCleanupDayPartial, MediaFiles: 1, MediaBytes: rc.MediaBytes, RemainingFiles: 1},
+		func() nasCleanupDayReceipt { x := rc; x.MediaBytes++; return x }(),
+		func() nasCleanupDayReceipt { x := rc; x.Refusal = "changed"; return x }(),
+		func() nasCleanupDayReceipt { x := rc; x.Remaining = x.Removed; return x }(),
+		func() nasCleanupDayReceipt {
+			x := rc
+			y := append([]nasCleanupDayEntry{}, remaining...)
+			y[0].SizeBytes++
+			x.Remaining = &y
+			return x
+		}(),
+	} {
+		if cleanupDayExactReceipt(bad, raw, false) {
+			t.Fatal("inexact receipt could account")
+		}
+	}
+	body := struct {
+		nasCleanupDayReceipt
+		UnitID int64  `json:"unit_id"`
+		Token  string `json:"permit_token"`
+	}{rc, p.UnitID, p.Token}
+	for i := 0; i < 2; i++ {
+		w := call(s.handleAccountNASCleanupDayReceipt, body)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"accounted"`) {
+			t.Fatalf("accounted receipt: %d %s", w.Code, w.Body)
+		}
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_removals WHERE unit_id=$1 AND attempt=$2 AND relative_path=$3 AND size_bytes=$4 AND NOT sidecar`, p.UnitID, p.Attempt, day12.RelativeDir+"/"+removed[0].Name, removed[0].SizeBytes).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("removal provenance: %d %v", count, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_inventory_files WHERE connection_id=13 AND state='present' AND relative_path=$1`, day12.RelativeDir+"/"+removed[0].Name).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("day-only proof unexpectedly changed general NAS/R2 custody: %d %v", count, err)
+	}
+	if files, size, err := dayCheck(ctx, pool, day12); err != nil || files != 1 || size != remaining[0].SizeBytes {
+		t.Fatalf("survivor candidate: %d %d %v", files, size, err)
+	}
+	if inv, err := cleanupDayInventory(ctx, pool, day12); err != nil || inv != nil {
+		t.Fatalf("pre-removal inventory still valid: %+v %v", inv, err)
+	}
+	newInv := dayInventory(t, ctx, pool, exec, day12, map[string]int64{remaining[0].Name: remaining[0].SizeBytes}, time.Now())
+	exec(`UPDATE nas_day_inventory_units SET leased_at=clock_timestamp() WHERE id=$1`, newInv)
+	inv, err := cleanupDayInventory(ctx, pool, day12)
+	if err != nil || cleanupDayInventoryExact(inv, remaining, 1, remaining[0].SizeBytes, time.Now()) != nil {
+		t.Fatalf("fresh survivor inventory: %+v %v", inv, err)
+	}
+	if next := permit(); next.RelativeDir != day10.RelativeDir {
+		t.Fatalf("successor did not proceed: %+v", next)
+	}
+}

@@ -328,7 +328,7 @@ func TestNASStorageBindingV8FastCopyMigration(t *testing.T) {
 		}
 	}
 	for _, version := range []string{"r2-copy-v5", NASR2CopyPagedClientVersion, nasCleanupCertifiedStitchVersion,
-		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion} {
+		nasLowMemoryCopyClientVersion, nasLowMemoryCleanupClientVersion, nasKeep20CleanupClientVersion, nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion, nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion, nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion, nasDayAccountedClientVersion} {
 		if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_client_version=$1,nas_storage_budget_at=now() WHERE id=13`, version); err != nil {
 			t.Fatalf("binding refused %q: %v", version, err)
 		}
@@ -338,7 +338,7 @@ func TestNASStorageBindingV8FastCopyMigration(t *testing.T) {
 			t.Fatalf("binding accepted an unreviewed literal %q", unreviewed)
 		}
 	}
-	for _, version := range []string{nasTunableDayClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion} {
+	for _, version := range []string{nasTunableDayClientVersion, nasInstalledReceiptClientVersion, nasVerificationOnlyClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion, nasDayAccountedClientVersion} {
 		nonce := storageHeartbeat(t, s, version, storageSample(""))
 		issued := storageObservation(t, pool).issued
 		storageHeartbeat(t, s, version, storageSample(nonce))

@@ -90,7 +90,8 @@ DELIVERY_SERVE_CLIENT_VERSION = "r2-copy-v8-delivery-serve"
 # between blocks (#752). Everything else is delivery-serve's.
 RANGE_RESUME_CLIENT_VERSION = "r2-copy-v8-range-resume"
 RECEIPT_RECOVERY_CLIENT_VERSION = "r2-copy-v8-receipt-recovery"
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION))
+DAY_ACCOUNTED_CLIENT_VERSION = "r2-copy-v8-day-accounted"
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION))
 NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
@@ -19887,6 +19888,7 @@ class CleanupPreflight:
 CLEANUP_DAY_PERMIT_PATH = "/account/connections/cleanup/day-permit"
 CLEANUP_DAY_RECEIPT_PATH = "/account/connections/cleanup/day-receipt"
 CLEANUP_DAY_PERMIT_MARGIN_SEC = 30
+CLEANUP_DAY_PERMIT_TTL_SEC = 10 * 60
 CLEANUP_DAY_SIDECAR = ".stoarama.json"
 CLEANUP_DAY_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 CLEANUP_DAY_PLAZA_DIR_RE = re.compile(r"(?:[^/]+/)+(%s)/(0[1-9]|[12][0-9]|3[01])-(%s)" % (
@@ -20098,20 +20100,63 @@ def cleanup_day_select(descriptor, permit):
     return sorted(files), None
 
 
+def cleanup_day_mount_root(root):
+    if not os.path.ismount(str(root)):
+        raise CleanupResponseError("day cleanup clips mount unavailable")
+    info = root.lstat()
+    if not stat_module.S_ISDIR(info.st_mode):
+        raise CleanupResponseError("day cleanup clips root is not a directory")
+    return [info.st_dev, info.st_ino]
+
+
+def cleanup_day_scope_identity(root, directory, descriptor, expected=None):
+    # Refuse to turn a remount, rename, symlink or different directory into
+    # absence evidence. Both the opened handle and the current pathname must
+    # name the original directory, on the original mounted root.
+    root_id = cleanup_day_mount_root(root)
+    opened = os.fstat(descriptor)
+    directory_id = [opened.st_dev, opened.st_ino]
+    current = cleanup_day_open(root, directory)
+    try:
+        info = os.fstat(current)
+        if directory_id != [info.st_dev, info.st_ino] or root_id != cleanup_day_mount_root(root):
+            raise CleanupResponseError("day cleanup directory changed")
+    finally:
+        os.close(current)
+    identity = [root_id, directory_id]
+    if expected is not None and identity != expected:
+        raise CleanupResponseError("day cleanup intent mount or directory identity changed")
+    return identity
+
+
 def cleanup_day_receipt(descriptor, intent, outcome=None, refusal=""):
     """Account the intent's files: those now absent were unlinked under the permit."""
     receipt = dict(unit_id=intent["unit_id"], attempt=intent["attempt"], permit_token=intent["permit_token"],
                    client_version=CLIENT_VERSION, media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
                    remaining_files=0, refusal=refusal)
+    exact = CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION and outcome is None
+    if exact:
+        receipt["removed"], receipt["remaining"] = [], []
     for name, size, sidecar in intent.get("files", ()):
+        entry = dict(name=name, size_bytes=size, sidecar=sidecar)
         try:
-            os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             receipt["remaining_files"] += 1
+            if exact:
+                receipt["remaining"].append(entry)
+                if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
+                    receipt["refusal"] = receipt["refusal"] or ("remaining name %r is not the inventoried regular file at %d bytes" % (name, size))[:500]
         except FileNotFoundError:
             kind = "sidecar" if sidecar else "media"
             receipt[kind + "_files"] += 1
             receipt[kind + "_bytes"] += size
+            if exact:
+                receipt["removed"].append(entry)
     receipt["outcome"] = (outcome or (CleanupDayOutcome.PARTIAL if receipt["remaining_files"] else CleanupDayOutcome.DELETED)).value
+    if exact and receipt["outcome"] != CleanupDayOutcome.PARTIAL.value:
+        # A successful full unit keeps the existing aggregate receipt. Only
+        # partials need a durable exact partition to authorize replanning.
+        del receipt["removed"], receipt["remaining"]
     return receipt
 
 
@@ -20146,7 +20191,7 @@ def cleanup_day_finish(cfg, inventory, receipt, timings, *, rejected_replay=Fals
         if CLIENT_VERSION in NAS_LIVE_WINDOW_DAY_VERSIONS and (
                 not isinstance(ack, dict) or type(ack.get("unit_id")) is not int
                 or ack["unit_id"] != receipt["unit_id"]
-                or ack.get("state") not in ("deleted", "client_refused", "retired", "pending")):
+                or ack.get("state") not in ("deleted", "client_refused", "retired", "pending", "accounted")):
             raise CleanupResponseError("day receipt acknowledgement does not identify this unit")
     except urllib.error.HTTPError as exc:
         if exc.code in (408, 429) or exc.code >= 500:
@@ -20231,6 +20276,32 @@ def cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
     return True
 
 
+def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
+    intent = json.loads(body)
+    if (intent.get("client_version") != DAY_ACCOUNTED_CLIENT_VERSION
+            or type(intent.get("unit_id")) is not int or intent["unit_id"] != unit_id
+            or type(intent.get("attempt")) is not int or intent["attempt"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{64}", str(intent.get("permit_token")))
+            or not isinstance(intent.get("scope_identity"), list)
+            or not isinstance(intent.get("relative_dir"), str)
+            or any(part in ("", ".", "..") or "\\" in part or "\x00" in part for part in intent["relative_dir"].split("/"))
+            or not isinstance(intent.get("files"), list) or not intent["files"]
+            or not all(isinstance(entry, list) and len(entry) == 3 and
+                       cleanup_day_valid_entry(dict(zip(("name", "size_bytes", "sidecar"), entry))) for entry in intent["files"])):
+        raise CleanupResponseError("day cleanup intent is not exact reviewed evidence")
+    descriptor = cleanup_day_open(cfg.output_dir, intent["relative_dir"])
+    try:
+        cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+        # A crash may have skipped the original fsync. Make the observed
+        # namespace durable before sending an exact absence receipt.
+        os.fsync(descriptor)
+        receipt = cleanup_day_receipt(descriptor, intent)
+        cleanup_day_scope_identity(cfg.output_dir, intent["relative_dir"], descriptor, intent["scope_identity"])
+        cleanup_day_finish(cfg, inventory, receipt, {})
+    finally:
+        os.close(descriptor)
+
+
 def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
     """Resend durable receipts and preserve interrupted intents for reconciliation."""
     unresolved = []
@@ -20239,7 +20310,9 @@ def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
             if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and recovery_ready and cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
                 continue
             raise CleanupResponseError("NAS day unit %d has an unacknowledged rejected receipt; reconcile before retry" % unit_id)
-        if phase != "receipt":
+        if phase == "intent" and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            cleanup_day_replay_intent(cfg, inventory, unit_id, body)
+        elif phase != "receipt":
             unresolved.append(unit_id)
         else:
             cleanup_day_finish(cfg, inventory, json.loads(body), {})
@@ -20258,6 +20331,8 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         listed = time.monotonic()
         if refusal is None:
             try:
+                if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                    cleanup_day_mount_root(cfg.output_dir)
                 descriptor = cleanup_day_open(cfg.output_dir, permit["relative_dir"])
             except FileNotFoundError:
                 refusal = "permitted directory is absent"
@@ -20274,6 +20349,8 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             return
         intent = dict(base, plan_id=permit["plan_id"], plan_sha256=permit["plan_sha256"], relative_dir=permit["relative_dir"],
                       local_date=permit["local_date"], stream_id=permit["stream_id"], files=files, client_version=CLIENT_VERSION)
+        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            intent["scope_identity"] = cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor)
         cleanup_timed(timings, "intent_ledger_ms", cleanup_ledger_append, cfg, dict(
             {k: v for k, v in intent.items() if k != "permit_token"}, event="day_intent",
             file_count=len(files), bytes=sum(size for _, size, _ in files), at=utc_now_precise()))
@@ -20287,12 +20364,21 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         # copy links new names without overwriting. Everything selected is
         # out-of-window media of the permitted date (for KE, listed names only).
         if descriptor is not None:
+            if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
             unlinked, started = 0, time.monotonic()
-            for name, _, _ in files:
-                if (stop_event.is_set() or (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            mismatch = ""
+            for name, size, _ in files:
+                if ((CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION and stop_event.is_set())
+                        or (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
                         <= CLEANUP_DAY_PERMIT_MARGIN_SEC):
-                    break  # Never unlink past the permit; the rest is a partial receipt.
+                    break  # Once issued, finish the day unless its permit expires or a mismatch occurs.
                 try:
+                    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                        info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                        if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
+                            mismatch = ("permitted name %r changed before unlink" % name)[:500]
+                            break
                     os.unlink(name, dir_fd=descriptor)
                 except FileNotFoundError:
                     pass
@@ -20301,7 +20387,12 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             timings.update(unlink_ms=round(elapsed * 1000), unlink_files=unlinked,
                            unlink_mean_ms=round(elapsed * 1000 / unlinked, 2) if unlinked else 0)
             cleanup_timed(timings, "dir_fsync_ms", os.fsync, descriptor)
-        receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent)
+        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
+            receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent, None, mismatch)
+            cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
+        else:
+            receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent)
         cleanup_day_finish(cfg, inventory, receipt, timings)
     finally:
         if descriptor is not None:
@@ -20346,12 +20437,12 @@ def cleanup_day_valid_scope(permit):
 
 def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
     """Replay day receipts, then run at most one day permit. True when a unit ran."""
-    if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and not recovery_ready:
+    if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION) and not recovery_ready:
         # A candidate may start its cleanup worker before its first heartbeat
-        # has bound the new release. Do not spend the one replay on that 403.
+        # has bound the new release. Do not latch a saved receipt on that 403.
         return False
     timings = {}
-    if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION:
+    if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory, recovery_ready=True)
     else:
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory)
@@ -20384,7 +20475,7 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
                 day_completed = False
-                ready = (CLIENT_VERSION != RECEIPT_RECOVERY_CLIENT_VERSION or
+                ready = (CLIENT_VERSION not in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION) or
                          recovery_ready is not None and recovery_ready())
                 if ready and CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
@@ -54836,7 +54927,7 @@ def run(cfg):
         # Per-file work stays verification-only. Only the live-window release
         # also polls for an independently permitted directory-day.
         cleanup_kwargs = {"verification_only": True}
-        if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION:
+        if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
             cleanup_kwargs["recovery_ready"] = lambda: runtime.heartbeat_succeeded and runtime.stable_marked
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
                                           kwargs=cleanup_kwargs, daemon=True)
@@ -54958,7 +55049,8 @@ def run(cfg):
         if stitch_worker is not None:
             stitch_worker.join(timeout=HTTP_TIMEOUT_SEC + 5)
         if cleanup_worker is not None:
-            cleanup_worker.join(timeout=HTTP_TIMEOUT_SEC + 5)
+            cleanup_worker.join(timeout=(CLEANUP_DAY_PERMIT_TTL_SEC + HTTP_TIMEOUT_SEC + 5 if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION
+                                         else HTTP_TIMEOUT_SEC + 5))
         if copy_worker is not None:
             copy_worker.join(timeout=10)
         copy_stuck = copy_worker is not None and copy_worker.is_alive()
