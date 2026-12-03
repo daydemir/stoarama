@@ -190,7 +190,17 @@ type admission struct {
 	// GSS release, K write or lock change may happen while it runs.
 	unlocked bool
 	sources  []string
-	maxAge   time.Duration // --nas-max-age, re-checked before every batch
+	// kePlan is the pinned KE raw cover analysis plan, loaded only when the
+	// operator gave the analysis acknowledgement. Nil disables the class
+	// entirely, which is the default. It is READ-ONLY: the plan record is for
+	// review, and delete refuses any manifest naming the class.
+	kePlan *keCoverPlan
+	// keCatalog is the independently pinned catalogue the analysis binds to.
+	keCatalog *keCatalog
+	// kePlanKeys is the set of raw keys the pinned plan names. Candidacy only:
+	// admit re-proves every custody fact, and delete still refuses to execute.
+	kePlanKeys map[string]bool
+	maxAge     time.Duration // --nas-max-age, re-checked before every batch
 	pins     string        // SHA-256 of the pins file as planned
 	loadedAt time.Time
 	// refuse is the live GSS delivery roster keyed by R2 key: every key a live
@@ -464,6 +474,11 @@ func loadAdmission(in *inputSet, f ruleFiles) (*admission, error) {
 	if err := a.loadRefuse(in, f.refuseKeys, f.refusePrevious, f.refuseRelease); err != nil {
 		return nil, err
 	}
+	// The KE raw cover analysis is loaded last and only for a read-only plan. It
+	// never enables execution: delete refuses any manifest naming the class.
+	if err := a.loadKECoverAnalysis(in, f); err != nil {
+		return nil, err
+	}
 	if a.pins, err = in.sha256(f.best14Pins); err != nil {
 		return nil, err
 	}
@@ -557,6 +572,57 @@ func (a *admission) loadOldGeneration(in *inputSet, f ruleFiles) error {
 	}
 	a.oldGen = set
 	a.oldGenCount, a.oldGenDigest = len(set), digestOf(oldGenerationPins(set))
+	return nil
+}
+
+// loadKECoverAnalysis loads the pinned KE raw cover analysis plan. It is
+// read-only by construction: it produces a class a plan may report, and delete
+// refuses any manifest naming that class. An empty acknowledgement, a wrong one,
+// or a plan given without one all leave the analysis off rather than half-on.
+func (a *admission) loadKECoverAnalysis(in *inputSet, f ruleFiles) error {
+	a.kePlanKeys = nil
+	a.kePlan = nil
+	if f.keRawCoverClass == "" {
+		if f.keRawCoverPlan != "" {
+			return errors.New("--ke-raw-cover-plan given without --ke-raw-cover-class " + keRawCoverAnalysisAck)
+		}
+		return nil
+	}
+	if f.keRawCoverClass != keRawCoverAnalysisAck {
+		return fmt.Errorf("--ke-raw-cover-class accepts only %q, and it enables planning only", keRawCoverAnalysisAck)
+	}
+	if f.keRawCoverPlan == "" {
+		return errors.New("--ke-raw-cover-class requires --ke-raw-cover-plan")
+	}
+	// Read the plan through the run's own inputSet, so the bytes parsed here are
+	// the same cached bytes the reviewed input digest is computed over. A separate
+	// read could hash one version and parse another.
+	src, err := in.file(f.keRawCoverPlan)
+	if err != nil {
+		return fmt.Errorf("--ke-raw-cover-plan: %w", err)
+	}
+	plan, err := loadKECoverPlan(src)
+	if err != nil {
+		return fmt.Errorf("--ke-raw-cover-plan: %w", err)
+	}
+	if f.keRawCoverCatalog == "" {
+		return errors.New("--ke-raw-cover-class requires --ke-catalog: the analysis binds the plan to the independently pinned catalogue")
+	}
+	catSrc, err := in.file(f.keRawCoverCatalog)
+	if err != nil {
+		return fmt.Errorf("--ke-catalog: %w", err)
+	}
+	catalog, err := loadKECatalog(catSrc)
+	if err != nil {
+		return fmt.Errorf("--ke-catalog: %w", err)
+	}
+	a.keCatalog = catalog
+	keys := make(map[string]bool, len(plan.partOf))
+	for key := range plan.partOf {
+		keys[key] = true
+	}
+	a.kePlan = plan
+	a.kePlanKeys = keys
 	return nil
 }
 
@@ -780,6 +846,12 @@ func (a *admission) admit(r *rules, o object, c class) (class, bool) {
 	// proof, and not a survivor copy, so it is judged first and on its own.
 	if c == deleteWindow20dLineageOnNAS {
 		return a.admitLineage(r, o)
+	}
+	// The KE raw cover class is PLANNING ONLY: admit proves the cover custody so a
+	// read-only plan can report it, and delete refuses the class outright. Nothing
+	// here ever authorises a wire call.
+	if c == keRawCoverClass {
+		return a.admitKECover(r, o)
 	}
 	if a.retireWithoutSurvivor(o.Key, c) {
 		// The object is retired, not duplicated, so it carries no survivor row.

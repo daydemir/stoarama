@@ -53,8 +53,14 @@ type summary struct {
 	// empty under the --nas-max-age freshness rule, "inventory" under the
 	// owner's name-and-size proof. A delete under another basis is a different
 	// proof of the same manifest and must not reuse it.
-	NASSurvivorBasis string                      `json:"nas_survivor_basis,omitempty"`
-	Listed           tally                       `json:"listed"`
+	NASSurvivorBasis string `json:"nas_survivor_basis,omitempty"`
+	// KERawCoverAnalysis records the KE raw cover plan digest this plan analysed,
+	// and KERawCoverRows how many KE raw rows it reported. The class is PLANNING
+	// ONLY: a manifest naming one is refused by delete, so this is a record of
+	// what a reviewer should inspect, never an authorisation.
+	KERawCoverAnalysis string                      `json:"ke_raw_cover_analysis,omitempty"`
+	KERawCoverRows     int                         `json:"ke_raw_cover_rows,omitempty"`
+	Listed             tally                       `json:"listed"`
 	Delete           tally                       `json:"delete"`
 	Protected        tally                       `json:"protected"`
 	ByClass          map[class]*tally            `json:"by_class"`
@@ -73,11 +79,14 @@ func runPlan(args []string) error {
 		return errors.New("--snapshot and --out are required")
 	}
 	in := newInputSet()
-	r, err := files.loadWith(in)
+	adm, err := loadAdmission(in, files)
 	if err != nil {
 		return err
 	}
-	adm, err := loadAdmission(in, files)
+	// A plan classifies a KE raw against the same pinned analysis delete will
+	// refuse, so a planned KE row is exactly the row delete names as not
+	// executable, never a different one.
+	r, err := files.loadWithKECover(in, adm)
 	if err != nil {
 		return err
 	}
@@ -96,6 +105,12 @@ func runPlan(args []string) error {
 	// The NAS survivor basis is pinned the same way: the freshness rule and the
 	// inventory proof are two different proofs of one manifest.
 	sum.NASSurvivorBasis = r.NASBasis
+	// The KE raw cover analysis is recorded by digest so a reviewer can see
+	// exactly which plan produced the class. It authorises nothing: delete
+	// refuses every manifest naming the class.
+	if adm.keCoverAnalysisEnabled() {
+		sum.KERawCoverAnalysis = adm.kePlan.sha
+	}
 	if sum.Inputs, err = files.digests(in); err != nil {
 		return err
 	}
@@ -114,10 +129,21 @@ func runPlan(args []string) error {
 	defer classified.Close()
 	cw := bufio.NewWriterSize(classified, 1<<20)
 	var rows []manifestRow
+	var keRows []keAnalysisRow
 	err = eachSnapshot(snap.data, func(o object) error {
 		c, reason := r.decide(o)
 		var survivor *survivorRef
 		var sha string
+		// The KE raw cover class is not a delete class, so it takes admit's own
+		// path rather than a shortcut: admitKECover is reached only through admit,
+		// which applies the live roster, the K-own-key hold and the allowed-prefix
+		// rule first. A KE analysis that skipped those would report a rostered or
+		// out-of-prefix key as eligible, which is the 428 case.
+		if c == keRawCoverClass {
+			if pc, held := adm.admit(r, o, c); held {
+				c, reason = pc, admissionReason[pc]
+			}
+		}
 		if c.deletes() {
 			// A delete class alone is not enough: the keep-list admission must
 			// also hold, or the key is protected and never enters the manifest.
@@ -147,6 +173,39 @@ func runPlan(args []string) error {
 			sum.ByReason[c][reason] = &tally{}
 		}
 		sum.ByReason[c][reason].add(o.Size)
+		if c == keRawCoverClass {
+			// Planning only: report the row and its proof, but never write it into
+			// the delete manifest. A manifest can therefore not contain a KE raw at
+			// all, which is what makes delete's refusal a second, independent guard
+			// rather than the only one.
+			//
+			// The row is a retained, protected object like any other: it counts in
+			// Protected with its own verified SHA so the plan's accounting adds up
+			// (Listed = Delete + Protected) and a reviewer sees the digest that was
+			// actually checked. A missing SHA is a failure, not an empty field.
+			sha, ok := adm.candidateSHA(o)
+			row, rowOK := adm.keRawRow(o.Key)
+			if !ok || !rowOK {
+				c, reason = protectCandidateUnverified, admissionReason[protectCandidateUnverified]
+			} else if hc, hreason := adm.keHourBound(r, *row.Hour); hc != "" {
+				// The hour must be the catalogue's complete ordered membership
+				// before any of its rows may be reported. A partial, duplicate,
+				// reordered or mismatched hour protects every raw it names.
+				c, reason = hc, hreason
+			} else {
+				sum.Protected.add(o.Size)
+				sum.KERawCoverRows++
+				keRows = append(keRows, keAnalysisRow{
+					Key: o.Key, Size: o.Size, ETag: o.ETag, SHA256: sha,
+					OutputKey: row.Part.OutputKey, OutputSize: row.Part.OutputSize,
+					ProofSHA256: row.Hour.ProofSHA256,
+					Ordinal: row.Ordinal, ProofCount: row.Count,
+					Reason: reason,
+				})
+				_, err := fmt.Fprintf(cw, "%s\t%d\t%s\t%s\n", o.Key, o.Size, c, reason)
+				return err
+			}
+		}
 		if c.deletes() {
 			sum.Delete.add(o.Size)
 			rows = append(rows, manifestRow{Key: o.Key, Size: o.Size, ETag: o.ETag, MTime: o.MTime,
@@ -164,6 +223,15 @@ func runPlan(args []string) error {
 		return err
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	// The KE raw cover analysis is written beside the plan, never into it. A
+	// reviewer reads it to see the exact candidates and their proof; delete
+	// refuses any manifest naming the class, and the plan's manifest holds none.
+	if len(keRows) > 0 {
+		sort.Slice(keRows, func(i, j int) bool { return keRows[i].Key < keRows[j].Key })
+		if err := writeKEAnalysis(filepath.Join(*out, "ke-cover-analysis.jsonl"), keRows); err != nil {
+			return err
+		}
+	}
 	if sum.ManifestSHA256, err = writeManifest(filepath.Join(*out, "delete-manifest.jsonl"), rows); err != nil {
 		return err
 	}

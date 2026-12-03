@@ -193,6 +193,17 @@ func runDelete(ctx context.Context, args []string) error {
 	if *limit > total {
 		return fmt.Errorf("--limit %d is larger than the manifest's %d rows", *limit, total)
 	}
+	// The KE identity preflight runs here, before the object store is opened, so a
+	// manifest naming a Keep Everything identity - by its class label OR by the
+	// key's own catalogued stream, even when mislabeled as an ordinary class -
+	// refuses with no store constructed, no HEAD, no DELETE and no intent.
+	r, err := files.loadWith(in)
+	if err != nil {
+		return err
+	}
+	if err := adm.kePreflight(manifestFile, r); err != nil {
+		return err
+	}
 	adm.maxAge = *nasMaxAge
 	if err := adm.checkNASFresh(manifestFile, started, *nasMaxAge); err != nil {
 		return err
@@ -204,10 +215,6 @@ func runDelete(ctx context.Context, args []string) error {
 		return err
 	}
 	st, err := newObjectStore()
-	if err != nil {
-		return err
-	}
-	r, err := files.loadWith(in)
 	if err != nil {
 		return err
 	}
@@ -247,6 +254,13 @@ func runDelete(ctx context.Context, args []string) error {
 // planRows counts a manifest's rows and refuses, before any wire call, a
 // duplicate key or a key outside every allowed prefix: neither can come from a
 // plan reviewed with these same inputs.
+//
+// It also refuses the planning-only KE raw cover class here, at delete's first
+// read of the manifest and before any durable intent or ledger write. The class
+// has no execution machinery and no flag or acknowledgement can enable one, so a
+// manifest naming a KE raw is refused outright: not by a rule, not by a promise,
+// and not by a caller-supplied hash. A mixed manifest refuses as a whole, and so
+// does a KE row that would have fallen in a later batch.
 func planRows(manifest sourceFile, adm *admission) (int, error) {
 	seen := map[string]bool{}
 	n := 0
@@ -257,6 +271,12 @@ func planRows(manifest sourceFile, adm *admission) (int, error) {
 		}
 		if row.Key == "" {
 			return errors.New("empty manifest key")
+		}
+		// The label check runs here because rules are not loaded yet; the full
+		// identity check runs in adm.kePreflight immediately after, before the
+		// store is opened.
+		if row.Class == keRawCoverClass {
+			return fmt.Errorf("%s: %s", errKERawCoverPlanningOnly, row.Key)
 		}
 		if seen[row.Key] {
 			return fmt.Errorf("duplicate manifest key %q", row.Key)
