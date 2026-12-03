@@ -72,6 +72,44 @@ file per local hour comes out, and real gaps stay separate files.
 Single clips are never uploaded: they stay as raw. A part that fails its
 proof is not staged, and its members stay raw (receipt status `partial`).
 
+
+## Exact local canary (separate approval)
+
+The ordinary batch path is unchanged. For one explicitly approved Sunny unit,
+`plan --recordings 407 --order given --unit ID` emits its exact canonical
+`unit_sha256`, ordered source `clip_ids` and the complete unit. Planning reads
+live catalog and proof lineage and may update the local lineage cache; isolate
+that cache and other state copies when performing read-only incident validation.
+Approval must bind the initial first joinable unit and its digest, not a
+replacement digest obtained after a refusal.
+
+Only after the separate incident review, approved pinned Sunny/Jelly release,
+instrument checks and human HALT clearance, the exact canary invocation is:
+
+```
+python3 -I infra/ke-archive/ke_archive.py run --recordings 407 --order given --units 1 \
+  --canary-unit APPROVED_ID --canary-unit-sha256 APPROVED_SHA256
+```
+
+The existing run lock is held while replanning and matching the first joinable
+unit and digest. The canary requires the registered Sunny Mac instrument, one
+recording and one unit, no workers or build-only mode. It writes no other
+raw-only receipts, prewarms no other unit, and never enters the batch loop.
+A unit can still produce several parts; review its input and maximum part
+count first. Before any upload every part must pass its normal proof, fit one
+PUT, identify the approved ordered source groups, and have an absent media
+and proof key. A newly created media and a newly created proof must each
+return their exact verified receipt. An existing key at preflight, or a
+verified existing/412 result at staging, halts before proof/receipt adoption;
+if its read-back instead fails transiently, no adoption occurs either. A
+failed part or source refusal writes no unit receipt or index entry. A
+transient during unit work exits 75 and may have left a journaled orphan; do
+not automatically rerun. Refusal exits 1, contradiction latches
+HALT and exits 2, and only an exact staged unit receipt exits 0. Reconcile
+any orphan separately, never adopt it. Every further unit requires separate
+approval; this mode does not clear HALT or grant publication, registration,
+survivor or deletion eligibility.
+
 ## Pins
 
 `pins.py` holds the SHA-256 of every shipped file that runs: continuity_join

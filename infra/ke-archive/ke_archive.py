@@ -32,6 +32,7 @@ import http.client
 import io
 import queue
 import json
+import re
 import os
 import shlex
 import shutil
@@ -149,7 +150,7 @@ class Transient(Exception):
 
 
 class Refused(Exception):
-    """A deterministic refusal recorded in the unit's receipt."""
+    """A deterministic refusal recorded in the unit's receipt, except an exact canary stops without one."""
 
 
 # ---- Jelly: read-only SQL and R2 ------------------------------------------------
@@ -464,7 +465,7 @@ def journal(row: dict) -> None:
 
 
 def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: str, tools: dict, seconds: dict,
-           dry: Path | None = None):
+           dry: Path | None = None, *, exact: bool = False):
     """Re-check admission, stage every proved part with its proof, write the receipt. None: replan next cycle.
 
     built: [{members, verify, size_bytes, sha256, md5, ...}]; stage_part(part, key) stages the media
@@ -481,6 +482,22 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
                                         instrument=instrument), dry)
     if not still_eligible(unit):
         return None
+    if exact:
+        # All parts must be eligible before the first create. No partial or
+        # zero-part canary receipt, and no reuse of an existing media or proof.
+        if not built or any(p['verify']['ok'] is not True or not 0 < p['size_bytes'] <= r2.MAX_PUT for p in built):
+            raise Refused('canary requires at least one fully verified part and no refused parts')
+        if ([i for g in gs for i in g] != [c['clip_id'] for c in unit['clips']] or
+                [p['members'] for p in built] != [g for g in gs if len(g) > 1]):
+            raise Halt('canary built membership differs from its exact unit')
+        if len({p['sha256'] for p in built}) != len(built):
+            raise Halt('canary has duplicate part keys')
+        if HALT.exists():
+            raise Halt('HALT appeared while this unit was running')
+        for p in built:
+            for key in (f'{r2.PREFIX}objects/{p["sha256"]}.mp4', f'{r2.PREFIX}proofs/{p["sha256"]}.json'):
+                if jelly_head(key) is not None:
+                    raise Halt(f'canary requires a new object, already exists: {key}')
     by_id = {c['clip_id']: c for c in unit['clips']}
     started = time.time()
     parts = []
@@ -497,29 +514,42 @@ def finish(unit: dict, seams: list, gs: list, built: list, stage_part, release: 
         journal(dict(state='putting', unit_id=unit['unit_id'], key=key, sha256=p['sha256'], clip_ids=p['members'],
                      size_bytes=p['size_bytes'], md5_etag=p['md5']))
         media = stage_part(p, key)
+        if exact and media.get('created') is not True:
+            raise Halt(f'canary media was not newly created: {key}')
         journal(dict(state='staged', unit_id=unit['unit_id'], key=key, sha256=p['sha256']))
+        if exact and HALT.exists():
+            raise Halt('HALT appeared before canary proof staging')
         with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
             json.dump(part_proof(unit, [by_id[i] for i in p['members']], seams, obj, p['verify'], release, tools, instrument), f,
                       indent=1, sort_keys=True)
             f.write('\n')
             f.flush()
-            proof_obj = stage(f'{r2.PREFIX}proofs/{p["sha256"]}.json', f.name, 'application/json')
+            proof_key = f'{r2.PREFIX}proofs/{p["sha256"]}.json'
+            proof_obj = stage(proof_key, f.name, 'application/json')
+            if exact and proof_obj.get('created') is not True:
+                raise Halt(f'canary proof was not newly created: {proof_key}')
         parts.append(dict(members=p['members'], built=True, verify=p['verify'], object=media, proof=proof_obj))
+    if exact and HALT.exists():
+        raise Halt('HALT appeared before canary receipt')
     return write_receipt(unit, dict(
         status='partial' if any(not p['built'] for p in parts) else 'staged', seams=seams, parts=parts,
         singletons=[g[0] for g in gs if len(g) == 1], staged_bytes=sum(p['object']['size_bytes'] for p in parts if p['built']),
         seconds=dict(seconds, stage=round(time.time() - started)), release=release, tools=tools, instrument=instrument))
 
 
-def process(cj, classifier, unit: dict, release: str) -> Path | None:
+def process(cj, classifier, unit: dict, release: str, *, exact: bool = False) -> Path | None:
     """Home path: everything on this machine, sources and staging through the Jelly relay."""
     started = time.time()
     if not unit['candidate_seams']:
+        if exact:
+            raise Refused('canary unit has no candidate seam')
         return raw_receipt(unit, release)
     try:
         identity = worker.tools(cj)  # this machine must be a registered instrument before anything is fetched
     except worker.Failure as f:
         raise Halt(f'this machine: {f.code}') from None
+    if exact and identity['instrument'] != instruments.Instrument.MAC_HOMEBREW_9_0_2_1.value:
+        raise Halt('exact local canary requires the registered Sunny Mac instrument')
     work = tempfile.mkdtemp(prefix='ke-archive-')
     try:
         clips = unit['clips']
@@ -528,12 +558,14 @@ def process(cj, classifier, unit: dict, release: str) -> Path | None:
             with ThreadPoolExecutor(FETCH_WORKERS) as pool:
                 list(pool.map(lambda c: fetch(c, paths[c['clip_id']]), clips))
         except Refused as e:
+            if exact:
+                raise
             return refused_receipt(unit, str(e), release, started)
         fetched = time.time()
         seams, gs, built, seconds = worker.build_unit(cj, classifier, str(E5WIN), clips, paths, work)
         parts = [dict(members=g, verify=v, path=out, **worker.file_identity(out)) for g, out, v in built]
         return finish(unit, seams, gs, parts, lambda p, key: stage(key, p['path'], 'video/mp4'), release,
-                      identity, dict(seconds, fetch=round(fetched - started)))
+                      identity, dict(seconds, fetch=round(fetched - started)), exact=exact)
     finally:
         shutil.rmtree(work)
 
@@ -778,7 +810,51 @@ def halt(reason: str) -> None:
     print(f'HALT: {reason}', flush=True)
 
 
+def unit_sha256(unit: dict) -> str:
+    """Canonical digest of the complete planned unit, including ordered source IDs and identities."""
+    return hashlib.sha256(json.dumps(unit, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def canary_requested(a) -> bool:
+    unit_id, digest = getattr(a, 'canary_unit', None), getattr(a, 'canary_unit_sha256', None)
+    if unit_id is None and digest is None:
+        return False
+    if not unit_id or not digest or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise SystemExit('exact canary requires --canary-unit and --canary-unit-sha256 (64 lowercase hex)')
+    if a.worker or a.build_only or a.units != 1 or len(a.recordings) != 1:
+        raise SystemExit('exact canary requires one local recording, --units 1, no --worker or --build-only')
+    return True
+
+
+def run_canary(cj, classifier, unit: dict, release: str) -> int:
+    """Exactly one approved joinable home unit, never the normal receipt/warm-up/batch loop."""
+    try:
+        if HALT.exists():
+            raise Halt('HALT appeared before canary work')
+        if not storage_ok():
+            raise Transient('storage check failed')
+        path = process(cj, classifier, unit, release, exact=True)
+        if path is None:
+            raise Refused('canary unit no longer eligible')
+        receipt = json.loads(path.read_text())
+        if (receipt.get('status') != 'staged' or not receipt.get('staged_bytes') or
+                unit_sha256(receipt['unit']) != unit_sha256(unit)):
+            raise Halt('canary did not produce its exact staged receipt')
+    except Refused as e:
+        print(f'{unit["unit_id"]}: canary refused: {e}', flush=True)
+        return 1
+    except Transient as e:
+        print(f'{unit["unit_id"]}: canary transient: {e}', flush=True)
+        return 75
+    except Halt as e:
+        halt(f'{unit["unit_id"]}: {e}')
+        return 2
+    print(f'{unit["unit_id"]}: canary staged {receipt["staged_bytes"]} B; one unit complete', flush=True)
+    return 0
+
+
 def cmd_run(a) -> int:
+    exact = canary_requested(a)
     lock = exclusive()  # noqa: F841 (held until exit)
     release = (pins.ROOT / 'REVISION').read_text().strip()
     if pins.mismatches():
@@ -810,9 +886,12 @@ def cmd_run(a) -> int:
     else:
         cj, runner = pins.load()
         try:
-            print(f'this machine: {worker.tools(cj)["instrument"]}', flush=True)  # every unit start checks again
+            instrument = worker.tools(cj)['instrument']
+            print(f'this machine: {instrument}', flush=True)  # every unit start checks again
         except worker.Failure as f:
             raise SystemExit(f'this machine: {f.code}') from None
+        if exact and instrument != instruments.Instrument.MAC_HOMEBREW_9_0_2_1.value:
+            raise SystemExit('exact local canary requires the registered Sunny Mac instrument')
         classifier = e5.Classifier(runner)
 
         def run_unit(unit):
@@ -822,6 +901,13 @@ def cmd_run(a) -> int:
         slots = UNIT_WORKERS
     units = ordered(plan(a.recordings), a.recordings, a.order)
     joinable = [u for u in units if u['candidate_seams']][:a.units]
+    if exact:
+        # The run lock is held. Never disclose a replacement approval digest
+        # on mismatch, and never enter the normal raw-receipt or warm-up loop.
+        if (not joinable or joinable[0]['unit_id'] != a.canary_unit or
+                unit_sha256(joinable[0]) != a.canary_unit_sha256):
+            raise SystemExit('exact canary does not match the first live joinable unit; new plan and approval required')
+        return run_canary(cj, classifier, joinable[0], release)
     print(f'plan: {len(units)} units, {sum(u["candidate_seams"] > 0 for u in units)} with joinable seams', flush=True)
     for unit in units if not dry else ():
         if not unit['candidate_seams']:
@@ -918,6 +1004,15 @@ def cmd_guard(a) -> int:
 
 def cmd_plan(a) -> int:
     units = ordered(plan(a.recordings), a.recordings, a.order)
+    if getattr(a, 'unit', None) is not None:
+        matches = [u for u in units if u['candidate_seams'] and u['unit_id'] == a.unit]
+        if len(matches) != 1:
+            raise SystemExit('not exactly one planned joinable unit with that ID')
+        unit = matches[0]
+        json.dump(dict(unit_id=unit['unit_id'], unit_sha256=unit_sha256(unit),
+                       clip_ids=[c['clip_id'] for c in unit['clips']], unit=unit), sys.stdout)
+        print()
+        return 0
     by = {}
     for u in units:
         s = by.setdefault(u['recording_id'], [0, 0, 0, 0])
@@ -974,6 +1069,7 @@ def main(argv=None) -> int:
                        help='largest: most joinable bytes first; given: as listed')
     p = sub.add_parser('plan')
     p.add_argument('--json', action='store_true')
+    p.add_argument('--unit', metavar='ID', help='exact joinable unit and approval digest as JSON')
     scope(p)
     p.set_defaults(fn=cmd_plan)
     p = sub.add_parser('run')
@@ -983,6 +1079,8 @@ def main(argv=None) -> int:
                    help='droplet worker (repeatable); none runs the home path on this machine')
     p.add_argument('--build-only', action='store_true',
                    help='fetch, decide, build and prove on the workers; stage nothing, receipts under dry/ only')
+    p.add_argument('--canary-unit', metavar='ID', help='exact first joinable local unit approved for one canary')
+    p.add_argument('--canary-unit-sha256', metavar='SHA256', help='approved complete unit digest from plan --unit')
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser('guard')
     p.add_argument('--worker', required=True, metavar='HOST')
