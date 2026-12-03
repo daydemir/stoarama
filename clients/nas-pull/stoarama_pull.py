@@ -1660,7 +1660,7 @@ class Inventory:
             return generation, started_at
         return None
 
-    def _linked_scan_row_is_current(self, clip, generation, scan_pass, path, sidecar_evidence, pending=None, directory_fd=None, observation_cutoff=None):
+    def _linked_scan_row_is_current(self, clip, generation, scan_pass, path, sidecar_evidence, pending=None, directory_fd=None, observation_cutoff=None, reuse_generation=None):
         # NAS I/O must never hold the receipt journal mutex.
         query = """SELECT recording_id,relative_path,size_bytes,sha256,state,file_mtime_ns,seen_generation,
                           file_ctime_ns,file_inode,file_device,sidecar_relative_path,sidecar_size_bytes,sidecar_sha256,
@@ -1674,7 +1674,7 @@ class Inventory:
         different_generation = row[6] != generation
         if different_generation:
             if (row[4] != "present" or not re.fullmatch(r"[0-9a-f]{64}", row[3])
-                    or row[13] <= 0 or row[14] <= row[13]):
+                    or (row[6] != reuse_generation and (row[13] <= 0 or row[14] <= row[13]))):
                 return False
             try:
                 verified = parse_certification_timestamp(row[15], "inventory verified_at")
@@ -1848,7 +1848,7 @@ class Inventory:
             return self._full_scan_locked(cfg, stop_event)
 
     def _scan_directory_files(self, cfg, stop_event, generation, started_at, scan_pass,
-                              paths, known_paths, progress, pending, require_visit, directory_fd):
+                              paths, known_paths, progress, pending, require_visit, directory_fd, reuse_generation):
         scanned, skipped, skip_reasons = progress
         for sidecar in paths:
             if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
@@ -1888,7 +1888,7 @@ class Inventory:
                     self._upsert(clip, "mismatch", None, 0, generation, pending=file_pending,
                                  scan_pass=scan_pass, sidecar_evidence=sidecar_evidence, observation_cutoff=observed_at)
                 elif not inventory_paced_read(stop_event, self._linked_scan_row_is_current, clip, generation, scan_pass,
-                                             path, sidecar_evidence, file_pending, directory_fd, observed_at):
+                                             path, sidecar_evidence, file_pending, directory_fd, observed_at, reuse_generation):
                     if stat is not None:
                         try:
                             actual_size, actual_sha, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True, directory_fd=directory_fd)
@@ -1949,10 +1949,7 @@ class Inventory:
                 self._commit_scan_batch((scanned, skipped, skip_reasons), pending)
                 return None
             try:
-                if (path.name.endswith(".stoarama.json")
-                        or re.fullmatch(r".+\.part-\d+", path.name)
-                        or re.fullmatch(r"\..+\.r2-copy(?:-sidecar)?-[1-9][0-9]*\.part", path.name)
-                        or re.fullmatch(r"\..+\.invalid-\d+-\d+", path.name)):
+                if path.name.endswith(".stoarama.json") or inventory_private_name(path.name):
                     continue
                 relative = str(path.relative_to(cfg.output_dir))
                 if scan_pass + "/" + relative in known_paths:
@@ -2034,11 +2031,13 @@ class Inventory:
             meta = {"scan_pass_started_at": pass_started_at,
                     "scan_checkpoint": generation + ":" + pass_started_at,
                     "scan_rows_visited": "0", "scan_rows_skipped": "0", "scan_skip_reasons": "{}"}
+            reuse_generation = values.get("scan_reuse_generation", "") if checkpointed else ""
             if not checkpointed:
                 # A legacy pass may have consumed the old generation's dirty
                 # tokens under a live envelope. Re-observe into a fresh G;
                 # exact file fingerprints still reuse their payload hashes.
                 if resumed is not None and not root_changed:
+                    reuse_generation = resumed[0]
                     started_at = pass_started_at
                     generation = "scan-%s-%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), os.urandom(4).hex())
                     meta["scan_checkpoint"] = generation + ":" + pass_started_at
@@ -2048,7 +2047,8 @@ class Inventory:
                 meta.update({"generation": generation, "scan_started_at": started_at, "scan_completed_at": "",
                              "digest": "", "dataset_schema": INVENTORY_DATASET_SCHEMA,
                              "root_exclusions": json.dumps(INVENTORY_ROOT_EXCLUSIONS, separators=(",", ":")),
-                             "scan_root_identity": root_key, "scan_walk_started_at": walk_started_at})
+                             "scan_root_identity": root_key, "scan_walk_started_at": walk_started_at,
+                             "scan_reuse_generation": reuse_generation})
             else:
                 walk_started_at = values["scan_walk_started_at"]
                 done = self.db.execute("SELECT count(*) FROM inventory_scan_dirs WHERE visit<>''").fetchone()[0]
@@ -2131,7 +2131,7 @@ class Inventory:
                     visit = os.urandom(16).hex()
                     before_skips = progress[1]
                     result = self._scan_directory_files(cfg, stop_event, generation, started_at, visit,
-                                                       paths, known_paths, progress, pending, require_visit, descriptor)
+                                                       paths, known_paths, progress, pending, require_visit, descriptor, reuse_generation)
                     if result is None:
                         return
                     progress = result
@@ -2237,7 +2237,7 @@ class Inventory:
                 "generation": generation, "scan_started_at": started_at,
                 "scan_completed_at": completed_at, "digest": digest,
                 "clips": str(clips), "bytes": str(total_bytes), "mismatches": str(mismatches),
-                "unmatched": str(unmatched),
+                "unmatched": str(unmatched), "scan_reuse_generation": "",
             }
             self._commit_scan_batch(pending=[
                 ("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", item)
@@ -20592,6 +20592,10 @@ def inventory_sidecar_bytes(path, descriptor):
     return body, observed
 
 
+def inventory_private_name(name):
+    return re.fullmatch(r".+\.part-\d+|\..+\.r2-copy(?:-sidecar)?-[1-9][0-9]*\.part|\..+\.invalid-\d+-\d+", name) is not None
+
+
 def inventory_scan_directory(root, relative, descriptor):
     if descriptor is None:
         return [], [], "absent"
@@ -20602,7 +20606,16 @@ def inventory_scan_directory(root, relative, descriptor):
     with os.scandir(descriptor) as entries:
         for entry in sorted(entries, key=lambda entry: os.fsencode(entry.name)):
             name = entry.name
-            st = entry.stat(follow_symlinks=False)
+            if inventory_private_name(name) and not entry.is_dir(follow_symlinks=False):
+                continue  # Copy scratch is not dataset content, even during rename/unlink.
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                # New copy can finish while scandir entries are being examined.
+                # A vanished sidecar or directory remains an incomplete visit.
+                if name.endswith(".stoarama.json") or entry.is_dir(follow_symlinks=False):
+                    raise
+                continue
             directory = stat_module.S_ISDIR(st.st_mode)
             if not relative and inventory_raw_root_excluded(name, directory):
                 continue

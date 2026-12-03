@@ -551,6 +551,33 @@ class InventoryScanResumeTests(unittest.TestCase):
         self.assertEqual(self.inventory.db.execute("SELECT count(*) FROM unmatched_files").fetchone()[0], 0)
         self.assertTrue(files[0].exists())
 
+    def test_copy_scratch_removed_between_scandir_and_entry_stat_does_not_wedge(self):
+        path = self.clip(1, "a/clip.mp4")
+        self.clip(2, "b/clip.mp4")
+        scratch = path.parent / ".new.mp4.r2-copy-17.part"
+        notes = path.parent / "notes.txt"
+        scratch.write_bytes(b"partial")
+        notes.write_bytes(b"notes")
+        real_scandir = os.scandir
+        class Snapshot:
+            def __init__(self, value):
+                self.value = value
+            def __enter__(self):
+                with real_scandir(self.value) as entries:
+                    result = list(entries)
+                if isinstance(self.value, int) and os.fstat(self.value).st_ino == path.parent.stat().st_ino and scratch.exists():
+                    scratch.unlink()
+                    notes.unlink()
+                return result
+            def __exit__(self, *exc):
+                pass
+        with mock.patch.object(pull.os, "scandir", side_effect=Snapshot):
+            self.inventory.full_scan(self.cfg, threading.Event())
+        self.assertFalse(scratch.exists() or notes.exists())
+        self.assertEqual(len(self.completed()), 1)
+        self.assertEqual(self.states(), {1: "present", 2: "present"})
+        self.assertEqual(self.inventory.db.execute("SELECT count(*) FROM unmatched_files").fetchone()[0], 0)
+
     def test_replaced_sidecar_cannot_override_newer_live_receipt(self):
         path = self.clip(1, "a/clip.mp4")
         self.clip(2, "b/clip.mp4")
