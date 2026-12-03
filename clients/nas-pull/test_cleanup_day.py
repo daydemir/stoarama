@@ -128,8 +128,15 @@ class DayCleanupTests(unittest.TestCase):
 
     def test_reviewed_recovery_replays_exact_401_receipt_before_any_permit(self):
         prior = self.seed_rejected_receipt()
+        expected = pull.cleanup_day_journal(self.inventory, None)
         with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION):
+            # Before this boot's confirmed heartbeat and stable install there
+            # must be no request, nor a second definitive rejection.
             self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            self.assertEqual(self.sent, [])
+            self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
+            self.assertEqual(sum(row["event"] == "day_receipt_rejected" for row in self.ledger()), 1)
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
         self.assertEqual(self.receipts(), [prior])
         self.assertEqual([path for path, _ in self.sent], [pull.CLEANUP_DAY_RECEIPT_PATH, pull.CLEANUP_DAY_PERMIT_PATH])
         self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
@@ -141,11 +148,11 @@ class DayCleanupTests(unittest.TestCase):
             for error in (pull.urllib.error.HTTPError("fixture", 503, "unavailable", {}, None), KeyboardInterrupt()):
                 with mock.patch.object(pull, "cleanup_api_retry", side_effect=error) as request:
                     with self.assertRaises(type(error)):
-                        pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                        pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
                     request.assert_called_once_with(self.cfg, pull.CLEANUP_DAY_RECEIPT_PATH, prior)
                 self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
                 self.assertEqual(sum(row["event"] == "day_receipt_rejected" for row in self.ledger()), 1)
-            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event()))
+            self.assertFalse(pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True))
         self.assertEqual(self.receipts(), [prior])
         self.assertEqual(pull.cleanup_day_journal(self.inventory, None), [])
 
@@ -156,7 +163,7 @@ class DayCleanupTests(unittest.TestCase):
                 pull, "cleanup_api_retry", side_effect=pull.urllib.error.HTTPError("fixture", 409, "mismatch", {}, None)) as request:
             for _ in range(2):
                 with self.assertRaises(pull.CleanupResponseError):
-                    pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                    pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
                 self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
             request.assert_called_once_with(self.cfg, pull.CLEANUP_DAY_RECEIPT_PATH, prior)
         self.assertEqual(sum(row["event"] == "day_receipt_rejected" for row in self.ledger()), 2)
@@ -167,7 +174,7 @@ class DayCleanupTests(unittest.TestCase):
         with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION), mock.patch.object(
                 pull, "cleanup_api_retry") as request:
             with self.assertRaises(pull.CleanupResponseError):
-                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
             request.assert_not_called()
         self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
 
@@ -177,7 +184,7 @@ class DayCleanupTests(unittest.TestCase):
         with mock.patch.object(pull, "CLIENT_VERSION", pull.RANGE_RESUME_CLIENT_VERSION), mock.patch.object(
                 pull, "cleanup_api_retry") as request:
             with self.assertRaises(pull.CleanupResponseError):
-                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
             request.assert_not_called()
         # A torn ledger cannot establish the exactly-one-rejection gate.
         with open(self.cfg.state_dir / pull.CLEANUP_LEDGER_NAME, "ab") as stream:
@@ -185,7 +192,7 @@ class DayCleanupTests(unittest.TestCase):
         with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION), mock.patch.object(
                 pull, "cleanup_api_retry") as request:
             with self.assertRaises(pull.CleanupResponseError):
-                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event())
+                pull.cleanup_day_cycle(self.cfg, self.inventory, threading.Event(), recovery_ready=True)
             request.assert_not_called()
         self.assertEqual(pull.cleanup_day_journal(self.inventory, None), expected)
 

@@ -19937,7 +19937,7 @@ def cleanup_day_rejection_evidence(path, identity, unit_id, attempt):
             if file_identity(os.fstat(stream.fileno())) != identity or file_identity(os.lstat(path)) != identity:
                 return None, None
         return count, status
-    except (OSError, ValueError, UnicodeError):
+    except (ValueError, UnicodeError):
         return None, None
     finally:
         if descriptor is not None:
@@ -19960,8 +19960,12 @@ def cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
             count, status = cleanup_day_rejection_evidence(path, file_identity(os.lstat(path)), unit_id, receipt["attempt"])
     except (OSError, ValueError, TypeError):
         return False
-    log("WARN", "NAS day unit %d attempt %d retained rejected receipt ledger_count=%s http_status=%s" %
-        (unit_id, receipt["attempt"], count, status))
+    outcome = receipt.get("outcome")
+    outcome = outcome if outcome in ("deleted", "partial", "refused") else "unknown"
+    counts = {key: receipt[key] for key in ("media_files", "media_bytes", "sidecar_files", "sidecar_bytes", "remaining_files")
+              if type(receipt.get(key)) is int and receipt[key] >= 0}
+    log("WARN", "NAS day unit %d attempt %d retained rejected receipt ledger_count=%s http_status=%s outcome=%s counts=%s" %
+        (unit_id, receipt["attempt"], count, status, outcome, json.dumps(counts, sort_keys=True)))
     if count != 1 or status != 401:
         return False
     # A second definitive rejection appends another ledger event. A transient
@@ -19971,12 +19975,12 @@ def cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
     return True
 
 
-def cleanup_day_replay(cfg, inventory):
+def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
     """Resend durable receipts and preserve interrupted intents for reconciliation."""
     unresolved = []
     for unit_id, phase, body in cleanup_day_journal(inventory, None):
         if phase == "rejected":
-            if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
+            if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and recovery_ready and cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
                 continue
             raise CleanupResponseError("NAS day unit %d has an unacknowledged rejected receipt; reconcile before retry" % unit_id)
         if phase != "receipt":
@@ -20084,10 +20088,17 @@ def cleanup_day_valid_scope(permit):
             and all(map(cleanup_day_valid_entry, entries)))
 
 
-def cleanup_day_cycle(cfg, inventory, stop_event):
+def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
     """Replay day receipts, then run at most one day permit. True when a unit ran."""
+    if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and not recovery_ready:
+        # A candidate may start its cleanup worker before its first heartbeat
+        # has bound the new release. Do not spend the one replay on that 403.
+        return False
     timings = {}
-    cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory)
+    if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION:
+        cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory, recovery_ready=True)
+    else:
+        cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory)
     if cfg.dry_run or stop_event.is_set():
         return False
     response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH, {"client_version": CLIENT_VERSION})
@@ -20105,7 +20116,7 @@ def cleanup_day_cycle(cfg, inventory, stop_event):
     return True
 
 
-def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verification_only=False):
+def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verification_only=False, recovery_ready=None):
     wait = 15
     v2_after = 0.0
     api = None
@@ -20117,11 +20128,13 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
                 day_completed = False
-                if CLIENT_VERSION in FAST_COPY_VERSIONS:
+                ready = (CLIENT_VERSION != RECEIPT_RECOVERY_CLIENT_VERSION or
+                         recovery_ready is not None and recovery_ready())
+                if ready and CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
                         if verification_only and CLIENT_VERSION not in NAS_LIVE_WINDOW_DAY_VERSIONS:
                             cleanup_day_replay(cfg, inventory)
-                        elif cleanup_day_cycle(cfg, inventory, stop_event):
+                        elif cleanup_day_cycle(cfg, inventory, stop_event, recovery_ready=ready):
                             if not verification_only:
                                 wait = 0
                                 continue
@@ -54378,7 +54391,9 @@ def run(cfg):
         # Per-file work stays verification-only. Only the live-window release
         # also polls for an independently permitted directory-day.
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
-                                          kwargs={"verification_only": True}, daemon=True)
+                                          kwargs={"verification_only": True,
+                                                  "recovery_ready": lambda: runtime.heartbeat_succeeded and runtime.stable_marked},
+                                          daemon=True)
         cleanup_worker.start()
     stitch_worker = None
     if not cfg.dry_run:

@@ -131,8 +131,10 @@ token or counts. The server accepts that prior declared version only on the
 receipt route under the current reviewed recovery release and still checks the
 exact connection, token hash, attempt, state and duplicate/contradiction rules.
 The local rejected phase persists through transport failure or interruption;
-a second definitive rejection retains the latch. No new day permit is fetched
-before the retained receipt is acknowledged. A counts-only partial still
+a second definitive rejection retains the latch. Recovery day work waits
+for this boot's successful heartbeat and stable install so a pre-heartbeat
+403 cannot consume the replay. No new day permit is fetched before the
+retained receipt is acknowledged. A counts-only partial still
 halts the existing lane for reconciliation, and no R2 deletion is authorized.
 
 The NAS writes a no-follow resumable private partial, checks each range's

@@ -602,6 +602,21 @@ class CleanupTests(unittest.TestCase):
         day.assert_not_called()
         v1.assert_not_called()
 
+    def test_recovery_day_loop_waits_for_confirmed_boot_without_blocking_verification(self):
+        stop = mock.Mock()
+        stop.wait.side_effect = [False, False, True]
+        ready = mock.Mock(side_effect=[False, True])
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.RECEIPT_RECOVERY_CLIENT_VERSION), \
+                mock.patch.object(pull, "CleanupBatchAPI"), \
+                mock.patch.object(pull, "cleanup_day_cycle", return_value=False) as day, \
+                mock.patch.object(pull, "cleanup_replay_receipts"), \
+                mock.patch.object(pull, "cleanup_batch_v2", return_value=120) as verify, \
+                mock.patch.object(pull, "restore_wait", return_value=120):
+            pull.cleanup_loop(self.cfg, self.inventory, stop, verification_only=True, recovery_ready=ready)
+        day.assert_called_once_with(self.cfg, self.inventory, stop, recovery_ready=True)
+        self.assertEqual(verify.call_count, 2)
+        self.assertTrue(all(call.kwargs["dry_run_only"] for call in verify.call_args_list))
+
     def test_verification_only_worker_rejects_whole_lease_before_processing(self):
         dry = dict(self.task)
         for reply in (
