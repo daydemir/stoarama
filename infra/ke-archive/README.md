@@ -124,7 +124,8 @@ in nyc1 (`worker.py`). A droplet holds no R2 or database credential.
    byte reached under the same signed If-Match (at most three GETs, before the
    capability expires; never another PUT). All responses must carry the exact
    ETag, Content-Length and, for a resume, 206 and the exact Content-Range.
-   Only the full expected size and SHA-256 plus Jelly's independent HEAD allow
+   Any returned SHA-256 checksum or metadata header must also match the
+   expected object. Only the full expected size and SHA-256 plus Jelly's independent HEAD allow
    staging. Short reads exhausted within that budget or server/network failures
    are transient, with no proof or receipt for the failed part. Wrong response
    shape, full-length wrong digest, a non-5xx read-back refusal or a contradictory

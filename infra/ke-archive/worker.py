@@ -21,6 +21,7 @@ still contains a URL or signature is replaced by the failure `url_leak`.
 """
 from __future__ import annotations
 
+import base64
 import datetime
 import enum
 import fcntl
@@ -156,6 +157,8 @@ def exact_read(cap: dict, size: int, sha: str, sink, kind: ReadKind, attempts: i
     """
     h, n, history = hashlib.sha256(), 0, []
     staged = kind is ReadKind.READBACK
+    identity_headers = {'x-amz-checksum-sha256': base64.b64encode(bytes.fromhex(sha)).decode(),
+                        'x-amz-meta-sha256': sha} if staged else {}
     for attempt in range(1, attempts + 1):
         if staged and time.monotonic() + 1 >= deadline:
             break
@@ -213,6 +216,12 @@ def exact_read(cap: dict, size: int, sha: str, sink, kind: ReadKind, attempts: i
             if staged and (declared != size - n or response_etag != etag or r.getheader('Transfer-Encoding') is not None
                            or (not n and r.getheader('Content-Range') is not None)):
                 fail('readback_mismatch')
+            # These object-level headers are optional; when returned they may
+            # not contradict the exact object, including on a resumed GET.
+            for header, expected in identity_headers.items():
+                found = r.getheader(header)
+                if found is not None and found != expected:
+                    fail('readback_mismatch', f'{header}_contradiction')
             for block in chunks(r):
                 if staged:
                     received += len(block)

@@ -674,6 +674,9 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         rng = self.headers.get('range')
+        # Record the request before responding: a client may reject headers
+        # and close without reading anything, before the server writes its body.
+        self.ranges.append(rng)
         start = int(rng.removeprefix('bytes=').rstrip('-')) if rng else 0
         body = obj['body'][start:]
         # Faults are response-only: the stored object and its signed guard stay intact.
@@ -683,7 +686,6 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
             headers['Content-Range'] = f'bytes {start}-{len(obj["body"]) - 1}/{len(obj["body"])}'
         fault = self.replies.pop(0) if self.replies else {}
         if fault.get('malformed'):
-            self.ranges.append(rng)
             self.wfile.write(b'not an HTTP response\r\n\r\n')
             self.close_connection = True
             return
@@ -691,6 +693,8 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
             status = fault.get('status', status)
             headers.update(fault.get('headers', {}))
             body = fault.get('body', body)
+        cuts = obj.setdefault('cuts', [])  # select this response before a client can reject its headers
+        body = body[:cuts.pop(0)] if cuts else body
         self.send_response(status)
         for name, value in headers.items():
             if value is not None:
@@ -698,9 +702,7 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
         if fault.get('malformed_header'):
             self._headers_buffer.append(b'not a valid header\r\n')
         self.end_headers()
-        cuts = obj.setdefault('cuts', [])  # a cold R2 read: the connection drops after this many bytes
-        self.ranges.append(rng)
-        self.wfile.write(body[:cuts.pop(0)] if cuts else body)
+        self.wfile.write(body)
         if fault.get('reset'):
             # TCP RST, not an orderly HTTP-body EOF.
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
@@ -1020,6 +1022,28 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(len(r['readback_failure']['attempts']), 2)
                 self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'])
                 self.assertEqual(r['readback_failure']['attempts'][-1]['received_bytes'], 100)
+
+    def test_stage_rejects_optional_checksum_or_metadata_contradictions_even_on_resume(self):
+        body = b'x' * 4096
+        sha = hashlib.sha256(body).hexdigest()
+        expected = {'x-amz-checksum-sha256': base64.b64encode(bytes.fromhex(sha)).decode(),
+                    'x-amz-meta-sha256': sha}
+        good = dict(headers=expected)
+        result = self.stage_faults(body, cuts=[100], replies=[good, good])
+        self.assertEqual(result['staged'][0]['readback']['sha256'], sha)
+        self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'])
+        for header in expected:
+            for resumed in (False, True):
+                with self.subTest(header=header, resumed=resumed):
+                    bad = dict(headers=dict(expected, **{header: 'https://example.invalid/?X-Amz-Signature=redact'}))
+                    r = self.stage_faults(body, cuts=[100] if resumed else [], replies=[good, bad] if resumed else [bad])
+                    self.assertEqual(r['failure'], 'readback_mismatch')
+                    info = r['readback_failure']
+                    self.assertEqual(info['reason'], f'{header}_contradiction')
+                    self.assertEqual(len(info['attempts']), 2 if resumed else 1)
+                    self.assertEqual(info['attempts'][-1]['response_bytes'], 0)
+                    self.assertEqual(FakeR2.ranges, [None, 'bytes=100-'] if resumed else [None])
+                    self.assertNotIn('example.invalid', json.dumps(r))
 
     def test_stage_malformed_http_response_is_a_contradiction_not_a_retry(self):
         for fault in (dict(malformed=True), dict(malformed_header=True)):
