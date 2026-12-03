@@ -496,19 +496,35 @@ role, isolation and the active fence. Dry-run the full scope via
 Apply the same exact manifest only after preflight/authorization. Run
 `repair_recovery.py` under `darma run --wake --slot` with the reviewed
 manifest, authoritative live SQLite ledger, separate receipts, bound ctl and
-bounded scratch/worker count. First use a reviewed small canary; no automatic
-retry, legacy presigned writer or junk-overwrite. Any mismatched identity or
-failed PUT stops new dispatch. A verified existing object is accepted only
-after full exact readback.
+bounded scratch/worker count. First use a reviewed small canary; no legacy
+presigned writer, junk-overwrite, or automatic restart of a stopped batch.
+Any mismatched or unverified destination stops new dispatch. A verified
+existing object is accepted only after full exact readback.
 
-A durable attempt marker is committed before a single conditional PUT. An
-ambiguous attempted-but-absent PUT remains open indefinitely: a local timeout,
-dead process or 404 is not proof that it cannot land. The open operation
-blocks R2 deletion/fence release. Report to the owner; never run a bulk settle
-or hand-modify the writer ledger. After reviewed reconciliation of ONE stopped
-operation, `repairctl.py settle --manifest-sha256 <pin> --intent-id N --apply`
+The exact repair writer records at most three durable wire attempts per
+intent, including across process restarts. Migration0318 preserves the
+original marker as attempt one, appends immutable retry markers for attempts
+two and three and binds wire admission to the latest pinned session. Each
+request is create-only, sends the same checksum-bound bytes, refuses
+redirects and disables SDK retries. After every PUT result, strict HEAD
+and exact If-Match readback either prove the expected bytes (complete that
+same intent), or a definitive HEAD 404 permits another bounded attempt after
+backoff and a fresh check. A 404 does **not** prove a preceding PUT cannot
+land late; identical conditional writes cannot overwrite it. Present
+different bytes, failed HEAD/GET, lost DB session, or an exhausted absent
+intent remain stopped. Keep the attempt history and original journal;
+only fixed, sanitized PUT result classes are recorded, never raw stderr.
+
+The normal `put` path reuses an exact existing open intent, with its
+remaining durable attempt budget, after an explicitly reviewed resume.
+Preserve the failed journal; a new reviewed journal may carry across only
+its verified receipts, never declare a failed clip verified without full
+readback. A stopped intent must be handled before dispatching other clips.
+The open operation blocks R2 deletion/fence release. Report to the owner;
+never run a bulk settle or hand-modify the writer ledger. The unchanged
+`repairctl.py settle --manifest-sha256 <pin> --intent-id N --apply`
 may settle exact verified readback, or absence only if no durable attempt
-marker exists. No retry of an ambiguous key. After all receipts and fresh
+marker exists. It never writes an object. After all receipts and fresh
 listing/readback are verified, explicitly close admission with
 `repairctl.py close --manifest-sha256 <pin> --apply`; holds remain. Do not
 clear fences, enable retirement, touch the historical repair ledger or

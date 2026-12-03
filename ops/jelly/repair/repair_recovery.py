@@ -10,6 +10,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -31,6 +32,35 @@ TOOL_SHA = {
     FFPROBE:'0ecd5e1affb1466b129b4f65bee261e9ab625c4d4a2e7c3e9089f63d44808605',
 }
 FLOOR = 5_000_000_000
+# Go's three-attempt repair budget is 16 minutes plus a bounded final
+# durable completion. The Python watchdog must not kill a budgeted child.
+PUT_TIMEOUT_SECONDS = 18 * 60
+PUT_ATTEMPT_LINE = re.compile(
+    r"\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} repair_put_attempt "
+    r"intent_id=([1-9][0-9]*) attempt=([123]) class=(ok|timeout|connection_reset|http_412|http_5xx|http_4xx|other)"
+)
+
+def put_attempts_from_stderr(stderr):
+    # The child may emit arbitrary provider diagnostics. Retain only the
+    # pinned writer's fixed grammar; never emit raw stdout/stderr or URLs.
+    if isinstance(stderr, bytes): stderr=stderr.decode('utf-8',errors='replace')
+    attempts=[]
+    for line in (stderr or '').splitlines():
+        match=PUT_ATTEMPT_LINE.fullmatch(line)
+        if match:
+            op,attempt,kind=match.groups()
+            entry={"intent_id":int(op),"attempt":int(attempt),"class":kind}
+            if attempts and (entry['intent_id']!=attempts[-1]['intent_id'] or entry['attempt']!=attempts[-1]['attempt']+1):
+                raise RepairCommandError('diagnostic_sequence_invalid',[])
+            attempts.append(entry)
+    return attempts
+
+class RepairCommandError(RuntimeError):
+    def __init__(self,failure_class,attempts):
+        super().__init__(failure_class)
+        self.failure_class=failure_class
+        self.attempts=attempts
+
 
 def sha_file(path):
     h=hashlib.sha256()
@@ -86,19 +116,24 @@ def journal(path,receipt):
     print(json.dumps(receipt,sort_keys=True),flush=True)
 
 def ctl_run(ctl, command, cid, option, path):
-    result=subprocess.run([ctl,command,'--manifest-sha256',PIN,'--clip-id',str(cid),option,str(path)],
-                          capture_output=True,text=True,timeout=300)
+    try:
+        result=subprocess.run([ctl,command,'--manifest-sha256',PIN,'--clip-id',str(cid),option,str(path)],
+                              capture_output=True,text=True,timeout=PUT_TIMEOUT_SECONDS if command=='put' else 300)
+    except subprocess.TimeoutExpired as err:
+        raise RepairCommandError('child_timeout',put_attempts_from_stderr(err.stderr) if command=='put' else []) from None
+    attempts=put_attempts_from_stderr(result.stderr) if command=='put' else []
     if result.returncode!=0:
-        # Never emit arbitrary child stderr or environment. A nonzero PUT
-        # may have an unresolved durable intent and stops all dispatch.
-        raise RuntimeError(command+' failed')
-    return result.stdout.strip()
+        # The bounded Go writer exhausted/refused its exact intent. Stop
+        # dispatch, retaining only sanitized typed attempt classifications.
+        raise RepairCommandError('child_exit',attempts)
+    return result.stdout.strip(),attempts
 
 def process(row,ctl,scratch,put_lock,stopped,receipt_path):
     cid=int(row['clip_id'])
     sz=int(row['original_size']);rsz=int(row['repaired_size'])
     start=time.monotonic()
     stage='fetch'
+    put_attempts=[]
     if stopped.is_set(): return
     try:
         if shutil.disk_usage(scratch).free < FLOOR+4*max(sz,rsz):
@@ -120,20 +155,25 @@ def process(row,ctl,scratch,put_lock,stopped,receipt_path):
                 if stopped.is_set(): return
                 try:
                     stage='put'
-                    out=ctl_run(ctl,'put',cid,'--input',rep)
+                    out,put_attempts=ctl_run(ctl,'put',cid,'--input',rep)
                     prefix=f'repair_verified clip_id={cid} bytes={rsz} sha256={row["repaired_sha256"]} created='
                     if out not in (prefix+'true',prefix+'false'):
                         raise RuntimeError('receipt mismatch')
                     journal(receipt_path,dict(clip_id=cid,status='verified',bytes=rsz,sha256=row['repaired_sha256'],created=out.endswith('true'),
-                                              duration=res['duration'],frames=res['frames'],seconds=round(time.monotonic()-start,3)))
+                                              duration=res['duration'],frames=res['frames'],seconds=round(time.monotonic()-start,3),put_attempts=put_attempts))
                 except Exception:
                     stopped.set()
                     raise
-    except Exception:
+    except Exception as err:
         # PUT failure sets stop while still holding the dispatch lock.
         stopped.set()
+        failure_class='local_or_verification'
+        if isinstance(err,RepairCommandError):
+            failure_class=err.failure_class
+            put_attempts=err.attempts
         with put_lock:
-            journal(receipt_path,dict(clip_id=cid,status='failed_or_unverified',stage=stage))
+            journal(receipt_path,dict(clip_id=cid,status='failed_or_unverified',stage=stage,
+                                      failure_class=failure_class,put_attempts=put_attempts))
         raise
 
 def main():

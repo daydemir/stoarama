@@ -536,6 +536,12 @@ func (c *Client) readBackExact(ctx context.Context, key string, size int64, sha 
 	if err != nil {
 		return ObjectHead{}, fmt.Errorf("verify immutable object %s: %w", key, err)
 	}
+	return c.readBackHeadExact(ctx, key, head, size, sha)
+}
+
+// readBackHeadExact verifies the exact generation named by a successful HEAD.
+// A subsequent GET failure is never evidence that the destination is absent.
+func (c *Client) readBackHeadExact(ctx context.Context, key string, head ObjectHead, size int64, sha string) (ObjectHead, error) {
 	if head.ETag == "" || head.SizeBytes != size {
 		return ObjectHead{}, fmt.Errorf("%w: %s size got %d want %d", errImmutableMismatch, key, head.SizeBytes, size)
 	}
