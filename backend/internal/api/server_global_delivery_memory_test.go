@@ -122,11 +122,13 @@ func memoryTestDelivery(t testing.TB, generations ...string) (globalDeliveryMapS
 
 const memoryTestManifestPath = "/api/coverage-delivery/manifest?stream=1&scope=available"
 
-func heapAfterGC() uint64 {
+// Heap samples are signed so deltas can be negative when GC frees
+// memory unrelated to the measured workload.
+func heapAfterGC() int64 {
 	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	return m.HeapAlloc
+	return int64(m.HeapAlloc)
 }
 func totalAlloc() uint64 {
 	var m runtime.MemStats
@@ -282,17 +284,17 @@ func TestGlobalDeliveryMemoryBudgetWithAssetCache(t *testing.T) {
 	// Collect often so HeapAlloc tracks live bytes, not GC pacing.
 	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	baseline := heapAfterGC()
-	burst := func(names []string) uint64 {
+	burst := func(names []string) int64 {
 		done := make(chan struct{})
-		var peak uint64
+		var peak int64
 		sampled := make(chan struct{})
 		go func() {
 			defer close(sampled)
 			var m runtime.MemStats
 			for {
 				runtime.ReadMemStats(&m)
-				if m.HeapAlloc > peak {
-					peak = m.HeapAlloc
+				if heap := int64(m.HeapAlloc); heap > peak {
+					peak = heap
 				}
 				select {
 				case <-done:
@@ -316,22 +318,22 @@ func TestGlobalDeliveryMemoryBudgetWithAssetCache(t *testing.T) {
 		<-sampled
 		return peak - baseline
 	}
-	mb := func(b uint64) float64 { return float64(b) / (1 << 20) }
+	mb := func(b int64) float64 { return float64(b) / (1 << 20) }
 	cold := burst(pages)
 	pageCache := heapAfterGC() - baseline
 	pageEntries := len(s.globalDeliveryAssets.entries)
 	warm := burst(pages)
 	pressure := burst(append(images, pages...))
 	retained := heapAfterGC() - baseline
-	t.Logf("above the registry and fake R2 (%.1f MiB): page-load cache %.1f MiB (%d entries); %d concurrent requests: cold peak +%.1f MiB, warm peak +%.1f MiB; %d with %d MiB of images: peak +%.1f MiB, cache %.1f MiB accounted, %.1f MiB retained",
-		mb(baseline), mb(pageCache), pageEntries, len(pages), mb(cold), mb(warm), len(images)+len(pages), 24*3, mb(pressure), mb(uint64(s.globalDeliveryAssets.bytes)), mb(retained))
+	t.Logf("above the registry and fake R2 (%.1f MiB): page-load cache %.1f MiB (%d entries); %d concurrent requests: cold peak %+.1f MiB, warm peak %+.1f MiB; %d with %d MiB of images: peak %+.1f MiB, cache %.1f MiB accounted, %.1f MiB retained",
+		mb(baseline), mb(pageCache), pageEntries, len(pages), mb(cold), mb(warm), len(images)+len(pages), 24*3, mb(pressure), mb(s.globalDeliveryAssets.bytes), mb(retained))
 	if s.globalDeliveryAssets.bytes > globalDeliveryAssetCacheBytes || retained > globalDeliveryAssetCacheBytes+4<<20 {
 		t.Fatalf("cache retains %d B past its %d B bound", retained, globalDeliveryAssetCacheBytes)
 	}
 	// Live bytes: the cache, plus at most 4 slot reads (raw body, its encoding
 	// and a copy, ~16 MiB each for these assets). Hits allocate almost nothing.
 	if warm > 16<<20 || cold > 96<<20 || pressure > globalDeliveryAssetCacheBytes+4*16<<20 {
-		t.Fatalf("heap peaks: warm +%d B, cold +%d B, overfilled +%d B", warm, cold, pressure)
+		t.Fatalf("heap peaks: warm %+d B, cold %+d B, overfilled %+d B", warm, cold, pressure)
 	}
 }
 
@@ -406,7 +408,7 @@ func TestGlobalDeliveryMemoryBudgetSlowWriters(t *testing.T) {
 			s.handleGlobalDeliveryAsset(r.w, globalDeliveryCacheTestRequest(r.name, gen, r.gzipped))
 		})
 	}
-	var peakHeap uint64
+	var peakHeap int64
 	var peakCharge int64
 	stalledWriters := 0
 	// Sample until no further response starts: hits stall holding their
@@ -414,8 +416,8 @@ func TestGlobalDeliveryMemoryBudgetSlowWriters(t *testing.T) {
 	for idle := time.NewTimer(2 * time.Second); ; {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
-		if m.HeapAlloc > peakHeap {
-			peakHeap = m.HeapAlloc
+		if heap := int64(m.HeapAlloc); heap > peakHeap {
+			peakHeap = heap
 		}
 		s.globalDeliveryAssets.mu.Lock()
 		if s.globalDeliveryAssets.bytes > peakCharge {
@@ -444,9 +446,9 @@ func TestGlobalDeliveryMemoryBudgetSlowWriters(t *testing.T) {
 			t.Errorf("%s gzip=%v: status %d, %d B, headers %v", r.name, r.gzipped, r.w.code, r.w.n, h)
 		}
 	}
-	mb := func(b uint64) float64 { return float64(b) / (1 << 20) }
-	t.Logf("%d responses over %.0f MiB of distinct assets, %d stalled mid-write: cache charge peak %.1f MiB of %d MiB; heap while stalled +%.1f MiB live, +%.1f MiB sampled peak",
-		len(requests), mb(uint64(20*2.7*(1<<20)+8*3<<20)), stalledWriters, mb(uint64(peakCharge)), globalDeliveryAssetCacheBytes>>20, mb(stalledLive), mb(peakHeap-baseline))
+	mb := func(b int64) float64 { return float64(b) / (1 << 20) }
+	t.Logf("%d responses over %.0f MiB of distinct assets, %d stalled mid-write: cache charge peak %.1f MiB of %d MiB; heap while stalled %+.1f MiB live, %+.1f MiB sampled peak",
+		len(requests), mb(int64(20*2.7*(1<<20)+8*3<<20)), stalledWriters, mb(peakCharge), globalDeliveryAssetCacheBytes>>20, mb(stalledLive), mb(peakHeap-baseline))
 	if peakCharge > globalDeliveryAssetCacheBytes {
 		t.Fatalf("cache charged %d B past its bound", peakCharge)
 	}
@@ -456,6 +458,6 @@ func TestGlobalDeliveryMemoryBudgetSlowWriters(t *testing.T) {
 	// build a body and drop it).
 	const live = globalDeliveryAssetCacheBytes + 4*8<<20
 	if stalledLive > live || peakHeap-baseline > 2*live {
-		t.Fatalf("heap with stalled writers: +%d B live, +%d B peak", stalledLive, peakHeap-baseline)
+		t.Fatalf("heap with stalled writers: %+d B live, %+d B peak", stalledLive, peakHeap-baseline)
 	}
 }
