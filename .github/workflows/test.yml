@@ -86,7 +86,9 @@ jobs:
       - name: Test actual stitch wire timestamps on Python 3.9
         run: python -I -S -B clients/nas-pull/test_stitch_wire_timestamps.py -v
       - name: Test Jelly R2 coverage export and owner save preservation
-        run: python -I ops/jelly/r2-select/test_app.py -q
+        run: |
+          python -I ops/jelly/r2-select/test_app.py -q
+          python -I ops/jelly/r2-select/test_coverage_db.py -q
       - name: Test finish tick wrapper without production access
         run: python -m unittest discover -s ops/jelly/finish -p 'test_*.py' -q
       - name: Test Rolly finish dead-man without production access

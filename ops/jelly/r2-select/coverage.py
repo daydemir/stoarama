@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 DEFINITION = ('Union of catalogued R2 clip seconds inside the stream’s scheduled daily '
               'windows, divided by the union of scheduled seconds for each local day. '
@@ -149,6 +150,32 @@ def build(result, policy, catalog):
     return dict(generated_at=result['generated_at'], definition=DEFINITION, streams=rows)
 
 
+
+def query_db(sql):
+    """Never pass the DSN as argv: process diagnostics can expose it."""
+    try:
+        url = urlsplit(os.environ['DATABASE_URL'])
+        if url.scheme not in ('postgres', 'postgresql') or not url.hostname or not url.username or not url.path[1:] or url.fragment:
+            raise ValueError()
+        options = dict(parse_qsl(url.query, strict_parsing=True)) if url.query else {}
+        if set(options) - {'sslmode', 'connect_timeout'}:
+            raise ValueError()
+        env = {k: v for k, v in os.environ.items() if k in ('HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ')}
+        env.update(PGHOST=url.hostname, PGPORT=str(url.port or 5432),
+                   PGUSER=unquote(url.username), PGPASSWORD=unquote(url.password or ''),
+                   PGDATABASE=unquote(url.path[1:]), PGSSLMODE=options.get('sslmode', 'require'),
+                   PGCONNECT_TIMEOUT=options.get('connect_timeout', '15'),
+                   PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=300s')
+    except (KeyError, ValueError):
+        raise SystemExit('Read-only coverage database configuration invalid') from None
+    # Capture errors, never emit raw libpq stderr or a credential-bearing URI.
+    proc = subprocess.run(['/opt/homebrew/opt/postgresql@17/bin/psql', '-X', '-qAt',
+                           '-v', 'ON_ERROR_STOP=1'], input=sql, text=True,
+                          capture_output=True, env=env)
+    if proc.returncode:
+        raise SystemExit('Read-only coverage query failed (psql exit %s)' % proc.returncode)
+    return json.loads(proc.stdout)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--policy', type=Path, required=True)
@@ -165,14 +192,7 @@ def main():
     if args.query_result:
         result = json.loads(args.query_result.read_text())
     else:
-        env = dict(os.environ, PGOPTIONS='-c default_transaction_read_only=on')
-        # Capture and sanitize errors so libpq cannot echo the connection string.
-        proc = subprocess.run(['/opt/homebrew/opt/postgresql@17/bin/psql', env['DATABASE_URL'], '-X', '-qAt',
-                               '-v', 'ON_ERROR_STOP=1'], input=sql, text=True,
-                              capture_output=True, env=env)
-        if proc.returncode:
-            raise SystemExit('Read-only coverage query failed (psql exit %s)' % proc.returncode)
-        result = json.loads(proc.stdout)
+        result = query_db(sql)
     output = build(result, policy, json.loads(args.catalog.read_text()))
     args.output.write_text(json.dumps(output, ensure_ascii=False, separators=(',', ':'))+'\n')
     print('%s streams exported' % len(output['streams']))
