@@ -650,6 +650,77 @@ listing/readback are verified, explicitly close admission with
 clear fences, enable retirement, touch the historical repair ledger or
 publish collations as part of this repair writer.
 
+## Keep-20 exact generation-3 supersession (38 repair-affected hours)
+
+This is a bounded add-only repair, not another nightly generation or permission
+to retire anything. The pinned predecessor roster is
+`infra/collation-v2/keep20-gen3-predecessors.tsv` (19 quarantine-only, 19 partial,
+1,376 previously excluded clips; 59 previously included). Source identities,
+the exact old manifest hash, repair scope, full predecessor source union,
+prepublication manifest bytes and all part bytes are immutable. No gen2
+day-scope row admits gen3. Unsafe seams still split. If even one source is
+excluded, or a prior join cannot be verified, no gen3 replacement is approved.
+
+**Production gate:** Render applies migrations on merge. Keep this change
+unmerged until the 5,037 exact repairs exist, the scope is closed/drained, the
+fresh Sol and Opus code reviews pass and the owner gives explicit GO on the
+read-only dry-run. Do not deploy the migration by a manual SQL invocation.
+Use Jelly's authoritative live repair ledger exported read-only, with only
+the two newly repaired failed rows reconciled from their exact independently
+verified receipts in a separate snapshot; never change the original SQLite
+ledger. Use existing PG* and R2 credentials strictly on Jelly. No credentials
+move to another host. Prove the GSS owner has paused pin movement and roster
+and hold import while approvals and registrations are in progress. The
+approval carries the actual current live/rollback load and index digest; a
+changed pin or load refuses registration. Before each approval, confirm no
+conflicting NAS copy/cleanup permit work and zero open writer intents, and
+review actual key/path collision and retirement checks. Unknown or changed
+proof stops. The deployed r2prune/ xdel lanes remain frozen until independently
+reviewed proof includes the permanent gen3 prefix and exact repair key holds.
+
+1. `collation-v2 gen3-plan --roster <pinned-tsv> --repair-ledger <snapshot>
+   --out <worklist>` is read-only apart from its local output. Select one
+   exact hour at a time to keep bounded disk headroom. Use the existing
+   `collation-v2 run --publish-dir <local-dir> --worklist <hour>` with unchanged
+   seam toolchain and serial disk guard. Review complete local manifest
+   coverage, SHA-pinned part bytes and seam results, never publish directly
+   from a gen3 new-hour run.
+2. `gen3-approve --worklist <hour> --local-dir <local-dir> --roster <pinned-tsv>
+   --repair-ledger <snapshot>` re-plans and proves exact local bytes, dependency
+   state and fresh batch/key/path identity. Read-only before the migration;
+   it prints the manifest and approval digest. The approved per-hour roster
+   is the attempt: after GO and migrated schema, repeat with `--apply
+   --approval-sha256 <reviewed-digest>`. Existing gen2 predecessors are sealed
+   and the new fixed recovery prefix/keys are held before any upload.
+3. `gen3-publish --worklist <hour> --local-dir <local-dir> --apply` reads the
+   immutable approval, prehashes files, uses one conditional checksum-bound
+   PUT under the exact recovery scope, and full readback. No broad settlement
+   or retries of ambiguous writes. `gen3-settle --intent-id N --apply` verifies
+   only a single exact extant object; an attempted but absent write remains
+   open. Never hand-edit the intent ledger. An unresolved intent stops work.
+4. `gen3-register --worklist <hour>` reads back every byte of manifest and
+   every part. It exercises the complete transaction and rolls back unless
+   `--apply`. After reviewed dry-run, register with `--apply`; DB checks the
+   exact predecessor pointer, source union, immutable output roster, current
+   generation dependencies and actual post-readback timestamps. The deferred
+   constraint requires all approved output rows in the same commit.
+5. Ordinary account and NAS copy readers select generation 3 only after that
+   complete commit. Both old output and new output bytes/receipts persist
+   under distinct NAS names; physical byte metrics intentionally count both.
+   Coverage uses the effective predecessor pointer for GSS, but historical
+   quarantine evidence for the pinned best-14 ranking does not change.
+   Existing NAS copy/ACK custody, no-source-deletion and safe swap rules
+   remain unchanged. GSS handoff remains gen2-only until a separate reviewed
+   GSS publication; do not relabel quarantine-only before that publication.
+
+The reverse hold guards exclude a concurrent or later serving dependency on
+the old output; a GSS stage may have committed earlier hold chunks (safe:
+extra protection), but a refused import cannot complete its registry stage
+or serve unheld content. The DB registration holds the actual hold, source
+roster and pin tables in SHARE mode and a non-blocking roster lock, so no
+phantom live/rollback dependency can be admitted between the check and
+registration. Source and old-part protection evidence is retained.
+
 ## R2 writer readiness reconciliation
 
 Migration0198 separates the retirement consumer's `r2_retirement_writes_blocked`

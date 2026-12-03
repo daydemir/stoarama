@@ -307,6 +307,7 @@ SELECT h.recording_id, h.local_date, h.delivery_hour, h.id AS hour_row_id, h.hou
  EXISTS (SELECT 1 FROM r2_inverse_intents i WHERE i.source_id=ANY(o.source_clip_ids)) AS inverse_intent_source
 FROM recording_collation_hours h JOIN d USING (recording_id, local_date)
 LEFT JOIN recording_collation_outputs o ON o.collation_hour_id=h.id
+WHERE NOT EXISTS (SELECT 1 FROM recording_collation_hours newer WHERE newer.supersedes_collation_hour_id=h.id)
 ORDER BY 1, 2, 3, 4, o.part;
 """
 

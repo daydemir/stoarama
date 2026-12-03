@@ -88,6 +88,11 @@ func DefaultSeamPolicy() SeamPolicy {
 }
 
 // Clip is one source clip exactly as the planner froze it from the database.
+type OriginalIdentity struct {
+	ObjectKey string `json:"object_key"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+}
 type Clip struct {
 	ClipID            int64  `json:"clip_id"`
 	RecordingID       int64  `json:"recording_id"`
@@ -105,9 +110,10 @@ type Clip struct {
 	SizeBytes           int64     `json:"size_bytes"`
 	SHA256              string    `json:"sha256,omitempty"`
 	// NominalSeconds is the recording's configured clip length (0 = unknown).
-	NominalSeconds float64 `json:"nominal_seconds,omitempty"`
-	Purged         bool    `json:"purged,omitempty"`
-	KnownBroken    bool    `json:"known_broken,omitempty"`
+	NominalSeconds float64           `json:"nominal_seconds,omitempty"`
+	Purged         bool              `json:"purged,omitempty"`
+	KnownBroken    bool              `json:"known_broken,omitempty"`
+	RepairedFrom   *OriginalIdentity `json:"repaired_from,omitempty"`
 }
 
 // ClipMedia is the decoded-free media summary of one clip (see Probe).

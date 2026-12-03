@@ -503,6 +503,9 @@ func (c *Client) PutReaderIfAbsentVerified(ctx context.Context, key, contentType
 		in.ContentType = aws.String(contentType)
 	}
 	if c.repairRecoveryScopeID != 0 {
+		if c.collationRecoveryHourID != "" {
+			return ObjectHead{}, false, errors.New("cannot combine repair and collation recovery scopes")
+		}
 		return c.putRepairRecovery(ctx, in, expectedSize, expectedSHA256)
 	}
 	if c.collationRecoveryHourID != "" {

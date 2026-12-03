@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,7 +80,11 @@ func (s R2Store) downloadOnce(ctx context.Context, key, dst string) (int64, stri
 
 func (s R2Store) PublishVerified(ctx context.Context, key, contentType, path string, size int64, sha string) error {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	attempts := 3
+	if strings.HasPrefix(key, "joined/"+Gen3BatchID+"/") {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt*2) * time.Second)
 		}
@@ -167,6 +172,13 @@ func hourDone(ctx context.Context, store ExistenceChecker, w HourWork) (bool, er
 	for _, o := range w.Restore.Outputs {
 		if ok, err := store.Exists(ctx, o.ObjectKey); err != nil || !ok {
 			return false, err
+		}
+		if g, _ := GenerationOf(w.HourID); g == Gen3 {
+			if remote, ok := store.(R2Store); ok {
+				if _, err := remote.Client.VerifyCollationGen3Exact(ctx, o.ObjectKey, o.SizeBytes, o.SHA256); err != nil {
+					return false, err
+				}
+			}
 		}
 	}
 	return true, nil

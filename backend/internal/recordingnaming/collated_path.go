@@ -15,6 +15,7 @@ import (
 // folder and day as the raw clips it replaces. The R2 key prefix
 // (managed/acct-N) is never part of a NAS path.
 type CollatedPolicy struct {
+	Generation int // zero and 2 preserve the existing path; 3 has a distinct suffix
 	FolderName string
 	Metadata   Metadata
 	Timezone   string
@@ -96,8 +97,16 @@ func collatedHourBase(p CollatedPolicy) (string, string, *time.Location, error) 
 	if prev := p.HourStart.Add(-time.Hour).In(loc); prev.Hour() == hour.Hour() {
 		token += "_dst2"
 	}
+	plaza := sanitizeToken(p.Metadata.PlazaName)
+	switch p.Generation {
+	case 0, 2:
+	case 3:
+		plaza += "_gen3"
+	default:
+		return "", "", nil, fmt.Errorf("invalid collated generation")
+	}
 	base := fmt.Sprintf("%s_%s_%04d_%s_W%d_%s_hour_%s",
-		twoDigitID(p.Metadata.PlazaID, 0), sanitizeToken(p.Metadata.PlazaName), hour.Year(), hour.Month().String(),
+		twoDigitID(p.Metadata.PlazaID, 0), plaza, hour.Year(), hour.Month().String(),
 		((hour.Day()-1)/7)+1, hour.Weekday().String(), token)
 	dir := path.Join(folder, hour.Month().String(), fmt.Sprintf("%02d-%s", hour.Day(), hour.Weekday()))
 	return dir, base, loc, nil

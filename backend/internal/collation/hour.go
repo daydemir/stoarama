@@ -70,11 +70,25 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 	if w.Restore != nil && w.Restore.MediaTool != env.MediaTool {
 		return HourManifest{}, fmt.Errorf("%w: media tool %q, registered %q", ErrRestoreDiffers, env.MediaTool, w.Restore.MediaTool)
 	}
-	m := HourManifest{SchemaVersion: 1, PolicyVersion: PolicyVersion, Generation: Generation, BatchID: w.BatchID, HourID: w.HourID,
+	g, err := GenerationOf(w.HourID)
+	if err != nil {
+		return HourManifest{}, err
+	}
+	if g == Gen3 {
+		if !w.Supersession.valid() || w.SupersedesHourRecordID != 0 || w.SupersedesHourID != "" {
+			return HourManifest{}, fmt.Errorf("invalid gen3 work")
+		}
+		if _, ok := env.Store.(LocalPublishStore); !ok {
+			if r2, scoped := env.Store.(R2Store); w.Restore == nil || !scoped || !r2.Client.IsCollationRecoveryFor(w.HourID) {
+				return HourManifest{}, fmt.Errorf("gen3 requires local build or approved exact restore")
+			}
+		}
+	}
+	m := HourManifest{SchemaVersion: 1, PolicyVersion: PolicyVersion, Generation: int(g), Supersession: w.Supersession, BatchID: w.BatchID, HourID: w.HourID,
 		SupersedesHourID: w.SupersedesHourID, RecordingID: w.RecordingID, Timezone: w.Timezone, LocalDate: w.LocalDate,
 		DeliveryHour: w.DeliveryHour, ScheduledStart: w.ScheduledStart, ScheduledEnd: w.ScheduledEnd, SeamPolicy: env.Policy,
 		MediaTool: env.MediaTool, Clips: []ClipDisposition{}, Seams: []SeamDecision{}, Outputs: []Output{}}
-	if want, err := HourIDFor(w.BatchID, w.RecordingID, w.LocalDate, w.DeliveryHour); err != nil || want != w.HourID {
+	if want, err := HourIDForGeneration(w.BatchID, w.RecordingID, w.LocalDate, w.DeliveryHour, g); err != nil || want != w.HourID {
 		return m, fmt.Errorf("work hour identity differs")
 	}
 	root, err := filepath.Abs(env.ScratchRoot)
@@ -391,40 +405,21 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 		}
 	}
 
+	// Assemble and validate complete coverage before publishing any bytes.
 	outputs := make([]Output, len(done))
-	pubErrs := make([]error, len(done))
-	for p := range done {
-		wg.Add(1)
-		go func(p int) {
-			defer wg.Done()
-			pubErrs[p] = func() error {
-				bp := done[p]
-				ids := make([]int64, len(bp.members))
-				for k, i := range bp.members {
-					ids[k] = clips[i].ClipID
-				}
-				start, end := clips[bp.members[0]].StartUTC, clips[bp.members[len(bp.members)-1]].EndUTC
-				rel, err := DeliveryPath(w, start, end, p+1, len(done))
-				if err != nil {
-					return fmt.Errorf("part %d delivery path: %w", p+1, err)
-				}
-				key := ObjectKey(w.BatchID, bp.built.SHA256)
-				if err := env.Store.PublishVerified(ctx, key, "video/mp4", bp.built.Path, bp.built.SizeBytes, bp.built.SHA256); err != nil {
-					return fmt.Errorf("part %d publish: %w", p+1, err)
-				}
-				_ = os.Remove(bp.built.Path)
-				outputs[p] = Output{Part: p + 1, Parts: len(done), ObjectKey: key, NASRelativePath: rel, SizeBytes: bp.built.SizeBytes,
-					SHA256: bp.built.SHA256, StartUTC: start, EndUTC: end, SourceClipIDs: ids, Verification: bp.built.Verification, R2VerifiedAt: env.Now().UTC()}
-				return nil
-			}()
-		}(p)
-	}
-	wg.Wait()
-	if err := errors.Join(pubErrs...); err != nil {
-		return m, err
+	for p, bp := range done {
+		ids := make([]int64, len(bp.members))
+		for k, i := range bp.members {
+			ids[k] = clips[i].ClipID
+		}
+		start, end := clips[bp.members[0]].StartUTC, clips[bp.members[len(bp.members)-1]].EndUTC
+		rel, err := DeliveryPath(w, start, end, p+1, len(done))
+		if err != nil {
+			return m, fmt.Errorf("part %d delivery path: %w", p+1, err)
+		}
+		outputs[p] = Output{Part: p + 1, Parts: len(done), ObjectKey: ObjectKey(w.BatchID, bp.built.SHA256), NASRelativePath: rel, SizeBytes: bp.built.SizeBytes, SHA256: bp.built.SHA256, StartUTC: start, EndUTC: end, SourceClipIDs: ids, Verification: bp.built.Verification}
 	}
 	m.Outputs = outputs
-	stage("build_verify_publish")
 	switch {
 	case len(outputs) > 0:
 		m.Status = StatusCollated
@@ -433,7 +428,45 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 	default:
 		m.Status = StatusQuarantineOnly
 	}
-	m.CreatedAt = env.Now().UTC()
+	if g == Gen3 {
+		m.CreatedAt = env.Now().UTC()
+	}
+	if err := m.Validate(); err != nil {
+		return m, fmt.Errorf("manifest invalid before publish: %w", err)
+	}
+	pubErrs := make([]error, len(done))
+	publish := func(p int) {
+		bp, o := done[p], &outputs[p]
+		if err := env.Store.PublishVerified(ctx, o.ObjectKey, "video/mp4", bp.built.Path, o.SizeBytes, o.SHA256); err != nil {
+			pubErrs[p] = fmt.Errorf("part %d publish: %w", p+1, err)
+			return
+		}
+		_ = os.Remove(bp.built.Path)
+		if g == Gen2 {
+			o.R2VerifiedAt = env.Now().UTC()
+		}
+	}
+	if g == Gen3 {
+		for p := range done {
+			publish(p)
+			if pubErrs[p] != nil {
+				return m, pubErrs[p]
+			}
+		}
+	} else {
+		for p := range done {
+			wg.Add(1)
+			go func(p int) { defer wg.Done(); publish(p) }(p)
+		}
+		wg.Wait()
+	}
+	if err := errors.Join(pubErrs...); err != nil {
+		return m, err
+	}
+	stage("build_verify_publish")
+	if g == Gen2 {
+		m.CreatedAt = env.Now().UTC()
+	}
 	if err := m.Validate(); err != nil {
 		return m, fmt.Errorf("manifest invalid: %w", err)
 	}

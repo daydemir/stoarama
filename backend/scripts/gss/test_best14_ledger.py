@@ -528,7 +528,7 @@ class LiveCheckTests(unittest.TestCase):
 DATABASE_URL = os.environ.get('STOARAMA_TEST_DATABASE_URL')
 CLOSURE_SCHEMA = """
 CREATE TABLE recording_collation_hours(id bigint, hour_id text, batch_id text, status text, registered_at timestamptz,
-  recording_id bigint, local_date date, delivery_hour smallint, source_clip_count int, included_clip_count int);
+  recording_id bigint, local_date date, delivery_hour smallint, source_clip_count int, included_clip_count int,supersedes_collation_hour_id bigint);
 CREATE TABLE recording_collation_outputs(id bigint, collation_hour_id bigint, part int, parts int, object_key text,
   nas_relative_path text, size_bytes bigint, sha256 text, start_at timestamptz, end_at timestamptz, source_clip_ids bigint[]);
 CREATE TABLE nas_restore_requests(output_id bigint, target text, state text, completed_at timestamptz, verified_etag text,
@@ -570,6 +570,26 @@ class ExtractSqlTests(unittest.TestCase):
                                   5: ['retired_collated'], 6: ['retired_collated'], 7: ['reserved_collated'],
                                   8: ['reserved_raw_source'], 9: ['nonraw_intent_collated']})
 
+
+
+    def test_effective_supersession_excludes_only_predecessors(self):
+        schema = 'gss_gen3_%d' % os.getpid()
+        new = """
+INSERT INTO recording_collation_hours VALUES
+ (2,'q','old','quarantine_only','2026-09-01',401,'2026-08-19',2,5,0,NULL),
+ (3,'g3-partial','recovery-keep20-gen3-20261203','collated','2026-12-03',401,'2026-08-19',1,5,5,1),
+ (4,'g3-quarantine','recovery-keep20-gen3-20261203','collated','2026-12-03',401,'2026-08-19',2,5,5,2);
+INSERT INTO recording_collation_outputs VALUES
+ (10,3,1,1,'joined/gen3/objects/a.mp4','p/gen3-a.mp4',100,repeat('a',64),'2026-08-19 06:00+00','2026-08-19 06:30+00',ARRAY[100]),
+ (11,4,1,1,'joined/gen3/objects/b.mp4','p/gen3-b.mp4',100,repeat('b',64),'2026-08-19 07:00+00','2026-08-19 07:30+00',ARRAY[110]);
+"""
+        sql = (f'CREATE SCHEMA {schema}; SET search_path={schema};' + CLOSURE_SCHEMA + new
+               + L.extract_sql({(RID,DAYS[0])}) + f'DROP SCHEMA {schema} CASCADE;')
+        r=subprocess.run(['psql', DATABASE_URL,'-XqA','-F','\t','-P','footer=off','-v','ON_ERROR_STOP=1','-f','-'],
+                         input=sql,capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr)
+        rows=list(csv.DictReader(r.stdout.splitlines(),delimiter='\t'))
+        self.assertEqual([(x['hour_row_id'],x['output_id']) for x in rows],[('3','10'),('4','11')])
 
 
 class VetoTests(unittest.TestCase):

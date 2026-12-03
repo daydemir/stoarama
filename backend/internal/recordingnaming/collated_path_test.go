@@ -104,3 +104,25 @@ func TestBuildCollatedPathRejectsInvalidRangesAndDisambiguatesDST(t *testing.T) 
 }
 
 func twoDigits(v int) string { return string([]byte{byte('0' + v/10), byte('0' + v%10)}) }
+
+func TestGen3DistinctNASPathPreservesGen2(t *testing.T) {
+	p := collatedTestPolicy(t, "America/New_York", "2026-07-26 13:00:00")
+	original, err := BuildCollatedPath(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 2
+	gen2, err := BuildCollatedPath(p)
+	if err != nil || gen2 != original {
+		t.Fatal(gen2, err)
+	}
+	p.Generation = 3
+	gen3, err := BuildCollatedPath(p)
+	if err != nil || gen3 != strings.Replace(original, "_2026_", "_gen3_2026_", 1) {
+		t.Fatal(gen3, err)
+	}
+	p.Generation = 4
+	if _, err := BuildCollatedPath(p); err == nil {
+		t.Fatal("unknown generation")
+	}
+}
