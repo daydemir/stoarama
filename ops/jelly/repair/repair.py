@@ -4,7 +4,6 @@ from fractions import Fraction
 BASE = os.environ.get('REPAIR_BASE') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = f'{BASE}/ledger.sqlite'; WORK = f'{BASE}/work'; STOP = f'{BASE}/STOP'; LOG = f'{BASE}/ledger.jsonl'
 FFMPEG = os.environ.get('REPAIR_FFMPEG', '/opt/homebrew/bin/ffmpeg'); FFPROBE = os.environ.get('REPAIR_FFPROBE', '/opt/homebrew/bin/ffprobe')
-REMOTE = base64.b64encode(open(f'{BASE}/bin/presign_remote.py', 'rb').read()).decode()
 CONC, BATCH = int(os.environ.get('REPAIR_CONC', 8)), int(os.environ.get('REPAIR_BATCH', 120))
 TM = collections.defaultdict(float)
 lock = threading.Lock(); stop = threading.Event()
@@ -100,7 +99,7 @@ def parse_mdat(data):
         ok = 0 < ln <= 8_000_000 and off + 4 + ln <= len(data) and not (data[off+4] & 0x80) and (data[off+4] & 0x1f) in (1, 2, 3, 4, 5, 6, 7, 8, 9)
         if not ok:
             m = AUD_RE.search(data, off + 1)
-            if off + 4 + ln > len(data) and 0 < ln <= 8_000_000 and (data[off+4] & 0x1f) in (1, 5) and not m:
+            if off + 4 + ln > len(data) and 0 < ln <= 8_000_000 and off + 4 < len(data) and (data[off+4] & 0x1f) in (1, 5) and not m:
                 stopmsg = 'partial'; break
             if not m: stopmsg = 'junk_tail' if off + 4 + ln <= len(data) or ln > 8_000_000 else 'partial'; break
             off = m.start(); gaps += 1; gap_idx.append(len(nals)); continue
@@ -231,8 +230,9 @@ def presign(rows):
     if os.environ.get('REPAIR_PRESIGN', 'local') == 'local':  # running on Jelly, where the scoped R2 credentials live
         p = subprocess.run(['/usr/bin/python3', '-I', f'{BASE}/bin/presign_remote.py'], input=inp, capture_output=True, text=True, timeout=300)
     else:
+        remote = base64.b64encode(open(f'{BASE}/bin/presign_remote.py', 'rb').read()).decode()
         p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', 'jelly@jellys-mac-mini',
-                            f"python3 -c \"import base64;exec(base64.b64decode('{REMOTE}'))\""], input=inp, capture_output=True, text=True, timeout=300)
+                            f"python3 -c \"import base64;exec(base64.b64decode('{remote}'))\""], input=inp, capture_output=True, text=True, timeout=300)
     if p.returncode != 0: raise RuntimeError('presign ssh failed: ' + p.stderr.strip()[:200])
     out = {}
     for l in p.stdout.splitlines():
@@ -292,4 +292,5 @@ def main():
     ts = [threading.Thread(target=producer)] + [threading.Thread(target=worker) for _ in range(CONC)]
     [t.start() for t in ts]; [t.join() for t in ts]
     log('exit', dict(c.execute('select status, count(*) from clips group by 1').fetchall()))
-main()
+if __name__ == '__main__':
+    main()
