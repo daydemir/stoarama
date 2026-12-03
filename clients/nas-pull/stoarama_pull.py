@@ -54390,10 +54390,11 @@ def run(cfg):
     if not cfg.dry_run and CLIENT_VERSION not in NAS_NO_CLEANUP_WORKER_VERSIONS:
         # Per-file work stays verification-only. Only the live-window release
         # also polls for an independently permitted directory-day.
+        cleanup_kwargs = {"verification_only": True}
+        if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION:
+            cleanup_kwargs["recovery_ready"] = lambda: runtime.heartbeat_succeeded and runtime.stable_marked
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, inventory_stop_event, cleanup_verified),
-                                          kwargs={"verification_only": True,
-                                                  "recovery_ready": lambda: runtime.heartbeat_succeeded and runtime.stable_marked},
-                                          daemon=True)
+                                          kwargs=cleanup_kwargs, daemon=True)
         cleanup_worker.start()
     stitch_worker = None
     if not cfg.dry_run:
