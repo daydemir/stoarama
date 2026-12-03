@@ -514,8 +514,9 @@ land late; identical conditional writes cannot overwrite it. Present
 different bytes, changed identity, redirects, forbidden or missing GET,
 lost DB session, or an exhausted intent remain stopped. Strict read-only
 verification may retry timeout, connection reset or HTTP 5xx up to three
-attempts within a total per-check and overall CLI deadline. After a
-successful HEAD, all retries use the same pinned ETag/version; failed GET
+attempts within a total per-check and unchanged overall CLI deadline.
+An attempt marker is not committed unless the remaining CLI budget reserves
+a full PUT and both possible verification checks. After a successful HEAD, all retries use the same pinned ETag/version; failed GET
 is never absence and never grants another PUT. Keep the attempt history and
 original journal; fixed, sanitized PUT and verification result classes and
 read latency are recorded, never raw stderr.

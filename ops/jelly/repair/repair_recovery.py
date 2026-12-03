@@ -47,12 +47,15 @@ VERIFY_ATTEMPT_LINE = re.compile(
     r"elapsed_ms=([0-9]+)"
 )
 
-def verification_attempts_from_stderr(stderr):
+def verification_attempts_from_stderr(stderr, put_attempts=()):
     if isinstance(stderr,bytes): stderr=stderr.decode('utf-8',errors='replace')
     attempts=[]
     for line in (stderr or '').splitlines():
         match=VERIFY_ATTEMPT_LINE.fullmatch(line)
-        if not match: continue
+        if not match:
+            if re.match(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} repair_verify_attempt ",line):
+                raise RepairCommandError('verification_diagnostic_invalid',list(put_attempts),attempts)
+            continue
         op,check,attempt,phase,kind,elapsed=match.groups()
         entry={"intent_id":int(op),"check":int(check),"attempt":int(attempt),
                "phase":phase,"class":kind,"elapsed_ms":int(elapsed)}
@@ -66,7 +69,7 @@ def verification_attempts_from_stderr(stderr):
                     (entry['check']==prev['check']+1 and entry['attempt']==1 and phase=='head')))
         else:
             valid=entry['check']==1 and entry['attempt']==1 and phase=='head'
-        if not valid: raise RepairCommandError('verification_diagnostic_sequence_invalid',[],attempts)
+        if not valid: raise RepairCommandError('verification_diagnostic_sequence_invalid',list(put_attempts),attempts)
         attempts.append(entry)
     return attempts
 
@@ -151,14 +154,17 @@ def ctl_run(ctl, command, cid, option, path):
         result=subprocess.run([ctl,command,'--manifest-sha256',PIN,'--clip-id',str(cid),option,str(path)],
                               capture_output=True,text=True,timeout=PUT_TIMEOUT_SECONDS if command=='put' else 300)
     except subprocess.TimeoutExpired as err:
-        raise RepairCommandError('child_timeout',put_attempts_from_stderr(err.stderr) if command=='put' else [],
-                                 verification_attempts_from_stderr(err.stderr) if command=='put' else []) from None
+        attempts=put_attempts_from_stderr(err.stderr) if command=='put' else []
+        raise RepairCommandError('child_timeout',attempts,
+                                 verification_attempts_from_stderr(err.stderr,attempts) if command=='put' else []) from None
     attempts=put_attempts_from_stderr(result.stderr) if command=='put' else []
-    verifications=verification_attempts_from_stderr(result.stderr) if command=='put' else []
+    verifications=verification_attempts_from_stderr(result.stderr,attempts) if command=='put' else []
     if result.returncode!=0:
         # The bounded Go writer exhausted/refused its exact intent. Stop
         # dispatch, retaining only sanitized typed attempt classifications.
         raise RepairCommandError('child_exit',attempts,verifications)
+    if command=='put' and not verifications:
+        raise RepairCommandError('verification_diagnostic_missing',attempts)
     return result.stdout.strip(),attempts,verifications
 
 def process(row,ctl,scratch,put_lock,stopped,receipt_path):

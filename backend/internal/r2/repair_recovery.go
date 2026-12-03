@@ -122,6 +122,9 @@ const (
 	repairReadbackTimeout = 90 * time.Second
 	repairVerifyAttempts  = 3
 	repairVerifyBudget    = repairVerifyAttempts*repairReadbackTimeout + 3*time.Second
+	// Reserve one full PUT and both possible checks before committing a
+	// durable attempt. Do not spend an attempt on an exhausted CLI budget.
+	repairWriteReserve = repairAttemptTimeout + 2*repairVerifyBudget + 5*time.Second
 	// Overall cap across PUTs, bounded read-only verification and DB work.
 	// The Python watchdog is deliberately longer than this deadline.
 	RepairRecoveryPutBudget = 16 * time.Minute
@@ -285,6 +288,11 @@ func (c *Client) repairDestinationExact(ctx context.Context, key string, size in
 	return ObjectHead{}, false, errors.New("repair destination exact verification unverified")
 }
 
+func repairWriteBudgetAvailable(ctx context.Context) bool {
+	deadline, bounded := ctx.Deadline()
+	return ctx.Err() == nil && (!bounded || time.Until(deadline) >= repairWriteReserve)
+}
+
 func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, size int64, sha string) (ObjectHead, bool, error) {
 	if c.writerDB == nil || c.collationRecoveryHourID != "" || c.repairRecoveryScopeID <= 0 ||
 		aws.ToString(in.IfNoneMatch) != "*" || aws.ToString(in.Bucket) != c.bucket || aws.ToInt64(in.ContentLength) != size {
@@ -393,6 +401,9 @@ func (c *Client) putRepairRecovery(ctx context.Context, in *s3.PutObjectInput, s
 		}
 		if offset, err := body.Seek(0, io.SeekStart); err != nil || offset != 0 {
 			return retain("repair input rewind failed")
+		}
+		if !repairWriteBudgetAvailable(ctx) {
+			return retain("insufficient time for full PUT and verification; no PUT")
 		}
 		// Commit each marker before the actual wire transaction. Attempt 1
 		// remains immutable; attempts 2/3 append durable bound-session rows.

@@ -1,14 +1,18 @@
 package r2
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -77,8 +81,25 @@ func TestExactRepairPutFailureClasses(t *testing.T) {
 			t.Fatalf("class %s want %s", got, tc.want)
 		}
 	}
-	if RepairRecoveryPutBudget <= repairMaxAttempts*(repairAttemptTimeout+2*repairReadbackTimeout)+5*time.Second {
-		t.Fatal("outer budget cannot contain three bounded attempts and checks")
+}
+
+func TestExactRepairWriteBudget(t *testing.T) {
+	if repairWriteReserve < repairAttemptTimeout+2*repairVerifyBudget || RepairRecoveryPutBudget <= repairWriteReserve {
+		t.Fatal("CLI budget cannot contain one full guarded PUT and both checks")
+	}
+	ample, cancel := context.WithTimeout(context.Background(), RepairRecoveryPutBudget)
+	defer cancel()
+	if !repairWriteBudgetAvailable(ample) {
+		t.Fatal("full CLI budget refused")
+	}
+	short, cancelShort := context.WithTimeout(context.Background(), repairWriteReserve-time.Second)
+	defer cancelShort()
+	if repairWriteBudgetAvailable(short) {
+		t.Fatal("marker could consume an attempt without the full PUT and verification reserve")
+	}
+	cancel()
+	if repairWriteBudgetAvailable(ample) {
+		t.Fatal("cancelled context admitted")
 	}
 }
 
@@ -161,7 +182,24 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var diagnostics bytes.Buffer
+			prevLog := log.Writer()
+			log.SetOutput(&diagnostics)
+			defer log.SetOutput(prevLog)
 			_, absent, err := c.strictRepairClient().repairDestinationExact(context.Background(), "repaired", 8, wantSHA, 1, 1)
+			if tc.name == "transient GET then same pinned generation" {
+				lines := strings.Split(strings.TrimSpace(diagnostics.String()), "\n")
+				want := []string{"attempt=1 phase=head class=ok", "attempt=1 phase=get class=http_5xx", "attempt=2 phase=get class=ok"}
+				if len(lines) != len(want) {
+					t.Fatalf("missing verification diagnostics: %q", diagnostics.String())
+				}
+				for i, suffix := range want {
+					pattern := `^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} repair_verify_attempt intent_id=1 check=1 ` + suffix + ` elapsed_ms=[0-9]+$`
+					if !regexp.MustCompile(pattern).MatchString(lines[i]) {
+						t.Fatalf("unexpected verification diagnostic %q", lines[i])
+					}
+				}
+			}
 			if (err == nil) != tc.ok || absent != tc.absent {
 				t.Fatal("unexpected verification", absent, err)
 			}
