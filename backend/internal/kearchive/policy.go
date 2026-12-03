@@ -18,20 +18,23 @@ import (
 )
 
 const (
-	Prefix              = "joined/ke-no-clock-e5-20261130/"
-	Bucket              = "stoarama"
-	Kind                = "ke_no_clock_e5_archive"
-	CloudRelease        = "73e5cc3a312b9005598c8c3f4a8c700086b3eb1b"
-	CloudInstrument     = "droplet-x86-20261202"
-	MacInstrument       = "mac-homebrew-9.0.2_1"
-	IncidentManifestSHA = "93dada4351e59e5f7b58c6da5433e106f108596155a63d3e474101668ab559fe"
-	IncidentJournalSHA  = "7bc999f36024dce62022a05ceb110d178e59ba062abfdf749c7d00c941b30609"
-	IncidentReadbackSHA = "3b3ee86e1dabf8c2a3d95e7bf2782af8c0d5b87881008bcaff80a0c8719c8fbb"
-	MaxBundleBytes      = 64 << 20
-	MaxReceiptBytes     = 4 << 20
-	MaxProofBytes       = 4 << 20
-	MaxUnits            = 64
-	MaxPut              = int64(5<<30 - 5<<20)
+	Prefix                         = "joined/ke-no-clock-e5-20261130/"
+	Bucket                         = "stoarama"
+	Kind                OutputKind = "ke_no_clock_e5_archive"
+	CloudRelease                   = "73e5cc3a312b9005598c8c3f4a8c700086b3eb1b"
+	CloudInstrument                = "droplet-x86-20261202"
+	MacInstrument                  = "mac-homebrew-9.0.2_1"
+	IncidentManifestSHA            = "93dada4351e59e5f7b58c6da5433e106f108596155a63d3e474101668ab559fe"
+	IncidentJournalSHA             = "7bc999f36024dce62022a05ceb110d178e59ba062abfdf749c7d00c941b30609"
+	IncidentReadbackSHA            = "3b3ee86e1dabf8c2a3d95e7bf2782af8c0d5b87881008bcaff80a0c8719c8fbb"
+	MaxBundleBytes                 = 64 << 20
+	MaxReceiptBytes                = 4 << 20
+	MaxProofBytes                  = 4 << 20
+	MaxUnits                       = 64
+	MaxSources                     = 4096
+	MaxParts                       = 2048
+	MaxProofTotal                  = 64 << 20
+	MaxPut                         = int64(5<<30 - 5<<20)
 )
 
 //go:embed policy/instruments.json
@@ -42,6 +45,8 @@ var incidentPolicyBytes []byte
 
 //go:embed policy/incident-journal.jsonl
 var incidentJournalBytes []byte
+
+type OutputKind string
 
 var shaRE = regexp.MustCompile("^[0-9a-f]{64}$")
 var md5RE = regexp.MustCompile("^[0-9a-f]{32}$")

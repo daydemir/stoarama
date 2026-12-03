@@ -303,7 +303,7 @@ func usage() {
 	  stoaramactl nas-gss-source-holds load --roster FILE --generations FILE [--live-generation ID] [--expected-roster-sha256 SHA --expected-generations-sha256 SHA --json] | status [--json]
 	  stoaramactl nas-day-hold-release plan --out FILE [--json] | release --file FILE --expected-sha256 SHA --decision TEXT [--json] | status [--json]
 	  stoaramactl nas-day-swap-halt status [--json] | lift --unit ID --operator NAME --reason TEXT
-	  stoaramactl ke-archive prepare --index FILE --journal FILE --recording ID --local-date YYYY-MM-DD --endpoint-sha256 SHA --out FILE
+	  stoaramactl ke-archive prepare --index FILE --journal FILE --recording ID --local-date YYYY-MM-DD [--unit ID] --endpoint-sha256 SHA --out FILE
 	  stoaramactl ke-archive register --bundle FILE --expected-sha256 SHA [--apply --review-ref REF] (archive-only, default read-only)
 	  stoaramactl nas-ke-survivors load --survivors FILE --expected-sha256 SHA [--json] | status [--json]
 	  stoaramactl nas-best14-days cutover --days TSV --expected-sha256 SHA --from GEN --to GEN [--json] | load --days TSV --expected-sha256 SHA [--generation GEN] [--json] | status [--json]

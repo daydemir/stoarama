@@ -15,7 +15,7 @@ import (
 )
 
 func runKEArchive(ctx context.Context, cfg config.Config, args []string) {
-	const usage = "usage: stoaramactl ke-archive prepare --index FILE --journal FILE --recording ID --local-date YYYY-MM-DD --endpoint-sha256 SHA --out FILE | register --bundle FILE --expected-sha256 SHA [--apply --review-ref REF]"
+	const usage = "usage: stoaramactl ke-archive prepare --index FILE --journal FILE --recording ID --local-date YYYY-MM-DD [--unit ID] --endpoint-sha256 SHA --out FILE | register --bundle FILE --expected-sha256 SHA [--apply --review-ref REF]"
 	if len(args) == 0 {
 		log.Fatal(usage)
 	}
@@ -30,6 +30,7 @@ func runKEArchive(ctx context.Context, cfg config.Config, args []string) {
 		journal := f.String("journal", "", "staged object journal JSONL")
 		recording := f.Int64("recording", 0, "exact KE recording ID")
 		date := f.String("local-date", "", "one local calendar day")
+		unit := f.String("unit", "", "optional single exact indexed unit for this day")
 		endpoint := f.String("endpoint-sha256", "", "exact active R2 endpoint SHA-256")
 		out := f.String("out", "", "new immutable bundle file (must not exist)")
 		f.Parse(args[1:])
@@ -40,7 +41,7 @@ func runKEArchive(ctx context.Context, cfg config.Config, args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		raw, rep, err := kearchive.Prepare(*index, *journal, *recording, *date, *endpoint, p)
+		raw, rep, err := kearchive.Prepare(*index, *journal, *recording, *date, *unit, *endpoint, p)
 		if err != nil {
 			log.Fatalf("ke-archive prepare: %v", err)
 		}

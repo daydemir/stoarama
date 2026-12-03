@@ -198,12 +198,14 @@ CREATE TABLE ke_archive_batches (
  index_sha256 text NOT NULL CHECK(index_sha256 ~ '^[0-9a-f]{64}$'),
  journal_sha256 text NOT NULL CHECK(journal_sha256 ~ '^[0-9a-f]{64}$'),
  review_ref text NOT NULL CHECK(btrim(review_ref)<>'' AND octet_length(review_ref)<=1024),
+ fence_activated_at timestamptz NOT NULL,
+ fence_drain_not_before timestamptz NOT NULL CHECK(fence_drain_not_before>=fence_activated_at),
  unit_count integer NOT NULL CHECK(unit_count BETWEEN 1 AND 64),
- part_count integer NOT NULL CHECK(part_count>0),
- source_count integer NOT NULL CHECK(source_count>0),
+ part_count integer NOT NULL CHECK(part_count BETWEEN 1 AND 2048),
+ source_count integer NOT NULL CHECK(source_count BETWEEN 1 AND 4096),
  covered_count integer NOT NULL CHECK(covered_count>0 AND covered_count<=source_count),
  media_bytes bigint NOT NULL CHECK(media_bytes>0),
- proof_bytes bigint NOT NULL CHECK(proof_bytes>0),
+ proof_bytes bigint NOT NULL CHECK(proof_bytes BETWEEN 1 AND 67108864),
  covered_raw_bytes bigint NOT NULL CHECK(covered_raw_bytes>0),
  registered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  CHECK(encode(sha256(bundle_bytes),'hex')=bundle_sha256),
@@ -300,18 +302,38 @@ CREATE TABLE ke_archive_unit_sources (
 -- The active writer fence remains unchanged: this registry creates no R2
 -- object, no collation row, and no writer intent. It only accepts evidence for
 -- this exact fenced bucket/endpoint, with the real immutable owner-prefix row.
-CREATE FUNCTION guard_ke_archive_batch_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Reuse the catalog stability barrier that existing inverse protection uses
+-- (0212). Shared epoch prevents changes to adjacency, duplicate identities and
+-- output membership/intervals while we check and insert. The existing cleanup
+-- admission lock is shared, not exclusive. Every potentially blocking lock
+-- after the epoch is NOWAIT or bounded at 100ms; no retry holding broad locks.
+CREATE FUNCTION ke_archive_lock_catalog(p_bucket text,p_endpoint text,p_activated timestamptz,p_drain timestamptz) RETURNS void
+LANGUAGE plpgsql AS $$
 BEGIN
  IF current_setting('transaction_isolation')<>'read committed' THEN
   RAISE EXCEPTION 'KE archive registration requires READ COMMITTED';
  END IF;
- PERFORM 1 FROM r2_retirement_writer_fences f WHERE f.bucket=NEW.bucket AND f.endpoint_sha256=NEW.endpoint_sha256 FOR SHARE;
- IF NOT FOUND THEN RAISE EXCEPTION 'KE archive requires the exact active R2 fence'; END IF;
+ PERFORM set_config('lock_timeout','100ms',true);
+ PERFORM 1 FROM r2_inverse_ke_epoch FOR SHARE NOWAIT;
+ IF NOT FOUND THEN RAISE EXCEPTION 'KE archive requires the catalog epoch'; END IF;
+ IF NOT pg_try_advisory_xact_lock_shared(7343226011101) THEN
+  RAISE EXCEPTION 'KE archive cleanup/reference admission is busy';
+ END IF;
+ PERFORM 1 FROM r2_retirement_writer_fences f
+  WHERE f.bucket=p_bucket AND f.endpoint_sha256=p_endpoint AND f.activated_at=p_activated
+   AND f.drain_not_before=p_drain FOR SHARE NOWAIT;
+ IF NOT FOUND THEN RAISE EXCEPTION 'KE archive exact active R2 fence generation changed'; END IF;
+END $$;
+
+CREATE FUNCTION guard_ke_archive_batch_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM ke_archive_lock_catalog(NEW.bucket,NEW.endpoint_sha256,NEW.fence_activated_at,NEW.fence_drain_not_before);
  IF NOT EXISTS(SELECT 1 FROM r2_owner_keep_prefixes k WHERE k.bucket=NEW.bucket AND k.prefix='joined/ke-no-clock-e5-20261130/') THEN
   RAISE EXCEPTION 'KE archive owner-prefix protection is missing';
  END IF;
  IF NOT EXISTS(SELECT 1 FROM recordings r JOIN nas_media_keep20_windows w ON w.stream_id=r.stream_id
-    WHERE r.id=NEW.recording_id AND r.account_id=47 AND w.keep_everything) THEN
+    WHERE r.id=NEW.recording_id AND r.account_id=47 AND w.keep_everything
+    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=r.stream_id)) THEN
   RAISE EXCEPTION 'KE archive recording is not account 47 Keep Everything';
  END IF;
  RETURN NEW;
@@ -328,6 +350,7 @@ BEGIN
    WHERE b.id=NEW.batch_id AND b.xmin=pg_current_xact_id()::xid
      AND b.recording_id=NEW.recording_id AND r.account_id=47 AND r.stream_id=NEW.stream_id
      AND r.cron_timezone=NEW.timezone AND w.keep_everything
+     AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=r.stream_id)
      AND to_char(b.local_date,'YYYY-MM-DD')=left(NEW.local_hour,10)
      AND (to_timestamp(NEW.start_us::double precision/1000000) AT TIME ZONE NEW.timezone)::date=b.local_date) THEN
   RAISE EXCEPTION 'KE archive unit must belong to a new exact recording-day batch';
@@ -378,9 +401,11 @@ BEGIN
    AND coalesce(c.capture_attempt_id::text,'')=NEW.capture_attempt
    AND coalesce(encode(sha256(convert_to(c.capture_lease_token::text,'UTF8')),'hex'),'')=NEW.lease_sha256
    AND c.audio_present=NEW.audio_present AND coalesce(r.clip_duration_sec,0)::double precision=NEW.nominal_s
-  FOR SHARE OF c;
+  FOR SHARE OF c NOWAIT;
  IF NOT FOUND THEN RAISE EXCEPTION 'KE archive source identity or KE protection changed'; END IF;
- IF collation_v2_recovery_retirement_pending(NEW.object_key)
+ IF nas_cleanup_reference_fenced(NEW.clip_id)
+  OR EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=u.stream_id)
+  OR collation_v2_recovery_retirement_pending(NEW.object_key)
   OR EXISTS(SELECT 1 FROM r2_object_retirements r WHERE (r.kind='raw' AND r.source_id=NEW.clip_id)
      OR (r.bucket=NEW.bucket AND r.object_key=NEW.object_key))
   OR EXISTS(SELECT 1 FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id

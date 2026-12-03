@@ -64,15 +64,15 @@ func catalogFixture(t *testing.T, f fixture) *pgxpool.Pool {
 		admin.Close()
 	})
 	if _, err = pool.Exec(ctx, `
- CREATE TABLE streams(id bigint PRIMARY KEY);
+ CREATE TABLE streams(id bigint PRIMARY KEY,local_timezone text);
  CREATE TABLE recordings(id bigint PRIMARY KEY,stream_id bigint REFERENCES streams(id),account_id bigint,cron_timezone text,clip_duration_sec integer);
  CREATE TABLE nas_media_keep20_windows(stream_id bigint PRIMARY KEY,keep_everything bool);
  CREATE TABLE recording_clips(id bigint PRIMARY KEY,recording_id bigint REFERENCES recordings(id),recording_job_id bigint,
  capture_sequence bigint,capture_attempt_id uuid,capture_lease_token uuid,endpoint text,bucket text,object_key text,size_bytes bigint,sha256 text,etag text,
- clip_start_at timestamptz,clip_end_at timestamptz,audio_present bool,purged_at timestamptz);
+ clip_start_at timestamptz,clip_end_at timestamptz,audio_present bool,purged_at timestamptz,display_path text);
  CREATE TABLE recording_collation_hours(id bigint PRIMARY KEY,recording_id bigint);
- CREATE TABLE recording_collation_outputs(id bigint PRIMARY KEY,collation_hour_id bigint,object_key text,source_clip_ids bigint[],start_at timestamptz,end_at timestamptz);
- CREATE TABLE r2_retirement_writer_fences(bucket text,endpoint_sha256 text);
+ CREATE TABLE recording_collation_outputs(id bigint PRIMARY KEY,collation_hour_id bigint,object_key text,source_clip_ids bigint[],start_at timestamptz,end_at timestamptz,nas_relative_path text,sha256 text,size_bytes bigint,r2_verified_at timestamptz);
+ CREATE TABLE r2_retirement_writer_fences(bucket text,endpoint_sha256 text,activated_at timestamptz NOT NULL DEFAULT '2026-11-10T00:00:00Z',drain_not_before timestamptz NOT NULL DEFAULT '2026-11-17T00:02:00Z');
  CREATE TABLE r2_object_retirements(kind text,source_id bigint,bucket text,object_key text);
  CREATE TABLE r2_retirement_reservations(bucket text,object_key text);
  CREATE TABLE r2_inverse_intents(bucket text,object_key text);
@@ -86,8 +86,12 @@ func catalogFixture(t *testing.T, f fixture) *pgxpool.Pool {
  CREATE TABLE nas_stitch_r2_stage_objects(id bigint,bucket text,object_key text);
  CREATE TABLE nas_stitch_r2_stage_retirements(object_id bigint,absence_observed_at timestamptz);
  CREATE TABLE nas_cleanup_ke_survivor_covers(clip_id bigint);
+ CREATE TABLE nas_cleanup_frozen_streams(plan_id bigint,stream_id bigint);
+ CREATE TABLE nas_cleanup_source_holds(plan_id bigint,clip_id bigint);
+ CREATE TABLE nas_cleanup_plans(id bigint,mode text,approved_until timestamptz);
+ CREATE TABLE nas_cleanup_items(plan_id bigint,delete_ever_issued bool,updated_at timestamptz);
  CREATE TABLE storage_survivor_reservations(id bigint);
- INSERT INTO streams VALUES(10);
+ INSERT INTO streams VALUES(10,'Europe/Rome');
  INSERT INTO recordings VALUES(428,10,47,'Europe/Rome',60);
  INSERT INTO nas_media_keep20_windows VALUES(10,true);
  `); err != nil {
@@ -101,6 +105,8 @@ func catalogFixture(t *testing.T, f fixture) *pgxpool.Pool {
 	for _, z := range []struct{ file, begin, end string }{
 		{"0225_r2_delivery_exemptions.sql", "CREATE OR REPLACE FUNCTION guard_r2_owner_keep_admission()", "END $$;"},
 		{"0262_collation_v2_recovery_scope.sql", "CREATE FUNCTION collation_v2_recovery_retirement_pending(k text)", "$$;"},
+		{"0167_nas_cleanup_dryruns.sql", "CREATE FUNCTION nas_cleanup_reference_fenced(clip bigint)", "$$;"},
+		{"0201_r2_inverse_intents.sql", "CREATE TABLE r2_inverse_ke_epoch", "-- Intent/event history"},
 	} {
 		// The migration names are checked below against the real tree.
 		body, err := os.ReadFile(filepath.Join("..", "..", "..", "infra", "sql", "migrations", z.file))
@@ -120,7 +126,10 @@ func catalogFixture(t *testing.T, f fixture) *pgxpool.Pool {
 			t.Fatal(err)
 		}
 	}
-	if _, err = pool.Exec(ctx, `INSERT INTO r2_retirement_writer_fences VALUES($1,$2)`, Bucket, f.b.EndpointSHA256); err != nil {
+	if err = applyTestMigration(t, pool, "0212_r2_classifier_input_epoch.sql"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256) VALUES($1,$2)`, Bucket, f.b.EndpointSHA256); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.r.Unit.Clips {
@@ -146,6 +155,9 @@ func TestRegistrationCatalogAtomicReplayAndProtection(t *testing.T) {
 	raw := f.bundle(t)
 	pool := catalogFixture(t, f)
 	ctx := context.Background()
+	if _, err := Register(ctx, pool, f.store, raw, Digest(raw), false, ""); err == nil || f.store.headCalls != 0 {
+		t.Fatal("missing owner-prefix/schema must refuse before R2 access")
+	}
 	// The owner-prefix migration must refuse pending retirement rather than
 	// creating a hold after a DELETE has already been admitted.
 	key := f.r.Parts[0].Object.Key
@@ -235,10 +247,12 @@ func TestRegistrationCatalogRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, x := range []struct{ set, undo string }{
-		{"DELETE FROM r2_retirement_writer_fences", "INSERT INTO r2_retirement_writer_fences VALUES('stoarama','" + f.b.EndpointSHA256 + "')"},
+		{"DELETE FROM r2_retirement_writer_fences", "INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256) VALUES('stoarama','" + f.b.EndpointSHA256 + "')"},
 		{"UPDATE recording_clips SET purged_at=now() WHERE id=100", "UPDATE recording_clips SET purged_at=NULL WHERE id=100"},
 		{"UPDATE recording_clips SET size_bytes=101 WHERE id=100", "UPDATE recording_clips SET size_bytes=100 WHERE id=100"},
 		{"UPDATE nas_media_keep20_windows SET keep_everything=false", "UPDATE nas_media_keep20_windows SET keep_everything=true"},
+		{"INSERT INTO nas_cleanup_frozen_streams VALUES(1,10)", "DELETE FROM nas_cleanup_frozen_streams"},
+		{"INSERT INTO nas_cleanup_plans VALUES(1,'enabled',now()+interval '1 hour'); INSERT INTO nas_cleanup_source_holds VALUES(1,100)", "DELETE FROM nas_cleanup_source_holds; DELETE FROM nas_cleanup_plans"},
 	} {
 		if _, err := pool.Exec(ctx, x.set); err != nil {
 			t.Fatal(err)
@@ -268,7 +282,14 @@ func TestRegistrationCatalogRefusals(t *testing.T) {
 		u.Receipt.Unit.Clips = append([]Clip{}, u.Receipt.Unit.Clips...)
 		u.Receipt.Unit.Clips[2].ClipID = id
 		rep := reportFor(changed)
-		err = withTx(ctx, pool, true, func(tx pgx.Tx) error { return insertBatch(ctx, tx, changed, "test", &rep) })
+		err = withTx(ctx, pool, true, func(tx pgx.Tx) error {
+			var err error
+			rep.Fence, err = readFence(ctx, tx, v.Bundle)
+			if err != nil {
+				return err
+			}
+			return insertBatch(ctx, tx, changed, "test", &rep)
+		})
 		if err == nil || !strings.Contains(err.Error(), "permanent incident source") {
 			t.Fatalf("incident source guard %d: %v", id, err)
 		}
@@ -284,10 +305,95 @@ func TestRegistrationCatalogRefusals(t *testing.T) {
 			u.Receipt.Parts[0].Proof.Key = key
 		}
 		rep := reportFor(changed)
-		err = withTx(ctx, pool, true, func(tx pgx.Tx) error { return insertBatch(ctx, tx, changed, "test", &rep) })
+		err = withTx(ctx, pool, true, func(tx pgx.Tx) error {
+			var err error
+			rep.Fence, err = readFence(ctx, tx, v.Bundle)
+			if err != nil {
+				return err
+			}
+			return insertBatch(ctx, tx, changed, "test", &rep)
+		})
 		if err == nil || !strings.Contains(err.Error(), "permanent incident key") {
 			t.Fatalf("incident key guard %s: %v", key, err)
 		}
 	}
 	requireCounts(t, pool, [7]int{})
+}
+
+func TestRegistrationCatalogContentionAndFenceGeneration(t *testing.T) {
+	f := makeFixture(t)
+	raw := f.bundle(t)
+	pool := catalogFixture(t, f)
+	ctx := context.Background()
+	if err := applyTestMigration(t, pool, migration); err != nil {
+		t.Fatal(err)
+	}
+	// Existing epoch and cleanup activation lock holders must not make the
+	// registration wait while holding other locks or commit a partial batch.
+	for _, sql := range []string{
+		"SELECT epoch FROM r2_inverse_ke_epoch FOR UPDATE",
+		"SELECT pg_advisory_xact_lock(7343226011101)",
+		"SELECT id FROM recording_clips WHERE id=100 FOR UPDATE",
+	} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, sql); err != nil {
+			tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		_, err = Register(ctx, pool, f.store, raw, Digest(raw), true, "test")
+		tx.Rollback(ctx)
+		if err == nil {
+			t.Fatalf("busy guard accepted: %s", sql)
+		}
+		requireCounts(t, pool, [7]int{})
+	}
+	// A different activation of the same bucket/endpoint while R2 verification
+	// is in flight cannot pass the final transaction.
+	f.store.onHead = func() {
+		if _, err := pool.Exec(ctx, `UPDATE r2_retirement_writer_fences SET activated_at=activated_at+interval '1 second',drain_not_before=drain_not_before+interval '1 second'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Register(ctx, pool, f.store, raw, Digest(raw), true, "test"); err == nil || !strings.Contains(err.Error(), "fence generation") {
+		t.Fatalf("fence transition accepted: %v", err)
+	}
+	requireCounts(t, pool, [7]int{})
+	// Hold the exact existing 0212 epoch barrier in the final transaction; an
+	// actual competing collation output insertion and source catalog mutation
+	// on a second connection must refuse rather than slip past validation.
+	v, err := ParseBundle(raw, Digest(raw), f.p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = VerifyR2(ctx, f.store, &v, f.p); err != nil {
+		t.Fatal(err)
+	}
+	rep := reportFor(v)
+	err = withTx(ctx, pool, true, func(tx pgx.Tx) error {
+		var err error
+		rep.Fence, err = readFence(ctx, tx, v.Bundle)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `SELECT ke_archive_lock_catalog($1,$2,$3,$4)`, Bucket, v.Bundle.EndpointSHA256, rep.Fence.ActivatedAt, rep.Fence.DrainNotBefore); err != nil {
+			return err
+		}
+		if err = checkCatalog(ctx, tx, v, true); err != nil {
+			return err
+		}
+		if _, err = pool.Exec(ctx, `INSERT INTO recording_collation_outputs(id,collation_hour_id,object_key,source_clip_ids,start_at,end_at) VALUES(1,1,'joined/competing.mp4',ARRAY[100,101]::bigint[],now(),now()+interval '1 hour')`); err == nil {
+			return fmt.Errorf("competing collation bypassed the exact epoch barrier")
+		}
+		if _, err = pool.Exec(ctx, `UPDATE recording_clips SET size_bytes=size_bytes+1 WHERE id=100`); err == nil {
+			return fmt.Errorf("source mutation bypassed the exact epoch barrier")
+		}
+		return insertBatch(ctx, tx, v, "test", &rep)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireCounts(t, pool, [7]int{1, 1, 1, 3, 0, 0, 0})
 }

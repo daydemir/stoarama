@@ -15,14 +15,14 @@ import (
 )
 
 type RegisteredPart struct {
-	ID         int64     `json:"id,omitempty"`
-	Kind       string    `json:"kind"`
-	Ordinal    int       `json:"ordinal"`
-	Media      Object    `json:"media"`
-	Proof      Object    `json:"proof"`
-	ClipIDs    []int64   `json:"clip_ids"`
-	Instrument string    `json:"instrument"`
-	Bound      RuleBound `json:"measured_rule_bound"`
+	ID         int64      `json:"id,omitempty"`
+	Kind       OutputKind `json:"kind"`
+	Ordinal    int        `json:"ordinal"`
+	Media      Object     `json:"media"`
+	Proof      Object     `json:"proof"`
+	ClipIDs    []int64    `json:"clip_ids"`
+	Instrument string     `json:"instrument"`
+	Bound      RuleBound  `json:"measured_rule_bound"`
 }
 type RegisteredUnit struct {
 	ID             int64            `json:"id,omitempty"`
@@ -32,12 +32,22 @@ type RegisteredUnit struct {
 	RawSingletons  []int64          `json:"raw_singletons"`
 	Parts          []RegisteredPart `json:"parts"`
 }
+type FenceIdentity struct {
+	ActivatedAt    time.Time `json:"activated_at"`
+	DrainNotBefore time.Time `json:"drain_not_before"`
+}
+
+func (f FenceIdentity) equal(g FenceIdentity) bool {
+	return f.ActivatedAt.Equal(g.ActivatedAt) && f.DrainNotBefore.Equal(g.DrainNotBefore)
+}
+
 type RegistrationReport struct {
 	Disposition           string           `json:"disposition"`
 	BatchID               int64            `json:"batch_id,omitempty"`
 	BundleSHA256          string           `json:"bundle_sha256"`
 	RecordingID           int64            `json:"recording_id"`
 	LocalDate             string           `json:"local_date"`
+	Fence                 FenceIdentity    `json:"fence"`
 	Counts                Counts           `json:"counts"`
 	MediaTB               string           `json:"media_tb_decimal"`
 	PotentialRawCatalogTB string           `json:"potential_raw_catalog_tb_not_eligible"`
@@ -87,8 +97,13 @@ func Register(ctx context.Context, pool *pgxpool.Pool, store Reader, raw []byte,
 		return zero, errors.New("wrong R2 bucket or endpoint")
 	}
 	// Refuse missing schema, hold, policy or fence before any R2 reads.
+	var fence FenceIdentity
 	if err = withTx(ctx, pool, false, func(tx pgx.Tx) error {
 		if err := checkPolicy(ctx, tx, v.Bundle, p); err != nil {
+			return err
+		}
+		fence, err = readFence(ctx, tx, v.Bundle)
+		if err != nil {
 			return err
 		}
 		return checkCatalog(ctx, tx, v, false)
@@ -99,7 +114,22 @@ func Register(ctx context.Context, pool *pgxpool.Pool, store Reader, raw []byte,
 		return zero, err
 	}
 	rep := reportFor(v)
+	rep.Fence = fence
 	err = withTx(ctx, pool, apply, func(tx pgx.Tx) error {
+		if apply {
+			// Short final transaction only. No network under the catalog epoch
+			// and existing cleanup admission guard; contention refuses.
+			if _, err := tx.Exec(ctx, `SELECT ke_archive_lock_catalog($1,$2,$3,$4)`, v.Bundle.Bucket, v.Bundle.EndpointSHA256, fence.ActivatedAt, fence.DrainNotBefore); err != nil {
+				return err
+			}
+		}
+		current, err := readFence(ctx, tx, v.Bundle)
+		if err != nil {
+			return err
+		}
+		if !fence.equal(current) {
+			return errors.New("writer fence generation changed during verification")
+		}
 		if err := checkPolicy(ctx, tx, v.Bundle, p); err != nil {
 			return err
 		}
@@ -146,6 +176,15 @@ func withTx(ctx context.Context, pool *pgxpool.Pool, write bool, fn func(pgx.Tx)
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func readFence(ctx context.Context, tx pgx.Tx, b Bundle) (FenceIdentity, error) {
+	var f FenceIdentity
+	err := tx.QueryRow(ctx, `SELECT activated_at,drain_not_before FROM r2_retirement_writer_fences WHERE bucket=$1 AND endpoint_sha256=$2`, b.Bucket, b.EndpointSHA256).Scan(&f.ActivatedAt, &f.DrainNotBefore)
+	if err != nil {
+		return f, fmt.Errorf("exact active writer fence: %w", err)
+	}
+	return f, nil
 }
 
 func checkPolicy(ctx context.Context, tx pgx.Tx, b Bundle, p Policy) error {
@@ -204,8 +243,8 @@ func checkPolicy(ctx context.Context, tx pgx.Tx, b Bundle, p Policy) error {
 }
 
 // Recheck catalog identities, not merely clip IDs. The apply path takes all
-// source locks in a deterministic order before inserting rows. No global
-// retirement/source advisory lock or writer-fence bypass is used.
+// source locks in deterministic order after the existing epoch and shared
+// cleanup admission barrier. No global exclusive lock or writer bypass.
 func checkCatalog(ctx context.Context, tx pgx.Tx, v ValidatedBundle, lock bool) error {
 	var ids []int64
 	for _, u := range v.Units {
@@ -213,7 +252,11 @@ func checkCatalog(ctx context.Context, tx pgx.Tx, v ValidatedBundle, lock bool) 
 	}
 	slices.Sort(ids)
 	if lock {
-		rows, err := tx.Query(ctx, `SELECT id FROM recording_clips WHERE id=ANY($1) ORDER BY id FOR SHARE`, ids)
+		var id int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM recordings WHERE id=$1 FOR SHARE NOWAIT`, v.Bundle.RecordingID).Scan(&id); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT id FROM recording_clips WHERE id=ANY($1) ORDER BY id FOR SHARE NOWAIT`, ids)
 		if err != nil {
 			return err
 		}
@@ -247,7 +290,8 @@ func checkCatalog(ctx context.Context, tx pgx.Tx, v ValidatedBundle, lock bool) 
 		var valid bool
 		err = tx.QueryRow(ctx, `SELECT clock_timestamp()>=$5 AND EXISTS(
     SELECT 1 FROM recordings r JOIN nas_media_keep20_windows w ON w.stream_id=r.stream_id
-    WHERE r.id=$1 AND r.account_id=47 AND r.stream_id=$2 AND r.cron_timezone=$3 AND w.keep_everything)
+    WHERE r.id=$1 AND r.account_id=47 AND r.stream_id=$2 AND r.cron_timezone=$3 AND w.keep_everything
+    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=r.stream_id))
    AND NOT EXISTS(
     SELECT 1 FROM jsonb_to_recordset($4::jsonb) AS e(clip_id bigint,object_key text,size_bytes bigint,sha256 text,etag text,start_us bigint,end_us bigint,
        recording_job_id bigint,capture_sequence bigint,attempt text,lease text,audio_present boolean,nominal_s float8)
@@ -259,6 +303,7 @@ func checkCatalog(ctx context.Context, tx pgx.Tx, v ValidatedBundle, lock bool) 
        AND c.recording_job_id IS NOT DISTINCT FROM e.recording_job_id AND c.capture_sequence IS NOT DISTINCT FROM e.capture_sequence
        AND coalesce(c.capture_attempt_id::text,'')=e.attempt AND coalesce(encode(sha256(convert_to(c.capture_lease_token::text,'UTF8')),'hex'),'')=e.lease
        AND c.audio_present=e.audio_present AND coalesce(r.clip_duration_sec,0)::float8=e.nominal_s,false)
+       OR nas_cleanup_reference_fenced(e.clip_id)
        OR collation_v2_recovery_retirement_pending(e.object_key)
        OR EXISTS(SELECT 1 FROM r2_object_retirements t WHERE (t.kind='raw' AND t.source_id=e.clip_id) OR (t.bucket=$6 AND t.object_key=e.object_key))
        OR EXISTS(SELECT 1 FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id
@@ -308,10 +353,11 @@ func checkCatalog(ctx context.Context, tx pgx.Tx, v ValidatedBundle, lock bool) 
 func checkReplay(ctx context.Context, tx pgx.Tx, v ValidatedBundle, rep *RegistrationReport) (bool, error) {
 	var bID int64
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT id,bundle_bytes FROM ke_archive_batches WHERE bundle_sha256=$1`, v.SHA256).Scan(&bID, &raw)
+	var original FenceIdentity
+	err := tx.QueryRow(ctx, `SELECT id,bundle_bytes,fence_activated_at,fence_drain_not_before FROM ke_archive_batches WHERE bundle_sha256=$1`, v.SHA256).Scan(&bID, &raw, &original.ActivatedAt, &original.DrainNotBefore)
 	if err == nil {
-		if !bytes.Equal(raw, v.Raw) {
-			return false, errors.New("archive bundle digest conflict")
+		if !bytes.Equal(raw, v.Raw) || !rep.Fence.equal(original) {
+			return false, errors.New("archive bundle or fence generation replay conflict")
 		}
 		rep.BatchID = bID
 		for i, vu := range v.Units {
@@ -366,10 +412,10 @@ func checkReplay(ctx context.Context, tx pgx.Tx, v ValidatedBundle, rep *Registr
 
 func insertBatch(ctx context.Context, tx pgx.Tx, v ValidatedBundle, ref string, rep *RegistrationReport) error {
 	b, c := v.Bundle, v.Counts
-	err := tx.QueryRow(ctx, `INSERT INTO ke_archive_batches(bundle_sha256,bundle_bytes,recording_id,local_date,bucket,endpoint_sha256,index_sha256,journal_sha256,review_ref,
+	err := tx.QueryRow(ctx, `INSERT INTO ke_archive_batches(bundle_sha256,bundle_bytes,recording_id,local_date,bucket,endpoint_sha256,index_sha256,journal_sha256,review_ref,fence_activated_at,fence_drain_not_before,
  unit_count,part_count,source_count,covered_count,media_bytes,proof_bytes,covered_raw_bytes)
- VALUES($1,$2,$3,$4::text::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
-		v.SHA256, v.Raw, b.RecordingID, b.LocalDate, b.Bucket, b.EndpointSHA256, b.IndexSHA256, b.JournalSHA256, ref, c.Units, c.Parts, c.Sources, c.Covered, c.MediaBytes, c.ProofBytes, c.CoveredRawBytes).Scan(&rep.BatchID)
+ VALUES($1,$2,$3,$4::text::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+		v.SHA256, v.Raw, b.RecordingID, b.LocalDate, b.Bucket, b.EndpointSHA256, b.IndexSHA256, b.JournalSHA256, ref, rep.Fence.ActivatedAt, rep.Fence.DrainNotBefore, c.Units, c.Parts, c.Sources, c.Covered, c.MediaBytes, c.ProofBytes, c.CoveredRawBytes).Scan(&rep.BatchID)
 	if err != nil {
 		return err
 	}

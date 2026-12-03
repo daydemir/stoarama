@@ -243,6 +243,9 @@ func ParseBundle(raw []byte, expected string, p Policy) (ValidatedBundle, error)
 			return v, errors.New("bundle byte count overflow")
 		}
 		v.Counts.add(u.Counts)
+		if v.Counts.Sources > MaxSources || v.Counts.Parts > MaxParts || v.Counts.ProofBytes > MaxProofTotal {
+			return v, errors.New("archive bundle exceeds bounded source/part/proof aggregate")
+		}
 	}
 	v.Raw = bytes.Clone(raw)
 	v.SHA256 = expected
@@ -459,6 +462,9 @@ func validateJournal(rows []JournalRow, r Receipt, p Policy) error {
 			}
 			pending[j.Key] = true
 		case "staged":
+			if (j.SizeBytes != 0 && j.SizeBytes != part.Object.SizeBytes) || (j.MD5ETag != "" && j.MD5ETag != part.Object.ETag) || (len(j.ClipIDs) > 0 && !slices.Equal(j.ClipIDs, part.Members)) {
+				return errors.New("staged journal identity differs")
+			}
 			if !pending[j.Key] {
 				return errors.New("staged journal row has no putting intent")
 			}

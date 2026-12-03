@@ -16,9 +16,10 @@ import (
 )
 
 type Exclusion struct {
-	UnitID  string  `json:"unit_id"`
-	Reason  string  `json:"reason"`
-	ClipIDs []int64 `json:"clip_ids"`
+	UnitID        string  `json:"unit_id"`
+	Reason        string  `json:"reason"`
+	ClipIDs       []int64 `json:"clip_ids"`
+	ReceiptSHA256 string  `json:"receipt_sha256,omitempty"`
 }
 type PrepareReport struct {
 	BundleSHA256 string      `json:"bundle_sha256"`
@@ -65,9 +66,9 @@ func readLines[T any](raw []byte) ([]T, error) {
 // exact receipt index and settled object journal. Neither R2 nor a database is
 // accessed. The receipt path is derived below the supplied index directory,
 // never followed from arbitrary index text.
-func Prepare(indexPath, journalPath string, recording int64, date, endpointSHA string, p Policy) ([]byte, PrepareReport, error) {
+func Prepare(indexPath, journalPath string, recording int64, date, unitID, endpointSHA string, p Policy) ([]byte, PrepareReport, error) {
 	rep := PrepareReport{RecordingID: recording, LocalDate: date, Disposition: "receipt-only candidates; not registered, not survivor or delete eligible"}
-	if !AllowedRecording(recording) || !ValidSHA(endpointSHA) {
+	if !AllowedRecording(recording) || !ValidSHA(endpointSHA) || (unitID != "" && (!unitRE.MatchString(unitID) || !strings.HasPrefix(unitID, fmt.Sprintf("%d-%sT", recording, date)))) {
 		return nil, rep, errors.New("invalid archive recording or endpoint digest")
 	}
 	if d, e := time.Parse("2006-01-02", date); e != nil || d.Format("2006-01-02") != date {
@@ -104,16 +105,12 @@ func Prepare(indexPath, journalPath string, recording int64, date, endpointSHA s
 	if err != nil {
 		return nil, rep, err
 	}
-	root, err = filepath.EvalSymlinks(root)
-	if err != nil {
-		return nil, rep, err
-	}
 	for _, row := range rows {
 		if row.UnitID == "" || seen[row.UnitID] {
 			return nil, rep, errors.New("duplicate or missing receipt index unit")
 		}
 		seen[row.UnitID] = true
-		if row.RecordingID != recording || !strings.HasPrefix(row.UnitID, dayPrefix) {
+		if row.RecordingID != recording || !strings.HasPrefix(row.UnitID, dayPrefix) || (unitID != "" && row.UnitID != unitID) {
 			continue
 		}
 		if !unitRE.MatchString(row.UnitID) {
@@ -139,7 +136,7 @@ func Prepare(indexPath, journalPath string, recording int64, date, endpointSHA s
 			}
 		}
 		if reason != "" {
-			rep.Excluded = append(rep.Excluded, Exclusion{row.UnitID, reason, row.ClipIDs})
+			rep.Excluded = append(rep.Excluded, Exclusion{UnitID: row.UnitID, Reason: reason, ClipIDs: row.ClipIDs})
 			continue
 		}
 		if row.Parts < 0 || row.RefusedParts != 0 {
@@ -161,6 +158,21 @@ func Prepare(indexPath, journalPath string, recording int64, date, endpointSHA s
 		receipt, err := ReadBounded(path, MaxReceiptBytes)
 		if err != nil {
 			return nil, rep, err
+		}
+		// An intact but out-of-policy historical release/schema is an
+		// exclusion, not evidence transformed into v2. Malformed evidence
+		// or any invalid admitted-release receipt still aborts the bundle.
+		var header map[string]json.RawMessage
+		if err := strictJSON(receipt, &header); err != nil {
+			return nil, rep, err
+		}
+		var schema, release string
+		if json.Unmarshal(header["schema"], &schema) != nil || json.Unmarshal(header["release"], &release) != nil || schema == "" || release == "" {
+			return nil, rep, errors.New("receipt lacks exact schema/release")
+		}
+		if schema != "stoarama.ke-archive.unit-receipt.v1" || p.doc.Releases[release] == "" {
+			rep.Excluded = append(rep.Excluded, Exclusion{UnitID: row.UnitID, Reason: "unsupported receipt schema or unadmitted release", ClipIDs: row.ClipIDs, ReceiptSHA256: Digest(receipt)})
+			continue
 		}
 		row.ReceiptPath = "" // no machine paths or capabilities in the immutable bundle
 		e := BundleUnit{Index: row, Receipt: receipt, ReceiptSHA256: Digest(receipt), Journal: byUnit[row.UnitID]}

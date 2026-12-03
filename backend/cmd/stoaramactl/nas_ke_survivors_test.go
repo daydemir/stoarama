@@ -580,7 +580,6 @@ func TestNASBest14DaysParsesTheLedger(t *testing.T) {
 	}
 }
 
-
 func TestKEArchiveExcludedFromInverseCollatedAllowlist(t *testing.T) {
 	for _, key := range []string{"joined/ke-no-clock-e5-20261130/objects/" + strings.Repeat("a", 64) + ".mp4", "joined/ke-no-clock-e5-20261130/proofs/" + strings.Repeat("a", 64) + ".json"} {
 		if inverseCollatedPrefixAllowed(key) {
