@@ -563,6 +563,346 @@ class ProcessTests(unittest.TestCase):
                 ke_archive.process(CJ, None, unit, 'rev')
 
 
+
+class CanaryTests(unittest.TestCase):
+    """Exact Sunny canary with synthetic bytes and no production calls."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        (self.d / 'REVISION').write_text('rev\n')
+        self.path = self.d / 'synthetic.mp4'
+        self.path.write_bytes(b'canary synthetic bytes')
+        self.ident = worker.file_identity(self.path)
+        self.unit = self.make_unit('approved', 1, 2)
+        self.raw = self.make_unit('raw', 0, 1)
+        self.later = self.make_unit('later', 4, 2)
+        self.raw_later = self.make_unit('raw-later', 6, 1)
+        self.units = [self.raw, self.unit, self.later, self.raw_later]
+        self.plan = mock.Mock(return_value=self.units)
+        self.fetch = mock.Mock()
+        self.head = mock.Mock(return_value=None)
+        self.stage = mock.Mock(side_effect=self.stage_receipt)
+        self.storage = mock.Mock(return_value=True)
+        self.eligible = mock.Mock(return_value=True)
+        self.tools = mock.Mock(return_value=dict(instruments.REGISTRY[instruments.Instrument.MAC_HOMEBREW_9_0_2_1]['fingerprint'],
+                                                  instrument=instruments.Instrument.MAC_HOMEBREW_9_0_2_1.value,
+                                                  ffmpeg_version='v', revision='rev'))
+        self.build = mock.Mock(return_value=self.built(self.unit))
+        self.args = self.arguments(self.unit)
+        patches = [
+            mock.patch.multiple(ke_archive, STATE=self.d, HALT=self.d/'HALT', OBJECTS=self.d/'journal',
+                                RECEIPTS=self.d/'receipts', INDEX=self.d/'receipts/index.jsonl',
+                                CLAIMED=str(self.d/'unit-*/engine-worklist.json'), LINEAGE=self.d/'lineage',
+                                plan=self.plan, storage_ok=self.storage, fetch=self.fetch, still_eligible=self.eligible,
+                                jelly_head=self.head, stage=self.stage,
+                                raw_receipt=mock.Mock(side_effect=AssertionError('unrelated raw receipt')),
+                                prewarm=mock.Mock(side_effect=AssertionError('prewarm'))),
+            mock.patch.object(pins, 'ROOT', self.d), mock.patch.object(pins, 'mismatches', return_value=[]),
+            mock.patch.object(pins, 'load', return_value=(CJ, RUNNER)),
+            mock.patch.object(e5, 'Classifier', return_value=None),
+            mock.patch.object(worker, 'tools', self.tools),
+            mock.patch.object(worker, 'build_unit', self.build),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def make_unit(self, name, first, n):
+        cs = [dict(clip(i, i*60_000_000), recording_id=407) for i in range(first, first+n)]
+        return dict(unit_id=name, recording_id=407, stream_id=1, timezone='UTC', local_hour=name,
+                    clips=cs, candidate_seams=n-1, input_bytes=sum(c['size_bytes'] for c in cs))
+
+    def arguments(self, unit, **extra):
+        return argparse.Namespace(**(dict(worker=[], build_only=False, recordings=(407,), order=ke_archive.Order.GIVEN,
+                                          units=1, canary_unit=unit['unit_id'],
+                                          canary_unit_sha256=ke_archive.unit_sha256(unit)) | extra))
+
+    def built(self, unit, verify=True):
+        members = [c['clip_id'] for c in unit['clips']]
+        return [], [members], [(members, str(self.path), {'ok': verify})], {}
+
+    def stage_receipt(self, key, path, content_type):
+        ident = worker.file_identity(path)
+        return dict(key=key, sha256=ident['sha256'],
+                    **r2.staged_identity(ident['size_bytes'], ident['sha256'], ident['md5']),
+                    created=True, verified_by='Jelly HEAD + streamed full GET')
+
+    def assert_no_receipt(self):
+        self.assertFalse((self.d/'receipts/index.jsonl').exists())
+        self.assertFalse(list((self.d/'receipts').rglob('*.json')))
+
+    def journal_states(self):
+        f = self.d/'journal'
+        return [json.loads(line)['state'] for line in f.read_text().splitlines()] if f.exists() else []
+
+    def test_digest_binds_every_ordered_source_and_unit_field_canonically(self):
+        u = self.unit
+        want = ke_archive.unit_sha256(u)
+        reversed_keys = dict(reversed(list(u.items())))
+        reversed_keys['clips'] = [dict(reversed(list(c.items()))) for c in u['clips']]
+        self.assertEqual(ke_archive.unit_sha256(reversed_keys), want)
+        for field, value in (('clip_id', 999), ('etag', 'other'), ('size_bytes', 42), ('sha256', 'f'*64),
+                             ('start_us', 42), ('lease', 'other'), ('catalog_index', 99), ('object_key', 'other')):
+            with self.subTest(field=field):
+                changed = json.loads(json.dumps(u))
+                changed['clips'][0][field] = value
+                self.assertNotEqual(ke_archive.unit_sha256(changed), want)
+        for field, value in (('unit_id', 'other'), ('local_hour', 'different'), ('candidate_seams', 0), ('input_bytes', 0)):
+            self.assertNotEqual(ke_archive.unit_sha256(dict(u, **{field:value})), want)
+        self.assertNotEqual(ke_archive.unit_sha256(dict(u, clips=u['clips'][::-1])), want)
+
+    def test_plan_unit_exports_exact_canonical_digest_and_source_ids(self):
+        with mock.patch.object(sys, 'stdout', io.StringIO()) as out:
+            self.assertEqual(ke_archive.main(['plan', '--recordings', '407', '--unit', self.unit['unit_id']]), 0)
+        self.assertEqual(json.loads(out.getvalue()), dict(unit_id='approved', unit_sha256=ke_archive.unit_sha256(self.unit),
+                                                         clip_ids=[101, 102], unit=self.unit))
+        with self.assertRaises(SystemExit):
+            ke_archive.main(['plan', '--recordings', '407', '--unit', self.raw['unit_id']])
+
+    def test_invalid_canary_arguments_fail_before_lock_plan_or_work(self):
+        base = ['run', '--units', '1', '--recordings', '407']
+        flags = ['--canary-unit', 'approved', '--canary-unit-sha256', 'a'*64]
+        for args in (base+flags[:2], base+flags[2:], base+flags[:3]+['A'*64],
+                     base+flags+['--worker','test'], base+flags+['--build-only'],
+                     ['run','--units','2','--recordings','407']+flags,
+                     ['run','--units','1','--recordings','407,401']+flags,
+                     ['run','--units','1']+flags):
+            with self.subTest(args=args), mock.patch.object(ke_archive, 'exclusive', side_effect=AssertionError('lock')):
+                with self.assertRaises(SystemExit):
+                    ke_archive.main(args)
+        self.plan.assert_not_called()
+        self.fetch.assert_not_called()
+
+    def test_plan_mismatch_stops_before_fetch_receipt_prewarm_or_journal(self):
+        changed_id = dict(self.unit, clips=[dict(self.unit['clips'][0], clip_id=999), self.unit['clips'][1]])
+        changed_etag = dict(self.unit, clips=[dict(self.unit['clips'][0], etag='changed'), self.unit['clips'][1]])
+        earlier = self.make_unit('earlier', 0, 2)
+        for args, units in (
+                (self.arguments(self.unit, canary_unit='other'), self.units),
+                (self.arguments(self.unit, canary_unit_sha256='0'*64), self.units),
+                (self.args, [earlier, self.unit]), (self.args, [changed_id]), (self.args, [changed_etag]),
+                (self.args, [dict(self.unit, clips=self.unit['clips'][::-1])]),
+                (self.args, [self.raw, self.raw_later])):
+            with self.subTest(unit_ids=[u['unit_id'] for u in units]):
+                self.plan.return_value = units
+                with self.assertRaises(SystemExit) as e:
+                    ke_archive.cmd_run(args)
+                self.assertNotIn(ke_archive.unit_sha256(self.unit), str(e.exception))
+        self.fetch.assert_not_called()
+        self.stage.assert_not_called()
+        self.head.assert_not_called()
+        ke_archive.raw_receipt.assert_not_called()
+        ke_archive.prewarm.assert_not_called()
+        self.assertEqual(self.journal_states(), [])
+        self.assert_no_receipt()
+        self.assertFalse((self.d/'HALT').exists())
+
+    def test_lock_held_during_replan_and_stage_and_halt_blocks_before_plan(self):
+        def locked():
+            with (self.d/'run.lock').open('a') as f:
+                with self.assertRaises(BlockingIOError):
+                    ke_archive.fcntl.flock(f, ke_archive.fcntl.LOCK_EX | ke_archive.fcntl.LOCK_NB)
+
+        def plan(recordings):
+            locked()
+            return self.units
+
+        def stage(*args):
+            locked()
+            return self.stage_receipt(*args)
+        self.plan.side_effect = plan
+        self.stage.side_effect = stage
+        self.assertEqual(ke_archive.cmd_run(self.args), 0)
+        self.assertEqual(self.plan.call_count, 1)
+        self.assertEqual(self.stage.call_count, 2)
+
+    def test_existing_halt_and_held_lock_refuse_before_plan(self):
+        (self.d/'HALT').write_text('preserved incident')
+        with self.assertRaises(SystemExit):
+            ke_archive.cmd_run(self.args)
+        self.plan.assert_not_called()
+        # Test a separate temporary lock with HALT simulated absent; no live state.
+        with mock.patch.object(ke_archive, 'HALT', self.d/'not-halted'), (self.d/'run.lock').open('a') as f:
+            ke_archive.fcntl.flock(f, ke_archive.fcntl.LOCK_EX | ke_archive.fcntl.LOCK_NB)
+            with self.assertRaises(SystemExit):
+                ke_archive.cmd_run(self.args)
+        self.plan.assert_not_called()
+        self.assertEqual((self.d/'HALT').read_text(), 'preserved incident')
+
+    def test_good_canary_only_runs_one_unit_no_raw_fanout_or_prewarm(self):
+        with mock.patch.object(ke_archive.time, 'sleep', side_effect=AssertionError('warm sleep')):
+            self.assertEqual(ke_archive.cmd_run(self.args), 0)
+        self.assertEqual({x.args[0]['clip_id'] for x in self.fetch.call_args_list}, {101, 102})
+        self.assertEqual(self.fetch.call_count, 2)
+        self.build.assert_called_once()
+        ke_archive.raw_receipt.assert_not_called()
+        ke_archive.prewarm.assert_not_called()
+        key = f'{r2.PREFIX}objects/{self.ident["sha256"]}.mp4'
+        proof_key = f'{r2.PREFIX}proofs/{self.ident["sha256"]}.json'
+        self.assertEqual(self.head.call_args_list, [mock.call(key), mock.call(proof_key)])
+        self.assertEqual([c.args[0] for c in self.stage.call_args_list], [key, proof_key])
+        self.assertEqual(self.journal_states(), ['putting', 'staged'])
+        rows = ke_archive.index()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['unit_id'], rows[0]['clip_ids'], rows[0]['status']), ('approved', [101,102], 'staged'))
+        receipt = json.loads(Path(rows[0]['receipt']).read_text())
+        self.assertEqual(receipt['unit'], self.unit)
+        self.assertTrue(receipt['parts'][0]['object']['created'])
+        self.assertTrue(receipt['parts'][0]['proof']['created'])
+
+    def test_non_mac_instrument_refused_before_work_and_rechecked_at_unit_start(self):
+        self.tools.return_value = TOOLS
+        with self.assertRaises(SystemExit):
+            ke_archive.cmd_run(self.args)
+        self.plan.assert_not_called()
+        self.fetch.assert_not_called()
+        mac = dict(instruments.REGISTRY[instruments.Instrument.MAC_HOMEBREW_9_0_2_1]['fingerprint'],
+                   instrument=instruments.Instrument.MAC_HOMEBREW_9_0_2_1.value, revision='rev')
+        self.tools.side_effect = [mac, TOOLS]
+        self.assertEqual(ke_archive.cmd_run(self.args), 2)
+        self.fetch.assert_not_called()
+        self.assert_no_receipt()
+
+    def test_existing_media_or_proof_preflight_halts_without_put_or_receipt(self):
+        for kind in ('objects', 'proofs'):
+            with self.subTest(kind=kind):
+                self.head.side_effect = lambda key: {} if f'/{kind}/' in key else None
+                with mock.patch.object(ke_archive, 'HALT', self.d/f'HALT-{kind}'):
+                    self.assertEqual(ke_archive.cmd_run(self.args), 2)
+                    self.assertTrue(ke_archive.HALT.exists())
+                self.stage.assert_not_called()
+                self.assertEqual(self.journal_states(), [])
+                self.assert_no_receipt()
+
+    def test_preflight_checks_all_parts_before_first_put(self):
+        unit = self.make_unit('multi', 1, 4)
+        self.plan.return_value = [unit]
+        other = self.d/'synthetic-other.mp4'
+        other.write_bytes(b'other synthetic bytes')
+        groups = [[101,102], [103,104]]
+        self.build.return_value = ([], groups, [(groups[0], str(self.path), {'ok':True}),
+                                               (groups[1], str(other), {'ok':True})], {})
+        sha = worker.file_identity(other)['sha256']
+        self.head.side_effect = lambda key: {} if key.endswith(f'/proofs/{sha}.json') else None
+        self.assertEqual(ke_archive.cmd_run(self.arguments(unit)), 2)
+        self.assertEqual(self.head.call_count, 4)
+        self.stage.assert_not_called()
+        self.assertEqual(self.journal_states(), [])
+        self.assert_no_receipt()
+
+    def test_media_race_or_missing_created_flag_halts_before_proof_and_receipt(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                def stage(*args):
+                    r = self.stage_receipt(*args)
+                    if missing:
+                        del r['created']
+                    else:
+                        r['created'] = False  # exact existing/PUT 412 result
+                    return r
+                self.stage.side_effect = stage
+                self.stage.reset_mock()
+                with (mock.patch.object(ke_archive, 'HALT', self.d/f'HALT-{missing}'),
+                        mock.patch.object(ke_archive, 'OBJECTS', self.d/f'journal-{missing}')):
+                    self.assertEqual(ke_archive.cmd_run(self.args), 2)
+                    self.assertEqual([json.loads(l)['state'] for l in ke_archive.OBJECTS.read_text().splitlines()], ['putting'])
+                    self.assertTrue(ke_archive.HALT.exists())
+                self.stage.assert_called_once()
+                self.assertIn('/objects/', self.stage.call_args.args[0])
+                self.assert_no_receipt()
+
+    def test_proof_race_halts_before_receipt(self):
+        def stage(*args):
+            r = self.stage_receipt(*args)
+            if '/proofs/' in args[0]:
+                r['created'] = False
+            return r
+        self.stage.side_effect = stage
+        self.assertEqual(ke_archive.cmd_run(self.args), 2)
+        self.assertEqual(self.stage.call_count, 2)
+        self.assertEqual(self.journal_states(), ['putting', 'staged'])
+        self.assert_no_receipt()
+        self.assertTrue((self.d/'HALT').exists())
+
+    def test_halt_appearing_mid_canary_stops_before_next_write(self):
+        for kind in ('objects', 'proofs'):
+            with (self.subTest(kind=kind), mock.patch.object(ke_archive, 'HALT', self.d/f'HALT-{kind}'),
+                    mock.patch.object(ke_archive, 'OBJECTS', self.d/f'journal-{kind}')):
+                def stage(*args):
+                    r = self.stage_receipt(*args)
+                    if f'/{kind}/' in args[0]:
+                        ke_archive.HALT.write_text('operator stop\n')
+                    return r
+                self.stage.side_effect = stage
+                self.stage.reset_mock()
+                self.assertEqual(ke_archive.cmd_run(self.args), 2)
+                self.assertEqual(self.stage.call_count, 1 if kind=='objects' else 2)
+                self.assert_no_receipt()
+                self.assertTrue(ke_archive.HALT.read_text().startswith('operator stop\n'))
+
+    def test_source_refusal_or_invalid_or_empty_build_never_indexes(self):
+        for fault in ('source', 'verification', 'empty', 'ineligible', 'oversize'):
+            with self.subTest(fault=fault), mock.patch.object(ke_archive, 'STATE', self.d/f'lock-{fault}'):
+                self.fetch.side_effect = ke_archive.Refused('source') if fault=='source' else None
+                self.eligible.return_value = fault!='ineligible'
+                self.build.return_value = ([], [[101],[102]], [], {}) if fault=='empty' else self.built(self.unit, fault!='verification')
+                with mock.patch.object(worker, 'file_identity', return_value=dict(self.ident, size_bytes=r2.MAX_PUT+1)
+                                       if fault=='oversize' else self.ident):
+                    self.assertEqual(ke_archive.cmd_run(self.args), 1)
+                self.stage.assert_not_called()
+                self.head.assert_not_called()
+                self.assertEqual(self.journal_states(), [])
+                self.assert_no_receipt()
+                self.assertFalse((self.d/'HALT').exists())
+
+    def test_membership_or_duplicate_output_key_contradiction_halts_before_stage(self):
+        unit = self.make_unit('multi', 1, 4)
+        self.plan.return_value = [unit]
+        groups = [[101,102], [103,104]]
+        for fault in ('wrong_members', 'duplicate_key'):
+            with self.subTest(fault=fault), mock.patch.object(ke_archive, 'HALT', self.d/f'HALT-{fault}'):
+                parts = [(groups[0], str(self.path), {'ok':True}), (groups[1], str(self.path), {'ok':True})]
+                if fault=='wrong_members':
+                    parts[1] = ([103,999], str(self.path), {'ok':True})
+                self.build.return_value = ([], groups, parts, {})
+                self.assertEqual(ke_archive.cmd_run(self.arguments(unit)), 2)
+                self.stage.assert_not_called()
+                self.head.assert_not_called()
+                self.assertEqual(self.journal_states(), [])
+                self.assert_no_receipt()
+
+    def test_transient_failure_stops_without_receipt_or_halt_at_each_stage(self):
+        for fault in ('storage', 'fetch', 'head', 'media', 'proof'):
+            with self.subTest(fault=fault), mock.patch.object(ke_archive, 'STATE', self.d/f'lock-{fault}'):
+                self.storage.return_value = fault!='storage'
+                self.fetch.side_effect = ke_archive.Transient('fetch') if fault=='fetch' else None
+                self.head.side_effect = ke_archive.Transient('head') if fault=='head' else None
+
+                def stage(*args):
+                    if (fault=='media' and '/objects/' in args[0]) or (fault=='proof' and '/proofs/' in args[0]):
+                        raise ke_archive.Transient('stage')
+                    return self.stage_receipt(*args)
+                self.stage.side_effect = stage
+                with mock.patch.object(ke_archive, 'OBJECTS', self.d/f'journal-{fault}'):
+                    self.assertEqual(ke_archive.cmd_run(self.args), 75)
+                    states = ['putting'] if fault=='media' else ['putting','staged'] if fault=='proof' else []
+                    f = ke_archive.OBJECTS
+                    self.assertEqual([json.loads(l)['state'] for l in f.read_text().splitlines()] if f.exists() else [], states)
+                self.assert_no_receipt()
+                self.assertFalse((self.d/'HALT').exists())
+
+    def test_default_finish_still_accepts_exact_existing_media_and_proof(self):
+        part = dict(members=[101,102], verify={'ok':True}, path=str(self.path), **self.ident)
+        self.stage.side_effect = lambda *args: dict(self.stage_receipt(*args), created=False)
+        path = ke_archive.finish(self.unit, [], [[101,102]], [part],
+                                 lambda p,k: self.stage(k,p['path'],'video/mp4'), 'rev', TOOLS, {})
+        self.assertEqual(json.loads(path.read_text())['status'], 'staged')
+        self.assertEqual(self.stage.call_count, 2)
+        self.head.assert_not_called()
+
+
 def ffmpeg(*args):
     subprocess.run([CJ.FFMPEG, '-v', 'error', '-nostdin', '-y', *args], check=True)
 
