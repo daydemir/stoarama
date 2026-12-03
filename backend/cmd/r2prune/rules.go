@@ -230,13 +230,14 @@ type keyRule struct {
 // rules is every protection input. plan and delete load it from the same
 // files and run the same decide, so delete re-proves each key before the wire.
 type rules struct {
-	Bucket    string
-	Windows   map[int64]window
-	KE        map[int64]bool
-	KEFolders map[string]bool
-	Keys      map[string]keyRule
-	Prefixes  []prefixRule
-	Closure   map[string]bool
+	repairProof repairScopeProof
+	Bucket      string
+	Windows     map[int64]window
+	KE          map[int64]bool
+	KEFolders   map[string]bool
+	Keys        map[string]keyRule
+	Prefixes    []prefixRule
+	Closure     map[string]bool
 	// ClosureInputs are the closure's window_output_input rows alone: the raw
 	// inputs of in-window outputs. The output_window_input rows (in-window
 	// outputs themselves) hold every class except the lineage basis, whose
@@ -969,7 +970,10 @@ func (r *rules) addKey(key string, k keyRule) {
 }
 
 func (r *rules) loadDBProtect(src sourceFile) error {
-	return src.eachTSV(2, func(c []string) error {
+	keys := map[string]bool{}
+	var sentinel string
+	var seenSentinel bool
+	err := src.eachTSV(2, func(c []string) error {
 		switch c[0] {
 		case "page_link", "stitch_input_hold", "nas_copy_pending", "nas_restore_pending", "nas_incident":
 			cl := protectNASPipeline
@@ -977,6 +981,17 @@ func (r *rules) loadDBProtect(src sourceFile) error {
 				cl = protectLiveSite
 			}
 			r.addKey(c[1], keyRule{cl, "db:" + c[0], windowOnlyReasons[c[0]]})
+		case "owner_keep_key":
+			if keys[c[1]] || !strings.HasPrefix(c[1], "repaired/") || strings.ContainsAny(c[1], "\t\r\n") {
+				return errors.New("invalid or duplicate exact repaired hold")
+			}
+			keys[c[1]] = true
+			r.addKey(c[1], keyRule{protectKeepEverything, "db:owner_keep_key", false})
+		case "owner_keep_scope":
+			if seenSentinel {
+				return errors.New("duplicate exact repair scope sentinel")
+			}
+			seenSentinel, sentinel = true, c[1]
 		case "owner_keep_prefix":
 			r.Prefixes = append(r.Prefixes, prefixRule{c[1], protectKeepEverything, "db:" + c[0]})
 		case "nas_cleanup_hold", "page_exempt":
@@ -988,6 +1003,16 @@ func (r *rules) loadDBProtect(src sourceFile) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// A pre-install export is still useful for read-only planning, but must
+	// never admit any direct provider deletion.
+	if !seenSentinel && len(keys) == 0 {
+		return nil
+	}
+	r.repairProof, err = verifyRepairProtection(keys, sentinel, repairManifestSHA, repairScopeCount, repairKeySetSHA)
+	return err
 }
 
 func (r *rules) loadEvidence(src sourceFile) error {

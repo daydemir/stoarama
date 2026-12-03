@@ -130,6 +130,60 @@ def curl(args, retries=3):
 def http(method_args, url):
     out = curl([*method_args, '-o', '/dev/null', '-w', '%{http_code}', url]); return int(out.strip() or 0)
 
+def reconstruct(src, h264, rep, tfps, res):
+    """Local-only reconstruction and strict decode; never reads credentials or publishes."""
+    t0 = time.time()
+    data = open(src, 'rb').read()
+    if not check_sig(data[:48]) or b'moov' in data[:48]: return 'skipped_signature', dict(res, error='header signature mismatch'), None
+    res['orig_sha256'] = hashlib.sha256(data).hexdigest()
+    nals, stopmsg, gaps, gap_idx = parse_mdat(data); del data
+    sps = next((n for n in nals if n[0] & 0x1f == 7), None)
+    fps, fsrc = None, None
+    if sps is not None:
+        try:
+            f = sps_fps(sps)
+            if f and 5 <= f <= 120: fps, fsrc = f.limit_denominator(1001), 'vui'
+        except Exception: pass
+    if fps is None:
+        if tfps.isdigit() and 5 <= int(tfps) <= 120: fps, fsrc = Fraction(int(tfps)), 'db'
+        else: fps, fsrc = Fraction(30), 'default'
+    res['fps'], res['fps_src'] = float(fps), fsrc
+    def attempt(drop, upto):
+        b = build(nals, drop, upto)
+        if b is None: return 'no video frames'
+        open(h264, 'wb').write(b[0])
+        p = run([FFMPEG, '-nostdin', '-v', 'error', '-y', '-framerate', f'{fps.numerator}/{fps.denominator}', '-f', 'h264', '-i', h264,
+                 '-c', 'copy', '-movflags', '+faststart', rep])
+        if p.returncode != 0: return 'remux: ' + p.stderr.strip()[:200]
+        p = run([FFMPEG, '-nostdin', '-v', 'error', '-xerror', '-i', rep, '-f', 'null', '-'])
+        if p.returncode != 0 or p.stderr.strip(): return 'decode: ' + p.stderr.strip()[:200]
+        return ''
+    err = ''; attempts = [(d, None) for d in (0, 1)] + ([(d, gap_idx[0]) for d in (0, 1)] if gap_idx else [])
+    for drop, upto in attempts:
+        err = attempt(drop, upto)
+        if not err:
+            res['note'] = f'stop={stopmsg} gaps={gaps}' + (f' dropped_extra_vcl={drop}' if drop else '') + (' truncated_at_first_gap' if upto is not None else ''); break
+    if err.startswith('decode'):
+        # corrupt data inside the stream: keep the longest clean prefix of pictures (binary search on dropped VCL count)
+        nv = sum(1 for n in nals if 1 <= (n[0] & 0x1f) <= 5); lo, hi = 0, nv - 1   # drop count: lo=known-bad, hi=assumed-good
+        first = err
+        if not attempt(hi, None):
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if attempt(mid, None): lo = mid   # non-empty = error
+                else: hi = mid
+            # smallest clean drop count is hi
+            err = attempt(hi, None)
+            if not err: res['note'] = f'stop={stopmsg} gaps={gaps} TRUNCATED_AT_CORRUPTION kept={nv - hi}/{nv} pictures'
+        else: err = first
+    if err: return 'decode_failed', dict(res, error=err), None
+    p = run([FFPROBE, '-v', 'error', '-count_packets', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_packets:format=duration', '-of', 'json', rep])
+    j = json.loads(p.stdout); res['frames'] = int(j['streams'][0]['nb_read_packets']); res['duration'] = float(j['format']['duration'])
+    if not (1 <= res['duration'] <= 60): return 'unusable_duration', dict(res, error=f"duration {res['duration']:.2f}s frames {res['frames']} (not uploaded)"), None
+    TM['fix'] += time.time() - t0
+    res['repaired_sha256'], md5 = sha_md5(rep); res['repaired_size'] = os.path.getsize(rep)
+    return 'done', res, md5
+
 def process(row, urls):
     cid, key, dbsize, tfps = row['clip_id'], row['key'], row['db_size'], row['target_fps']
     get, head, put = urls
@@ -145,55 +199,9 @@ def process(row, urls):
         if code != '200': raise Transient('download http ' + code)
         osz = os.path.getsize(src); res['orig_size'] = osz; TM['dl'] += time.time() - t0; t0 = time.time()
         if osz != dbsize: return 'skipped_signature', dict(res, error=f'size {osz} != db {dbsize}')
-        data = open(src, 'rb').read()
-        if not check_sig(data[:48]) or b'moov' in data[:48]: return 'skipped_signature', dict(res, error='header signature mismatch')
-        res['orig_sha256'] = hashlib.sha256(data).hexdigest()
-        nals, stopmsg, gaps, gap_idx = parse_mdat(data); del data
-        sps = next((n for n in nals if n[0] & 0x1f == 7), None)
-        fps, fsrc = None, None
-        if sps is not None:
-            try:
-                f = sps_fps(sps)
-                if f and 5 <= f <= 120: fps, fsrc = f.limit_denominator(1001), 'vui'
-            except Exception: pass
-        if fps is None:
-            if tfps.isdigit() and 5 <= int(tfps) <= 120: fps, fsrc = Fraction(int(tfps)), 'db'
-            else: fps, fsrc = Fraction(30), 'default'
-        res['fps'], res['fps_src'] = float(fps), fsrc
-        def attempt(drop, upto):
-            b = build(nals, drop, upto)
-            if b is None: return 'no video frames'
-            open(h264, 'wb').write(b[0])
-            p = run([FFMPEG, '-nostdin', '-v', 'error', '-y', '-framerate', f'{fps.numerator}/{fps.denominator}', '-f', 'h264', '-i', h264,
-                     '-c', 'copy', '-movflags', '+faststart', rep])
-            if p.returncode != 0: return 'remux: ' + p.stderr.strip()[:200]
-            p = run([FFMPEG, '-nostdin', '-v', 'error', '-xerror', '-i', rep, '-f', 'null', '-'])
-            if p.returncode != 0 or p.stderr.strip(): return 'decode: ' + p.stderr.strip()[:200]
-            return ''
-        err = ''; attempts = [(d, None) for d in (0, 1)] + ([(d, gap_idx[0]) for d in (0, 1)] if gap_idx else [])
-        for drop, upto in attempts:
-            err = attempt(drop, upto)
-            if not err:
-                res['note'] = f'stop={stopmsg} gaps={gaps}' + (f' dropped_extra_vcl={drop}' if drop else '') + (' truncated_at_first_gap' if upto is not None else ''); break
-        if err.startswith('decode'):
-            # corrupt data inside the stream: keep the longest clean prefix of pictures (binary search on dropped VCL count)
-            nv = sum(1 for n in nals if 1 <= (n[0] & 0x1f) <= 5); lo, hi = 0, nv - 1   # drop count: lo=known-bad, hi=assumed-good
-            first = err
-            if not attempt(hi, None):
-                while hi - lo > 1:
-                    mid = (lo + hi) // 2
-                    if attempt(mid, None): lo = mid   # non-empty = error
-                    else: hi = mid
-                # smallest clean drop count is hi
-                err = attempt(hi, None)
-                if not err: res['note'] = f'stop={stopmsg} gaps={gaps} TRUNCATED_AT_CORRUPTION kept={nv - hi}/{nv} pictures'
-            else: err = first
-        if err: return 'decode_failed', dict(res, error=err)
-        p = run([FFPROBE, '-v', 'error', '-count_packets', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_packets:format=duration', '-of', 'json', rep])
-        j = json.loads(p.stdout); res['frames'] = int(j['streams'][0]['nb_read_packets']); res['duration'] = float(j['format']['duration'])
-        if not (1 <= res['duration'] <= 60): return 'unusable_duration', dict(res, error=f"duration {res['duration']:.2f}s frames {res['frames']} (not uploaded)")
-        TM['fix'] += time.time() - t0; t0 = time.time()
-        res['repaired_sha256'], md5 = sha_md5(rep); rsz = res['repaired_size'] = os.path.getsize(rep)
+        status, res, md5 = reconstruct(src, h264, rep, tfps, res)
+        if status != 'done': return status, res
+        rsz = res['repaired_size']; t0 = time.time()
         # existence check before PUT: never overwrite
         r = run(['curl', '-sS', '-I', '--max-time', '60', head])
         if r.returncode != 0: raise Transient('head: ' + r.stderr.strip()[:150])
