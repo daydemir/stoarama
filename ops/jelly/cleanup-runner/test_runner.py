@@ -90,6 +90,28 @@ class DBEgressDiagnosticTests(unittest.TestCase):
             self.assertTrue((job.root / 'STOP').exists())
             self.assertEqual(job.status['last_error'], 'database connection or transaction unavailable')
 
+    def test_persistent_db_outage_alerts_before_containment_finishes(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = FakeRunner(root)
+            attempts = []
+            def off(*args, **kwargs):
+                attempts.append('OFF')
+                if len(attempts) <= 2:
+                    raise r.Halt('database connection or transaction unavailable')
+            def diagnostic():
+                self.assertEqual(attempts, ['OFF'])
+                return ' — DB external egress changed'
+            with patch.object(job, 'master', side_effect=off), patch.object(r.time, 'sleep'), \
+                    patch.object(r, 'db_egress_change', side_effect=diagnostic) as probe, \
+                    patch.object(job, 'notify') as notify:
+                job.fail('database connection or transaction unavailable')
+                self.assertEqual(probe.call_count, 1)
+                self.assertEqual(notify.call_args_list[0].args[0],
+                                 'Owned execution stop unconfirmed; supervising until contained — DB external egress changed')
+                self.assertEqual(notify.call_args_list[1].args[0], notify.call_args_list[0].args[0])
+            self.assertEqual(len(attempts), 3)
+            self.assertTrue((job.root / 'STOP').exists())
+
     def test_unconfigured_or_unavailable_diagnostic_never_masks_failure(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(r.subprocess, 'run') as probe:
             self.assertEqual(r.db_egress_change(), '')

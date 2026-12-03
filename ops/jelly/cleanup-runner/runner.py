@@ -726,13 +726,13 @@ def db_egress_change():
         expected = ipaddress.IPv4Address(expected)
         seen = []
         for url in ('https://api.ipify.org', 'https://checkip.amazonaws.com'):
-            response = subprocess.run(['/usr/bin/curl', '--fail', '--silent', '--max-time', '3',
+            response = subprocess.run(['/usr/bin/curl', '-q', '--fail', '--silent', '--max-time', '3',
                                        '--max-filesize', '64', '--proto', '=https', url],
                                       capture_output=True, check=True, timeout=4, env={})
             seen.append(ipaddress.IPv4Address(response.stdout.decode('ascii').strip()))
         if seen[0] == seen[1] and seen[0] != expected:
             return ' — DB external egress changed: expected %s, observed %s; review Render allow-list' % (expected, seen[0])
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except Exception:
         pass  # An unavailable or inconsistent IP probe must not mask the original failure.
     return ''
 
@@ -1401,6 +1401,13 @@ class Runner:
 
         return record
 
+    def failure_egress_hint(self):
+        # Containment may retry forever when the DB itself is unreachable.
+        # Probe once after the first unsuccessful OFF attempt, not on each retry.
+        if not hasattr(self, '_failure_egress_hint'):
+            self._failure_egress_hint = db_egress_change()
+        return self._failure_egress_hint
+
     def contain(self):
         # A pause is monotonic and digest-bound. After a lost/failed response,
         # re-read active execution and the exact plan before any further pause.
@@ -1414,7 +1421,7 @@ class Runner:
                 self.status['shutdown_or_recovery_failed'] = True
                 self.status['recovery_error'] = 'owned execution stop not confirmed'
                 self.step_failed('owned execution stop')
-                self.alert('Owned execution stop unconfirmed; supervising until contained')
+                self.alert('Owned execution stop unconfirmed; supervising until contained' + self.failure_egress_hint())
                 try:
                     self.save('failed')
                 except Exception:
@@ -2457,7 +2464,7 @@ class Runner:
 
     def fail(self, error):
         if not self.owner_validated or self.ownership_unreadable or self.status.get('last_error'):
-            self.alert('STOPPED: existing failure requires owner review' + db_egress_change())
+            self.alert('STOPPED: existing failure requires owner review' + self.failure_egress_hint())
             return
         self.status.update(phase='failed', last_error=error)
         try:
@@ -2465,7 +2472,7 @@ class Runner:
         except Exception:
             critical('failure latch write failed')
         self.contain()
-        self.alert('STOPPED: owner review required' + db_egress_change())
+        self.alert('STOPPED: owner review required' + self.failure_egress_hint())
         try:
             if self.status['current_plan']:
                 self.drain(self.status['current_plan'])
