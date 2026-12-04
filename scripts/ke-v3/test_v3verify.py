@@ -108,7 +108,7 @@ def finalize_tests():
         rows = [('a/new.mp4', 3, names[0]), ('a/prior.mp4', 3, prior), ('a/short.mp4', 3, names[2]),
                 ('a/gone.mp4', 3, names[3]), ('a/link.mp4', 3, names[4]), ('evil/x.mp4', 3, names[5])]
         got = finalize(root, run, rows)
-        assert got == {'linked': 1, 'existed': 1, 'wrong_size': 2, 'missing': 1, 'unsafe_path': 1}, got
+        assert got == {'linked': 1, 'existed': 1, 'wrong_size': 2, 'missing': 1, 'unsafe_path': 1, 'link_error': 0}, got
         assert (root / 'a/new.mp4').read_bytes() == b'abc' and (root / 'a/sealed.mp4').read_bytes() == b'old'
         assert (root / 'a/prior.mp4').read_bytes() == b'abc' and (old / '00000-00001.part').read_bytes() == b'abc'
         assert not list(Path(d, 'outside').iterdir()), 'wrote through a link'

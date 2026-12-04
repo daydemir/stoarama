@@ -387,7 +387,10 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 	found := 0
 	for start := 0; start < len(unresolved); start += keV3BatchSize {
 		batch := unresolved[start:min(start+keV3BatchSize, len(unresolved))]
-		err := pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Each batch holds the #797 locks and the day lane only within the wire's own clock: a stalled HEAD cannot keep them.
+		bctx, cancel := context.WithTimeout(ctx, wireDeleteTimeout)
+		err := pgx.BeginTxFunc(bctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			ctx := bctx
 			keys, runs := make([]string, len(batch)), make([]string, len(batch))
 			for i, a := range batch {
 				keys[i], runs[i] = a.Key, a.Run
@@ -424,6 +427,7 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 			}
 			return keV3Absent(ctx, tx, absentKeys, absentRuns, st.endpointSHA)
 		})
+		cancel()
 		if err != nil {
 			return err
 		}

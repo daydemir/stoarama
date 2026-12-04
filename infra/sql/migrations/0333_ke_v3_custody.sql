@@ -240,8 +240,9 @@ END $$;
 
 -- A NAS day plan's admission, control and close take the GSS roster lock shared and then the same day-lane lock the
 -- permits and receipts take, first in their transaction (cleanupDayPlanLock), so no plan can be created, enabled,
--- paused or closed while a KE V3 wire batch holds the lane (NAS owner, Dec 4). This trigger only proves the writer
--- already holds the lane: it never waits, so a writer that skipped the lock fails at once instead of inverting.
+-- paused or closed while a KE V3 wire batch holds the lane (NAS owner, Dec 4). This trigger never waits: a writer
+-- that holds the lane re-takes it at once, and one that skipped the lock fails at once while anyone else holds it,
+-- so no plan write can wait on the lane behind its own row locks.
 CREATE FUNCTION ke_v3_day_plan_lane() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NOT pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), NEW.connection_id::int) THEN

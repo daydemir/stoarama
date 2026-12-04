@@ -215,6 +215,10 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	_, _, err = run("run-0002b", "managed/k/c.mp4")
 	wantErr("aged during HEAD", err, "is not within")
 	fake.onHead, clock = nil, time.Now
+	// A gate still fresh now but due to age out before the wire's clock runs out is refused before its attempt too.
+	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list}.
+		DeleteObjects(ctx, []string{"managed/k/c.mp4"})
+	wantErr("ages out on the wire", err, "refused before its attempt: gate verified")
 	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
 		t.Fatal("a refusal after the HEADs wrote an attempt or sent a DELETE")
 	}

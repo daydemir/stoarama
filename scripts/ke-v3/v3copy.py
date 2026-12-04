@@ -54,7 +54,7 @@ FINALIZE = r"""# ke-v3-finalize
 import json, os, stat, sys
 D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 root, parts = os.open(sys.argv[1], D), os.open(sys.argv[2], D)
-n = {'linked': 0, 'existed': 0, 'wrong_size': 0, 'missing': 0, 'unsafe_path': 0}
+n = {'linked': 0, 'existed': 0, 'wrong_size': 0, 'missing': 0, 'unsafe_path': 0, 'link_error': 0}
 for rec in sys.stdin.buffer.read().split(b'\0'):
     if not rec:
         continue
@@ -86,6 +86,8 @@ for rec in sys.stdin.buffer.read().split(b'\0'):
                 n['linked'] += 1
             except FileExistsError:
                 n['existed'] += 1
+            except OSError:
+                n['link_error'] += 1
         for fd in fds[1:]:
             os.close(fd)
     os.unlink(part, dir_fd=parts)

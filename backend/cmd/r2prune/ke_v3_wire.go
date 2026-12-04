@@ -21,8 +21,9 @@ import (
 //  3. a pre-check: custody at the gate's size and ETag on this endpoint, recorded under an older receipt than this
 //     gate, never attempted, and no live refusal;
 //  4. an exact HEAD per key: HTTP 200, the custody size and ETag, no version id;
-//  5. before anything is attempted: the gate still within its age, no multipart upload in the bucket, and at least
-//     keV3SendReserve left on the wire's clock, so a byte mismatch, a stale upload or a slow provider burns no key;
+//  5. before anything is attempted: no multipart upload in the bucket, at least keV3SendReserve left on the wire's
+//     clock, and the gate within its age until that clock runs out, so a byte mismatch, a stale upload, a slow
+//     provider or an aging gate burns no key;
 //  6. this run's attempt rows, committed on a second connection, so a key is never sent twice;
 //  7. ke_v3_retire_admit (custody, this run's attempt for this gate, not retired, no live refusal).
 //
@@ -45,7 +46,7 @@ func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, 
 		return r2PruneLiveWireWith(ctx, bucket, s.endpointSHA, s.opened, keys, func(ctx context.Context, tx pgx.Tx) error {
 			return s.admit(ctx, tx, keys, &marked)
 		}, func(ctx context.Context) error {
-			// The gate's age is checked once more at the send: a batch whose gate ages out after its attempt is held.
+			// The gate's age is checked once more at the send; admit already required it to hold past the wire's clock.
 			if err := keV3Fresh(s.gate, s.maxAge); err != nil {
 				return err
 			}
@@ -120,14 +121,17 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 				k, status, size, etag, version, err)
 		}
 	}
-	if err := keV3Fresh(s.gate, s.maxAge); err != nil {
-		return err
-	}
 	if err := r2.RequireNoMultipartUploads(ctx, s.s3, s.bucket); err != nil {
 		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
 	}
-	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < keV3SendReserve {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) < keV3SendReserve {
 		return fmt.Errorf("KE V3 wire refused before its attempt: under %s left on the wire's clock", keV3SendReserve)
+	}
+	// The gate must stay within its age until the wire's clock runs out, so the send's own age check never holds a
+	// key this batch is about to attempt.
+	if err := keV3Fresh(s.gate, s.maxAge-time.Until(deadline)); err != nil {
+		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
 	}
 	mark, err := pgx.Connect(ctx, "")
 	if err != nil {
