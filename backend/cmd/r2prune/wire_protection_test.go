@@ -239,6 +239,45 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The reviewed repair scope must be exactly the closed 5037 rows.
+	exec("DELETE FROM repair_recovery_closed")
+	check("reviewed protection scope unavailable")
+	exec("INSERT INTO repair_recovery_closed DEFAULT VALUES")
+	exec(`INSERT INTO repair_recovery_scope(clip_id,bucket,endpoint_sha256,original_key,original_size,original_sha256,
+ repaired_key,repaired_size,repaired_sha256,kind) VALUES(999999,'stoarama',$1,'raw/extra',1,$2,'repaired/raw/extra',1,$2,'historical_restore')`, endpoint, sha)
+	check("reviewed protection scope unavailable")
+	exec("DELETE FROM repair_recovery_scope WHERE clip_id=999999")
+	check("")
+
+	// A hold admission in flight holds a protection lock exclusively.
+	for _, lock := range []string{"7343226011103", "7343226011101", "7343226011220"} {
+		busy, err := peer.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := busy.Exec(ctx, "SELECT pg_advisory_xact_lock("+lock+")"); err != nil {
+			t.Fatal(err)
+		}
+		check("protection admission in flight")
+		if err := busy.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A concurrent exclusive key admission fails closed before the wire.
+	keyLock, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acquired bool
+	if err := keyLock.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(nas_stitch_r2_hold_lock('stoarama',$1))", keys[1]).Scan(&acquired); err != nil || !acquired {
+		t.Fatal("test key lock not acquired", err)
+	}
+	check("live survivor protection")
+	if err := keyLock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	// Live holds added after any export refuse the whole batch.
 	exec(`INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256)
  VALUES('r2','stoarama',$1,$2,'collated',1,1,$3,'e',$3)`, endpoint, keys[1], sha)
@@ -262,9 +301,16 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", endpoint, keys); err != nil {
 		t.Fatal(err)
 	}
-	var acquired bool
-	if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_lock_shared(7343226011187)").Scan(&acquired); err != nil || acquired {
-		t.Fatal("a writer admission crossed the wire guard", err)
+	for _, q := range []string{
+		"SELECT pg_try_advisory_lock_shared(7343226011187)",
+		"SELECT pg_try_advisory_lock(7343226011103)",
+		"SELECT pg_try_advisory_lock(7343226011101)",
+		"SELECT pg_try_advisory_lock(7343226011220)",
+		"SELECT pg_try_advisory_lock(nas_stitch_r2_hold_lock('stoarama','" + keys[0] + "'))",
+	} {
+		if err := peer.QueryRow(ctx, q).Scan(&acquired); err != nil || acquired {
+			t.Fatal("a writer or hold admission crossed the wire guard: "+q, err)
+		}
 	}
 	if err := wire.Rollback(ctx); err != nil {
 		t.Fatal(err)

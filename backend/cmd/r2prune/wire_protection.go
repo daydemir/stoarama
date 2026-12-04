@@ -63,6 +63,13 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(7343226011187)").Scan(&locked); err != nil || !locked {
 		return errors.New("direct R2 delete blocked: R2 writer transition in flight")
 	}
+	// New holds (owner keep, recovery scope, delivery, retirement reservations)
+	// take these exclusively and the wire holds them shared (0220, 0262), so
+	// no hold can land between the live checks below and the DELETE.
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock_shared(7343226011103)
+ AND pg_try_advisory_xact_lock_shared(7343226011101) AND pg_try_advisory_xact_lock_shared(7343226011220)`).Scan(&locked); err != nil || !locked {
+		return errors.New("direct R2 delete blocked: R2 protection admission in flight")
+	}
 	// Under that lock the exact bucket+endpoint fence must be active and every
 	// writer drained (0298). No fence, another endpoint or a live writer refuses.
 	var blocked bool
