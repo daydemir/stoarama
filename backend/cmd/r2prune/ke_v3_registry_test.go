@@ -27,6 +27,9 @@ type keV3RegistryFake struct {
 	served map[string][]byte
 	// cuts counts the GETs of a key still to be cut off mid-body.
 	cuts map[string]int
+	// listing breaks generations/ pagination: "empty" (a first truncated page with nothing on it, then everything)
+	// or "loop" (a token that repeats).
+	listing string
 }
 
 type keV3RegistryObject struct {
@@ -101,7 +104,17 @@ func (f *keV3RegistryFake) serve(w http.ResponseWriter, r *http.Request) bool {
 			}
 		}
 		sort.Strings(keys)
-		body := fmt.Sprintf(`<ListBucketResult><Name>stoarama</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>`, prefix, len(keys))
+		truncated, next := false, ""
+		if strings.HasSuffix(prefix, "/generations/") && f.listing != "" {
+			truncated, next = true, "x"
+			if f.listing == "empty" && r.URL.Query().Get("continuation-token") == "" {
+				keys = nil
+			} else if f.listing == "empty" {
+				truncated, next = false, ""
+			}
+		}
+		body := fmt.Sprintf(`<ListBucketResult><Name>stoarama</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>%t</IsTruncated><NextContinuationToken>%s</NextContinuationToken>`,
+			prefix, len(keys), truncated, next)
 		for _, k := range keys {
 			o := f.objects[k]
 			body += fmt.Sprintf(`<Contents><Key>%s</Key><LastModified>%s</LastModified><ETag>"%s"</ETag><Size>%d</Size></Contents>`,
@@ -120,12 +133,16 @@ func (f *keV3RegistryFake) serve(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
-	body := o.body
+	body, etag := o.body, o.etag
 	if b, ok := f.served[key]; ok {
-		body = b
+		sum := md5.Sum(b)
+		body, etag = b, hex.EncodeToString(sum[:])
 	}
-	sum := md5.Sum(body)
-	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	if m := r.Header.Get("If-Match"); m != "" && m != `"`+etag+`"` {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return true
+	}
+	w.Header().Set("ETag", `"`+etag+`"`)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet && f.cuts[key] > 0 {
@@ -219,6 +236,12 @@ func TestKEV3RegistryReadsTheServedSet(t *testing.T) {
 	o := f.objects[keV3RegistryKey(strings.Repeat("6", 32))]
 	f.put(keV3RegistryKey(strings.Repeat("6", 32)), o.body, o.modified.Add(time.Second))
 	refuses(t, reg.unchanged(ctx, st.s3, st.bucket), "published since")
+	// A new archived current (a swap's first write) refuses too.
+	if reg, err = keV3ReadRegistry(ctx, st.s3, st.bucket); err != nil {
+		t.Fatal(err)
+	}
+	f.put(keV3RegistryPrefix+"/archive/current-"+live+".json", f.objects[keV3RegistryKey(live)].body, time.Now())
+	refuses(t, reg.unchanged(ctx, st.s3, st.bucket), "published since")
 
 	cases := map[string]struct {
 		break_ func(*keV3RegistryFake)
@@ -229,7 +252,13 @@ func TestKEV3RegistryReadsTheServedSet(t *testing.T) {
 		}, "not the immutable registry"},
 		"a GET returns other bytes than the listing pinned": {func(f *keV3RegistryFake) {
 			f.served[keV3RegistryKey(strings.Repeat("2", 32))] = keV3RegistryBlob(t, strings.Repeat("2", 32), "", "joined/other.mp4")
-		}, "not the"},
+		}, "unreadable as"},
+		"a store whose ETag is not the bytes' MD5": {func(f *keV3RegistryFake) {
+			k := keV3RegistryKey(strings.Repeat("2", 32))
+			o := f.objects[k]
+			o.etag = strings.Repeat("0", 32)
+			f.objects[k] = o
+		}, "not its pinned"},
 		"a registry names another generation": {func(f *keV3RegistryFake) {
 			f.generation(t, strings.Repeat("a", 32), live, 8, "joined/x.mp4")
 			f.put(keV3RegistryKey(strings.Repeat("a", 32)), keV3RegistryBlob(t, strings.Repeat("b", 32), live, "joined/x.mp4"), time.Now())
@@ -255,6 +284,22 @@ func TestKEV3RegistryReadsTheServedSet(t *testing.T) {
 		"a once-current generation that is not listed": {func(f *keV3RegistryFake) {
 			f.put(keV3RegistryPrefix+"/archive/current-"+strings.Repeat("c", 32)+".json", []byte("x"), time.Now())
 		}, "once-current"},
+		"a once-current copy that is not its generation's bytes": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryPrefix+"/archive/current-"+strings.Repeat("1", 32)+".json", keV3RegistryBlob(t, strings.Repeat("1", 32), "", "joined/x.mp4"), time.Now())
+		}, "once-current"},
+		"data after the gzip stream": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), append(keV3RegistryBlob(t, strings.Repeat("a", 32), live, "joined/x.mp4"), "junk"...), time.Now())
+		}, "does not end"},
+		"a gzip stream cut after the JSON (no checksum)": {func(f *keV3RegistryFake) {
+			b := keV3RegistryBlob(t, strings.Repeat("a", 32), live, "joined/x.mp4")
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), b[:len(b)-8], time.Now())
+		}, "does not end"},
+		"a second JSON value": {func(f *keV3RegistryFake) {
+			raw, _ := json.Marshal(map[string]any{"generation": strings.Repeat("a", 32), "files": map[string]any{"0": map[string]string{"key": "joined/x.mp4"}}, "assets": map[string]any{}})
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), append(raw, `{"generation":"x"}`...), time.Now())
+		}, "does not end"},
+		"a truncated listing page with nothing on it": {func(f *keV3RegistryFake) { f.listing = "empty" }, "no way on"},
+		"a listing token that repeats":                {func(f *keV3RegistryFake) { f.listing = "loop" }, "no way on"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

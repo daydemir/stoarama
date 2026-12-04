@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"regexp"
 	"sort"
@@ -65,29 +67,51 @@ type keV3Listed struct {
 	Modified time.Time
 }
 
-// keV3RegistryGet reads one registry and requires its identity (ETag and size) to be want's. A registry must name a
+// keV3Wire counts and MD5-hashes the bytes a GET actually delivered.
+type keV3Wire struct {
+	r io.Reader
+	n int64
+	h hash.Hash
+}
+
+func (w *keV3Wire) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	w.n += int64(n)
+	w.h.Write(p[:n])
+	return n, err
+}
+
+// keV3RegistryGet reads one registry, If-Match its pinned ETag, and requires the bytes delivered to be exactly its
+// pinned size and MD5 (registries are single-part, so the ETag is the MD5). The body must be ONE JSON value
+// (optionally gzip, read to EOF so the checksum is proven). A registry must name a
 // generation, a non-empty files{} and an assets{}, and every entry must have a non-empty key.
 func keV3RegistryGet(ctx context.Context, c *s3.Client, bucket, key string, want keV3Listed) (keV3RegistryBody, error) {
 	var reg keV3RegistryBody
-	out, err := c.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	out, err := c.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(`"` + want.ETag + `"`)})
 	if err != nil {
-		return reg, fmt.Errorf("KE V3 registry %s unreadable: %w", key, err)
+		return reg, fmt.Errorf("KE V3 registry %s unreadable as %s: %w", key, want.ETag, err)
 	}
 	defer out.Body.Close()
-	if got := (keV3Listed{ETag: strings.Trim(aws.ToString(out.ETag), `"`), Size: aws.ToInt64(out.ContentLength)}); got.ETag != want.ETag || got.Size != want.Size {
-		return reg, fmt.Errorf("KE V3 registry %s is %s/%d, not the %s/%d this run pinned", key, got.ETag, got.Size, want.ETag, want.Size)
-	}
-	body := bufio.NewReader(out.Body)
+	wire := &keV3Wire{r: out.Body, h: md5.New()}
+	body := bufio.NewReader(wire)
 	var r io.Reader = body
 	if magic, _ := body.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		z, err := gzip.NewReader(body)
 		if err != nil {
 			return reg, fmt.Errorf("KE V3 registry %s: %w", key, err)
 		}
+		defer z.Close()
 		r = z
 	}
-	if err := json.NewDecoder(r).Decode(&reg); err != nil {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(&reg); err != nil {
 		return reg, fmt.Errorf("KE V3 registry %s is not a generation registry: %w", key, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return reg, fmt.Errorf("KE V3 registry %s does not end with its registry (%v)", key, err)
+	}
+	if _, err := io.Copy(io.Discard, body); err != nil || wire.n != want.Size || hex.EncodeToString(wire.h.Sum(nil)) != want.ETag {
+		return reg, fmt.Errorf("KE V3 registry %s delivered %d bytes, MD5 %x, not its pinned %d, %s (%v)", key, wire.n, wire.h.Sum(nil), want.Size, want.ETag, err)
 	}
 	if !keV3Gen.MatchString(reg.Generation) || len(reg.Files) == 0 || reg.Assets == nil {
 		return reg, fmt.Errorf("KE V3 registry %s is not a complete generation registry", key)
@@ -103,15 +127,21 @@ func keV3RegistryGet(ctx context.Context, c *s3.Client, bucket, key string, want
 }
 
 // keV3RegistryListPrefix lists one registry prefix in full. Every object must be a well-formed name with an ETag, a
-// size and a timestamp, and a truncated listing refuses.
+// size and a timestamp. A truncated page with no objects, or with no or a repeated continuation token, refuses.
 func keV3RegistryListPrefix(ctx context.Context, c *s3.Client, bucket, prefix string, name *regexp.Regexp) (map[string]keV3Listed, error) {
 	listed := map[string]keV3Listed{}
 	in := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)}
+	tokens := map[string]bool{}
 	for {
 		page, err := c.ListObjectsV2(ctx, in)
 		if err != nil {
 			return nil, fmt.Errorf("KE V3 registry listing of %s failed: %w", prefix, err)
 		}
+		next := aws.ToString(page.NextContinuationToken)
+		if aws.ToBool(page.IsTruncated) && (len(page.Contents) == 0 || next == "" || tokens[next]) {
+			return nil, fmt.Errorf("KE V3 registry listing of %s is truncated with no way on", prefix)
+		}
+		tokens[next] = true
 		for _, o := range page.Contents {
 			k := aws.ToString(o.Key)
 			l := keV3Listed{ETag: strings.Trim(aws.ToString(o.ETag), `"`), Size: aws.ToInt64(o.Size), Modified: aws.ToTime(o.LastModified)}
@@ -123,30 +153,32 @@ func keV3RegistryListPrefix(ctx context.Context, c *s3.Client, bucket, prefix st
 		if !aws.ToBool(page.IsTruncated) {
 			return listed, nil
 		}
-		if aws.ToString(page.NextContinuationToken) == "" {
-			return nil, fmt.Errorf("KE V3 registry listing of %s is truncated with no continuation", prefix)
-		}
 		in.ContinuationToken = page.NextContinuationToken
 	}
 }
 
-// keV3RegistryList lists every generations/ registry and digests the listing with current.json's identity.
-func keV3RegistryList(ctx context.Context, c *s3.Client, bucket string, current keV3Listed) (map[string]keV3Listed, string, error) {
-	listed, err := keV3RegistryListPrefix(ctx, c, bucket, keV3RegistryPrefix+"/generations/", keV3RegistryName)
-	if err != nil {
-		return nil, "", err
+// keV3RegistryList lists every generations/ registry and archive/ current, and digests both listings with
+// current.json's identity.
+func keV3RegistryList(ctx context.Context, c *s3.Client, bucket string, current keV3Listed) (listed, archived map[string]keV3Listed, digest string, err error) {
+	if listed, err = keV3RegistryListPrefix(ctx, c, bucket, keV3RegistryPrefix+"/generations/", keV3RegistryName); err != nil {
+		return nil, nil, "", err
 	}
-	keys := make([]string, 0, len(listed))
-	for k := range listed {
-		keys = append(keys, k)
+	if archived, err = keV3RegistryListPrefix(ctx, c, bucket, keV3RegistryPrefix+"/archive/", keV3ArchiveName); err != nil {
+		return nil, nil, "", err
 	}
-	sort.Strings(keys)
 	h := sha256.New()
 	fmt.Fprintf(h, "current\t%s\t%d\n", current.ETag, current.Size)
-	for _, k := range keys {
-		fmt.Fprintf(h, "%s\t%s\t%d\t%s\n", k, listed[k].ETag, listed[k].Size, listed[k].Modified.UTC().Format(time.RFC3339Nano))
+	for _, m := range []map[string]keV3Listed{listed, archived} {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(h, "%s\t%s\t%d\t%s\n", k, m[k].ETag, m[k].Size, m[k].Modified.UTC().Format(time.RFC3339Nano))
+		}
 	}
-	return listed, hex.EncodeToString(h.Sum(nil)), nil
+	return listed, archived, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func keV3RegistryKey(generation string) string {
@@ -163,7 +195,8 @@ func keV3CurrentHead(ctx context.Context, c *s3.Client, bucket string) (keV3List
 
 // keV3ReadRegistry reads the served set: every listed generation registry, each pinned to its listed identity.
 // current.json must be byte-identical (ETag and size) to generations/<live>.json, which is what serving loads.
-// The live generation's parent (the rollback) and every archived current-<id>.json must be listed generations.
+// The live generation's parent (the rollback) must be a listed generation, and every archived current-<id>.json
+// byte-identical (ETag and size) to its listed generation.
 func keV3ReadRegistry(ctx context.Context, c *s3.Client, bucket string) (keV3Registry, error) {
 	cur, err := keV3CurrentHead(ctx, c, bucket)
 	if err != nil {
@@ -173,7 +206,7 @@ func keV3ReadRegistry(ctx context.Context, c *s3.Client, bucket string) (keV3Reg
 	if err != nil {
 		return keV3Registry{}, err
 	}
-	listed, digest, err := keV3RegistryList(ctx, c, bucket, cur)
+	listed, archived, digest, err := keV3RegistryList(ctx, c, bucket, cur)
 	if err != nil {
 		return keV3Registry{}, err
 	}
@@ -183,13 +216,10 @@ func keV3ReadRegistry(ctx context.Context, c *s3.Client, bucket string) (keV3Reg
 	if _, ok := listed[keV3RegistryKey(current.Parent)]; !ok {
 		return keV3Registry{}, fmt.Errorf("KE V3 registry: live generation %s's rollback %q is not a listed generation", current.Generation, current.Parent)
 	}
-	archived, err := keV3RegistryListPrefix(ctx, c, bucket, keV3RegistryPrefix+"/archive/", keV3ArchiveName)
-	if err != nil {
-		return keV3Registry{}, err
-	}
-	for k := range archived {
-		if gen := keV3ArchiveName.FindStringSubmatch(k)[1]; listed[keV3RegistryKey(gen)] == (keV3Listed{}) {
-			return keV3Registry{}, fmt.Errorf("KE V3 registry: once-current generation %s is not a listed generation", gen)
+	for k, a := range archived {
+		gen := keV3ArchiveName.FindStringSubmatch(k)[1]
+		if g, ok := listed[keV3RegistryKey(gen)]; !ok || g.ETag != a.ETag || g.Size != a.Size {
+			return keV3Registry{}, fmt.Errorf("KE V3 registry: once-current generation %s is not its listed registry", gen)
 		}
 	}
 	reg := keV3Registry{Live: current.Generation, Generations: len(listed), Keys: map[string]bool{}, Digest: digest}
@@ -225,14 +255,14 @@ func keV3ReadRegistry(ctx context.Context, c *s3.Client, bucket string) (keV3Reg
 	return reg, nil
 }
 
-// unchanged refuses if anything was published since the registry was read: current.json or any generations/
-// registry added, removed, rewritten or re-stamped.
+// unchanged refuses if anything was published since the registry was read: current.json, or any generations/ or
+// archive/ object added, removed, rewritten or re-stamped.
 func (r keV3Registry) unchanged(ctx context.Context, c *s3.Client, bucket string) error {
 	cur, err := keV3CurrentHead(ctx, c, bucket)
 	if err != nil {
 		return err
 	}
-	_, digest, err := keV3RegistryList(ctx, c, bucket, cur)
+	_, _, digest, err := keV3RegistryList(ctx, c, bucket, cur)
 	if err != nil {
 		return err
 	}
