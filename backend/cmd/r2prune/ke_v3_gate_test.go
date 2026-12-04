@@ -265,7 +265,7 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	args := func(out string, extra ...string) []string {
 		return append([]string{"--gate", gate, "--walker-sha256", keV3TestWalker, "--ke-manifest", kePath,
 			"--ke-manifest-sha256", sha256Hex([]byte(ke.String())), "--fresh-listing", freshPath, "--copier-root", root,
-			"--keep", kPath, "--served", servedPath, "--out", filepath.Join(d, out)}, extra...)
+			"--keep", kPath, "--served", servedPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
 	}
 	if err := runKEV3Record(ctx, args("dry")); err != nil {
 		t.Fatal(err)
@@ -341,6 +341,25 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if n := custody(); n != 2 {
 		t.Fatalf("a refused apply recorded keys: %d", n)
 	}
+	// A stale or future gate, or no reviewed age, refuses before anything is read from the catalog.
+	for name, at := range map[string]time.Time{"stale": time.Now().Add(-2 * time.Hour), "future": time.Now().Add(time.Hour)} {
+		g := writeKEV3Gate(t, filepath.Join(d, "gate-"+name), rows[:1], "", func(r map[string]any) { r["verified_at"] = at.UTC().Format(time.RFC3339) })
+		if err := runKEV3Record(ctx, append(args(name), "--gate", g)); err == nil || !strings.Contains(err.Error(), "is not within") {
+			t.Fatalf("%s gate recorded: %v", name, err)
+		}
+	}
+	if err := runKEV3Record(ctx, append(args("noage"), "--gate-max-age", "0s")); err == nil || !strings.Contains(err.Error(), "must be given") {
+		t.Fatalf("record without a reviewed gate age: %v", err)
+	}
+	// An input that changes after it was judged refuses under the locks.
+	in := newInputSet()
+	if _, err := in.file(servedPath); err != nil {
+		t.Fatal(err)
+	}
+	writeRetireFile(t, servedPath, "managed/k/other.mp4\n")
+	if err := keV3Unchanged(in); err == nil || !strings.Contains(err.Error(), "changed under the record locks") {
+		t.Fatalf("a changed input was accepted: %v", err)
+	}
 	// A fresh listing that no longer shows the gate's ETag refuses the whole record.
 	writeRetireFile(t, freshPath, strings.Replace(fresh.String(), e, strings.Repeat("c", 32), 1))
 	if err := runKEV3Record(ctx, args("moved")); err == nil || !strings.Contains(err.Error(), "fresh listing") {
@@ -359,7 +378,7 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	f.list = filepath.Join(gate, "manifest.tsv")
 	v3 := func(extra ...string) []string {
 		args := f.args(t, append([]string{"--gate", gate, "--run-id", "run-00001", "--walker-sha256", keV3TestWalker,
-			"--copier-root", root}, extra...)...)
+			"--copier-root", root, "--gate-max-age", "24h"}, extra...)...)
 		args[1] = "v3-custody"
 		return args
 	}
@@ -369,6 +388,8 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	}{
 		"gate without basis": {append(f.args(t), "--gate", gate), "only with it"},
 		"basis without gate": {func() []string { a := f.args(t); a[1] = "v3-custody"; return a }(), "required with --basis v3-custody"},
+		"age without basis":  {append(f.args(t), "--gate-max-age", "1h"), "only with it"},
+		"no age":             {v3("--gate-max-age", "0s"), "required with --basis v3-custody"},
 		"bad run id":         {v3("--run-id", "x"), "--run-id"},
 		"age over the cap":   {v3("--gate-max-age", "25h"), "--gate-max-age"},
 		"stale gate":         {v3("--gate-max-age", "1ns"), "is not within"},

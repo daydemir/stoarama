@@ -82,22 +82,46 @@ for bad in ('/abs', 'a/./b', 'a//b', 'a/../b', 'a/\x01', 'a/\u2028b', 'a/\x85b')
 walker_tests()
 
 def finalize_tests():
-    """The copier's Durham finalizer: a complete part becomes the file, an existing file is never replaced."""
+    """The copier's Durham finalizer: a complete part in this run's own part directory becomes the file; an existing
+    file is never replaced, a link on the path refuses, and an interrupted earlier run's alias is never reopened."""
     import v3copy
+    def finalize(root, parts, rows):
+        out = subprocess.run([sys.executable, '-c', v3copy.FINALIZE, str(root), str(parts)], check=True, capture_output=True,
+                             input=b''.join(('%s\t%d\t%s' % r).encode() + b'\0' for r in rows)).stdout
+        return json.loads(out)
     with tempfile.TemporaryDirectory() as d:
-        Path(d, 'a').mkdir()
-        Path(d, 'a/new.mp4.v3part').write_bytes(b'abc')
-        Path(d, 'a/sealed.mp4').write_bytes(b'old'); Path(d, 'a/sealed.mp4.v3part').write_bytes(b'new')
-        Path(d, 'a/short.mp4.v3part').write_bytes(b'ab')
-        Path(d, 'a/link.mp4.v3part').symlink_to(Path(d, 'a/sealed.mp4'))
-        rows = [('a/new.mp4', 3), ('a/sealed.mp4', 3), ('a/short.mp4', 3), ('a/gone.mp4', 3), ('a/link.mp4', 3)]
-        out = subprocess.run([sys.executable, '-c', v3copy.FINALIZE], cwd=d, check=True, capture_output=True,
-                             input=b''.join(('%s\t%d' % r).encode() + b'\0' for r in rows)).stdout
-        assert json.loads(out) == {'linked': 1, 'existed': 1, 'wrong_size': 2, 'missing': 1}, out
-        assert Path(d, 'a/new.mp4').read_bytes() == b'abc' and Path(d, 'a/sealed.mp4').read_bytes() == b'old'
-        assert not Path(d, 'a/short.mp4').exists() and not Path(d, 'a/link.mp4').exists()
-        assert sorted(p.name for p in Path(d, 'a').iterdir()) == ['new.mp4', 'sealed.mp4'], 'parts left behind'
-        assert v3copy.bad_key('a/x.mp4.v3part') == 'part_suffix'
+        root, old, run = Path(d, 'stoarama'), Path(d, 'parts/ledger-1'), Path(d, 'parts/ledger-2')
+        for p in (root / 'a', old, run, Path(d, 'outside')):
+            p.mkdir(parents=True)
+        (root / 'evil').symlink_to(Path(d, 'outside'))
+        (root / 'a/sealed.mp4').write_bytes(b'old')
+        # An interrupted finalize of ledger-1: the part was linked to the key and never unlinked.
+        (root / 'a/prior.mp4').write_bytes(b'abc'); os.link(root / 'a/prior.mp4', old / '00000-00001.part')
+        names = [v3copy.part_name(0, j) for j in range(6)]
+        (run / names[0]).write_bytes(b'abc')
+        (run / names[1]).write_bytes(b'new')
+        (run / names[2]).write_bytes(b'ab')
+        (run / names[4]).symlink_to(root / 'a/sealed.mp4')
+        (run / names[5]).write_bytes(b'xyz')
+        prior = v3copy.part_name(0, 1)
+        (run / prior).unlink(); (run / prior).write_bytes(b'zzz')  # the rerun's stale-exclusion copy of a/prior.mp4
+        rows = [('a/new.mp4', 3, names[0]), ('a/prior.mp4', 3, prior), ('a/short.mp4', 3, names[2]),
+                ('a/gone.mp4', 3, names[3]), ('a/link.mp4', 3, names[4]), ('evil/x.mp4', 3, names[5])]
+        got = finalize(root, run, rows)
+        assert got == {'linked': 1, 'existed': 1, 'wrong_size': 2, 'missing': 1, 'unsafe_path': 1}, got
+        assert (root / 'a/new.mp4').read_bytes() == b'abc' and (root / 'a/sealed.mp4').read_bytes() == b'old'
+        assert (root / 'a/prior.mp4').read_bytes() == b'abc' and (old / '00000-00001.part').read_bytes() == b'abc'
+        assert not list(Path(d, 'outside').iterdir()), 'wrote through a link'
+        assert not list(run.iterdir()), 'parts left behind'
+        assert sorted(p.name for p in (root / 'a').iterdir()) == ['new.mp4', 'prior.mp4', 'sealed.mp4']
+        assert v3copy.part_name(3, 7) == '00003-00007.part'
+        for bad in ('x', '../ledger-1', 'ledger-1/../x', '/tmp/ledger-1'):
+            try:
+                v3copy.registry_ledger(bad)
+                raise AssertionError('ledger outside the registry accepted: ' + bad)
+            except SystemExit:
+                pass
+        assert v3copy.registry_ledger('ledger-4') == v3copy.REGISTRY / 'ledger-4'
     print('ok finalize')
 
 finalize_tests()

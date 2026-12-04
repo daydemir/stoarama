@@ -22,7 +22,9 @@ type keV3FakeR2 struct {
 	objects  map[string]keV3FakeObject
 	status   map[string]int
 	deletes  int
+	uploads  int
 	onDelete func(keys []string)
+	onHead   func()
 }
 
 type keV3FakeObject struct {
@@ -31,7 +33,7 @@ type keV3FakeObject struct {
 }
 
 func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if writeMultipartList(w, r, 0) {
+	if writeMultipartList(w, r, f.uploads) {
 		return
 	}
 	f.mu.Lock()
@@ -63,6 +65,9 @@ func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
+	}
+	if f.onHead != nil {
+		f.onHead()
 	}
 	if code := f.status[key]; code != 0 {
 		w.WriteHeader(code)
@@ -195,6 +200,19 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatal("a refused admission sent a DELETE")
 	}
 
+	// An open multipart upload, or a gate that ages out while the HEADs run, refuses before any attempt.
+	fake.uploads = 1
+	_, _, err = run("run-0002", "managed/k/c.mp4")
+	wantErr("multipart", err, "refused before its attempt")
+	fake.uploads = 0
+	fake.onHead = func() { clock = func() time.Time { return time.Now().Add(48 * time.Hour) } }
+	_, _, err = run("run-0002b", "managed/k/c.mp4")
+	wantErr("aged during HEAD", err, "is not within")
+	fake.onHead, clock = nil, time.Now
+	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
+		t.Fatal("a refusal after the HEADs wrote an attempt or sent a DELETE")
+	}
+
 	// The happy path: the attempt is committed before the wire, and only the exact 404 readback records absence.
 	fake.onDelete = func(keys []string) {
 		var n int
@@ -217,10 +235,39 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatalf("non-404 readback was not held: %v %v %v", deleted, failed, err)
 	}
 	unresolved, err := keV3Unresolved(ctx, conn)
-	if err != nil || len(unresolved) != 1 || !strings.HasPrefix(unresolved[0], "managed/k/c.mp4\trun-0004\t") {
-		t.Fatalf("unresolved attempts %q %v", unresolved, err)
+	if err != nil || len(unresolved) != 1 || unresolved[0].Key != "managed/k/c.mp4" || unresolved[0].Run != "run-0004" ||
+		unresolved[0].Endpoint != endpoint {
+		t.Fatalf("unresolved attempts %+v %v", unresolved, err)
 	}
 	if fake.deletes != 2 {
 		t.Fatalf("want exactly two DELETEs, got %d", fake.deletes)
+	}
+
+	// Reconcile: HEAD only, only bucket stoarama on the custody's own endpoint, under the wire's locks.
+	delete(fake.status, "managed/k/c.mp4") // the object is gone: HEAD now answers 404
+	d := t.TempDir()
+	t.Setenv("R2_BUCKET", "other")
+	wantErr("wrong bucket", runKEV3Reconcile(ctx, []string{"--out", d + "/bucket", "--apply"}), "only bucket stoarama")
+	t.Setenv("R2_BUCKET", "stoarama")
+	other := httptest.NewServer(&keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}})
+	defer other.Close()
+	t.Setenv("R2_ENDPOINT", other.URL)
+	wantErr("wrong endpoint", runKEV3Reconcile(ctx, []string{"--out", d + "/endpoint", "--apply"}), "another endpoint")
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
+		t.Fatal(err)
+	}
+	wantErr("racing a wire", runKEV3Reconcile(ctx, []string{"--out", d + "/locked", "--apply"}), "busy")
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runKEV3Reconcile(ctx, []string{"--out", d + "/dry"}); err != nil || absent("managed/k/c.mp4") != 0 {
+		t.Fatalf("dry reconcile recorded: %v", err)
+	}
+	if err := runKEV3Reconcile(ctx, []string{"--out", d + "/apply", "--apply"}); err != nil || absent("managed/k/c.mp4") != 1 {
+		t.Fatalf("exact 404 not reconciled: %v", err)
+	}
+	if fake.deletes != 2 {
+		t.Fatal("reconcile sent a DELETE")
 	}
 }

@@ -1,19 +1,27 @@
 """Copy an exact R2 key list onto Durham's V3, keeping the R2 key layout as the path.
 
-usage: v3copy.py MANIFEST.tsv (key<TAB>size, in copy order) DONE.tsv --v3-uuid UUID --exclude CUSTODY.txt --ledger DIR
+usage: v3copy.py MANIFEST.tsv (key<TAB>size, in copy order) DONE.tsv --v3-uuid UUID --exclude CUSTODY.txt --ledger NAME
                   [--streams N] [--chunk-gb G]
-       v3copy.py ... --adopt     (same inputs: write the plan of an older copier run whose chunks are already in DIR)
-       v3copy.py --close DIR     (after a killed run: no copier process here or on Durham, then mark DIR closed)
+       v3copy.py ... --adopt     (same inputs: write the plan of an older copier run whose chunks are already in NAME)
+       v3copy.py --close NAME    (after a killed run: no copier, curl or finalizer process here or on Durham, then
+                                  mark NAME closed)
 
-Writes never touch a file that is already on V3. curl writes <key>.v3part; after the chunk, a finalizer on Durham hard
-links each part to <key> only when the part is a regular file of exactly the manifest size and <key> does not exist
-(link(2) never replaces), then removes the part. A failed or repeated download, a retired R2 object or a stale
---exclude can therefore never change or delete a file v3verify has proven.
+Writes never touch a file that is already on V3. Each run owns a fresh private part directory on V3,
+/Volumes/V3/.ke-v3-parts/NAME (mkdir refuses an existing one), and curl writes each object there under a name that is
+not derived from its key (CHUNK-INDEX.part), so no part path can ever be an older run's file or a hard link to a
+proven one. After the chunk, a finalizer on Durham walks each key's directories under /Volumes/V3/stoarama without
+following any link, and hard links the part to the key only when the part is a regular file of exactly the manifest
+size and the key does not exist (link(2) never replaces), then removes the part. A failed, repeated or interrupted
+download or finalize, a retired R2 object or a stale --exclude can therefore never change or delete a file v3verify
+has proven; an interrupted finalize leaves at most a second name for a proven file inside its own run's part
+directory, which no later run opens.
 
---ledger DIR is the copier's record, written before the first GET: plan/chunk-N.tsv (every chunk's exact members,
-queued ones included) and plan.json (inputs' SHA-256s and every chunk's member hash). chunks.jsonl gets one line per
-chunk when it ends (curl exit, finalizer counts), and closed.json when the run ends. r2prune ke-v3-record and retire
-read every ledger: a key in a planned chunk with no line, in a ledger not yet closed, is still being copied.
+--ledger NAME (ledger-*) is created under the one copier registry, REGISTRY below; r2prune's --copier-root is that
+same directory. The ledger is the copier's record, written before the first GET: plan/chunk-N.tsv (every chunk's
+exact members, queued ones included) and plan.json (inputs' SHA-256s and every chunk's member hash). chunks.jsonl gets
+one line per chunk when it ends (curl exit, finalizer counts), and closed.json when the run ends. r2prune ke-v3-record
+and retire read every ledger: a key in a planned chunk with no line, in a ledger not yet closed, is still being
+copied.
 
 --exclude names keys never copied: the keys already in V3 custody. DONE.tsv (a V3 listing, path<TAB>size) skips keys
 already present at their size, so a rerun resumes.
@@ -22,41 +30,65 @@ No credential leaves this machine: each object gets a GET-only SigV4 presigned U
 ~/.credentials/stoarama-r2-readonly.env, 30 min expiry) and the URL list is piped over SSH (Rolly -> Durham) into
 `curl --parallel -K -` on Durham, inside /Volumes/V3/stoarama, guarded by the copy marker and the volume UUID. URLs live
 only in pipes. The authoritative check is `v3verify.py --md5` afterwards."""
-import collections, concurrent.futures, datetime, hashlib, hmac, json, os, shlex, subprocess, sys, threading, unicodedata, urllib.parse
+import collections, concurrent.futures, datetime, hashlib, hmac, json, os, re, shlex, subprocess, sys, threading, unicodedata, urllib.parse
 from pathlib import Path
 
 V3_UUID = sys.argv[sys.argv.index('--v3-uuid') + 1] if '--v3-uuid' in sys.argv else None
 # Every chunk runs inside the V3 copy root, only when the marker sits at V3's root and V3 is still the volume with this
 # UUID: an unmounted V3 cannot redirect writes to the internal disk or another volume. Outputs are relative paths.
-GUARD = ("cd /Volumes/V3/stoarama && [ -f /Volumes/V3/.v3-copy-marker ] && [ ! -L /Volumes/V3/.v3-copy-marker ] && "
-         "[ \"$(diskutil info /Volumes/V3 | awk '/Volume UUID/{print $3}')\" = %s ] && ")
-REMOTE = GUARD + ("curl --parallel --parallel-max 32 --create-dirs --fail --remove-on-error -sS "
-                  "--retry 4 --retry-all-errors --connect-timeout 20 -K -")
-PART = '.v3part'
-# Runs on Durham inside the guarded cwd. stdin: NUL-separated "key<TAB>size" (NFC keys; HFS+ accepts either form).
-# link(2) refuses an existing target, so a proven file is never replaced; the part is removed either way.
-FINALIZE = r"""
+REGISTRY = Path.home() / 'Build/stoarama/records/finish-plan-20261117/ke-v3-copy-20261204'
+LEDGER_NAME = re.compile(r'^ledger-[A-Za-z0-9._-]{1,64}$')
+ROOT, PARTS = '/Volumes/V3/stoarama', '/Volumes/V3/.ke-v3-parts'
+BASE = ("cd /Volumes/V3 && [ -d stoarama ] && [ ! -L stoarama ] && [ -f .v3-copy-marker ] && [ ! -L .v3-copy-marker ] && "
+        "[ \"$(diskutil info /Volumes/V3 | awk '/Volume UUID/{print $3}')\" = %s ] && ")
+GUARD = BASE + "[ -d .ke-v3-parts ] && [ ! -L .ke-v3-parts ] && "
+# The run's part directory: created once, refused if it exists, so no run ever reopens another run's part.
+MKPARTS = BASE + "mkdir -p -m 700 .ke-v3-parts && [ ! -L .ke-v3-parts ] && mkdir -m 700 .ke-v3-parts/%s"
+REMOTE = GUARD + ("[ -d .ke-v3-parts/%s ] && [ ! -L .ke-v3-parts/%s ] && curl --parallel --parallel-max 32 --fail "
+                  "--remove-on-error -sS --retry 4 --retry-all-errors --connect-timeout 20 -K -")
+# Runs on Durham: argv[1] the V3 copy root, argv[2] this run's part directory; stdin NUL-separated
+# "key<TAB>size<TAB>part" (NFC keys; HFS+ accepts either form). Every directory is opened relative to its parent with
+# O_NOFOLLOW, so a link anywhere on the path refuses the key; link(2) refuses an existing target, so a proven file is
+# never replaced. The part is removed either way. Marker for process counts: ke-v3-finalize.
+FINALIZE = r"""# ke-v3-finalize
 import json, os, stat, sys
-n = {'linked': 0, 'existed': 0, 'wrong_size': 0, 'missing': 0}
+D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+root, parts = os.open(sys.argv[1], D), os.open(sys.argv[2], D)
+n = {'linked': 0, 'existed': 0, 'wrong_size': 0, 'missing': 0, 'unsafe_path': 0}
 for rec in sys.stdin.buffer.read().split(b'\0'):
     if not rec:
         continue
-    key, size = rec.decode().rsplit('\t', 1)
-    part = key + '.v3part'
+    key, size, part = rec.decode().split('\t')
     try:
-        st = os.lstat(part)
+        st = os.lstat(part, dir_fd=parts)
     except FileNotFoundError:
         n['missing'] += 1
         continue
-    if stat.S_ISREG(st.st_mode) and st.st_size == int(size):
-        try:
-            os.link(part, key, follow_symlinks=False)
-            n['linked'] += 1
-        except FileExistsError:
-            n['existed'] += 1
-    else:
+    if not stat.S_ISREG(st.st_mode) or st.st_size != int(size):
         n['wrong_size'] += 1
-    os.unlink(part)
+    else:
+        *dirs, name = key.split('/')
+        fds, ok = [root], True
+        try:
+            for seg in dirs:
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=fds[-1])
+                except FileExistsError:
+                    pass
+                fds.append(os.open(seg, D, dir_fd=fds[-1]))
+        except OSError:
+            ok = False
+        if not ok:
+            n['unsafe_path'] += 1
+        else:
+            try:
+                os.link(part, name, src_dir_fd=parts, dst_dir_fd=fds[-1], follow_symlinks=False)
+                n['linked'] += 1
+            except FileExistsError:
+                n['existed'] += 1
+        for fd in fds[1:]:
+            os.close(fd)
+    os.unlink(part, dir_fd=parts)
 print(json.dumps(n))
 """
 SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'rolly@rollys-mac-mini',
@@ -93,8 +125,6 @@ def qs(s):
 
 def bad_key(k):
     """Why a key cannot map safely to a V3 path, or None."""
-    if k.endswith(PART):
-        return 'part_suffix'
     if k.startswith('/') or k.endswith('/'):
         return 'absolute_or_folder_marker'
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\x85\u2028\u2029' for ch in k):
@@ -132,12 +162,20 @@ FAILED = []
 def members_of(chunk):
     return ''.join('%s\t%d\n' % kn for kn in chunk).encode()
 
+def part_name(i, j):
+    return '%05d-%05d.part' % (i, j)
+
 def run_chunk(i, chunk, log, ledger):
     now = datetime.datetime.now(datetime.timezone.utc)
-    cfg = ''.join('url = %s\noutput = %s\n' % (qs(presign(k, now)), qs(k + PART)) for k, _ in chunk)
-    p = subprocess.run(SSH + [shlex.quote(REMOTE % shlex.quote(V3_UUID))], input=cfg.encode(), capture_output=True)
-    fin = subprocess.run(SSH + [shlex.quote(GUARD % shlex.quote(V3_UUID) + 'python3 -c ' + shlex.quote(FINALIZE))],
-                         input=b''.join(('%s\t%d' % kn).encode() + b'\0' for kn in chunk), capture_output=True)
+    run = ledger.name
+    parts = '%s/%s' % (PARTS, run)
+    cfg = ''.join('url = %s\noutput = %s\n' % (qs(presign(k, now)), qs('%s/%s' % (parts, part_name(i, j))))
+                  for j, (k, _) in enumerate(chunk))
+    p = subprocess.run(SSH + [shlex.quote(REMOTE % (shlex.quote(V3_UUID), run, run))], input=cfg.encode(), capture_output=True)
+    fin = subprocess.run(SSH + [shlex.quote(GUARD % shlex.quote(V3_UUID) + 'python3 -c %s %s %s' % (
+        shlex.quote(FINALIZE), ROOT, shlex.quote(parts)))],
+        input=b''.join(('%s\t%d\t%s' % (k, n, part_name(i, j))).encode() + b'\0' for j, (k, n) in enumerate(chunk)),
+        capture_output=True)
     counts = json.loads(fin.stdout) if fin.returncode == 0 else {'finalize_exit': fin.returncode}
     if p.returncode or fin.returncode:
         FAILED.append(len(chunk))
@@ -197,24 +235,32 @@ def close(ledger, reason):
         'closed_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}).encode())
 
 def close_killed(ledger):
-    """Mark a stopped run closed only when no copier process is left, here or on Durham (counts only, no command lines)."""
+    """Mark a stopped run closed only when no copier, curl or finalizer process is left, here or on Durham (counts
+    only, never command lines)."""
     here = [p for p in subprocess.run(['pgrep', '-f', 'v3cop[y].py'], capture_output=True, text=True).stdout.split()
             if int(p) != os.getpid()]
-    there = subprocess.run(SSH + [shlex.quote("pgrep -f -- '--remove-on-erro[r]' | wc -l")], capture_output=True, text=True)
-    if here or there.returncode or there.stdout.strip() != '0':
-        raise SystemExit('copier processes remain: here %d, Durham %r' % (len(here), there.stdout.strip()))
-    close(ledger, 'stopped; no copier process here or on Durham')
+    there = subprocess.run(SSH + [shlex.quote("echo $(pgrep -f -- '--remove-on-erro[r]' | wc -l) "
+                                              "$(pgrep -f 'ke-v3-finaliz[e]' | wc -l)")], capture_output=True, text=True)
+    if here or there.returncode or there.stdout.split() != ['0', '0']:
+        raise SystemExit('copier processes remain: here %d, Durham curl/finalizer %r' % (len(here), there.stdout.strip()))
+    close(ledger, 'stopped; no copier, curl or finalizer process here or on Durham')
+
+def registry_ledger(name):
+    """The ledger NAME inside the one copier registry r2prune reads; any other path refuses."""
+    if not LEDGER_NAME.match(name):
+        raise SystemExit('--ledger must be a ledger-* name inside %s' % REGISTRY)
+    return REGISTRY / name
 
 def main():
     if '--close' in sys.argv:
-        return close_killed(Path(sys.argv[sys.argv.index('--close') + 1]))
+        return close_killed(registry_ledger(sys.argv[sys.argv.index('--close') + 1]))
     manifest, done = Path(sys.argv[1]), Path(sys.argv[2])
     streams = int(sys.argv[sys.argv.index('--streams') + 1]) if '--streams' in sys.argv else 3
     chunk_gb = float(sys.argv[sys.argv.index('--chunk-gb') + 1]) if '--chunk-gb' in sys.argv else 8
     if not V3_UUID or '--exclude' not in sys.argv or '--ledger' not in sys.argv:
         raise SystemExit('--v3-uuid, --exclude and --ledger are required')
     exclude_path = sys.argv[sys.argv.index('--exclude') + 1]
-    ledger = Path(sys.argv[sys.argv.index('--ledger') + 1])
+    ledger = registry_ledger(sys.argv[sys.argv.index('--ledger') + 1])
     adopt = '--adopt' in sys.argv
     chunks = plan(manifest, done, exclude_path, chunk_gb)
     inputs = {'manifest_sha256': sha_file(manifest), 'done_sha256': sha_file(done) if done.exists() else None,
@@ -226,8 +272,12 @@ def main():
             if i >= len(chunks) or p.read_bytes() != members_of(chunks[i]):
                 raise SystemExit('%s is not chunk %d of this plan' % (p, i))
         return write_plan(ledger, chunks, inputs, True)
-    ledger.mkdir(parents=True, exist_ok=False)
+    ledger.mkdir(exist_ok=False)
     write_plan(ledger, chunks, inputs, False)
+    mk = subprocess.run(SSH + [shlex.quote(MKPARTS % (shlex.quote(V3_UUID), ledger.name))], capture_output=True)
+    if mk.returncode:
+        close(ledger, 'refused: no fresh private part directory on V3')
+        raise SystemExit('cannot create a fresh part directory %s/%s on V3' % (PARTS, ledger.name))
     log = threading.Lock()
     with concurrent.futures.ThreadPoolExecutor(streams) as ex:
         list(ex.map(lambda ic: run_chunk(*ic, log, ledger), enumerate(chunks)))

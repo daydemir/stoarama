@@ -86,7 +86,7 @@ func runRetire(ctx context.Context, args []string) error {
 	runID := fs.String("run-id", "", "v3-custody: this run's attempt id")
 	walker := fs.String("walker-sha256", "", "v3-custody: reviewed SHA-256 of v3walk.py")
 	root := fs.String("copier-root", "", "v3-custody: directory holding every v3copy ledger (ledger-*)")
-	maxAge := fs.Duration("gate-max-age", keV3GateMaxAge, "v3-custody: refuse a gate verified longer ago (max "+keV3GateMaxAge.String()+")")
+	maxAge := fs.Duration("gate-max-age", 0, "v3-custody: the reviewed oldest gate this run accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths, refusePaths, allowed multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Var(&refusePaths, "refuse-keys", "live delivery roster (repeatable); refused unless released")
@@ -104,16 +104,16 @@ func runRetire(ctx context.Context, args []string) error {
 		return errors.New("--limit cannot be negative")
 	}
 	v3Flags := 0
-	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != ""} {
+	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != "", *maxAge != 0} {
 		if set {
 			v3Flags++
 		}
 	}
-	if (basis == basisV3Custody && v3Flags != 4) || (basis != basisV3Custody && v3Flags != 0) {
-		return errors.New("--gate, --run-id, --walker-sha256 and --copier-root are required with --basis v3-custody, and only with it")
+	if (basis == basisV3Custody && v3Flags != 5) || (basis != basisV3Custody && v3Flags != 0) {
+		return errors.New("--gate, --run-id, --walker-sha256, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
 	}
-	if *maxAge <= 0 || *maxAge > keV3GateMaxAge {
-		return fmt.Errorf("--gate-max-age must be positive and at most %s", keV3GateMaxAge)
+	if err := keV3MaxAge(*maxAge); basis == basisV3Custody && err != nil {
+		return err
 	}
 	if basis == basisV3Custody && !keV3RunID.MatchString(*runID) {
 		return fmt.Errorf("--run-id %q: want 8-128 of [A-Za-z0-9._:-]", *runID)
@@ -297,7 +297,11 @@ func runRetire(ctx context.Context, args []string) error {
 	if basis == basisV3Custody {
 		batch = keV3BatchSize
 	}
-	return retireRows(ctx, st, rows, live, pins, *limit, batch, record)
+	err = retireRows(ctx, st, rows, live, pins, *limit, batch, record)
+	if basis == basisV3Custody {
+		err = errors.Join(err, keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"))
+	}
+	return err
 }
 
 // retireKeyHolds are the DB protect sets that hold a key outright. page_link is

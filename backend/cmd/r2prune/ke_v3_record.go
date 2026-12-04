@@ -94,14 +94,15 @@ func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, 
 	return why, rows.Err()
 }
 
-// runKEV3Record seals one verified V3 batch as custody. The dry run (the default) reports on the live catalog. --apply
-// does it again inside one transaction under the #797 drained fence and 0333's loader, NAS day-lane and key locks,
-// refuses if any answer moved, and records the eligible keys in one receipt. Either way it writes, in --out:
+// runKEV3Record seals one verified V3 batch as custody. The gate must be within the reviewed --gate-max-age. The dry
+// run (the default) reports on the live catalog. --apply does it again inside one transaction under the #797 drained
+// fence and 0333's loader, NAS day-lane and key locks: the gate is still fresh, every input file still hashes to what
+// was read, no copier may still write a key, and no answer moved; then it records the eligible keys in one receipt. Either way it writes, in --out:
 // refused.tsv, eligible.tsv (key, size, ETag: the next retire gate's manifest), unresolved.tsv and summary.json, and
 // on --apply custody-exclude.txt (every custody key, for the next copier run).
 //
 //	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
-//	                     --copier-root C --keep K... --served V --out O [--apply]
+//	                     --copier-root C --keep K... --served V --gate-max-age D --out O [--apply]
 func runKEV3Record(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ke-v3-record", flag.ExitOnError)
 	gateDir := fs.String("gate", "", "v3verify --md5 receipt directory")
@@ -113,6 +114,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	servedPath := fs.String("served", "", "keys the live and rollback generations serve, one per line")
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
+	maxAge := fs.Duration("gate-max-age", 0, "the reviewed oldest gate this record accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Parse(args)
@@ -122,8 +124,14 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	}
 	in := newInputSet()
 	read := func(_, path string) (sourceFile, error) { return in.file(path) }
+	if err := keV3MaxAge(*maxAge); err != nil {
+		return err
+	}
 	gate, err := readKEV3Gate(read, *gateDir, *walker)
 	if err != nil {
+		return err
+	}
+	if err := keV3Fresh(gate, *maxAge); err != nil {
 		return err
 	}
 	if len(gate.Members) > keV3RecordMax {
@@ -213,6 +221,19 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			if err := tx.QueryRow(ctx, "SELECT ke_v3_wire_locks($1)", keys).Scan(&ok); err != nil || !ok {
 				return fmt.Errorf("KE V3 record blocked: a loader, the NAS day lane or a key lock is busy (%v)", err)
 			}
+			if err := keV3Fresh(gate, *maxAge); err != nil {
+				return err
+			}
+			if err := keV3Unchanged(in); err != nil {
+				return err
+			}
+			busy, err := keV3Copying(*root)
+			if err != nil {
+				return err
+			}
+			if err := keV3NotCopying(eligible, busy); err != nil {
+				return err
+			}
 			again := append([]keV3Custody(nil), eligible...)
 			moved, err := keV3Refusals(ctx, tx, again, k, served)
 			if err != nil {
@@ -256,7 +277,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		bytes += m.Size
 	}
 	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": elig.String(),
-		"unresolved.tsv": keV3Lines(unresolved)}
+		"unresolved.tsv": keV3AttemptLines(unresolved)}
 	if custody != nil {
 		files["custody-exclude.txt"] = keV3Lines(custody)
 	}
@@ -273,6 +294,18 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
 	return os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444)
+}
+
+// keV3Unchanged re-reads every input file a record read and refuses if any no longer hashes to what was judged.
+func keV3Unchanged(in *inputSet) error {
+	again := newInputSet()
+	for path, f := range in.files {
+		g, err := again.file(path)
+		if err != nil || g.sha != f.sha {
+			return fmt.Errorf("input %s changed under the record locks: nothing is recorded", path)
+		}
+	}
+	return nil
 }
 
 func keV3Lines(lines []string) string {
@@ -311,8 +344,11 @@ func keV3KeySet(in *inputSet, paths []string) (map[string]bool, error) {
 	return set, nil
 }
 
-// runKEV3Reconcile resolves attempted keys with no absence row by HEAD alone; it never sends a DELETE. An exact HTTP
-// 404 records the key absent (with --apply); any other answer leaves it held. It writes --out/reconcile.tsv.
+// runKEV3Reconcile resolves attempted keys with no absence row by HEAD alone; it never sends a DELETE. It reads only
+// bucket stoarama on the endpoint every unresolved attempt's custody was recorded on (any other attempt refuses the
+// run), and each batch runs under the same #797 drained fence and 0333 locks as the wire, so it never races a live
+// retire. An exact HTTP 404 records that attempt absent (with --apply); any other answer leaves it held. It writes
+// --out/reconcile.tsv.
 //
 //	r2prune ke-v3-reconcile --out O [--apply]
 func runKEV3Reconcile(ctx context.Context, args []string) error {
@@ -327,6 +363,9 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if st.bucket != "stoarama" {
+		return fmt.Errorf("R2_BUCKET %q: reconcile reads only bucket stoarama", st.bucket)
+	}
 	conn, err := pgx.Connect(ctx, "")
 	if err != nil {
 		return errors.New("KE V3 reconcile: database unavailable")
@@ -336,24 +375,59 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	for _, a := range unresolved {
+		if a.Endpoint != st.endpointSHA {
+			return fmt.Errorf("KE key %s was attempted under custody recorded on another endpoint: nothing is reconciled", a.Key)
+		}
+	}
 	if err := os.Mkdir(*outDir, 0o755); err != nil {
 		return err
 	}
-	var absent []string
 	var report strings.Builder
-	for _, line := range unresolved {
-		key := strings.SplitN(line, "\t", 2)[0]
-		status, _, _, _, err := st.headExact(ctx, key)
-		if err == nil && status == http.StatusNotFound {
-			absent = append(absent, key)
-		}
-		fmt.Fprintf(&report, "%s\t%d\t%v\n", line, status, err)
-	}
-	if *apply && len(absent) > 0 {
-		if err := keV3Absent(ctx, conn, absent); err != nil {
+	found := 0
+	for start := 0; start < len(unresolved); start += keV3BatchSize {
+		batch := unresolved[start:min(start+keV3BatchSize, len(unresolved))]
+		err := pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			keys, runs := make([]string, len(batch)), make([]string, len(batch))
+			for i, a := range batch {
+				keys[i], runs[i] = a.Key, a.Run
+			}
+			if err := r2PruneCheckWireFence(ctx, tx, "stoarama", st.endpointSHA, st.opened, keys); err != nil {
+				return err
+			}
+			var ok bool
+			if err := tx.QueryRow(ctx, "SELECT ke_v3_wire_locks($1)", keys).Scan(&ok); err != nil || !ok {
+				return fmt.Errorf("KE V3 reconcile blocked: a loader, the NAS day lane or a key lock is busy (%v)", err)
+			}
+			again, err := keV3Unresolved(ctx, tx)
+			if err != nil {
+				return err
+			}
+			still := map[keV3Attempt]bool{}
+			for _, a := range again {
+				still[a] = true
+			}
+			var absentKeys, absentRuns []string
+			for _, a := range batch {
+				if !still[a] {
+					return fmt.Errorf("KE key %s was resolved by another run meanwhile: run reconcile again", a.Key)
+				}
+				status, _, _, _, err := st.headExact(ctx, a.Key)
+				if err == nil && status == http.StatusNotFound {
+					absentKeys, absentRuns = append(absentKeys, a.Key), append(absentRuns, a.Run)
+				}
+				fmt.Fprintf(&report, "%s\t%d\t%v\n", a.line(), status, err)
+			}
+			found += len(absentKeys)
+			if !*apply || len(absentKeys) == 0 {
+				return nil
+			}
+			return keV3Absent(ctx, tx, absentKeys, absentRuns, st.endpointSHA)
+		})
+		if err != nil {
 			return err
 		}
 	}
-	fmt.Printf("unresolved %d, exact 404 %d, recorded %v\n", len(unresolved), len(absent), *apply && len(absent) > 0)
+	fmt.Printf("unresolved %d, exact 404 %d, recorded %v\n", len(unresolved), found, *apply && found > 0)
 	return os.WriteFile(filepath.Join(*outDir, "reconcile.tsv"), []byte(report.String()), 0o444)
 }

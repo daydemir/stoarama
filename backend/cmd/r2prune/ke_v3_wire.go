@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -19,10 +20,11 @@ import (
 //  2. 0333's loader, NAS day-lane and per-key try-locks (ke_v3_wire_locks);
 //  3. a pre-check: custody at the gate's size and ETag on this endpoint, recorded under an older receipt than this
 //     gate, never attempted, and no live refusal;
-//  4. an exact HEAD per key: HTTP 200, the custody size and ETag, no version id. Nothing is attempted before every
-//     key proves its bytes, so a mismatch or a slow provider burns no key;
-//  5. this run's attempt rows, committed on a second connection, so a key is never sent twice;
-//  6. ke_v3_retire_admit (custody, this run's attempt for this gate, not retired, no live refusal).
+//  4. an exact HEAD per key: HTTP 200, the custody size and ETag, no version id;
+//  5. before anything is attempted: the gate still within its age, no multipart upload in the bucket, and at least
+//     keV3SendReserve left on the wire's clock, so a byte mismatch, a stale upload or a slow provider burns no key;
+//  6. this run's attempt rows, committed on a second connection, so a key is never sent twice;
+//  7. ke_v3_retire_admit (custody, this run's attempt for this gate, not retired, no live refusal).
 //
 // The store's own send then checks for multipart uploads and sends the one DeleteObjects. After the guard returns,
 // every attempted key is read back: only an exact HTTP 404 records it absent. Anything else stays held and is
@@ -55,11 +57,22 @@ func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, 
 	if err = errors.Join(err, gone); err != nil {
 		return nil, nil, fmt.Errorf("%w (held after readback: %d of %d)", err, len(held), len(keys))
 	}
-	for k, why := range held {
-		failed[k] = why
+	// The ledger says what the readback proved: an exact 404 is deleted whatever the wire answered for it.
+	deleted = deleted[:0]
+	for _, k := range keys {
+		if why, ok := held[k]; ok {
+			failed[k] = why
+		} else {
+			delete(failed, k)
+			deleted = append(deleted, k)
+		}
 	}
 	return deleted, failed, nil
 }
+
+// keV3SendReserve is the least time the wire's clock must still hold when a batch is attempted: the admission, the
+// store's multipart check and the one DeleteObjects all follow the attempt.
+const keV3SendReserve = 10 * time.Second
 
 func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *bool) error {
 	if err := keV3Fresh(s.gate, s.maxAge); err != nil {
@@ -101,6 +114,15 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 				k, status, size, etag, version, err)
 		}
 	}
+	if err := keV3Fresh(s.gate, s.maxAge); err != nil {
+		return err
+	}
+	if err := r2.RequireNoMultipartUploads(ctx, s.s3, s.bucket); err != nil {
+		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < keV3SendReserve {
+		return fmt.Errorf("KE V3 wire refused before its attempt: under %s left on the wire's clock", keV3SendReserve)
+	}
 	mark, err := pgx.Connect(ctx, "")
 	if err != nil {
 		return errors.New("KE V3 attempt database unavailable")
@@ -140,7 +162,11 @@ func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]stri
 		return held, errors.New("KE V3 absent database unavailable")
 	}
 	defer conn.Close(context.Background())
-	return held, keV3Absent(ctx, conn, absent)
+	runs := make([]string, len(absent))
+	for i := range runs {
+		runs[i] = s.run
+	}
+	return held, keV3Absent(ctx, conn, absent, runs, s.endpointSHA)
 }
 
 // headExact is one no-retry HEAD and the exact status it answered: 200 with the object's size, ETag and version id,

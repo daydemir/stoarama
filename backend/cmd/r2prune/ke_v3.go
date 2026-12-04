@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // KE V3 custody (migration 0333): the append-only evidence that a keep-everything object has an exact copy on
@@ -115,10 +116,18 @@ func keV3Attempts(ctx context.Context, conn *pgx.Conn, keys []string, run, list,
 	})
 }
 
-// keV3Absent records the exact-404 readback for keys whose HEAD answered exactly 404 after their attempt.
-func keV3Absent(ctx context.Context, conn *pgx.Conn, keys []string) error {
-	tag, err := conn.Exec(ctx, `INSERT INTO ke_v3_retire_absent(attempt_id,head_status)
- SELECT a.id,404 FROM ke_v3_retire_attempts a JOIN ke_v3_custody c ON c.id=a.custody_id WHERE c.object_key=ANY($1::text[])`, keys)
+// keV3Exec is a connection or a transaction.
+type keV3Exec interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+// keV3Absent records the exact-404 readback of each key's attempt by run, only when its custody was recorded on
+// endpoint (the endpoint the 404 came from). Any key that does not match exactly refuses all of them.
+func keV3Absent(ctx context.Context, q keV3Exec, keys, runs []string, endpoint string) error {
+	tag, err := q.Exec(ctx, `INSERT INTO ke_v3_retire_absent(attempt_id,head_status)
+ SELECT a.id,404 FROM unnest($1::text[],$2::text[]) u(k,r) JOIN ke_v3_custody c ON c.object_key=u.k
+ JOIN ke_v3_receipts x ON x.id=c.receipt_id AND x.endpoint_sha256=$3 JOIN ke_v3_retire_attempts a ON a.custody_id=c.id AND a.run_id=u.r`,
+		keys, runs, endpoint)
 	if err != nil {
 		return err
 	}
@@ -128,30 +137,51 @@ func keV3Absent(ctx context.Context, conn *pgx.Conn, keys []string) error {
 	return nil
 }
 
-// keV3Unresolved lists, as key<TAB>run<TAB>attempted_at lines, every key some run attempted that no readback has
-// yet proven absent. Each stays held: no run sends it again; only ke-v3-reconcile's exact-404 HEAD resolves it.
-func keV3Unresolved(ctx context.Context, conn *pgx.Conn) ([]string, error) {
-	rows, err := conn.Query(ctx, `SELECT c.object_key||E'\t'||a.run_id||E'\t'||to_char(a.attempted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
- FROM ke_v3_retire_attempts a JOIN ke_v3_custody c ON c.id = a.custody_id
- WHERE NOT EXISTS(SELECT 1 FROM ke_v3_retire_absent x WHERE x.attempt_id = a.id) ORDER BY c.object_key COLLATE "C"`)
+// keV3Attempt is one attempted key no readback has yet proven absent, and the endpoint its custody was recorded on.
+type keV3Attempt struct {
+	Key, Run, At, Endpoint string
+}
+
+func (a keV3Attempt) line() string { return a.Key + "\t" + a.Run + "\t" + a.At }
+
+// keV3Unresolved lists every key some run attempted that no readback has yet proven absent. Each stays held: no run
+// sends it again; only ke-v3-reconcile's exact-404 HEAD resolves it.
+func keV3Unresolved(ctx context.Context, q keV3Querier) ([]keV3Attempt, error) {
+	rows, err := q.Query(ctx, `SELECT c.object_key, a.run_id, to_char(a.attempted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+ x.endpoint_sha256 FROM ke_v3_retire_attempts a JOIN ke_v3_custody c ON c.id = a.custody_id JOIN ke_v3_receipts x ON x.id = c.receipt_id
+ WHERE NOT EXISTS(SELECT 1 FROM ke_v3_retire_absent r WHERE r.attempt_id = a.id) ORDER BY c.object_key COLLATE "C"`)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (keV3Attempt, error) {
+		var a keV3Attempt
+		return a, r.Scan(&a.Key, &a.Run, &a.At, &a.Endpoint)
+	})
 }
 
-// keV3WriteUnresolved publishes the exact unresolved-attempt list before a retire run (an empty file when there is
-// none), for the NAS owner's hold.
+func keV3AttemptLines(attempts []keV3Attempt) string {
+	lines := make([]string, len(attempts))
+	for i, a := range attempts {
+		lines[i] = a.line()
+	}
+	return keV3Lines(lines)
+}
+
+// keV3WriteUnresolved publishes the exact unresolved-attempt list (an empty file when there is none), for the NAS
+// owner's hold: before a retire run and again after it.
 func keV3WriteUnresolved(ctx context.Context, path string) error {
 	conn, err := pgx.Connect(ctx, "")
 	if err != nil {
 		return errors.New("KE V3 unresolved list: database unavailable")
 	}
 	defer conn.Close(context.Background())
-	lines, err := keV3Unresolved(ctx, conn)
+	attempts, err := keV3Unresolved(ctx, conn)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "KE V3 unresolved attempts: %d (%s)\n", len(lines), path)
-	return os.WriteFile(path, []byte(keV3Lines(lines)), 0o444)
+	fmt.Fprintf(os.Stderr, "KE V3 unresolved attempts: %d (%s)\n", len(attempts), path)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.WriteFile(path, []byte(keV3AttemptLines(attempts)), 0o444)
 }

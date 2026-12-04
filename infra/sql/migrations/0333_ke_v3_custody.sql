@@ -8,7 +8,7 @@
 -- NAS custody (not this phase).
 --
 -- Phase 1 supersedes nothing. No reservation, K row, owner keep or NAS function changes; 0277's survivor guard and
--- every #797 wire veto stay. This migration only adds append-only evidence tables and the checks r2prune's
+-- every #797 wire veto stay. The one NAS-side addition: day-plan admission and control now take the day-lane lock. This migration only adds append-only evidence tables and the checks r2prune's
 -- `retire --basis v3-custody` runs inside its wire transaction:
 --  * ke_v3_receipts / ke_v3_custody: a sealed v3verify --md5 receipt (V3 MD5 = the single-part R2 ETag) and its
 --    exact members, each with the catalog identity it was recorded under;
@@ -128,22 +128,44 @@ $$;
 
 -- The keys anything on the NAS names, in any state, load or date: a conservative superset of every route by which
 -- a NAS deletion could rely on the R2 object. An unknown dependency is a dependency. Set-based: one pass per batch.
+-- Two by the NAS owner's ruling (Dec 4) count only while active: copy items not yet verified (a verified historical
+-- copy is no R2 survival proof) and restore requests pending or leased.
 CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE sql STABLE AS $$
+ WITH held AS MATERIALIZED (
+  SELECT clip_id FROM nas_cleanup_ke_source_scope UNION SELECT clip_id FROM nas_cleanup_gss_source_holds
+  UNION SELECT clip_id FROM nas_cleanup_source_holds UNION SELECT clip_id FROM delivery_nas_source_holds
+  UNION SELECT clip_id FROM nas_restore_requests WHERE state IN ('pending', 'leased')
+  UNION SELECT clip_id FROM nas_cleanup_incident_sources UNION SELECT catalog_clip_id FROM nas_stitch_r2_input_holds
+  UNION SELECT clip_id FROM nas_cleanup_gss_source_outputs
+  UNION SELECT source_id FROM nas_cleanup_incident_files WHERE kind = 'raw'
+  UNION SELECT source_id FROM nas_cleanup_reserved_files WHERE kind = 'raw'),
+ held_outputs AS MATERIALIZED (
+  SELECT source_id FROM nas_cleanup_incident_files WHERE kind = 'collated'
+  UNION SELECT source_id FROM nas_cleanup_reserved_files WHERE kind = 'collated')
  SELECT s.location FROM storage_survivor_reservations s WHERE s.store = 'r2' AND s.bucket = 'stoarama' AND s.location = ANY(keys)
  UNION SELECT x.object_key FROM nas_cleanup_ke_survivors x WHERE x.object_key = ANY(keys)
  UNION SELECT x.object_key FROM nas_cleanup_ke_receipts x WHERE x.object_key = ANY(keys)
  UNION SELECT x.object_key FROM nas_cleanup_day_gss_receipts x WHERE x.object_key = ANY(keys)
  UNION SELECT x.object_key FROM nas_r2_served_copy_sources x WHERE x.bucket = 'stoarama' AND x.object_key = ANY(keys)
- UNION SELECT coalesce(i.item, p.manifest -> (i.ordinal - 1)) ->> 'object_key' FROM nas_cleanup_items i
-   LEFT JOIN nas_cleanup_plans p ON p.id = i.plan_id WHERE coalesce(i.item, p.manifest -> (i.ordinal - 1)) ->> 'object_key' = ANY(keys)
+ UNION SELECT x.object_key FROM nas_cleanup_gss_source_outputs x WHERE x.object_key = ANY(keys)
+ UNION SELECT x.object_key FROM nas_cleanup_incident_roster x WHERE x.bucket = 'stoarama' AND x.object_key = ANY(keys)
+ UNION SELECT x.object_key FROM nas_stitch_r2_input_holds x WHERE x.bucket = 'stoarama' AND x.object_key = ANY(keys)
+ UNION SELECT o.object_key FROM recording_collation_outputs o JOIN held_outputs h ON h.source_id = o.id WHERE o.object_key = ANY(keys)
+ UNION SELECT i.item ->> 'object_key' FROM nas_cleanup_items i WHERE i.item ->> 'object_key' = ANY(keys)
+ UNION SELECT e ->> 'object_key' FROM nas_cleanup_plans p CROSS JOIN LATERAL jsonb_array_elements(p.manifest) e
+   WHERE e ->> 'object_key' = ANY(keys)
+ UNION SELECT i.item ->> 'object_key' FROM nas_r2_copy_items i WHERE i.state <> 'verified'
+   AND i.item ->> 'bucket' = 'stoarama' AND i.item ->> 'object_key' = ANY(keys)
+ UNION SELECT x.object_key FROM nas_restore_requests x WHERE x.state IN ('pending', 'leased') AND x.object_key = ANY(keys)
+ UNION SELECT x.source_object_key FROM nas_restore_requests x WHERE x.state IN ('pending', 'leased') AND x.source_object_key = ANY(keys)
  UNION SELECT o.object_key FROM recording_collation_outputs o JOIN nas_cleanup_day_units u
    ON u.relative_dir = 'joined/' || regexp_replace(o.nas_relative_path, '/[^/]*$', '') WHERE o.object_key = ANY(keys)
  UNION SELECT c.object_key FROM recording_clips c JOIN recordings r ON r.id = c.recording_id JOIN nas_cleanup_day_units u
    ON u.stream_id = r.stream_id AND u.relative_dir = regexp_replace(c.display_path, '/[^/]*$', '')
    WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
- UNION SELECT c.object_key FROM recording_clips c WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
-   AND (EXISTS(SELECT 1 FROM nas_cleanup_ke_source_scope x WHERE x.clip_id = c.id)
-    OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds x WHERE x.clip_id = c.id))
+ UNION SELECT c.object_key FROM recording_clips c JOIN held h ON h.clip_id = c.id WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
+ UNION SELECT o.object_key FROM recording_collation_outputs o WHERE o.object_key = ANY(keys)
+   AND o.source_clip_ids && ARRAY(SELECT clip_id FROM held)
 $$;
 
 -- Why each key may not leave R2 now, given the identity (stream, first and last local day) it was recorded under; a
@@ -215,6 +237,18 @@ BEGIN
  END LOOP;
  RETURN true;
 END $$;
+
+-- A NAS day plan's admission and control take the same day-lane lock the permits and receipts take, so no plan can be
+-- created, enabled or changed while a KE V3 wire batch holds the lane (NAS owner, Dec 4). Day plans are connection
+-- 13's; the lock waits, it never refuses.
+CREATE FUNCTION ke_v3_day_plan_lane() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), NEW.connection_id::int);
+ RETURN NEW;
+END $$;
+CREATE TRIGGER ke_v3_day_plan_lane BEFORE INSERT OR UPDATE ON nas_cleanup_day_plans
+ FOR EACH ROW EXECUTE FUNCTION ke_v3_day_plan_lane();
+ALTER TABLE nas_cleanup_day_plans ENABLE ALWAYS TRIGGER ke_v3_day_plan_lane;
 
 -- Every committed custody row is sealed (above), and all four tables are append-only, so no later check repeats the
 -- seal. The wire's admission after its attempt: custody, exactly this run's one attempt bound to this gate receipt,

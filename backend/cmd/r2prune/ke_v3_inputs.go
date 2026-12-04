@@ -119,6 +119,14 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, walker str
 	return g, nil
 }
 
+// keV3MaxAge checks a reviewed --gate-max-age: given, positive, and within keV3GateMaxAge.
+func keV3MaxAge(d time.Duration) error {
+	if d <= 0 || d > keV3GateMaxAge {
+		return fmt.Errorf("--gate-max-age %s must be given, positive and at most %s", d, keV3GateMaxAge)
+	}
+	return nil
+}
+
 // keV3Fresh refuses a gate verified longer than maxAge ago, or in the future (beyond a minute of clock skew).
 func keV3Fresh(g keV3Gate, maxAge time.Duration) error {
 	age := clock().Sub(g.VerifiedAt)
