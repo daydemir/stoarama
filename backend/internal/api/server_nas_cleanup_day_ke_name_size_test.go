@@ -74,6 +74,14 @@ func TestNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 	f.bucket.mu.Unlock()
 	// Actual admission/enable/permit, not just the prefilter. Older names-mode
 	// clients must leave the unit pending and the prospective receipt rolled back.
+	// The live KE lane requires a completed stitched survivor load even for
+	// a raw-only clip. Seed a different, NAS-absent clip's stitched cover;
+	// clip 11 still has no stitched cover to fall back to.
+	f.keClip(t, 12, "110000", 100, 100)
+	f.exec(`UPDATE nas_inventory_files SET state='missing' WHERE clip_id=12`)
+	out := keOutput{id: 1, key: dayKEOutputKey(1), body: make([]byte, 900), cover: []int64{12}, etag: strings.Repeat("a", 32)}
+	f.keCatalogue(t, out)
+	f.keSurvivors(t, out)
 	dayGSSRoster(t, f.exec, 1)
 	units := []nasCleanupDayUnit{f.keUnit(11)}
 	digest := cleanupDayDigest(units)
