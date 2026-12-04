@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -88,6 +90,8 @@ func keV3Schema(t *testing.T) (context.Context, *pgx.ConnConfig, func(string, ..
 	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
  clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/flat.mp4',10,'2026-10-05T14:00:00Z',
  '2026-10-05T14:00:00Z','2026-10-05T14:00:00Z','S7/October/05/flat.mp4')`) // an empty interval proves no day
+	exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,mode)
+ VALUES (1,47,13,'kev3-day','bcc670a34024c2f8e2ba3df2566397f370d03e93ff33a7bb828c4b83eb123393',$1,1,1,10,'retired')`, strings.Repeat("d", 64))
 	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
  VALUES (1,1,7,'S7/October/03','2026-10-03',1,10,'retired')`)
 	return ctx, cfg.ConnConfig, exec
@@ -102,6 +106,14 @@ type keV3Member struct {
 }
 
 func keV3Record(ctx context.Context, conn *pgx.Conn, members []keV3Member, mutate func(*keV3Receipt)) error { // mutate may be nil
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return keV3RecordIn(ctx, tx, members, mutate) })
+}
+
+func keV3RecordIn(ctx context.Context, tx pgx.Tx, members []keV3Member, mutate func(*keV3Receipt)) error {
+	return recordKEV3Receipt(ctx, tx, keV3Rec(members, mutate))
+}
+
+func keV3Rec(members []keV3Member, mutate func(*keV3Receipt)) keV3Receipt {
 	rec := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
 		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
 		ReceiptSHA: fmt.Sprintf("%064x", time.Now().UnixNano()), VerifiedAt: time.Now()}
@@ -112,7 +124,7 @@ func keV3Record(ctx context.Context, conn *pgx.Conn, members []keV3Member, mutat
 	if mutate != nil {
 		mutate(&rec)
 	}
-	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return recordKEV3Receipt(ctx, tx, rec) })
+	return rec
 }
 
 func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, total int64, seal string) error {
@@ -136,28 +148,95 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		}
 	}
 
-	// Every NAS source names a key that is otherwise eligible: each one alone refuses it.
+	// Every NAS source names a key that is otherwise eligible: each one alone refuses it, with its exact branch label,
+	// and 0334's labelled branches name exactly the keys 0333's ke_v3_nas_dependent does, over every clip and
+	// collated output (no-waiver equivalence, R6/F1). {key} is the case's key; {clip} its clip id; {out} its output id.
 	sha := strings.Repeat("c", 64)
-	for i, c := range []struct{ name, sql string }{
+	for _, table := range []string{"storage_survivor_reservations", "nas_cleanup_ke_source_scope", "nas_cleanup_ke_receipts"} {
+		exec("ALTER TABLE " + table + " DISABLE TRIGGER ALL") // their guards need the real keep-20 view and loaders
+	}
+	exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,manifest_object_key,
+ manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES(1,'kev3__recording-70__date-2026-10-06__hour-10__generation-2','kev3',2,70,'2026-10-06',10,'collated','joined/kev3/manifest.json',
+ repeat('a',64),'{}',1,1,0,0,0)`)
+	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,clip_start_at,clip_end_at,
+ display_path) VALUES (70,1,'e','stoarama','managed/n/src.mp4',10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z','2026-10-06T14:01:00Z','S7/October/06/src.mp4')`)
+	equivalent := func(name string) {
+		t.Helper()
+		var diff int
+		if err := conn.QueryRow(ctx, `WITH k AS (SELECT array_agg(object_key) a FROM (SELECT object_key FROM recording_clips
+ UNION SELECT object_key FROM recording_collation_outputs) x),
+ a AS (SELECT k FROM ke_v3_nas_dependent((SELECT a FROM k))), b AS (SELECT DISTINCT k FROM ke_v3_nas_reasons((SELECT a FROM k)))
+ SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT SELECT * FROM b) x) + (SELECT count(*) FROM (SELECT * FROM b EXCEPT SELECT * FROM a) y)`).Scan(&diff); err != nil || diff != 0 {
+			t.Fatalf("%s: labelled reasons differ from ke_v3_nas_dependent on %d keys (%v)", name, diff, err)
+		}
+	}
+	const clipID = `(SELECT id FROM recording_clips WHERE object_key='{key}')`
+	const keV3IncidentKey = "managed/acct-47/100018_Europe_Czechia_Vrchlabi_Vrchlabi_-_Nmst_T.G._Masaryka/September/15-Tuesday/" +
+		"100018_Vrchlabi_-_Nmst_T.G._Masaryka_2026_September_W3_Tuesday_hour_110107.mp4"
+	for i, c := range []struct {
+		name, sql, want string
+		output          bool // the key is a collated output (sourced from managed/n/src.mp4), not a clip
+	}{
 		{"plan manifest without its item", `INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256)
- VALUES (1,13,'p-orphan','` + sha + `','[{"object_key":"managed/n/0.mp4"}]','` + sha + `')`},
+ VALUES (1,13,'p-orphan','` + sha + `','[{"object_key":"{key}"}]','` + sha + `')`, "plan_manifest", false},
 		{"active copy item", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state)
- VALUES (13,'raw',1,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/1.mp4"}','blocked')`},
+ VALUES (13,'raw',1,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"{key}"}','blocked')`, "copy_item", false},
 		{"pending restore source", `INSERT INTO nas_restore_requests(connection_id,clip_id,recording_id,target,object_key,source_object_key,
- relative_path,content_type,size_bytes,sha256,label) VALUES (13,999,70,'test','nas-restore-test/x.mp4','managed/n/2.mp4','x.mp4','video/mp4',1,'` + sha + `','r-2')`},
-		{"GSS source output", `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes) VALUES ('g','managed/n/3.mp4',999,1)`},
+ relative_path,content_type,size_bytes,sha256,label) VALUES (13,999,70,'test','nas-restore-test/x.mp4','{key}','x.mp4','video/mp4',1,'` + sha + `','r-2')`, "restore_source", false},
+		{"GSS source output", `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes) VALUES ('g','{key}',999,1)`, "gss_source_output", false},
 		{"released stitch input hold", `INSERT INTO nas_stitch_r2_input_holds(hour_id,bucket,object_key,catalog_clip_id,sha256,size_bytes,etag,released_at)
- VALUES (1,'stoarama','managed/n/4.mp4',999,'` + sha + `',1,'e',now())`},
-		{"plan source hold on its clip", `INSERT INTO nas_cleanup_source_holds(plan_id,clip_id)
- SELECT 1,id FROM recording_clips WHERE object_key='managed/n/5.mp4'`},
-		{"delivery source hold on its clip", `INSERT INTO delivery_nas_source_holds(clip_id) SELECT id FROM recording_clips WHERE object_key='managed/n/6.mp4'`},
+ VALUES (1,'stoarama','{key}',999,'` + sha + `',1,'e',now())`, "stitch_input", false},
+		{"plan source hold on its clip", `INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) SELECT 1,` + clipID, "clip_source_hold", false},
+		{"delivery source hold on its clip", `INSERT INTO delivery_nas_source_holds(clip_id) SELECT ` + clipID, "clip_delivery_hold", false},
 		{"verified copy item with a blocked reason", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,blocked_reason)
- VALUES (13,'raw',2,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/7.mp4"}','verified','checksum_mismatch')`},
+ VALUES (13,'raw',2,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"{key}"}','verified','checksum_mismatch')`, "copy_item", false},
+		{"permanent survivor reservation", `INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,
+ sha256,etag,manifest_sha256) VALUES ('r2','stoarama','` + sha + `','{key}','collated',1,1,'` + sha + `','e','` + sha + `')`, "survivor_reservation", false},
+		{"KE survivor", `INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,clip_id,source)
+ VALUES (1,1,'{key}',1,'` + sha + `',1,'served')`, "ke_survivor", false},
+		{"KE receipt", `INSERT INTO nas_cleanup_ke_receipts(phase,clip_id,verdict,object_key,evidence_kind) VALUES ('admission',1,'present','{key}','stitched')`, "ke_receipt", false},
+		{"day GSS receipt", `INSERT INTO nas_cleanup_day_gss_receipts(phase,clip_id,verdict,object_key) VALUES ('admission',1,'present','{key}')`, "day_gss_receipt", false},
+		{"served copy source", `INSERT INTO nas_r2_served_copy_sources(bucket,object_key) VALUES ('stoarama','{key}')`, "served_copy_source", false},
+		// The incident roster is 0202's constant view: these cases take its pinned key and ids.
+		{"incident roster key", `UPDATE recording_clips SET object_key='` + keV3IncidentKey + `' WHERE object_key='{key}'`, "incident_roster", false},
+		{"incident clip", `UPDATE recording_clips SET id=296368 WHERE object_key='{key}'`, "clip_incident_source", false}, // and clip_incident_file
+		{"incident output", `UPDATE recording_collation_outputs SET id=152088 WHERE object_key='{key}'`, "held_output_incident", true},
+		{"cleanup item", `INSERT INTO nas_cleanup_items(plan_id,ordinal,item) VALUES (1,9,'{"object_key":"{key}"}')`, "cleanup_item", false},
+		{"pending original restore", `INSERT INTO nas_restore_requests(connection_id,clip_id,recording_id,target,object_key,source_object_key,
+ relative_path,content_type,size_bytes,sha256,label) VALUES (13,999,70,'original','{key}','{key}','y.mp4','video/mp4',1,'` + sha + `','r-3')`, "restore_request", false}, // and its restore_source
+		{"KE source scope on its clip", `INSERT INTO nas_cleanup_ke_source_scope(clip_id,survivor_load_id,recording_id,stream_id,local_date,size_bytes,sha256,relative_path)
+ SELECT ` + clipID + `,1,70,7,'2026-10-06',10,'` + sha + `','x'`, "clip_ke_source_scope", false},
+		{"GSS source hold on its clip", `INSERT INTO nas_cleanup_gss_source_holds(clip_id) SELECT ` + clipID, "clip_gss_source_hold", false},
+		{"active restore of its clip", `INSERT INTO nas_restore_requests(connection_id,clip_id,recording_id,target,object_key,source_object_key,
+ relative_path,content_type,size_bytes,sha256,label) SELECT 13,` + clipID + `,70,'test','nas-restore-test/z.mp4','managed/n/elsewhere2.mp4','z.mp4','video/mp4',1,'` + sha + `','r-4'`, "clip_restore_active", false},
+		{"stitch input hold on its clip", `INSERT INTO nas_stitch_r2_input_holds(hour_id,bucket,object_key,catalog_clip_id,sha256,size_bytes,etag)
+ SELECT 2,'stoarama','managed/n/elsewhere3.mp4',` + clipID + `,'` + sha + `',1,'e'`, "clip_stitch_input", false},
+		{"GSS source output of its clip", `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes) SELECT 'g','managed/n/elsewhere4.mp4',` + clipID + `,1`, "clip_gss_source_output", false},
+		{"raw reserved file of its clip", `INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256)
+ SELECT 1,13,'p-r{i}','` + sha + `',jsonb_build_array(jsonb_build_object('kind','raw','source_id',` + clipID + `)),'` + sha + `'`, "clip_reserved_file", false},
+		{"collated reserved file", `INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256)
+ SELECT 1,13,'p-c{i}','` + sha + `',jsonb_build_array(jsonb_build_object('kind','collated','source_id',{out})),'` + sha + `'`, "held_output_reserved", true},
+		// F1: a collated day unit on another stream still names the output.
+		{"collated day unit on another stream", `INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
+ VALUES (1,3,8,'joined/S7/October/06/o{i}','2026-10-06',1,10,'retired')`, "day_unit", true},
+		// Late: these name every later output, or every later key in S7/October/06.
+		{"output of a held clip", `INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) SELECT 1,id FROM recording_clips WHERE object_key='managed/n/src.mp4'`, "output_source_hold", true},
+		// B1/F1: a unit in the key's directory on another day still names it (0333's dir join is never narrowed).
+		{"day unit in its directory on another day", `INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
+ VALUES (1,4,7,'S7/October/06','2026-10-07',1,10,'retired')`, "day_unit", false},
 	} {
 		key := fmt.Sprintf("managed/n/%d.mp4", i)
-		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+		if c.output {
+			key = fmt.Sprintf("joined/kev3/objects/%064x.mp4", i)
+			exec(`INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,end_at,
+ source_clip_ids,r2_verified_at) SELECT 1,$2,100,$1,$3,10,repeat('c',64),'2026-10-06T14:00:00Z','2026-10-06T14:01:00Z',ARRAY[id],now()
+ FROM recording_clips WHERE object_key='managed/n/src.mp4'`, key, i+1, fmt.Sprintf("S7/October/06/o%d/out.mp4", i))
+		} else {
+			exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
  clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama',$1,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
  '2026-10-06T14:01:00Z',$2)`, key, fmt.Sprintf("S7/October/06/n%d.mp4", i))
+		}
 		why := func() (w *string) {
 			t.Helper()
 			if err := conn.QueryRow(ctx, `SELECT why FROM ke_v3_refusals(ARRAY[$1], ARRAY[7::bigint], ARRAY['2026-10-06'::date],
@@ -169,10 +248,15 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		if w := why(); w != nil {
 			t.Fatalf("%s: refused before its NAS row: %s", c.name, *w)
 		}
-		exec(c.sql)
-		if w := why(); w == nil || *w != "nas_dependent" {
-			t.Fatalf("%s: not refused as nas_dependent: %v", c.name, w)
+		exec(strings.NewReplacer("{key}", key, "{i}", fmt.Sprint(i),
+			"{out}", fmt.Sprintf("(SELECT id FROM recording_collation_outputs WHERE object_key='%s')", key)).Replace(c.sql))
+		if strings.Contains(c.sql, keV3IncidentKey) {
+			key = keV3IncidentKey
 		}
+		if w := why(); w == nil || *w != c.want {
+			t.Fatalf("%s: not refused as %s: %v", c.name, c.want, w)
+		}
+		equivalent(c.name)
 	}
 	// Refusals at record: every live reason, before anything is sealed.
 	for _, c := range []struct {
@@ -182,7 +266,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		{keV3Member{"managed/k/live.mp4", 10, etag, 7, "2026-11-10", "2026-11-10"}, "live_keep20_window"},
 		{keV3Member{"managed/k/nonke.mp4", 10, etag, 8, "2026-10-01", "2026-10-01"}, "not_keep_everything"},
 		{keV3Member{"managed/k/nowin.mp4", 10, etag, 9, "2026-10-01", "2026-10-01"}, "no_window_row"},
-		{keV3Member{"managed/k/nas.mp4", 10, etag, 7, "2026-10-03", "2026-10-03"}, "nas_dependent"},
+		{keV3Member{"managed/k/nas.mp4", 10, etag, 7, "2026-10-03", "2026-10-03"}, "day_unit"},
 		{keV3Member{"managed/k/none.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "no_identity"},
 		{keV3Member{"managed/k/b.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "identity_changed"},
 		{keV3Member{"managed/k/b.mp4", 10, etag, 8, "2026-10-02", "2026-10-02"}, "identity_changed"},
@@ -263,7 +347,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	wantErr("no longer KE", admit(a.key, run, gate), "not_keep_everything")
 	exec(`UPDATE nas_media_keep20_effective_windows SET keep_everything=true WHERE stream_id=7`)
 	exec(`INSERT INTO nas_cleanup_items(plan_id,ordinal,state,item) VALUES (1,1,'keep','{"object_key":"managed/k/a.mp4"}')`)
-	wantErr("new NAS item", admit(a.key, run, gate), "nas_dependent")
+	wantErr("new NAS item", admit(a.key, run, gate), "cleanup_item")
 	if err := admit(eve.key, run, gate); err != nil {
 		t.Fatal(err)
 	}
@@ -324,4 +408,66 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
 	tx.Rollback(context.Background())
 	wantErr("isolation", err, "READ COMMITTED")
+}
+
+// TestKEV3BoundedPostgres: no KE V3 NAS reason call takes more keys than one record receipt (Mooney, Dec 4: an
+// unbounded array restarted the prod DB). Every entry point refuses keV3RecordMax+1 keys with 54000 and takes keV3RecordMax.
+func TestKEV3BoundedPostgres(t *testing.T) {
+	ctx, cfg, _ := keV3Schema(t)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	args := func(n int) []any {
+		keys, streams, days, sizes := make([]string, n), make([]int64, n), make([]string, n), make([]int64, n)
+		for i := range keys {
+			keys[i], streams[i], days[i], sizes[i] = fmt.Sprintf("managed/b/%d.mp4", i), 7, "2026-10-01", 10
+		}
+		return []any{keys, streams, days, days, sizes}
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM ke_v3_nas_dependent($1) WHERE $2::bigint[] IS NOT NULL AND $3::text[] = $4::text[] AND $5::bigint[] IS NOT NULL`,
+		`SELECT count(*) FROM ke_v3_nas_reasons($1) WHERE $2::bigint[] IS NOT NULL AND $3::text[] = $4::text[] AND $5::bigint[] IS NOT NULL`,
+		`SELECT count(why) FROM ke_v3_refusals($1, $2, $3::text[]::date[], $4::text[]::date[]) WHERE $5::bigint[] IS NOT NULL`,
+		`SELECT count(*) FROM ke_v3_nas_terminal_evidence($1, $2, $3::text[]::date[], $4::text[]::date[], $5)`,
+	} {
+		var n int
+		if err := conn.QueryRow(ctx, q, args(keV3RecordMax)...).Scan(&n); err != nil {
+			t.Fatalf("%d keys refused: %v\n%s", keV3RecordMax, err, q)
+		}
+		var pe *pgconn.PgError
+		if err := conn.QueryRow(ctx, q, args(keV3RecordMax+1)...).Scan(&n); !errors.As(err, &pe) || pe.Code != "54000" {
+			t.Fatalf("%d keys not refused with 54000: %v\n%s", keV3RecordMax+1, err, q)
+		}
+	}
+	// Nested, as the seal and admit triggers call them (keys a parameter, not a folded constant), each bounded entry
+	// point checks once per call, never once per scanned row (Opus r2 S1): a 50-entry manifest is 50 filtered rows.
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	for _, q := range []string{`SET LOCAL track_functions = 'all'`, `SET LOCAL session_replication_role = replica`, // no parents
+		`INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256) SELECT 1,13,'p-bound',repeat('c',64),
+ jsonb_agg(jsonb_build_object('object_key','managed/m/'||i)),repeat('c',64) FROM generate_series(1,50) i`,
+		`SET LOCAL session_replication_role = origin`,
+		`CREATE FUNCTION pg_temp.kev3_nested(keys text[]) RETURNS bigint LANGUAGE sql STABLE AS
+ 'SELECT (SELECT count(*) FROM ke_v3_nas_dependent(keys)) + (SELECT count(*) FROM ke_v3_nas_reasons(keys))'`} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The evidence checks once and reads the inlined unbounded reasons, so only its day_unit branches run (Opus r3 S1).
+	var hits, calls, wrapped int64
+	if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM ke_v3_nas_terminal_evidence($1, ARRAY[7,7]::bigint[],
+ ARRAY['2026-10-01','2026-10-01']::date[], ARRAY['2026-10-01','2026-10-01']::date[], ARRAY[10,10]::bigint[])),
+ pg_stat_get_xact_function_calls('ke_v3_bounded'::regproc), coalesce(pg_stat_get_xact_function_calls('ke_v3_nas_reasons'::regproc), 0)`,
+		[]string{"managed/m/1", "managed/m/2"}).Scan(&hits, &calls, &wrapped); err != nil || calls != 1 || wrapped != 0 {
+		t.Fatalf("evidence: ke_v3_bounded ran %d times, ke_v3_nas_reasons %d, want 1 and 0 (%v)", calls, wrapped, err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT pg_temp.kev3_nested($1), pg_stat_get_xact_function_calls('ke_v3_bounded'::regproc)`,
+		[]string{"managed/m/1", "managed/m/2"}).Scan(&hits, &calls); err != nil || hits != 4 || calls != 3 {
+		t.Fatalf("nested bounded calls: %d hits, ke_v3_bounded ran %d times in all, want 4 and 3 (%v)", hits, calls, err)
+	}
 }

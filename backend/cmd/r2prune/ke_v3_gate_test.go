@@ -241,43 +241,15 @@ func keV3Fence(exec func(string, ...any), endpointSHA string) {
 // copier exclusion names every custody key.
 func TestKEV3RecordPostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
-	keV3PGEnv(t, cfg)
-	reg := newKEV3RegistryFake()
-	pinConn, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pinned string
-	if err := pinConn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
-		t.Fatal(err)
-	}
-	pinConn.Close(ctx)
-	keV3RegistryChain(t, reg, pinned)
+	reg, pinned := keV3RecordRegistry(t, ctx, cfg, exec)
 	reg.generation(t, strings.Repeat("7", 32), pinned, 8, "managed/k/served.mp4")
-	st := keV3RegistryStore(t, reg)
-	keV3Fence(exec, st.endpointSHA)
 	e := strings.Repeat("a", 32)
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "10", e}, {"managed/k/eve.mp4", "10", e},
 		{"managed/k/listed.mp4", "10", e}, {"managed/k/live.mp4", "10", e}, {"managed/k/nonke.mp4", "10", e},
 		{"managed/k/served.mp4", "10", e}}
 	d := t.TempDir()
-	gate := writeKEV3Gate(t, filepath.Join(d, "gate"), rows, "", nil)
-	var ke, fresh strings.Builder
-	for _, r := range rows {
-		fmt.Fprintf(&ke, "%s\t%s\n", r[0], r[1])
-		fmt.Fprintf(&fresh, "%s\t%s\t%s\t1\n", r[0], r[1], r[2])
-	}
-	kePath := writeRetireFile(t, filepath.Join(d, "ke.tsv"), ke.String())
-	freshPath := writeRetireFile(t, filepath.Join(d, "fresh.tsv"), fresh.String())
-	kPath := writeRetireFile(t, filepath.Join(d, "k.jsonl"), `{"key":"managed/k/b.mp4","source":"ke-sole-copy"}`+"\n")
-	servedPath := writeRetireFile(t, filepath.Join(d, "served.txt"), "managed/k/listed.mp4\n")
-	root := filepath.Join(d, "copier")
-	writeKEV3Ledger(t, filepath.Join(root, "ledger-3"), true, []string{ke.String()}, map[int]int{0: 0}, true)
-	args := func(out string, extra ...string) []string {
-		return append([]string{"--gate", gate, "--walker-sha256", keV3TestWalker, "--ke-manifest", kePath,
-			"--ke-manifest-sha256", sha256Hex([]byte(ke.String())), "--fresh-listing", freshPath, "--copier-root", root,
-			"--keep", kPath, "--served", servedPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
-	}
+	files, args := keV3RecordInputs(t, d, rows, `{"key":"managed/k/b.mp4","source":"ke-sole-copy"}`, "managed/k/listed.mp4\n")
+	kPath, freshPath, root, fresh := files.kPath, files.freshPath, files.root, files.fresh
 	if err := runKEV3Record(ctx, args("dry")); err != nil {
 		t.Fatal(err)
 	}
@@ -378,9 +350,54 @@ func TestKEV3RecordPostgres(t *testing.T) {
 		t.Fatalf("a changed input was accepted: %v", err)
 	}
 	// A fresh listing that no longer shows the gate's ETag refuses the whole record.
-	writeRetireFile(t, freshPath, strings.Replace(fresh.String(), e, strings.Repeat("c", 32), 1))
+	writeRetireFile(t, freshPath, strings.Replace(fresh, e, strings.Repeat("c", 32), 1))
 	if err := runKEV3Record(ctx, args("moved")); err == nil || !strings.Contains(err.Error(), "fresh listing") {
 		t.Fatalf("a moved ETag was accepted: %v", err)
+	}
+}
+
+// keV3RecordRegistry serves an R2 registry whose live generation is the database's public pin, through the store
+// the record reads, with #797's drained fence on its endpoint.
+func keV3RecordRegistry(t *testing.T, ctx context.Context, cfg *pgx.ConnConfig, exec func(string, ...any)) (*keV3RegistryFake, string) {
+	t.Helper()
+	keV3PGEnv(t, cfg)
+	reg := newKEV3RegistryFake()
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	keV3RegistryChain(t, reg, pinned)
+	keV3Fence(exec, keV3RegistryStore(t, reg).endpointSHA)
+	return reg, pinned
+}
+
+type keV3RecordFiles struct{ gate, kPath, freshPath, root, fresh string }
+
+// keV3RecordInputs writes one record run's inputs under d for gate rows (the KE manifest, a fresh listing, the K
+// roster line k, the --served list and a finished copier ledger) and returns them with the run's flags.
+func keV3RecordInputs(t *testing.T, d string, rows [][3]string, k, served string) (keV3RecordFiles, func(out string, extra ...string) []string) {
+	t.Helper()
+	gate := writeKEV3Gate(t, filepath.Join(d, "gate"), rows, "", nil)
+	var ke, fresh strings.Builder
+	for _, r := range rows {
+		fmt.Fprintf(&ke, "%s\t%s\n", r[0], r[1])
+		fmt.Fprintf(&fresh, "%s\t%s\t%s\t1\n", r[0], r[1], r[2])
+	}
+	kePath := writeRetireFile(t, filepath.Join(d, "ke.tsv"), ke.String())
+	freshPath := writeRetireFile(t, filepath.Join(d, "fresh.tsv"), fresh.String())
+	kPath := writeRetireFile(t, filepath.Join(d, "k.jsonl"), k+"\n")
+	servedPath := writeRetireFile(t, filepath.Join(d, "served.txt"), served)
+	root := filepath.Join(d, "copier")
+	writeKEV3Ledger(t, filepath.Join(root, "ledger-3"), true, []string{ke.String()}, map[int]int{0: 0}, true)
+	return keV3RecordFiles{gate, kPath, freshPath, root, fresh.String()}, func(out string, extra ...string) []string {
+		return append([]string{"--gate", gate, "--walker-sha256", keV3TestWalker, "--ke-manifest", kePath,
+			"--ke-manifest-sha256", sha256Hex([]byte(ke.String())), "--fresh-listing", freshPath, "--copier-root", root,
+			"--keep", kPath, "--served", servedPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
 	}
 }
 
@@ -428,5 +445,18 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	}
 	if f.fake.deleteCount() != 0 {
 		t.Fatal("nothing may be sent")
+	}
+}
+
+// TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4).
+func TestKEV3RecordBounded(t *testing.T) {
+	rows := make([][3]string, keV3RecordMax+1)
+	for i := range rows {
+		rows[i] = [3]string{fmt.Sprintf("managed/k/%05d.mp4", i), "10", strings.Repeat("a", 32)}
+	}
+	_, args := keV3RecordInputs(t, t.TempDir(), rows, `{"key":"managed/k/none.mp4","source":"ke-sole-copy"}`, "")
+	want := fmt.Sprintf("gate has %d keys: record at most %d per receipt", keV3RecordMax+1, keV3RecordMax)
+	if err := runKEV3Record(context.Background(), args("out")); err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
 	}
 }

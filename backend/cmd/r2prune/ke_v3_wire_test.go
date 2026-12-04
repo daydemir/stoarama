@@ -325,4 +325,38 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	if fake.deletes != 3 {
 		t.Fatal("reconcile sent a DELETE")
 	}
+
+	// 2a: keys whose day units the record waived (nas_terminal) leave through the same wire; a day re-enrolled since
+	// the record adds a unit no waiver covers, and that key refuses before its attempt.
+	exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,mode)
+ VALUES (3,47,13,'kev3-again','bcc670a34024c2f8e2ba3df2566397f370d03e93ff33a7bb828c4b83eb123393',$1,1,1,10,'retired')`, strings.Repeat("f", 64))
+	var waived []keV3Member
+	for i, day := range []string{"06", "07"} {
+		key := "managed/k/w" + day + ".mp4"
+		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama',$1,10,$2::timestamptz,$2::timestamptz,$2::timestamptz+interval '1 minute',$3)`,
+			key, "2026-10-"+day+"T14:00:00Z", "S7/October/"+day+"/w"+day+".mp4")
+		u := keV3BaseUnit("S7/October/"+day, "w"+day+".mp4")
+		u.day = "2026-10-" + day
+		keV3AddUnit(exec, 20+i, u)
+		waived = append(waived, keV3Member{key, 10, etag, 7, u.day, u.day})
+		want[key] = keV3Custody{Key: key, Size: 10, ETag: etag}
+		fake.objects[key] = keV3FakeObject{size: 10, etag: etag}
+	}
+	if err := keV3Record(ctx, conn, waived, func(r *keV3Receipt) {
+		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt, r.Supersede = endpoint, strings.Repeat("4", 64), recordedAt, keV3SupersedeNASTerminal
+	}); err != nil {
+		t.Fatal(err)
+	}
+	again := keV3BaseUnit("S7/October/07", "w07.mp4")
+	again.plan, again.day, again.state = 3, "2026-10-07", "retired"
+	keV3AddUnit(exec, 22, again)
+	fake.onDelete = nil
+	_, _, err = run("run-0007", "managed/k/w07.mp4")
+	wantErr("re-enrolled day", err, "refused before its attempt: day_unit")
+	deleted, failed, err = run("run-0008", "managed/k/w06.mp4")
+	if err != nil || fmt.Sprint(deleted) != "[managed/k/w06.mp4]" || len(failed) != 0 || absent("managed/k/w06.mp4") != 1 ||
+		attempts("managed/k/w07.mp4") != 0 || fake.deletes != 4 {
+		t.Fatalf("waived key not retired: %v %v %v (deletes %d)", deleted, failed, err, fake.deletes)
+	}
 }
