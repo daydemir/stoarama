@@ -259,8 +259,8 @@ func runRetire(ctx context.Context, args []string) error {
 		if !ok {
 			return errors.New("--basis v3-custody needs the live R2 store")
 		}
-		// The served set comes from the R2 registry itself, not only from --served: every key a live, rollback or
-		// staged generation names refuses the run, and every batch re-proves the registry and the pin unchanged.
+		// The served set also comes from the R2 registry itself, beside --served: every key any generation registry
+		// names refuses the run, and every batch re-proves the registry and the pin unchanged.
 		reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
 		if err != nil {
 			return err
@@ -271,7 +271,7 @@ func runRetire(ctx context.Context, args []string) error {
 			}
 		}
 		pins["ke-v3-registry-live"], pins["ke-v3-registry-sha256"] = reg.Live, reg.Digest
-		pins["ke-v3-registry-generations"] = strings.Join(reg.Generations, ",")
+		pins["ke-v3-registry-generations"] = strconv.Itoa(reg.Generations)
 		want := map[string]keV3Custody{}
 		for _, m := range gate.Members {
 			want[m.Key] = m

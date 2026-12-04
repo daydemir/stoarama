@@ -258,7 +258,8 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	keV3Fence(exec, st.endpointSHA)
 	e := strings.Repeat("a", 32)
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "10", e}, {"managed/k/eve.mp4", "10", e},
-		{"managed/k/live.mp4", "10", e}, {"managed/k/nonke.mp4", "10", e}, {"managed/k/served.mp4", "10", e}}
+		{"managed/k/listed.mp4", "10", e}, {"managed/k/live.mp4", "10", e}, {"managed/k/nonke.mp4", "10", e},
+		{"managed/k/served.mp4", "10", e}}
 	d := t.TempDir()
 	gate := writeKEV3Gate(t, filepath.Join(d, "gate"), rows, "", nil)
 	var ke, fresh strings.Builder
@@ -269,12 +270,13 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	kePath := writeRetireFile(t, filepath.Join(d, "ke.tsv"), ke.String())
 	freshPath := writeRetireFile(t, filepath.Join(d, "fresh.tsv"), fresh.String())
 	kPath := writeRetireFile(t, filepath.Join(d, "k.jsonl"), `{"key":"managed/k/b.mp4","source":"ke-sole-copy"}`+"\n")
+	servedPath := writeRetireFile(t, filepath.Join(d, "served.txt"), "managed/k/listed.mp4\n")
 	root := filepath.Join(d, "copier")
 	writeKEV3Ledger(t, filepath.Join(root, "ledger-3"), true, []string{ke.String()}, map[int]int{0: 0}, true)
 	args := func(out string, extra ...string) []string {
 		return append([]string{"--gate", gate, "--walker-sha256", keV3TestWalker, "--ke-manifest", kePath,
 			"--ke-manifest-sha256", sha256Hex([]byte(ke.String())), "--fresh-listing", freshPath, "--copier-root", root,
-			"--keep", kPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
+			"--keep", kPath, "--served", servedPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
 	}
 	if err := runKEV3Record(ctx, args("dry")); err != nil {
 		t.Fatal(err)
@@ -294,7 +296,7 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if n := custody(); n != 0 {
 		t.Fatalf("dry run recorded %d", n)
 	}
-	wantRefused := "managed/k/b.mp4\t10\tin_k\nmanaged/k/live.mp4\t10\tlive_keep20_window\n" +
+	wantRefused := "managed/k/b.mp4\t10\tin_k\nmanaged/k/listed.mp4\t10\tserved_live_or_rollback\nmanaged/k/live.mp4\t10\tlive_keep20_window\n" +
 		"managed/k/nonke.mp4\t10\tnot_keep_everything\nmanaged/k/served.mp4\t10\tserved_live_or_rollback\n"
 	if got := mustRead(t, filepath.Join(d, "dry", "refused.tsv")); got != wantRefused {
 		t.Fatalf("refused report %q", got)
@@ -344,11 +346,11 @@ func TestKEV3RecordPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A registry whose current generation is not the public pin refuses the apply.
-	reg.current(t, strings.Repeat("5", 32), pinned, "joined/staged.mp4")
+	reg.current(strings.Repeat("5", 32))
 	if err := runKEV3Record(ctx, append(args("pinmoved", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "registry's current generation") {
 		t.Fatalf("record under a registry the pin does not serve: %v", err)
 	}
-	reg.current(t, pinned, strings.Repeat("1", 32), "joined/live.mp4")
+	reg.current(pinned)
 	exec("DELETE FROM r2_retirement_writer_fences")
 	if err := runKEV3Record(ctx, append(args("unfenced", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("record without the drained fence: %v", err)

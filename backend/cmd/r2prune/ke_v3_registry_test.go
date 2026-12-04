@@ -23,6 +23,10 @@ import (
 type keV3RegistryFake struct {
 	mu      sync.Mutex
 	objects map[string]keV3RegistryObject
+	// served, when set for a key, is what a GET returns instead of the listed object (drift between list and GET).
+	served map[string][]byte
+	// cuts counts the GETs of a key still to be cut off mid-body.
+	cuts map[string]int
 }
 
 type keV3RegistryObject struct {
@@ -32,7 +36,7 @@ type keV3RegistryObject struct {
 }
 
 func newKEV3RegistryFake() *keV3RegistryFake {
-	return &keV3RegistryFake{objects: map[string]keV3RegistryObject{}}
+	return &keV3RegistryFake{objects: map[string]keV3RegistryObject{}, served: map[string][]byte{}, cuts: map[string]int{}}
 }
 
 func keV3RegistryBlob(t *testing.T, gen, parent string, keys ...string) []byte {
@@ -41,8 +45,12 @@ func keV3RegistryBlob(t *testing.T, gen, parent string, keys ...string) []byte {
 	for i, k := range keys {
 		files[strconv.Itoa(i)] = map[string]string{"key": k}
 	}
-	raw, _ := json.Marshal(map[string]any{"generation": gen, "parent_generation": parent, "files": files,
+	return keV3Gzip(map[string]any{"generation": gen, "parent_generation": parent, "files": files,
 		"assets": map[string]map[string]string{"/public/metadata.json": {"key": "assets/" + gen + "/metadata.json"}}})
+}
+
+func keV3Gzip(v any) []byte {
+	raw, _ := json.Marshal(v)
 	var z bytes.Buffer
 	w := gzip.NewWriter(&z)
 	w.Write(raw)
@@ -62,9 +70,19 @@ func (f *keV3RegistryFake) generation(t *testing.T, gen, parent string, d int, k
 	f.put(keV3RegistryKey(gen), keV3RegistryBlob(t, gen, parent, keys...), time.Date(2026, 11, d, 12, 0, 0, 0, time.UTC))
 }
 
-// current points current.json at gen, as the publisher's swap does.
-func (f *keV3RegistryFake) current(t *testing.T, gen, parent string, keys ...string) {
-	f.put(keV3RegistryPrefix+"/current.json", keV3RegistryBlob(t, gen, parent, keys...), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+// current points current.json at gen's own registry bytes and archives the one it replaces, as the publisher's swap
+// does.
+func (f *keV3RegistryFake) current(gen string) {
+	f.mu.Lock()
+	old, had := f.objects[keV3RegistryPrefix+"/current.json"]
+	f.mu.Unlock()
+	if had {
+		var body keV3RegistryBody
+		z, _ := gzip.NewReader(bytes.NewReader(old.body))
+		json.NewDecoder(z).Decode(&body)
+		f.put(keV3RegistryPrefix+"/archive/current-"+body.Generation+".json", old.body, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	}
+	f.put(keV3RegistryPrefix+"/current.json", f.objects[keV3RegistryKey(gen)].body, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 }
 
 // serve answers a request under the registry prefix and reports whether it did.
@@ -102,18 +120,26 @@ func (f *keV3RegistryFake) serve(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
-	w.Header().Set("ETag", `"`+o.etag+`"`)
-	w.Header().Set("Content-Length", strconv.Itoa(len(o.body)))
+	body := o.body
+	if b, ok := f.served[key]; ok {
+		body = b
+	}
+	sum := md5.Sum(body)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodGet {
-		w.Write(o.body)
+	if r.Method == http.MethodGet && f.cuts[key] > 0 {
+		f.cuts[key]--
+		w.Write(body[:len(body)/2])
+	} else if r.Method == http.MethodGet {
+		w.Write(body)
 	}
 	return true
 }
 
 // keV3RegistryChain publishes a registry whose live generation is live: a parent chain two deep, one older
-// generation the chain does not reach, one staged child and one off-lineage generation created after the chain began.
-// It returns the keys only the old generation names.
+// generation the chain does not reach, one staged child and one off-lineage generation, with the parent once current.
+// It returns the key only the old generation names.
 func keV3RegistryChain(t *testing.T, f *keV3RegistryFake, live string) (old string) {
 	p, g, o := strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32)
 	f.generation(t, o, "", 1, "joined/old.mp4")
@@ -122,7 +148,8 @@ func keV3RegistryChain(t *testing.T, f *keV3RegistryFake, live string) (old stri
 	f.generation(t, strings.Repeat("4", 32), o, 4, "joined/side.mp4")
 	f.generation(t, live, p, 5, "joined/live.mp4")
 	f.generation(t, strings.Repeat("5", 32), live, 6, "joined/staged.mp4")
-	f.current(t, live, p, "joined/live.mp4")
+	f.current(p)
+	f.current(live)
 	return "joined/old.mp4"
 }
 
@@ -145,48 +172,96 @@ func keV3RegistryStore(t *testing.T, f *keV3RegistryFake) store {
 	return st
 }
 
-// TestKEV3RegistryReadsTheServedSet: the served set is the live generation, its parent chain two deep, and every
-// registry created since the oldest of them (staged and off-lineage included); anything published afterwards, or a
-// broken chain, refuses.
+// TestKEV3RegistryReadsTheServedSet: the served set is every generation registry R2 holds, each pinned to its
+// listed identity; anything published or re-stamped afterwards, and every malformed or drifting registry, refuses.
 func TestKEV3RegistryReadsTheServedSet(t *testing.T) {
 	ctx := context.Background()
-	f := newKEV3RegistryFake()
 	live := strings.Repeat("9", 32)
-	old := keV3RegistryChain(t, f, live)
-	st := keV3RegistryStore(t, f)
+	fresh := func(t *testing.T) (*keV3RegistryFake, store) {
+		f := newKEV3RegistryFake()
+		keV3RegistryChain(t, f, live)
+		return f, keV3RegistryStore(t, f)
+	}
+	f, st := fresh(t)
 	reg, err := keV3ReadRegistry(ctx, st.s3, st.bucket)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reg.Live != live || len(reg.Generations) != 5 {
-		t.Fatalf("registry %s %v", reg.Live, reg.Generations)
+	if reg.Live != live || reg.Generations != 6 {
+		t.Fatalf("registry %s %d", reg.Live, reg.Generations)
 	}
 	for _, k := range []string{"joined/live.mp4", "joined/parent.mp4", "joined/grand.mp4", "joined/side.mp4", "joined/staged.mp4",
-		"assets/" + live + "/metadata.json"} {
+		"joined/old.mp4", "assets/" + live + "/metadata.json"} {
 		if !reg.Keys[k] {
 			t.Fatalf("served set misses %s", k)
 		}
 	}
-	if reg.Keys[old] {
-		t.Fatalf("a generation older than the chain was protected")
-	}
 	if err := reg.unchanged(ctx, st.s3, st.bucket); err != nil {
 		t.Fatal(err)
 	}
-	f.generation(t, strings.Repeat("6", 32), live, 7, "joined/new.mp4")
-	if err := reg.unchanged(ctx, st.s3, st.bucket); err == nil || !strings.Contains(err.Error(), "published since") {
-		t.Fatalf("a new generation went unseen: %v", err)
+	refuses := func(t *testing.T, err error, why string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), why) {
+			t.Fatalf("want a refusal naming %q, got %v", why, err)
+		}
 	}
+	// A body cut off mid-read is read again, as long as each attempt is still the listed object.
+	f.cuts[keV3RegistryKey(strings.Repeat("2", 32))] = keV3RegistryTries - 1
+	if _, err := keV3ReadRegistry(ctx, st.s3, st.bucket); err != nil {
+		t.Fatalf("a cut read was not retried: %v", err)
+	}
+	f.generation(t, strings.Repeat("6", 32), live, 7, "joined/new.mp4")
+	refuses(t, reg.unchanged(ctx, st.s3, st.bucket), "published since")
 	if reg, err = keV3ReadRegistry(ctx, st.s3, st.bucket); err != nil {
 		t.Fatal(err)
 	}
-	f.current(t, live, strings.Repeat("1", 32), "joined/live.mp4", "joined/extra.mp4")
-	if err := reg.unchanged(ctx, st.s3, st.bucket); err == nil {
-		t.Fatal("a rewritten current.json went unseen")
+	// The same bytes re-stamped (only LastModified moves) refuse.
+	o := f.objects[keV3RegistryKey(strings.Repeat("6", 32))]
+	f.put(keV3RegistryKey(strings.Repeat("6", 32)), o.body, o.modified.Add(time.Second))
+	refuses(t, reg.unchanged(ctx, st.s3, st.bucket), "published since")
+
+	cases := map[string]struct {
+		break_ func(*keV3RegistryFake)
+		why    string
+	}{
+		"current.json differs from the immutable live registry": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryPrefix+"/current.json", keV3RegistryBlob(t, live, strings.Repeat("1", 32), "joined/live.mp4", "joined/extra.mp4"), time.Now())
+		}, "not the immutable registry"},
+		"a GET returns other bytes than the listing pinned": {func(f *keV3RegistryFake) {
+			f.served[keV3RegistryKey(strings.Repeat("2", 32))] = keV3RegistryBlob(t, strings.Repeat("2", 32), "", "joined/other.mp4")
+		}, "not the"},
+		"a registry names another generation": {func(f *keV3RegistryFake) {
+			f.generation(t, strings.Repeat("a", 32), live, 8, "joined/x.mp4")
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), keV3RegistryBlob(t, strings.Repeat("b", 32), live, "joined/x.mp4"), time.Now())
+		}, "names generation"},
+		"an entry with no key": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), keV3Gzip(map[string]any{"generation": strings.Repeat("a", 32),
+				"files": map[string]any{"0": map[string]string{"path": "joined/x.mp4"}}, "assets": map[string]any{}}), time.Now())
+		}, "names no key"},
+		"an empty key": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), keV3Gzip(map[string]any{"generation": strings.Repeat("a", 32),
+				"files": map[string]any{"0": map[string]string{"key": ""}}, "assets": map[string]any{}}), time.Now())
+		}, "names no key"},
+		"a registry with no files": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryKey(strings.Repeat("a", 32)), keV3Gzip(map[string]any{"generation": strings.Repeat("a", 32),
+				"assets": map[string]any{}}), time.Now())
+		}, "not a complete"},
+		"a malformed generations/ object": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryPrefix+"/generations/notes.txt", []byte("x"), time.Now())
+		}, "malformed entry"},
+		"a rollback that is not listed": {func(f *keV3RegistryFake) {
+			delete(f.objects, keV3RegistryKey(strings.Repeat("1", 32)))
+		}, "rollback"},
+		"a once-current generation that is not listed": {func(f *keV3RegistryFake) {
+			f.put(keV3RegistryPrefix+"/archive/current-"+strings.Repeat("c", 32)+".json", []byte("x"), time.Now())
+		}, "once-current"},
 	}
-	// A chain that breaks (a parent with no registry) refuses the read.
-	f.current(t, live, strings.Repeat("8", 32), "joined/live.mp4")
-	if _, err := keV3ReadRegistry(ctx, st.s3, st.bucket); err == nil || !strings.Contains(err.Error(), "unreadable") {
-		t.Fatalf("a broken chain was read: %v", err)
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, st := fresh(t)
+			c.break_(f)
+			_, err := keV3ReadRegistry(ctx, st.s3, st.bucket)
+			refuses(t, err, c.why)
+		})
 	}
 }

@@ -101,10 +101,10 @@ func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, 
 // on --apply custody-exclude.txt (every custody key, for the next copier run).
 //
 //	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
-//	                     --copier-root C --keep K... --gate-max-age D --out O [--apply]
+//	                     --copier-root C --keep K... --served V --gate-max-age D --out O [--apply]
 //
-// The served set (live, rollback and staged generations) is read from the R2 registry itself (keV3ReadRegistry);
-// --apply also requires the public pin to be that registry's live generation, and the registry unchanged.
+// The served set is --served plus every key of every generation the R2 registry holds (keV3ReadRegistry); --apply
+// also requires the public pin to be that registry's live generation, and the registry unchanged.
 func runKEV3Record(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ke-v3-record", flag.ExitOnError)
 	gateDir := fs.String("gate", "", "v3verify --md5 receipt directory")
@@ -113,6 +113,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	keSHA := fs.String("ke-manifest-sha256", "", "reviewed SHA-256 of --ke-manifest")
 	freshPath := fs.String("fresh-listing", "", "r2prune list snapshot taken after the copy")
 	root := fs.String("copier-root", "", "directory holding every v3copy ledger (ledger-*)")
+	servedPath := fs.String("served", "", "keys the live and rollback generations serve, one per line")
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
 	maxAge := fs.Duration("gate-max-age", 0, "the reviewed oldest gate this record accepts (at most "+keV3GateMaxAge.String()+")")
@@ -120,8 +121,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Parse(args)
 	if *gateDir == "" || *walker == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
-		*outDir == "" || len(keepPaths) == 0 {
-		return errors.New("--gate, --walker-sha256, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
+		*servedPath == "" || *outDir == "" || len(keepPaths) == 0 {
+		return errors.New("--gate, --walker-sha256, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --served, --keep and --out are required")
 	}
 	in := newInputSet()
 	read := func(_, path string) (sourceFile, error) { return in.file(path) }
@@ -188,7 +189,14 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	served, endpointSHA := reg.Keys, st.endpointSHA
+	served, err := readKeySet(read, "served", *servedPath, true)
+	if err != nil {
+		return err
+	}
+	for key := range reg.Keys {
+		served[key] = true
+	}
+	endpointSHA := st.endpointSHA
 	conn, err := pgx.Connect(ctx, "")
 	if err != nil {
 		return errors.New("KE V3 record: database unavailable")
