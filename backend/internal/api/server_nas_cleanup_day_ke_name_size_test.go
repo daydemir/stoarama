@@ -35,6 +35,15 @@ func TestNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 	f.exec(`INSERT INTO nas_inventory_files(connection_id,clip_id,recording_id,relative_path,size_bytes,sha256,state,verified_at,client_updated_at)
  VALUES(13,11,31,$1,100,$2,'present',now()-interval '30 days',now()-interval '29 days')`, p, cleanupSHA(body))
 	f.bucket.put(key, body)
+	// The live KE lane requires a completed stitched survivor load even for
+	// a raw-only clip. Seed a different, NAS-absent clip's stitched cover;
+	// clip 11 still has no stitched cover to fall back to.
+	f.keClip(t, 12, "110000", 100, 100)
+	f.exec(`UPDATE nas_inventory_files SET state='missing' WHERE clip_id=12`)
+	out := keOutput{id: 1, key: dayKEOutputKey(1), body: make([]byte, 900), cover: []int64{12}, etag: strings.Repeat("a", 32)}
+	f.keCatalogue(t, out)
+	f.keSurvivors(t, out)
+	dayGSSRoster(t, f.exec, 1)
 	f.exec(`INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256) VALUES('stoarama',$1)`, store.EndpointSHA256())
 	f.exec(`ALTER TABLE r2_retirement_writer_fences DISABLE TRIGGER r2_writer_fence_transition; UPDATE r2_retirement_writer_fences SET drain_not_before=now()-interval '1 day'; ALTER TABLE r2_retirement_writer_fences ENABLE TRIGGER r2_writer_fence_transition`)
 	f.exec(`INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256,
@@ -74,15 +83,6 @@ func TestNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 	f.bucket.mu.Unlock()
 	// Actual admission/enable/permit, not just the prefilter. Older names-mode
 	// clients must leave the unit pending and the prospective receipt rolled back.
-	// The live KE lane requires a completed stitched survivor load even for
-	// a raw-only clip. Seed a different, NAS-absent clip's stitched cover;
-	// clip 11 still has no stitched cover to fall back to.
-	f.keClip(t, 12, "110000", 100, 100)
-	f.exec(`UPDATE nas_inventory_files SET state='missing' WHERE clip_id=12`)
-	out := keOutput{id: 1, key: dayKEOutputKey(1), body: make([]byte, 900), cover: []int64{12}, etag: strings.Repeat("a", 32)}
-	f.keCatalogue(t, out)
-	f.keSurvivors(t, out)
-	dayGSSRoster(t, f.exec, 1)
 	units := []nasCleanupDayUnit{f.keUnit(11)}
 	digest := cleanupDayDigest(units)
 	s := &Server{pool: f.pool, r2: store, cfg: config.Config{NASCleanupDayKEEnabled: true, R2Bucket: "stoarama"}}
