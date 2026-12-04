@@ -43,7 +43,9 @@ func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, keys []str
 		return errors.New("direct R2 delete survivor database unavailable")
 	}
 	defer conn.Close(context.Background())
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	// Read-write only so the epoch row can be locked FOR SHARE; it writes
+	// nothing and is always rolled back, never committed.
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return errors.New("direct R2 delete survivor transaction unavailable")
 	}
@@ -57,6 +59,12 @@ func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, keys []str
 }
 
 func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA string, keys []string) error {
+	// The wire phase holds the protection epoch row shared, first, as 0201
+	// requires: delivery holds and protection metadata lock it FOR UPDATE.
+	var one int
+	if err := tx.QueryRow(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR SHARE NOWAIT").Scan(&one); err != nil {
+		return errors.New("direct R2 delete blocked: R2 protection epoch busy or missing")
+	}
 	// Exclusive writer-transition lock: refuse while any writer admission or
 	// fence transition is in flight, and hold off new ones through the wire.
 	var locked bool

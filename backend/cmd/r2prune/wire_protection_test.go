@@ -197,7 +197,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	keys := []string{"joined/nightly-collation-v2/objects/a.mp4", "joined/nightly-collation-v2/objects/b.mp4"}
 	check := func(want string) {
 		t.Helper()
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -264,6 +264,19 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 		}
 	}
 
+	// A delivery hold or protection metadata change holds the epoch row.
+	epoch, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := epoch.Exec(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	check("protection epoch busy")
+	if err := epoch.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	// A concurrent exclusive key admission fails closed before the wire.
 	keyLock, err := peer.Begin(ctx)
 	if err != nil {
@@ -293,7 +306,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 
 	// The accepted guard keeps the exclusive transition lock until the wire
 	// transaction ends: no writer admission or fence change can slip in.
-	wire, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	wire, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,6 +325,15 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 			t.Fatal("a writer or hold admission crossed the wire guard: "+q, err)
 		}
 	}
+	// Delivery hold admission's epoch barrier fails fast while the wire holds it.
+	barrier, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := barrier.Exec(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR UPDATE NOWAIT"); err == nil {
+		t.Fatal("a delivery hold admission crossed the wire guard")
+	}
+	_ = barrier.Rollback(ctx)
 	if err := wire.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
