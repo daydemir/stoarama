@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -23,6 +24,7 @@ type keV3FakeR2 struct {
 	status   map[string]int
 	deletes  int
 	uploads  int
+	errKeys  map[string]bool // answered as per-key errors although deleted
 	onDelete func(keys []string)
 	onHead   func()
 }
@@ -51,6 +53,10 @@ func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for i, o := range req.Objects {
 			keys[i] = o.Key
 			delete(f.objects, o.Key)
+			if f.errKeys[o.Key] {
+				body += "<Error><Key>" + o.Key + "</Key><Code>InternalError</Code><Message>x</Message></Error>"
+				continue
+			}
 			body += "<Deleted><Key>" + o.Key + "</Key></Deleted>"
 		}
 		f.deletes++
@@ -224,6 +230,14 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	if err != nil || len(deleted) != 1 || len(failed) != 0 || absent("managed/k/eve.mp4") != 1 {
 		t.Fatalf("exact custody key not retired: %v %v %v", deleted, failed, err)
 	}
+	// A per-key wire error whose readback is an exact 404 is recorded deleted, in the database and the ledger.
+	fake.objects["managed/k/b.mp4"] = keV3FakeObject{size: 10, etag: etag}
+	fake.errKeys = map[string]bool{"managed/k/b.mp4": true}
+	deleted, failed, err = run("run-0006", "managed/k/b.mp4")
+	if err != nil || fmt.Sprint(deleted) != "[managed/k/b.mp4]" || len(failed) != 0 || absent("managed/k/b.mp4") != 1 {
+		t.Fatalf("readback 404 after a per-key error: %v %v %v", deleted, failed, err)
+	}
+	fake.errKeys = nil
 	fake.objects["managed/k/eve.mp4"] = keV3FakeObject{size: 10, etag: etag} // even if it came back, never twice
 	_, _, err = run("run-0005", "managed/k/eve.mp4")
 	wantErr("retry", err, "attempted_before")
@@ -239,8 +253,8 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		unresolved[0].Endpoint != endpoint {
 		t.Fatalf("unresolved attempts %+v %v", unresolved, err)
 	}
-	if fake.deletes != 2 {
-		t.Fatalf("want exactly two DELETEs, got %d", fake.deletes)
+	if fake.deletes != 3 {
+		t.Fatalf("want exactly three DELETEs, got %d", fake.deletes)
 	}
 
 	// Reconcile: HEAD only, only bucket stoarama on the custody's own endpoint, under the wire's locks.
@@ -267,7 +281,7 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	if err := runKEV3Reconcile(ctx, []string{"--out", d + "/apply", "--apply"}); err != nil || absent("managed/k/c.mp4") != 1 {
 		t.Fatalf("exact 404 not reconciled: %v", err)
 	}
-	if fake.deletes != 2 {
+	if fake.deletes != 3 {
 		t.Fatal("reconcile sent a DELETE")
 	}
 }
