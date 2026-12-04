@@ -272,7 +272,9 @@ func TestR2InverseExecutorLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		if withItem {
-			exec(`INSERT INTO nas_cleanup_items(plan_id,ordinal,state) VALUES($1,1,'keep')`, planID)
+			exec(`INSERT INTO nas_cleanup_items(plan_id,ordinal,state,item)
+ SELECT $1,1,'keep',jsonb_build_object('stream_id',r.stream_id,'start_at',c.clip_start_at,'end_at',c.clip_end_at)
+ FROM recording_clips c JOIN recordings r ON r.id=c.recording_id WHERE c.id=$2`, planID, sourceID)
 		}
 		if withHold {
 			exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) VALUES($1,$2)`, planID, sourceID)
