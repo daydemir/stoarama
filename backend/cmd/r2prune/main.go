@@ -13,6 +13,9 @@
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
 //	r2prune retire --basis outside-keep --list L --expected-sha256 E ...   (retire.go)
+//	r2prune retire --basis v3-custody --gate G --run-id R --walker-sha256 W ... (ke_v3.go)
+//	r2prune ke-v3-record --gate G --ke-manifest M --ke-manifest-sha256 S --walker-sha256 W \
+//	               --copied-done D... --copier-ledger L... [--apply]   (ke_v3.go)
 //
 // The plan inputs come from the read-only queries in sql/ (identities per
 // stream, closure per 20-day window, protect sets) plus the controller's
@@ -102,7 +105,7 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
-const usage = "usage: r2prune list|plan|delete|retire [flags]"
+const usage = "usage: r2prune list|plan|delete|retire|ke-v3-record [flags]"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -119,6 +122,8 @@ func main() {
 		err = runDelete(ctx, os.Args[2:])
 	case "retire":
 		err = runRetire(ctx, os.Args[2:])
+	case "ke-v3-record":
+		err = runKEV3Record(ctx, os.Args[2:])
 	default:
 		err = errors.New(usage)
 	}
@@ -137,15 +142,26 @@ type store struct {
 	wireGuard   wireDeleteGuard
 	s3          *s3.Client
 	bucket      string
+	endpointSHA string
+	opened      time.Time
 }
 
-func storeFromEnv() (store, error) {
+// r2Endpoint is the R2 endpoint the environment names, explicitly or by account.
+func r2Endpoint() (string, error) {
 	endpoint := os.Getenv("R2_ENDPOINT")
 	if endpoint == "" && os.Getenv("R2_ACCOUNT_ID") != "" {
 		endpoint = "https://" + os.Getenv("R2_ACCOUNT_ID") + ".r2.cloudflarestorage.com"
 	}
+	if endpoint == "" {
+		return "", errors.New("R2_ENDPOINT or R2_ACCOUNT_ID is required")
+	}
+	return endpoint, nil
+}
+
+func storeFromEnv() (store, error) {
+	endpoint, err := r2Endpoint()
 	key, secret, bucket := os.Getenv("R2_ACCESS_KEY_ID"), os.Getenv("R2_SECRET_ACCESS_KEY"), os.Getenv("R2_BUCKET")
-	if endpoint == "" || key == "" || secret == "" || bucket == "" {
+	if err != nil || key == "" || secret == "" || bucket == "" {
 		return store{}, errors.New("R2_ENDPOINT or R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_BUCKET are required")
 	}
 	client := s3.New(s3.Options{
@@ -159,7 +175,8 @@ func storeFromEnv() (store, error) {
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
-	return store{s3: client, bucket: bucket, wireGuard: r2PruneLiveWireGuard(r2.EndpointSHA256(endpoint), time.Now())}, nil
+	sha, opened := r2.EndpointSHA256(endpoint), time.Now()
+	return store{s3: client, bucket: bucket, endpointSHA: sha, opened: opened, wireGuard: r2PruneLiveWireGuard(sha, opened)}, nil
 }
 
 // noRedirectClient refuses to follow a redirect and turns any 3xx into an

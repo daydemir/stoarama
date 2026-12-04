@@ -36,14 +36,20 @@ import (
 // is the only per-key skip.
 type retireBasis string
 
-// basisOutsideKeep is the owner's Dec 4 rule above. It is the only basis.
-const basisOutsideKeep retireBasis = "outside-keep"
+// basisOutsideKeep is the owner's Dec 4 rule above. basisV3Custody retires keep-everything objects that Durham's V3
+// holds byte-exactly (lead ruling, Dec 4: "Copy everything to V3 regardless of phase; phases only gate deletes"):
+// --list is a fresh v3verify --md5 gate's manifest.tsv, and every batch goes through keV3Store's wire.
+const (
+	basisOutsideKeep retireBasis = "outside-keep"
+	basisV3Custody   retireBasis = "v3-custody"
+)
 
 func parseRetireBasis(s string) (retireBasis, error) {
-	if retireBasis(s) == basisOutsideKeep {
-		return basisOutsideKeep, nil
+	switch b := retireBasis(s); b {
+	case basisOutsideKeep, basisV3Custody:
+		return b, nil
 	}
-	return "", fmt.Errorf("--basis %q: the only basis is %q", s, basisOutsideKeep)
+	return "", fmt.Errorf("--basis %q: want %q or %q", s, basisOutsideKeep, basisV3Custody)
 }
 
 type retireRow struct {
@@ -76,7 +82,11 @@ func runRetire(ctx context.Context, args []string) error {
 	protectPath := fs.String("db-protect", "", "protect.sql export (DB holds, owner prefixes, repair scope)")
 	ledgerPath := fs.String("ledger", "", "new ledger JSONL path")
 	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
-	var keepPaths, refusePaths, allowed multiFlag
+	gateDir := fs.String("gate", "", "v3-custody: fresh v3verify --md5 receipt directory whose manifest.tsv is --list")
+	runID := fs.String("run-id", "", "v3-custody: this run's attempt id")
+	walker := fs.String("walker-sha256", "", "v3-custody: reviewed SHA-256 of v3walk.py")
+	var keepPaths, refusePaths, allowed, ledgers multiFlag
+	fs.Var(&ledgers, "copier-ledger", "v3-custody: every v3copy --ledger directory; a key in an unfinished chunk refuses")
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Var(&refusePaths, "refuse-keys", "live delivery roster (repeatable); refused unless released")
 	fs.Var(&allowed, "allowed-prefix", "prefix this run may delete under (repeatable)")
@@ -91,6 +101,18 @@ func runRetire(ctx context.Context, args []string) error {
 	}
 	if *limit < 0 {
 		return errors.New("--limit cannot be negative")
+	}
+	v3Flags := 0
+	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", len(ledgers) > 0} {
+		if set {
+			v3Flags++
+		}
+	}
+	if (basis == basisV3Custody && v3Flags != 4) || (basis != basisV3Custody && v3Flags != 0) {
+		return errors.New("--gate, --run-id, --walker-sha256 and --copier-ledger are required with --basis v3-custody, and only with it")
+	}
+	if basis == basisV3Custody && !keV3RunID.MatchString(*runID) {
+		return fmt.Errorf("--run-id %q: want 8-128 of [A-Za-z0-9._:-]", *runID)
 	}
 	in := newInputSet()
 	pins := map[string]string{}
@@ -108,8 +130,26 @@ func runRetire(ctx context.Context, args []string) error {
 	if list.sha != *expected {
 		return fmt.Errorf("--list SHA-256 %s is not the reviewed %s", list.sha, *expected)
 	}
-	rows, err := parseRetireList(list)
-	if err != nil {
+	var gate keV3Gate
+	var rows []retireRow
+	if basis == basisV3Custody {
+		if gate, err = readKEV3Gate(read, *gateDir, *walker); err != nil {
+			return err
+		}
+		if list.sha != gate.ManifestSHA {
+			return errors.New("--list is not the gate's manifest.tsv")
+		}
+		_, busy, err := keV3Ledgers(newInputSet(), ledgers)
+		if err != nil {
+			return err
+		}
+		if err := keV3NotBusy(gate.Members, busy); err != nil {
+			return err
+		}
+		for _, m := range gate.Members {
+			rows = append(rows, retireRow{m.Key, m.Size})
+		}
+	} else if rows, err = parseRetireList(list); err != nil {
 		return err
 	}
 	refuse := map[string]string{}
@@ -206,6 +246,17 @@ func runRetire(ctx context.Context, args []string) error {
 	st, err := newObjectStore(r.repairProof)
 	if err != nil {
 		return err
+	}
+	if basis == basisV3Custody {
+		live, ok := st.(store)
+		if !ok {
+			return errors.New("--basis v3-custody needs the live R2 store")
+		}
+		want := map[string]keV3Custody{}
+		for _, m := range gate.Members {
+			want[m.Key] = m
+		}
+		st = keV3Store{store: live, want: want, run: *runID, list: list.sha, gate: gate.ReceiptSHA}
 	}
 	f, err := os.OpenFile(*ledgerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {

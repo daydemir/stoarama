@@ -32,6 +32,13 @@ func r2PruneLiveWireGuard(endpointSHA string, opened time.Time) wireDeleteGuard 
 }
 
 func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string, send func(context.Context) error) error {
+	return r2PruneLiveWireWith(ctx, bucket, endpointSHA, opened, keys, func(context.Context, pgx.Tx) error { return nil }, send)
+}
+
+// r2PruneLiveWireWith is the guard with one more admission (retire --basis v3-custody) run in the same transaction,
+// after every check above and under the same locks, right before the send.
+func r2PruneLiveWireWith(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string,
+	extra func(context.Context, pgx.Tx) error, send func(context.Context) error) error {
 	// Only the existing same-host PG* environment, never a DSN argument or
 	// fallback DB. Missing configuration is a refusal, not a legacy route.
 	if os.Getenv("PGHOST") == "" || os.Getenv("PGDATABASE") == "" || os.Getenv("PGUSER") == "" {
@@ -52,6 +59,9 @@ func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, opened tim
 	}
 	defer tx.Rollback(context.Background())
 	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, opened, keys); err != nil {
+		return err
+	}
+	if err := extra(ctx, tx); err != nil {
 		return err
 	}
 	// The exclusive writer-transition lock is held until this one no-retry
