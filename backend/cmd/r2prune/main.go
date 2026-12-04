@@ -12,6 +12,7 @@
 //	               [--nas-survivor-basis inventory --nas-mutations U --best14-complete-days D]
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
+//	r2prune retire --basis outside-keep --list L --expected-sha256 E ...   (retire.go)
 //
 // The plan inputs come from the read-only queries in sql/ (identities per
 // stream, closure per 20-day window, protect sets) plus the controller's
@@ -100,7 +101,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-const usage = "usage: r2prune list|plan|delete [flags]"
+const usage = "usage: r2prune list|plan|delete|retire [flags]"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -115,6 +116,8 @@ func main() {
 		err = runPlan(os.Args[2:])
 	case "delete":
 		err = runDelete(ctx, os.Args[2:])
+	case "retire":
+		err = runRetire(ctx, os.Args[2:])
 	default:
 		err = errors.New(usage)
 	}
