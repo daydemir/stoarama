@@ -27,6 +27,7 @@ type keV3FakeR2 struct {
 	errKeys  map[string]bool // answered as per-key errors although deleted
 	onDelete func(keys []string)
 	onHead   func()
+	reg      *keV3RegistryFake
 }
 
 type keV3FakeObject struct {
@@ -35,7 +36,7 @@ type keV3FakeObject struct {
 }
 
 func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if writeMultipartList(w, r, f.uploads) {
+	if writeMultipartList(w, r, f.uploads) || (f.reg != nil && f.reg.serve(w, r)) {
 		return
 	}
 	f.mu.Lock()
@@ -95,7 +96,7 @@ func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // TestKEV3RetireWirePostgres drives keV3Store through the real #797 guard on a migrated schema and a fake R2.
 func TestKEV3RetireWirePostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
-	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}}
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	t.Setenv("R2_ENDPOINT", srv.URL)
@@ -143,11 +144,16 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
 		t.Fatal(err)
 	}
-	runPinned := func(gate keV3Gate, served, id string, keys ...string) ([]string, map[string]string, error) {
-		return keV3Store{store: live, want: want, gate: gate, maxAge: keV3GateMaxAge, run: id, list: list, servedLive: served}.DeleteObjects(ctx, keys)
+	keV3RegistryChain(t, fake.reg, pinned)
+	reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runReg := func(gate keV3Gate, reg keV3Registry, id string, keys ...string) ([]string, map[string]string, error) {
+		return keV3Store{store: live, want: want, gate: gate, maxAge: keV3GateMaxAge, run: id, list: list, reg: reg}.DeleteObjects(ctx, keys)
 	}
 	runWith := func(gate keV3Gate, id string, keys ...string) ([]string, map[string]string, error) {
-		return runPinned(gate, pinned, id, keys...)
+		return runReg(gate, reg, id, keys...)
 	}
 	run := func(id string, keys ...string) ([]string, map[string]string, error) {
 		return runWith(fresh, id, keys...)
@@ -223,13 +229,21 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	wantErr("aged during HEAD", err, "is not within")
 	fake.onHead, clock = nil, time.Now
 	// A gate still fresh now but due to age out before the wire's clock runs out is refused before its attempt too.
-	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list, servedLive: pinned}.
+	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list, reg: reg}.
 		DeleteObjects(ctx, []string{"managed/k/c.mp4"})
 	wantErr("ages out on the wire", err, "refused before its attempt: gate verified")
-	// The served list is bound to the live generation it was built from: a pin that moved, or a pin row a writer
-	// holds, refuses before any attempt.
-	_, _, err = runPinned(fresh, strings.Repeat("f", 32), "run-0002d", "managed/k/c.mp4")
-	wantErr("pin moved", err, "not "+strings.Repeat("f", 32))
+	// The served set is the R2 registry the run read: a public pin that is not its live generation, a pin row a
+	// writer holds, or a generation published since the read, refuses before any attempt.
+	moved := reg
+	moved.Live = strings.Repeat("f", 32)
+	_, _, err = runReg(fresh, moved, "run-0002d", "managed/k/c.mp4")
+	wantErr("pin moved", err, "registry's current generation is "+moved.Live)
+	fake.reg.generation(t, strings.Repeat("6", 32), pinned, 7, "joined/new.mp4")
+	_, _, err = run("run-0002f", "managed/k/c.mp4")
+	wantErr("published", err, "published since")
+	if reg, err = keV3ReadRegistry(ctx, live.s3, live.bucket); err != nil {
+		t.Fatal(err)
+	}
 	pinTx, err := peer.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

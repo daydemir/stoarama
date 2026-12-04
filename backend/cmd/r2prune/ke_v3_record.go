@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -102,7 +101,10 @@ func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, 
 // on --apply custody-exclude.txt (every custody key, for the next copier run).
 //
 //	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
-//	                     --copier-root C --keep K... --served V --gate-max-age D --out O [--apply]
+//	                     --copier-root C --keep K... --gate-max-age D --out O [--apply]
+//
+// The served set (live, rollback and staged generations) is read from the R2 registry itself (keV3ReadRegistry);
+// --apply also requires the public pin to be that registry's live generation, and the registry unchanged.
 func runKEV3Record(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ke-v3-record", flag.ExitOnError)
 	gateDir := fs.String("gate", "", "v3verify --md5 receipt directory")
@@ -111,7 +113,6 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	keSHA := fs.String("ke-manifest-sha256", "", "reviewed SHA-256 of --ke-manifest")
 	freshPath := fs.String("fresh-listing", "", "r2prune list snapshot taken after the copy")
 	root := fs.String("copier-root", "", "directory holding every v3copy ledger (ledger-*)")
-	servedPath := fs.String("served", "", "keys the live and rollback generations serve, one per line")
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
 	maxAge := fs.Duration("gate-max-age", 0, "the reviewed oldest gate this record accepts (at most "+keV3GateMaxAge.String()+")")
@@ -119,8 +120,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Parse(args)
 	if *gateDir == "" || *walker == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
-		*servedPath == "" || *outDir == "" || len(keepPaths) == 0 {
-		return errors.New("--gate, --walker-sha256, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --served, --keep and --out are required")
+		*outDir == "" || len(keepPaths) == 0 {
+		return errors.New("--gate, --walker-sha256, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
 	}
 	in := newInputSet()
 	read := func(_, path string) (sourceFile, error) { return in.file(path) }
@@ -179,15 +180,15 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	served, err := readKeySet(read, "served", *servedPath, true)
+	st, err := storeFromEnv()
 	if err != nil {
 		return err
 	}
-	endpoint, err := r2Endpoint()
+	reg, err := keV3ReadRegistry(ctx, st.s3, st.bucket)
 	if err != nil {
 		return err
 	}
-	endpointSHA := r2.EndpointSHA256(endpoint)
+	served, endpointSHA := reg.Keys, st.endpointSHA
 	conn, err := pgx.Connect(ctx, "")
 	if err != nil {
 		return errors.New("KE V3 record: database unavailable")
@@ -220,6 +221,12 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			var ok bool
 			if err := tx.QueryRow(ctx, "SELECT ke_v3_wire_locks($1)", keys).Scan(&ok); err != nil || !ok {
 				return fmt.Errorf("KE V3 record blocked: a loader, the NAS day lane or a key lock is busy (%v)", err)
+			}
+			if err := keV3PinIs(ctx, tx, reg.Live); err != nil {
+				return err
+			}
+			if err := reg.unchanged(ctx, st.s3, st.bucket); err != nil {
+				return err
 			}
 			if err := keV3Fresh(gate, *maxAge); err != nil {
 				return err
@@ -290,7 +297,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "ke_manifest_sha256": ke.sha,
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
-		"refused": reasons, "unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody)}
+		"refused": reasons, "unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
+		"registry_live": reg.Live, "registry_sha256": reg.Digest, "registry_generations": reg.Generations, "registry_keys": len(reg.Keys)}
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
 	return os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444)

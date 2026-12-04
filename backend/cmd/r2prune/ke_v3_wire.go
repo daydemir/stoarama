@@ -18,12 +18,13 @@ import (
 // the unchanged #797 wire guard with one more admission in the same transaction G, under the same locks:
 //  1. the gate is still within its reviewed age;
 //  2. 0333's loader, NAS day-lane and per-key try-locks (ke_v3_wire_locks), then the public generation pin row
-//     FOR SHARE NOWAIT, which must still be the live generation --served was built from: every pin write (the
-//     compare-and-set and the Best-14 cutover) updates that row, so the served set cannot change before the send;
+//     FOR SHARE NOWAIT, which must still be the R2 registry's live generation read at the start of the run (keV3PinIs):
+//     serving reads only that row, and every pin write updates it, so what is served cannot change before the send;
 //  3. a pre-check: custody at the gate's size and ETag on this endpoint, recorded under an older receipt than this
 //     gate, never attempted, and no live refusal;
 //  4. an exact HEAD per key: HTTP 200, the custody size and ETag, no version id;
-//  5. before anything is attempted: no multipart upload in the bucket, at least keV3SendReserve left on the wire's
+//  5. before anything is attempted: the R2 registry unchanged since the run read it (no generation published), no
+//     multipart upload in the bucket, at least keV3SendReserve left on the wire's
 //     clock, and the gate within its age until that clock runs out, so a byte mismatch, a stale upload, a slow
 //     provider or an aging gate burns no key;
 //  6. this run's attempt rows, committed on a second connection, so a key is never sent twice;
@@ -39,8 +40,8 @@ type keV3Store struct {
 	maxAge time.Duration
 	run    string
 	list   string
-	// servedLive is the live generation the run's --served list (live + rollback keys) was built from.
-	servedLive string
+	// reg is the served set the run read from the R2 registry; its keys never reach this store.
+	reg keV3Registry
 }
 
 func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[string]string, error) {
@@ -96,12 +97,8 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	if !ok {
 		return errors.New("KE V3 wire blocked: a loader, the NAS day lane or a key lock is busy")
 	}
-	var pin string
-	if err := tx.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton FOR SHARE NOWAIT").Scan(&pin); err != nil {
-		return errors.New("KE V3 wire blocked: the public generation pin is busy or missing")
-	}
-	if pin != s.servedLive {
-		return fmt.Errorf("KE V3 wire refused: the public pin is %s, not %s, the live generation --served was built from", pin, s.servedLive)
+	if err := keV3PinIs(ctx, tx, s.reg.Live); err != nil {
+		return err
 	}
 	sizes, etags := make([]int64, len(keys)), make([]string, len(keys))
 	for i, k := range keys {
@@ -131,6 +128,9 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 			return fmt.Errorf("KE key %s is not its V3 custody object at the wire (HTTP %d, %d bytes, ETag %q, version %q, %v)",
 				k, status, size, etag, version, err)
 		}
+	}
+	if err := s.reg.unchanged(ctx, s.s3, s.bucket); err != nil {
+		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
 	}
 	if err := r2.RequireNoMultipartUploads(ctx, s.s3, s.bucket); err != nil {
 		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)

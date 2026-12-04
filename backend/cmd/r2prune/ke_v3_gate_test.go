@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/text/unicode/norm"
 )
@@ -243,9 +242,20 @@ func keV3Fence(exec func(string, ...any), endpointSHA string) {
 func TestKEV3RecordPostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
 	keV3PGEnv(t, cfg)
-	const endpoint = "https://example.r2.cloudflarestorage.com"
-	t.Setenv("R2_ENDPOINT", endpoint)
-	keV3Fence(exec, r2.EndpointSHA256(endpoint))
+	reg := newKEV3RegistryFake()
+	pinConn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pinned string
+	if err := pinConn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	pinConn.Close(ctx)
+	keV3RegistryChain(t, reg, pinned)
+	reg.generation(t, strings.Repeat("7", 32), pinned, 8, "managed/k/served.mp4")
+	st := keV3RegistryStore(t, reg)
+	keV3Fence(exec, st.endpointSHA)
 	e := strings.Repeat("a", 32)
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "10", e}, {"managed/k/eve.mp4", "10", e},
 		{"managed/k/live.mp4", "10", e}, {"managed/k/nonke.mp4", "10", e}, {"managed/k/served.mp4", "10", e}}
@@ -259,13 +269,12 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	kePath := writeRetireFile(t, filepath.Join(d, "ke.tsv"), ke.String())
 	freshPath := writeRetireFile(t, filepath.Join(d, "fresh.tsv"), fresh.String())
 	kPath := writeRetireFile(t, filepath.Join(d, "k.jsonl"), `{"key":"managed/k/b.mp4","source":"ke-sole-copy"}`+"\n")
-	servedPath := writeRetireFile(t, filepath.Join(d, "served.txt"), "managed/k/served.mp4\n")
 	root := filepath.Join(d, "copier")
 	writeKEV3Ledger(t, filepath.Join(root, "ledger-3"), true, []string{ke.String()}, map[int]int{0: 0}, true)
 	args := func(out string, extra ...string) []string {
 		return append([]string{"--gate", gate, "--walker-sha256", keV3TestWalker, "--ke-manifest", kePath,
 			"--ke-manifest-sha256", sha256Hex([]byte(ke.String())), "--fresh-listing", freshPath, "--copier-root", root,
-			"--keep", kPath, "--served", servedPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
+			"--keep", kPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
 	}
 	if err := runKEV3Record(ctx, args("dry")); err != nil {
 		t.Fatal(err)
@@ -334,6 +343,12 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
 		t.Fatal(err)
 	}
+	// A registry whose current generation is not the public pin refuses the apply.
+	reg.current(t, strings.Repeat("5", 32), pinned, "joined/staged.mp4")
+	if err := runKEV3Record(ctx, append(args("pinmoved", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "registry's current generation") {
+		t.Fatalf("record under a registry the pin does not serve: %v", err)
+	}
+	reg.current(t, pinned, strings.Repeat("1", 32), "joined/live.mp4")
 	exec("DELETE FROM r2_retirement_writer_fences")
 	if err := runKEV3Record(ctx, append(args("unfenced", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("record without the drained fence: %v", err)
@@ -353,10 +368,10 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	// An input that changes after it was judged refuses under the locks.
 	in := newInputSet()
-	if _, err := in.file(servedPath); err != nil {
+	if _, err := in.file(kPath); err != nil {
 		t.Fatal(err)
 	}
-	writeRetireFile(t, servedPath, "managed/k/other.mp4\n")
+	writeRetireFile(t, kPath, `{"key":"managed/k/other.mp4","source":"served"}`+"\n")
 	if err := keV3Unchanged(in); err == nil || !strings.Contains(err.Error(), "changed under the record locks") {
 		t.Fatalf("a changed input was accepted: %v", err)
 	}
@@ -378,7 +393,7 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	f.list = filepath.Join(gate, "manifest.tsv")
 	v3 := func(extra ...string) []string {
 		args := f.args(t, append([]string{"--gate", gate, "--run-id", "run-00001", "--walker-sha256", keV3TestWalker,
-			"--copier-root", root, "--gate-max-age", "24h", "--served-live", e}, extra...)...)
+			"--copier-root", root, "--gate-max-age", "24h"}, extra...)...)
 		args[1] = "v3-custody"
 		return args
 	}
@@ -393,8 +408,6 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 		"bad run id":         {v3("--run-id", "x"), "--run-id"},
 		"age over the cap":   {v3("--gate-max-age", "25h"), "--gate-max-age"},
 		"stale gate":         {v3("--gate-max-age", "1ns"), "is not within"},
-		"pin without basis":  {append(f.args(t), "--served-live", e), "only with it"},
-		"bad served-live":    {v3("--served-live", "live"), "--served-live must be"},
 		"live store only":    {v3(), "needs the live R2 store"},
 	} {
 		t.Run(name, func(t *testing.T) {
