@@ -1058,7 +1058,7 @@ func (s *Server) cleanupPrefetchRecovery(ctx context.Context, cid int64, clientV
  CASE WHEN m.item->>'kind'='raw' THEN coalesce((SELECT lower(btrim(btrim(c.etag),'"')) FROM recording_clips c WHERE c.id=(m.item->>'source_id')::bigint),'') ELSE '' END,
  coalesce(h.id,0),coalesce(h.etag,'')
  FROM nas_cleanup_items i JOIN nas_cleanup_plans p ON p.id=i.plan_id CROSS JOIN LATERAL (SELECT coalesce(i.item,p.manifest->(i.ordinal-1)) item) m
- LEFT JOIN storage_survivor_reservations h ON p.mode='dry_run' AND h.store='r2' AND h.bucket=$4 AND h.endpoint_sha256=$5
+ LEFT JOIN storage_survivor_reservations h ON p.mode='dry_run' AND NOT h.nas_ke_name_size AND h.store='r2' AND h.bucket=$4 AND h.endpoint_sha256=$5
   AND h.location=m.item->>'object_key' AND h.source_kind=m.item->>'kind' AND h.source_id=(m.item->>'source_id')::bigint
   AND h.size_bytes=(m.item->>'size_bytes')::bigint AND h.sha256=m.item->>'sha256' AND h.manifest_sha256=p.plan_sha256
  WHERE i.id=ANY($1) AND p.connection_id=$2 AND
