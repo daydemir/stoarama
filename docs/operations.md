@@ -679,7 +679,7 @@ and sizes to the completed DB index, verifies all live and rollback assembly
 input holds through the serving gate, and checks every old output ID, key
 and byte alias. The approval binds that snapshot digest, the old registered
 part roster and the owner publisher's exact file SHA. The new dependency-aware
-gss_gen.py must be installed with an independent GSS-owner review after 0319,
+gss_gen.py must be installed with an independent GSS-owner review after 0321,
 before any actual approve/publish/register. A pre-migration read-only dry-run
 may prove the old publisher, but the new publisher changes the proof digest:
 repeat the actual dry-run and obtain GO for that exact digest. Stage atomically
