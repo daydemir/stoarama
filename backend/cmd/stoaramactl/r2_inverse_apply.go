@@ -734,7 +734,7 @@ func loadInverseRawTarget(ctx context.Context, tx pgx.Tx, bucket string, protect
 			return t, err
 		}
 		choice := protection.Picks.Choices[t.StreamID].Choice
-		if !scoped || (choice != "none" && choice != "st" && choice != "keep") || r2RetireCheckUngatedPrefix(e.Key) != nil {
+		if !scoped || (choice != "none" && choice != "st" && choice != "keep") || r2.CheckUngatedPrefix(e.Key) != nil {
 			return t, fmt.Errorf("%w: keep28 scope or owner choice is unknown", errInverseRawIneligible)
 		}
 	}
@@ -1519,7 +1519,7 @@ func applyInverse(ctx context.Context, pool *pgxpool.Pool, store inverseReader, 
 		if len(jobs) >= o.MaxItems || e.SizeBytes > o.MaxBytes-planned {
 			continue
 		}
-		if !strings.HasPrefix(e.Key, "managed/") || r2RetireCheckUngatedPrefix(e.Key) != nil {
+		if !strings.HasPrefix(e.Key, "managed/") || r2.CheckUngatedPrefix(e.Key) != nil {
 			continue
 		}
 		jobs = append(jobs, e)

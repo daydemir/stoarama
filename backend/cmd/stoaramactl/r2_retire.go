@@ -678,7 +678,7 @@ func r2RetireApply(ctx context.Context, pool *pgxpool.Pool, store r2RetireStore,
 			return sum, errors.New("HEAD-guard mode requires a single-attempt DELETE transport")
 		}
 		for _, it := range items {
-			if err := r2RetireCheckUngatedPrefix(it.ObjectKey); err != nil {
+			if err := r2.CheckUngatedPrefix(it.ObjectKey); err != nil {
 				return sum, err
 			}
 		}

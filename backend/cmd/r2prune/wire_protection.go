@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
+	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,7 +22,16 @@ type wireDeleteGuard func(context.Context, string, []string, func(context.Contex
 
 const wireDeleteTimeout = 30 * time.Second
 
-func r2PruneLiveWireGuard(ctx context.Context, bucket string, keys []string, send func(context.Context) error) error {
+// r2PruneLiveWireGuard binds the guard to the endpoint the store sends to and
+// to the moment the store opened, before any identity HEAD: only an exact
+// bucket+endpoint fence active since then admits its DELETEs.
+func r2PruneLiveWireGuard(endpointSHA string, opened time.Time) wireDeleteGuard {
+	return func(ctx context.Context, bucket string, keys []string, send func(context.Context) error) error {
+		return r2PruneLiveWire(ctx, bucket, endpointSHA, opened, keys, send)
+	}
+}
+
+func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string, send func(context.Context) error) error {
 	// Only the existing same-host PG* environment, never a DSN argument or
 	// fallback DB. Missing configuration is a refusal, not a legacy route.
 	if os.Getenv("PGHOST") == "" || os.Getenv("PGDATABASE") == "" || os.Getenv("PGUSER") == "" {
@@ -31,26 +44,49 @@ func r2PruneLiveWireGuard(ctx context.Context, bucket string, keys []string, sen
 		return errors.New("direct R2 delete survivor database unavailable")
 	}
 	defer conn.Close(context.Background())
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	// Read-write only so the epoch row can be locked FOR SHARE; it writes
+	// nothing and is always rolled back, never committed.
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return errors.New("direct R2 delete survivor transaction unavailable")
 	}
 	defer tx.Rollback(context.Background())
-	if err := r2PruneCheckWireFence(ctx, tx, bucket, keys); err != nil {
+	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, opened, keys); err != nil {
 		return err
 	}
-	// A failed wire call is never retried. The existing writer fence's
-	// activation/drain guard still governs any subsequent survivor admission.
+	// The exclusive writer-transition lock is held until this one no-retry
+	// wire call returns: no writer is admitted and the fence cannot be lifted.
 	return send(ctx)
 }
 
-func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket string, keys []string) error {
-	// This existing function takes the shared writer-transition lock and
-	// refuses every unmanaged wire operation while the writer fence is
-	// active. KE raw survivor admission requires that fence already drained,
-	// and the existing permanent reservation prevents its removal.
-	if _, err := tx.Exec(ctx, "SELECT r2_retirement_admit_writer()"); err != nil {
-		return errors.New("direct R2 delete blocked by live writer fence")
+func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA string, opened time.Time, keys []string) error {
+	// The wire phase holds the protection epoch row shared, first, as 0201
+	// requires: delivery holds and protection metadata lock it FOR UPDATE.
+	var one int
+	if err := tx.QueryRow(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR SHARE NOWAIT").Scan(&one); err != nil {
+		return errors.New("direct R2 delete blocked: R2 protection epoch busy or missing")
+	}
+	// Exclusive writer-transition lock: refuse while any writer admission or
+	// fence transition is in flight, and hold off new ones through the wire.
+	var locked bool
+	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(7343226011187)").Scan(&locked); err != nil || !locked {
+		return errors.New("direct R2 delete blocked: R2 writer transition in flight")
+	}
+	// New holds (owner keep, recovery scope, delivery, retirement reservations)
+	// take these exclusively and the wire holds them shared (0220, 0262), so
+	// no hold can land between the live checks below and the DELETE.
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock_shared(7343226011103)
+ AND pg_try_advisory_xact_lock_shared(7343226011101) AND pg_try_advisory_xact_lock_shared(7343226011220)`).Scan(&locked); err != nil || !locked {
+		return errors.New("direct R2 delete blocked: R2 protection admission in flight")
+	}
+	// Under that lock the exact bucket+endpoint fence must be active and every
+	// writer drained (0298). No fence, another endpoint or a live writer refuses.
+	// The fence must also predate this run's identity checks, so no writer
+	// was admitted between those HEADs and this DELETE.
+	var blocked bool
+	if err := tx.QueryRow(ctx, `SELECT r2_retirement_writes_blocked($1,$2) AND EXISTS(SELECT 1 FROM r2_retirement_writer_fences
+ WHERE bucket=$1 AND endpoint_sha256=$2 AND activated_at<$3)`, bucket, endpointSHA, opened).Scan(&blocked); err != nil || !blocked {
+		return errors.New("direct R2 delete blocked: exact R2 writer fence missing, newer than this run, or writers not drained")
 	}
 	// Confirm this database is the one with the exact, closed reviewed repair
 	// scope already required by the existing export. Do not accept an empty
@@ -70,5 +106,43 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket string, keys [
 	if _, err := tx.Exec(ctx, `SELECT storage_survivor_guard_r2_write($1,k) FROM unnest($2::text[]) k`, bucket, keys); err != nil {
 		return errors.New("direct R2 delete blocked by live survivor protection")
 	}
+	var held string
+	err := tx.QueryRow(ctx, `SELECT k FROM unnest($2::text[]) k WHERE r2_owner_keep_held($1,k) LIMIT 1`, bucket, keys).Scan(&held)
+	if err == nil {
+		return fmt.Errorf("direct R2 delete blocked by live owner keep: %s", held)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("direct R2 delete live owner keep check unavailable")
+	}
+	var set string
+	err = tx.QueryRow(ctx, liveHoldQuery, keys, liveHoldSkip).Scan(&set, &held)
+	if err == nil {
+		return fmt.Errorf("direct R2 delete blocked by live %s hold: %s", set, held)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("direct R2 delete live hold check unavailable")
+	}
 	return nil
+}
+
+//go:embed sql/protect.sql
+var protectSQL string
+
+// liveHoldSkip names the export rows that are not holds: an exemption, and the
+// repair-scope sentinel the scope query above already checks exactly.
+var liveHoldSkip = []string{"page_exempt", "owner_keep_scope"}
+
+// liveHoldQuery re-runs every protect.sql export set live, under the lock,
+// for the batch keys only, so the offline export and the wire share one source.
+var liveHoldQuery = mustLiveHoldQuery(protectSQL)
+
+func mustLiveHoldQuery(src string) string {
+	sets := regexp.MustCompile(`(?s)COPY \((.*?)\) TO STDOUT;`).FindAllStringSubmatch(src, -1)
+	if len(sets) == 0 || len(sets) != strings.Count(src, "COPY (") {
+		panic("r2prune: protect.sql holds a statement the live hold check cannot run")
+	}
+	parts := make([]string, len(sets))
+	for i, m := range sets {
+		parts[i] = "SELECT * FROM (" + m[1] + ") q"
+	}
+	return "SELECT s,k FROM (" + strings.Join(parts, "\nUNION ALL ") + `) h(s,k)
+ WHERE s <> ALL($2::text[]) AND EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE x=k OR (s='owner_keep_prefix' AND starts_with(x,k))) LIMIT 1`
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
 // deleteBatchSize is S3/R2's DeleteObjects limit. It is a variable only so
@@ -74,11 +75,21 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 	for i, k := range keys {
 		ids[i] = types.ObjectIdentifier{Key: aws.String(k)}
 	}
+	for _, k := range keys {
+		if err := r2.CheckUngatedPrefix(k); err != nil {
+			return nil, nil, err
+		}
+	}
 	if s.wireGuard == nil {
 		return nil, nil, errors.New("direct R2 delete requires live survivor admission")
 	}
 	var out *s3.DeleteObjectsOutput
 	err := s.wireGuard(ctx, s.bucket, keys, func(wireCtx context.Context) error {
+		// A multipart upload is a writer the fence cannot see; it could
+		// complete onto a key after this DELETE.
+		if err := r2.RequireNoMultipartUploads(wireCtx, s.s3, s.bucket); err != nil {
+			return err
+		}
 		var err error
 		out, err = s.s3.DeleteObjects(wireCtx, &s3.DeleteObjectsInput{Bucket: aws.String(s.bucket),
 			Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(false)}}, func(o *s3.Options) {

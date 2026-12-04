@@ -261,7 +261,7 @@ func (p inverseProtection) classify(o r2.ObjectInfo) (inverseClass, string) {
 	if unknown {
 		return inverseUnknown, "uncertain_policy_or_identity"
 	}
-	if r2RetireCheckUngatedPrefix(o.Key) != nil {
+	if r2.CheckUngatedPrefix(o.Key) != nil {
 		return inverseUnknown, "ungated_writer_prefix"
 	}
 	return inverseDeletable, "outside_pinned_keep28"

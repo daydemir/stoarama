@@ -89,7 +89,18 @@ func (c *Client) ListMultipartUploadsPage(ctx context.Context, in *s3.ListMultip
 // whose parts are complete but whose final completion can still replace a key.
 // Zero for the entire bucket is deliberately stronger than manifest overlap.
 func (c *Client) RequireNoMultipartUploads(ctx context.Context) error {
-	out, err := c.s3.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(c.bucket), MaxUploads: aws.Int32(1)})
+	return RequireNoMultipartUploads(ctx, c.s3, c.bucket)
+}
+
+// MultipartLister is the one provider call the multipart veto needs.
+type MultipartLister interface {
+	ListMultipartUploads(context.Context, *s3.ListMultipartUploadsInput, ...func(*s3.Options)) (*s3.ListMultipartUploadsOutput, error)
+}
+
+// RequireNoMultipartUploads refuses unless the whole bucket has no multipart
+// upload in flight.
+func RequireNoMultipartUploads(ctx context.Context, api MultipartLister, bucket string) error {
+	out, err := api.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(bucket), MaxUploads: aws.Int32(1)})
 	if err != nil {
 		return errors.New("R2 multipart inventory unavailable")
 	}
@@ -154,4 +165,15 @@ func (c *Client) RequireNoMultipartOutsideStitchStagingPages(
 		seen[next] = true
 		request.KeyMarker, request.UploadIdMarker = page.NextKeyMarker, page.NextUploadIdMarker
 	}
+}
+
+// CheckUngatedPrefix refuses a key under a writer destination that the R2
+// writer fence does not admit; acknowledgment never waives it.
+func CheckUngatedPrefix(key string) error {
+	for _, prefix := range []string{"repaired/", "nas-releases/", "relay-releases/", "staging/", "stitch-staging/", "nas-probes/", "nas-space-audits/", ".stoarama-verify/", "r2-retire-probes/"} {
+		if strings.HasPrefix(key, prefix) {
+			return fmt.Errorf("key overlaps ungated writer prefix %s; acknowledgment cannot waive prefix exclusion", prefix)
+		}
+	}
+	return nil
 }

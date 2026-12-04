@@ -1245,6 +1245,9 @@ func TestEmptyRunWritesTheHeader(t *testing.T) {
 // following it to a location this run never proved.
 func TestRedirectOnHeadFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if writeMultipartList(w, r, 0) {
+			return
+		}
 		w.Header().Set("Location", "/elsewhere")
 		w.WriteHeader(http.StatusFound)
 	}))
@@ -1277,6 +1280,9 @@ func TestHeadRequiresExact200(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var headCalls, deleteCalls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if writeMultipartList(w, r, 0) {
+					return
+				}
 				w.Header().Set("ETag", `"e"`)
 				w.Header().Set("Content-Length", "100")
 				switch {

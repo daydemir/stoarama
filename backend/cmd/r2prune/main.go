@@ -99,6 +99,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
 const usage = "usage: r2prune list|plan|delete|retire [flags]"
@@ -158,7 +159,7 @@ func storeFromEnv() (store, error) {
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
-	return store{s3: client, bucket: bucket, wireGuard: r2PruneLiveWireGuard}, nil
+	return store{s3: client, bucket: bucket, wireGuard: r2PruneLiveWireGuard(r2.EndpointSHA256(endpoint), time.Now())}, nil
 }
 
 // noRedirectClient refuses to follow a redirect and turns any 3xx into an
