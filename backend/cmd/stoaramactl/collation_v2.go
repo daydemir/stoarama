@@ -24,7 +24,9 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/joinedrecording"
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/daydemir/stoarama/backend/internal/recordingnaming"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 )
 
 const collationV2Usage = `usage:
@@ -1018,11 +1020,8 @@ func registerCollationProfiled(ctx context.Context, pool *pgxpool.Pool, store co
 			return s, fmt.Errorf("%s: manifest differs from worklist", key)
 		}
 		started = time.Now()
-		for _, o := range m.Outputs {
-			head, err := store.Client.Head(ctx, o.ObjectKey)
-			if err != nil || head.SizeBytes != o.SizeBytes {
-				return s, fmt.Errorf("%s part %d: R2 object missing or wrong size", key, o.Part)
-			}
+		if err := verifyCollationOutputHeads(ctx, key, m.Outputs, store.Client.Head); err != nil {
+			return s, err
 		}
 		timing("output_heads", started, len(m.Outputs))
 		s.ByStatus[m.Status]++
@@ -1039,6 +1038,24 @@ func registerCollationProfiled(ctx context.Context, pool *pgxpool.Pool, store co
 		s.Registered++
 	}
 	return s, nil
+}
+
+// verifyCollationOutputHeads performs the same exact HEAD for every part,
+// with bounded parallelism rather than substituting a prefix LIST. No
+// registration can start until every part has passed its size check.
+func verifyCollationOutputHeads(ctx context.Context, manifestKey string, outputs []collation.Output, head func(context.Context, string) (r2.ObjectHead, error)) error {
+	var group errgroup.Group
+	group.SetLimit(8)
+	for _, output := range outputs {
+		group.Go(func() error {
+			got, err := head(ctx, output.ObjectKey)
+			if err != nil || got.SizeBytes != output.SizeBytes {
+				return fmt.Errorf("%s part %d: R2 object missing or wrong size", manifestKey, output.Part)
+			}
+			return nil
+		})
+	}
+	return group.Wait()
 }
 
 // fetchCollationManifest reads one hour manifest. The nightly droplet publishes
@@ -1101,10 +1118,23 @@ func insertCollationHour(ctx context.Context, pool *pgxpool.Pool, w collation.Ho
 		len(m.Clips), included, quarantined, joins, splits).Scan(&hourRecordID); err != nil {
 		return err
 	}
-	for _, o := range m.Outputs {
-		if _, err := tx.Exec(ctx, `INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,
-			start_at,end_at,source_clip_ids,r2_verified_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-			hourRecordID, o.Part, o.Parts, o.ObjectKey, o.NASRelativePath, o.SizeBytes, o.SHA256, o.StartUTC, o.EndUTC, o.SourceClipIDs, o.R2VerifiedAt); err != nil {
+	// Keep the per-output INSERTs, triggers and transaction exactly as before,
+	// but send them in one batch instead of one network round trip per part.
+	if len(m.Outputs) > 0 {
+		var batch pgx.Batch
+		for _, o := range m.Outputs {
+			batch.Queue(`INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,
+				start_at,end_at,source_clip_ids,r2_verified_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+				hourRecordID, o.Part, o.Parts, o.ObjectKey, o.NASRelativePath, o.SizeBytes, o.SHA256, o.StartUTC, o.EndUTC, o.SourceClipIDs, o.R2VerifiedAt)
+		}
+		results := tx.SendBatch(ctx, &batch)
+		for range m.Outputs {
+			if _, err := results.Exec(); err != nil {
+				_ = results.Close()
+				return err
+			}
+		}
+		if err := results.Close(); err != nil {
 			return err
 		}
 	}
