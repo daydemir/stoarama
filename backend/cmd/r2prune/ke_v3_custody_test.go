@@ -458,9 +458,16 @@ func TestKEV3BoundedPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var hits, calls int64
+	// The evidence checks once and reads the inlined unbounded reasons, so only its day_unit branches run (Opus r3 S1).
+	var hits, calls, wrapped int64
+	if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM ke_v3_nas_terminal_evidence($1, ARRAY[7,7]::bigint[],
+ ARRAY['2026-10-01','2026-10-01']::date[], ARRAY['2026-10-01','2026-10-01']::date[], ARRAY[10,10]::bigint[])),
+ pg_stat_get_xact_function_calls('ke_v3_bounded'::regproc), coalesce(pg_stat_get_xact_function_calls('ke_v3_nas_reasons'::regproc), 0)`,
+		[]string{"managed/m/1", "managed/m/2"}).Scan(&hits, &calls, &wrapped); err != nil || calls != 1 || wrapped != 0 {
+		t.Fatalf("evidence: ke_v3_bounded ran %d times, ke_v3_nas_reasons %d, want 1 and 0 (%v)", calls, wrapped, err)
+	}
 	if err := tx.QueryRow(ctx, `SELECT pg_temp.kev3_nested($1), pg_stat_get_xact_function_calls('ke_v3_bounded'::regproc)`,
-		[]string{"managed/m/1", "managed/m/2"}).Scan(&hits, &calls); err != nil || hits != 4 || calls != 2 {
-		t.Fatalf("nested bounded calls: %d hits, ke_v3_bounded ran %d times, want 4 and 2 (%v)", hits, calls, err)
+		[]string{"managed/m/1", "managed/m/2"}).Scan(&hits, &calls); err != nil || hits != 4 || calls != 3 {
+		t.Fatalf("nested bounded calls: %d hits, ke_v3_bounded ran %d times in all, want 4 and 3 (%v)", hits, calls, err)
 	}
 }

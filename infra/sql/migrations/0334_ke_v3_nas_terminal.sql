@@ -59,7 +59,7 @@ END $$;
 
 -- ke_v3_nas_dependent, labelled: the same branches, one row per (key, reason, source). source_id is the day unit for
 -- day_unit, the held clip for clip_*/output_*, and 0 otherwise. Its key set equals ke_v3_nas_dependent's (tested).
--- Only ke_v3_nas_reasons (bounded, below) calls it.
+-- Only the bounded ke_v3_nas_reasons and ke_v3_nas_terminal_evidence call it.
 CREATE FUNCTION ke_v3_nas_reasons_unbounded(keys text[]) RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint)
 LANGUAGE sql STABLE AS $$
  WITH held(clip_id, why) AS MATERIALIZED (
@@ -147,7 +147,9 @@ CREATE TYPE ke_v3_evidence_kind AS ENUM ('exact_partition', 'legacy_names_termin
 CREATE TYPE ke_v3_unit_cause AS ENUM ('ambiguous_identity', 'size_mismatch', 'wrong_stream', 'off_date',
  'plan_not_retired', 'permit_outstanding', 'not_deleted', 'not_attempt_one', 'not_one_receipt', 'bad_token',
  'receipt_not_deleted', 'no_terminal_proof');
-CREATE FUNCTION ke_v3_nas_terminal_evidence(keys text[], streams bigint[], firsts date[], lasts date[], sizes bigint[])
+-- Only ke_v3_nas_terminal_evidence (bounded, below) calls it; its ku reads the inlined unbounded reasons so the
+-- planner runs only the day_unit branches (Opus r3 S1).
+CREATE FUNCTION ke_v3_nas_terminal_evidence_unbounded(keys text[], streams bigint[], firsts date[], lasts date[], sizes bigint[])
  RETURNS TABLE (k text, unit_id bigint, kind ke_v3_evidence_kind, cause ke_v3_unit_cause, evidence_sha256 text)
 LANGUAGE sql STABLE AS $$
  WITH m AS MATERIALIZED (SELECT * FROM unnest(keys, streams, firsts, lasts, sizes) x(k, s, f, l, n)),
@@ -158,7 +160,7 @@ LANGUAGE sql STABLE AS $$
    WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
   UNION ALL SELECT o.object_key, regexp_replace(o.nas_relative_path, '^.*/', ''), o.size_bytes FROM recording_collation_outputs o
    WHERE o.object_key = ANY(keys)) x(k, base, n) GROUP BY x.k),
- ku AS MATERIALIZED (SELECT DISTINCT r.k, r.source_id unit_id FROM ke_v3_nas_reasons(keys) r WHERE r.reason = 'day_unit'),
+ ku AS MATERIALIZED (SELECT DISTINCT r.k, r.source_id unit_id FROM ke_v3_nas_reasons_unbounded(keys) r WHERE r.reason = 'day_unit'),
  u AS MATERIALIZED (
   SELECT u.*, p.mode,
    encode(sha256(convert_to(jsonb_build_array(u.id, u.plan_id, p.mode, u.state, u.attempt, u.permit_token_sha256,
@@ -207,6 +209,13 @@ LANGUAGE sql STABLE AS $$
    CASE WHEN j.cause IS NULL THEN CASE WHEN j.exact_ok THEN 'exact_partition' ELSE 'legacy_names_terminal' END END)::text, 'UTF8')), 'hex')
  FROM judged j
 $$;
+CREATE FUNCTION ke_v3_nas_terminal_evidence(keys text[], streams bigint[], firsts date[], lasts date[], sizes bigint[])
+ RETURNS TABLE (k text, unit_id bigint, kind ke_v3_evidence_kind, cause ke_v3_unit_cause, evidence_sha256 text)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+ PERFORM ke_v3_bounded(keys);
+ RETURN QUERY SELECT * FROM ke_v3_nas_terminal_evidence_unbounded(keys, streams, firsts, lasts, sizes);
+END $$;
 
 -- A waiver: one nas_terminal day_unit reason of one custody key, sealed with the evidence it was judged on (the NAS
 -- owner's ruling (c), RULING-20261204-nas-terminal.md). Append-only; revoked only by a later migration that makes
