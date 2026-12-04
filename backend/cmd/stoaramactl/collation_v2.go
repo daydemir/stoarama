@@ -41,10 +41,10 @@ const collationV2Usage = `usage:
     Every plan requires an authoritative --repair-ledger FILE snapshot.
     An exact restore is refused if its registered source identities differ
     from the catalog and repair ledger; restore never changes its sources.
-  stoaramactl collation-v2 run --worklist FILE|r2:KEY|r2prefix:PREFIX --scratch DIR --results FILE [--hour-workers N --cpu N --net N --publish-dir DIR --keep-scratch --recovery-scope]
+  stoaramactl collation-v2 run --worklist FILE|r2:KEY|r2prefix:PREFIX --scratch DIR --results FILE [--hour-workers N --cpu N --net N --publish-dir DIR --keep-scratch --recovery-scope --profile]
   stoaramactl collation-v2 fleet-build --worklist FILE --worklist-sha256 SHA --repair-ledger FILE --repair-ledger-sha256 SHA [--execute with exact pinned peer/artifact flags]
   stoaramactl collation-v2 fleet-publish --worklist FILE --worklist-sha256 SHA --repair-ledger FILE --repair-ledger-sha256 SHA --receipt FILE --receipt-sha256 SHA --local-dir DIR [--apply]
-  stoaramactl collation-v2 register --worklist FILE|r2:KEY|r2prefix:PREFIX [--dry-run]
+  stoaramactl collation-v2 register --worklist FILE|r2:KEY|r2prefix:PREFIX [--dry-run --profile]
   stoaramactl collation-v2 settle-recovery [--apply]
   stoaramactl collation-v2 put-worklist --worklist FILE --key r2-key`
 
@@ -149,6 +149,7 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		publishDir := fs.String("publish-dir", "", "publish outputs and manifests to this local dir instead of R2 (canary/dry run)")
 		keepScratch := fs.Bool("keep-scratch", false, "keep downloaded sources per hour (canary review)")
 		recoveryScope := fs.Bool("recovery-scope", false, "admit each hour's R2 writes only as a collation_v2_recovery_scope write (passes the writer fence)")
+		profile := fs.Bool("profile", false, "report metadata-only source, build, publication and recovery write phase timings")
 		_ = fs.Parse(args[1:])
 		if *worklist == "" || *scratch == "" || *results == "" || *hourWorkers < 1 || *cpu < 1 || *net < 1 || (*recoveryScope && *publishDir != "") {
 			log.Fatal(collationV2Usage)
@@ -156,6 +157,12 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		pool := mustCollationPool(ctx, cfg)
 		defer pool.Close()
 		client := mustArchiveR2Client(ctx, cfg, pool)
+		if *profile {
+			client = client.WithCollationRecoveryProfile(func(t r2.CollationRecoveryTiming) {
+				log.Printf("collation recovery profile hour=%s operation_id=%d bytes=%d phase=%s started_ns=%d elapsed_ns=%d ok=%t",
+					t.HourID, t.OperationID, t.SizeBytes, t.Phase, t.StartedAt.UnixNano(), t.Elapsed.Nanoseconds(), t.OK)
+			})
+		}
 		store := collation.R2Store{Client: client}
 		work, err := loadWorklist(ctx, store, *worklist)
 		if err != nil {
@@ -175,7 +182,7 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		}
 		defer rf.Close()
 		env := collation.Env{Tools: tools, Policy: collation.DefaultSeamPolicy(), ScratchRoot: *scratch, Store: store, MediaTool: version,
-			CPU: make(chan struct{}, *cpu), Net: make(chan struct{}, *net), Now: time.Now, KeepScratch: *keepScratch}
+			CPU: make(chan struct{}, *cpu), Net: make(chan struct{}, *net), Now: time.Now, KeepScratch: *keepScratch, Profile: *profile}
 		var existence collation.ExistenceChecker = store
 		if *recoveryScope {
 			// The database admits each hour's writes: restores of registered
@@ -193,6 +200,7 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 	case "register":
 		worklist := fs.String("worklist", "", "worklist path or r2:KEY")
 		dryRun := fs.Bool("dry-run", false, "validate manifests without writing")
+		profile := fs.Bool("profile", false, "report metadata-only registration phase timings")
 		_ = fs.Parse(args[1:])
 		if *worklist == "" {
 			log.Fatal(collationV2Usage)
@@ -205,7 +213,7 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		summary, err := registerCollation(ctx, pool, store, work, *dryRun)
+		summary, err := registerCollationProfiled(ctx, pool, store, work, *dryRun, *profile)
 		out, _ := json.Marshal(summary)
 		fmt.Println(string(out))
 		if err != nil {
@@ -965,18 +973,33 @@ type collationRegisterSummary struct {
 // mutates or deletes generation-1 rows or objects; supersession is the
 // generation-2 row's pointer to the generation-1 hour.
 func registerCollation(ctx context.Context, pool *pgxpool.Pool, store collation.R2Store, work []collation.HourWork, dryRun bool) (collationRegisterSummary, error) {
+	return registerCollationProfiled(ctx, pool, store, work, dryRun, false)
+}
+
+func registerCollationProfiled(ctx context.Context, pool *pgxpool.Pool, store collation.R2Store, work []collation.HourWork, dryRun, profile bool) (collationRegisterSummary, error) {
 	s := collationRegisterSummary{Hours: len(work), ByStatus: map[string]int{}}
 	for _, w := range work {
 		key := collation.ManifestKey(w.BatchID, w.HourID)
+		timing := func(phase string, start time.Time, outputs int) {
+			if profile {
+				log.Printf("collation register profile hour=%s phase=%s outputs=%d started_ns=%d elapsed_ns=%d",
+					w.HourID, phase, outputs, start.UnixNano(), time.Since(start).Nanoseconds())
+			}
+		}
 		var exists bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM recording_collation_hours WHERE hour_id=$1)`, w.HourID).Scan(&exists); err != nil {
+		started := time.Now()
+		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM recording_collation_hours WHERE hour_id=$1)`, w.HourID).Scan(&exists)
+		timing("db_exists", started, 0)
+		if err != nil {
 			return s, err
 		}
 		if exists {
 			s.Already++
 			continue
 		}
+		started = time.Now()
 		body, found, err := fetchCollationManifest(ctx, key, store.Client.Get, store.Exists)
+		timing("manifest_get", started, 0)
 		if err != nil {
 			return s, err
 		}
@@ -994,18 +1017,23 @@ func registerCollation(ctx context.Context, pool *pgxpool.Pool, store collation.
 		if m.HourID != w.HourID || m.SupersedesHourID != w.SupersedesHourID {
 			return s, fmt.Errorf("%s: manifest differs from worklist", key)
 		}
+		started = time.Now()
 		for _, o := range m.Outputs {
 			head, err := store.Client.Head(ctx, o.ObjectKey)
 			if err != nil || head.SizeBytes != o.SizeBytes {
 				return s, fmt.Errorf("%s part %d: R2 object missing or wrong size", key, o.Part)
 			}
 		}
+		timing("output_heads", started, len(m.Outputs))
 		s.ByStatus[m.Status]++
 		s.Outputs += len(m.Outputs)
 		if dryRun {
 			continue
 		}
-		if err := insertCollationHour(ctx, pool, w, m, key, body); err != nil {
+		started = time.Now()
+		err = insertCollationHour(ctx, pool, w, m, key, body)
+		timing("db_insert", started, len(m.Outputs))
+		if err != nil {
 			return s, fmt.Errorf("%s: %w", key, err)
 		}
 		s.Registered++

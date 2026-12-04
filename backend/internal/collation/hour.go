@@ -45,6 +45,8 @@ type Env struct {
 	CPU chan struct{}
 	// KeepScratch keeps each hour's downloaded sources (canary review only).
 	KeepScratch bool
+	// Profile emits metadata-only phase timings (no source keys or errors).
+	Profile bool
 	// Net bounds concurrent downloads across all hours.
 	Net chan struct{}
 	Now func() time.Time
@@ -122,6 +124,12 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 		log.Printf("collation stage hour=%s stage=%s secs=%.1f", w.HourID, name, time.Since(stageStart).Seconds())
 		stageStart = time.Now()
 	}
+	profile := func(phase string, started time.Time, clipID int64) {
+		if env.Profile {
+			log.Printf("collation profile hour=%s phase=%s clip_id=%d started_ns=%d elapsed_ns=%d",
+				w.HourID, phase, clipID, started.UnixNano(), time.Since(started).Nanoseconds())
+		}
+	}
 	// Download and probe every candidate.
 	locals := make([]LocalClip, len(clips))
 	var wg sync.WaitGroup
@@ -139,8 +147,10 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 				if err := acquire(ctx, env.Net); err != nil {
 					return err
 				}
+				started := time.Now()
 				size, sha, err := env.Store.Download(ctx, c, dst)
 				<-env.Net
+				profile("source_download", started, c.ClipID)
 				if err != nil {
 					return fmt.Errorf("download clip %d: %w", c.ClipID, err)
 				}
@@ -151,8 +161,10 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 				if err := acquire(ctx, env.CPU); err != nil {
 					return err
 				}
+				started = time.Now()
 				probe, err := ProbeFile(ctx, env.Tools, dst)
 				<-env.CPU
+				profile("source_probe", started, c.ClipID)
 				if err != nil {
 					return err
 				}
@@ -391,6 +403,8 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 		}
 	}
 
+	profile("local_build_verify", stageStart, 0)
+	publishStarted := time.Now()
 	outputs := make([]Output, len(done))
 	pubErrs := make([]error, len(done))
 	for p := range done {
@@ -424,6 +438,7 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 		return m, err
 	}
 	m.Outputs = outputs
+	profile("part_publish_verify", publishStarted, 0)
 	stage("build_verify_publish")
 	switch {
 	case len(outputs) > 0:
@@ -445,7 +460,10 @@ func ProcessHour(ctx context.Context, env Env, w HourWork) (HourManifest, error)
 	if err != nil {
 		return m, err
 	}
-	if err := env.Store.PutManifestIfAbsent(ctx, ManifestKey(w.BatchID, w.HourID), body); err != nil {
+	manifestStarted := time.Now()
+	err = env.Store.PutManifestIfAbsent(ctx, ManifestKey(w.BatchID, w.HourID), body)
+	profile("manifest_publish_verify", manifestStarted, 0)
+	if err != nil {
 		return m, err
 	}
 	return m, nil
