@@ -102,6 +102,16 @@ class RepairDiagnosticTests(unittest.TestCase):
                     rr.ctl_run('fixture','put',42,'--input','file')
             self.assertEqual(raised.exception.attempts,[{'intent_id':42,'attempt':1,'class':'ok'}])
 
+    def test_five_verification_attempts_not_six(self):
+        prefix="2026/12/03 19:00:00 repair_verify_attempt intent_id=42 check=1 "
+        stderr=prefix+"attempt=1 phase=head class=ok elapsed_ms=1\n"
+        stderr+="".join(prefix+f"attempt={i} phase=get class=timeout elapsed_ms=20000\n" for i in range(1,5))
+        stderr+=prefix+"attempt=5 phase=get class=ok elapsed_ms=8"
+        attempts=rr.verification_attempts_from_stderr(stderr)
+        self.assertEqual([a['attempt'] for a in attempts],[1,1,2,3,4,5])
+        with self.assertRaises(rr.RepairCommandError):
+            rr.verification_attempts_from_stderr(stderr+"\n"+prefix+"attempt=6 phase=get class=ok elapsed_ms=1")
+
     def test_child_timeout_above_go_budget(self):
         import subprocess
         self.assertGreater(rr.PUT_TIMEOUT_SECONDS,17*60)

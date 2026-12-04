@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -115,8 +116,10 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 	}{
 		{name: "transient HEAD then exact", headStatus: []int{503, 200}, wantHead: 2, wantGet: 1, ok: true},
 		{name: "transient GET then same pinned generation", getStatus: []int{503, 200}, wantHead: 1, wantGet: 2, ok: true},
-		{name: "HEAD exhausted", headStatus: []int{503, 503, 503}, wantHead: 3},
-		{name: "GET exhausted", getStatus: []int{503, 503, 503}, wantHead: 1, wantGet: 3},
+		{name: "stalled GET body then fresh connection exact", getStatus: []int{-1, 200}, wantHead: 1, wantGet: 2, ok: true},
+		{name: "HEAD exhausted", headStatus: []int{503, 503, 503, 503, 503}, wantHead: 5},
+		{name: "GET exhausted", getStatus: []int{503, 503, 503, 503, 503}, wantHead: 1, wantGet: 5},
+		{name: "fifth attempt succeeds", getStatus: []int{503, 503, 503, 503, 200}, wantHead: 1, wantGet: 5, ok: true},
 		{name: "present hash mismatch", body: "foreign!", wantHead: 1, wantGet: 1},
 		{name: "present size mismatch", body: "short", wantHead: 1},
 		{name: "GET 404 is not absent", getStatus: []int{404}, wantHead: 1, wantGet: 1},
@@ -129,6 +132,7 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var heads, gets, puts, foreign atomic.Int32
+			var connections sync.Map
 			statusAt := func(list []int, n int) int {
 				if n <= len(list) {
 					return list[n-1]
@@ -141,14 +145,17 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
+				if _, reused := connections.LoadOrStore(r.RemoteAddr, true); reused {
+					t.Error("verification reused a connection")
+				}
 				status := 200
 				switch r.Method {
 				case http.MethodHead:
 					status = statusAt(tc.headStatus, int(heads.Add(1)))
 				case http.MethodGet:
 					status = statusAt(tc.getStatus, int(gets.Add(1)))
-					if r.Header.Get("If-Match") != `"pinned"` {
-						t.Error("GET lost exact ETag pin")
+					if r.Header.Get("If-Match") != `"pinned"` || r.URL.Query().Get("versionId") != "fixture-version" {
+						t.Error("GET lost exact ETag/version pin")
 					}
 				case http.MethodPut:
 					puts.Add(1)
@@ -163,6 +170,21 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 					http.Redirect(w, r, "/stoarama/foreign", http.StatusTemporaryRedirect)
 					return
 				}
+				if status == -1 {
+					// A successful response with a stalled body reproduces the
+					// real readback timeout. Only the next fresh GET may pass.
+					w.Header().Set("ETag", `"pinned"`)
+					w.Header().Set("Content-Length", "8")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "re")
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-time.After(repairReadbackTimeout + 5*time.Second):
+						t.Error("stalled request outlived its deadline")
+					}
+					return
+				}
 				if status != 200 {
 					w.WriteHeader(status)
 					return
@@ -172,6 +194,7 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 					body = "repaired"
 				}
 				w.Header().Set("ETag", `"pinned"`)
+				w.Header().Set("x-amz-version-id", "fixture-version")
 				w.Header().Set("Content-Length", fmt.Sprint(len(body)))
 				if r.Method == http.MethodGet {
 					_, _ = io.WriteString(w, body)
@@ -199,6 +222,11 @@ func TestExactRepairVerificationReadRetries(t *testing.T) {
 						t.Fatalf("unexpected verification diagnostic %q", lines[i])
 					}
 				}
+			}
+			if tc.name == "stalled GET body then fresh connection exact" &&
+				(!strings.Contains(diagnostics.String(), "attempt=1 phase=get class=timeout") ||
+					!strings.Contains(diagnostics.String(), "attempt=2 phase=get class=ok")) {
+				t.Fatalf("missing stalled-read diagnostics: %q", diagnostics.String())
 			}
 			if (err == nil) != tc.ok || absent != tc.absent {
 				t.Fatal("unexpected verification", absent, err)
@@ -236,7 +264,8 @@ func TestExactRepairVerificationClasses(t *testing.T) {
 			t.Fatalf("class %s want %s retry %t", got, tc.want, tc.retry)
 		}
 	}
-	if repairVerifyAttempts != 3 || repairVerifyBudget > 5*time.Minute {
-		t.Fatal("verification budget is not bounded")
+	if repairVerifyAttempts != 5 || repairReadbackTimeout != 20*time.Second ||
+		repairVerifyBudget != 273*time.Second || RepairRecoveryPutBudget != 16*time.Minute {
+		t.Fatal("verification attempt or deadline contract changed")
 	}
 }
