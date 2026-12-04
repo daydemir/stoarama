@@ -195,6 +195,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	exec("INSERT INTO repair_recovery_closed DEFAULT VALUES")
 
 	keys := []string{"joined/nightly-collation-v2/objects/a.mp4", "joined/nightly-collation-v2/objects/b.mp4"}
+	opened := time.Now()
 	check := func(want string) {
 		t.Helper()
 		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -202,7 +203,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(context.Background())
-		err = r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, keys)
+		err = r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, opened, keys)
 		if want == "" {
 			if err != nil {
 				t.Fatal("drained exact fence refused:", err)
@@ -211,7 +212,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 			t.Fatalf("guard wanted %q, got %v", want, err)
 		}
 	}
-	const notDrained = "writer fence missing or writers not drained"
+	const notDrained = "writer fence missing, newer than this run, or writers not drained"
 
 	check(notDrained) // no fence: an unfenced bucket never admits a DELETE
 	exec(`INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256,activated_at,drain_not_before)
@@ -220,6 +221,10 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	exec("UPDATE r2_retirement_writer_fences SET endpoint_sha256=$1,drain_not_before=now()+interval '1 day'", endpoint)
 	check(notDrained) // drain window still open
 	exec("UPDATE r2_retirement_writer_fences SET drain_not_before=now()-interval '2 days'")
+	check("")
+	exec("UPDATE r2_retirement_writer_fences SET activated_at=now()")
+	check(notDrained) // re-fenced after this run's identity checks began
+	exec("UPDATE r2_retirement_writer_fences SET activated_at=now()-interval '9 days'")
 	check("")
 	exec("INSERT INTO r2_retirement_writer_operations(bucket) VALUES('stoarama')")
 	check(notDrained) // an open writer intent
@@ -311,7 +316,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wire.Rollback(context.Background())
-	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", endpoint, keys); err != nil {
+	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", endpoint, opened, keys); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{

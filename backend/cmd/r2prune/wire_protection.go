@@ -22,15 +22,16 @@ type wireDeleteGuard func(context.Context, string, []string, func(context.Contex
 
 const wireDeleteTimeout = 30 * time.Second
 
-// r2PruneLiveWireGuard binds the guard to the endpoint the store sends to, so
-// only the exact bucket+endpoint writer fence admits its DELETEs.
-func r2PruneLiveWireGuard(endpointSHA string) wireDeleteGuard {
+// r2PruneLiveWireGuard binds the guard to the endpoint the store sends to and
+// to the moment the store opened, before any identity HEAD: only an exact
+// bucket+endpoint fence active since then admits its DELETEs.
+func r2PruneLiveWireGuard(endpointSHA string, opened time.Time) wireDeleteGuard {
 	return func(ctx context.Context, bucket string, keys []string, send func(context.Context) error) error {
-		return r2PruneLiveWire(ctx, bucket, endpointSHA, keys, send)
+		return r2PruneLiveWire(ctx, bucket, endpointSHA, opened, keys, send)
 	}
 }
 
-func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, keys []string, send func(context.Context) error) error {
+func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string, send func(context.Context) error) error {
 	// Only the existing same-host PG* environment, never a DSN argument or
 	// fallback DB. Missing configuration is a refusal, not a legacy route.
 	if os.Getenv("PGHOST") == "" || os.Getenv("PGDATABASE") == "" || os.Getenv("PGUSER") == "" {
@@ -50,7 +51,7 @@ func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, keys []str
 		return errors.New("direct R2 delete survivor transaction unavailable")
 	}
 	defer tx.Rollback(context.Background())
-	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, keys); err != nil {
+	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, opened, keys); err != nil {
 		return err
 	}
 	// The exclusive writer-transition lock is held until this one no-retry
@@ -58,7 +59,7 @@ func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, keys []str
 	return send(ctx)
 }
 
-func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA string, keys []string) error {
+func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA string, opened time.Time, keys []string) error {
 	// The wire phase holds the protection epoch row shared, first, as 0201
 	// requires: delivery holds and protection metadata lock it FOR UPDATE.
 	var one int
@@ -80,9 +81,12 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	}
 	// Under that lock the exact bucket+endpoint fence must be active and every
 	// writer drained (0298). No fence, another endpoint or a live writer refuses.
+	// The fence must also predate this run's identity checks, so no writer
+	// was admitted between those HEADs and this DELETE.
 	var blocked bool
-	if err := tx.QueryRow(ctx, "SELECT r2_retirement_writes_blocked($1,$2)", bucket, endpointSHA).Scan(&blocked); err != nil || !blocked {
-		return errors.New("direct R2 delete blocked: exact R2 writer fence missing or writers not drained")
+	if err := tx.QueryRow(ctx, `SELECT r2_retirement_writes_blocked($1,$2) AND EXISTS(SELECT 1 FROM r2_retirement_writer_fences
+ WHERE bucket=$1 AND endpoint_sha256=$2 AND activated_at<$3)`, bucket, endpointSHA, opened).Scan(&blocked); err != nil || !blocked {
+		return errors.New("direct R2 delete blocked: exact R2 writer fence missing, newer than this run, or writers not drained")
 	}
 	// Confirm this database is the one with the exact, closed reviewed repair
 	// scope already required by the existing export. Do not accept an empty

@@ -159,7 +159,7 @@ func storeFromEnv() (store, error) {
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
-	return store{s3: client, bucket: bucket, wireGuard: r2PruneLiveWireGuard(r2.EndpointSHA256(endpoint))}, nil
+	return store{s3: client, bucket: bucket, wireGuard: r2PruneLiveWireGuard(r2.EndpointSHA256(endpoint), time.Now())}, nil
 }
 
 // noRedirectClient refuses to follow a redirect and turns any 3xx into an
