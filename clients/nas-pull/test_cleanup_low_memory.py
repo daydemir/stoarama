@@ -148,7 +148,7 @@ class LowMemoryReleaseTests(unittest.TestCase):
             watchdog = pull.StitchStop(self.cfg, stop)
             self.assertFalse(watchdog.is_set())
             # Use the actual fast-copy guard, before any remote or filesystem work.
-            guard = pull.R2FastCopyGuard(self.cfg, None, stop, time.monotonic()+60, None)
+            guard = pull.R2FastCopyGuard(self.cfg, None, stop, time.monotonic()+60, None, leased=True)
             with pull.R2_COPY_TELEMETRY.copy_activity(), self.assertRaises(pull.R2CopyHold):
                 guard.check()
             self.assertTrue(watchdog.is_set())

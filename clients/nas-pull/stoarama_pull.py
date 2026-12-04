@@ -53260,7 +53260,7 @@ def stitch_hold_task(cfg, inventory, task, reason):
     recorded. No readiness/cleanup-plan path runs.
     """
     reason = reason or "task data unavailable"
-    reason = reason.encode("utf-8")[:1000].decode("utf-8", "ignore")
+    reason = reason.encode("utf-8",errors="replace")[:1000].decode("utf-8", "ignore")
     seam_reason = reason.encode("utf-8")[:200].decode("utf-8", "ignore")
     result = dict(policy=STITCH_POLICY, lease_token=task["lease_token"], plan_sha256=task["plan_sha256"],
                   outputs=[], repairs=[], left_out=[c["source_id"] for c in task["plan"]["clips"]],
@@ -56894,13 +56894,14 @@ class R2FastCopyRestart(R2CopyHold):
 
 
 class R2FastCopyGuard(R2CopyGuard):
-    def __init__(self, cfg, runtime, stop, deadline, cut):
+    def __init__(self, cfg, runtime, stop, deadline, cut, *, leased):
         self.cfg, self.runtime, self.stop, self.deadline, self.cut = cfg, runtime, stop, deadline, cut
+        self.leased = leased
         self.checked = 0.0
 
     def check(self):
         now = time.monotonic()
-        if self.stop.is_set() or copy_yield_to_stitch() or now >= self.deadline:
+        if self.stop.is_set() or (copy_yield_to_stitch() if self.leased else STITCH_ACTIVE.is_set()) or now >= self.deadline:
             raise R2CopyHold("copy stopped or lease expired")
         if now - self.checked >= 2:
             # The object already owns its reservation. Check actual disk and
@@ -57029,7 +57030,7 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
     with inventory.lock:
         rows = inventory.db.execute("SELECT item_id,relative_path,partial_name,partial_identity FROM r2_fast_copy_resume "
                                     "WHERE kept_at<?", (time.time() - R2_FAST_COPY_RESUME_DAYS * 86400,)).fetchall()
-    guard = R2FastCopyGuard(cfg, runtime, stop, math.inf, threading.Event())
+    guard = R2FastCopyGuard(cfg, runtime, stop, math.inf, threading.Event(), leased=False)
     for item_id, relative, partial, raw_identity in rows:
         identity = r2_fast_copy_saved_identity(raw_identity)
         if (identity is None or not isinstance(relative, str)
@@ -57226,7 +57227,7 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
 def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, reread):
     item = task["item"]
     verify_only = r2_copy_work_mode(task) is R2CopyWorkMode.VERIFY_EXISTING
-    guard = R2FastCopyGuard(cfg, runtime, stop, deadline, cut)
+    guard = R2FastCopyGuard(cfg, runtime, stop, deadline, cut, leased=True)
     timings = {"id": task["id"], "size_bytes": item["size_bytes"]}
     started = time.monotonic()
     try:

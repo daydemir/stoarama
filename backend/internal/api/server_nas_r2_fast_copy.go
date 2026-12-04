@@ -61,6 +61,16 @@ type nasR2FastCopyCandidate struct {
 var nasR2FastCopyEligible = `q.connection_id=$1 AND q.kind='raw' AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` AND
  (q.state IN ('pending','leased') OR ($2 AND control.enabled AND q.state IN ('refresh_pending','refresh_leased')))`
 
+// Match the raw and typed delivery kinds of the fast-copy grant. Native
+// verification uses this same predicate to defer to eligible queued work.
+func nasR2FastCopyEligibleForVersion(version string) string {
+	kinds := nasR2DeliveryLeaseKinds(version)
+	if len(kinds) == 0 {
+		return nasR2FastCopyEligible
+	}
+	return strings.Replace(nasR2FastCopyEligible, "q.kind='raw'", "(q.kind='raw' OR (q.kind IN ("+nasR2CopyKindList(kinds)+") AND q.work_mode='copy'))", 1)
+}
+
 // A discarded capability returns its item to the queue; only a fresh lease may grant another GET.
 const nasR2FastCopyRelease = `UPDATE nas_r2_copy_items SET state=CASE WHEN work_mode='copy' THEN 'pending' ELSE 'refresh_pending' END,
  lease_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE `
@@ -86,7 +96,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		return
 	}
 	version, _ := nasRequestWorkVersion(r, nasConnectionCopy)
-	eligible := nasR2FastCopyEligible
+	eligible := nasR2FastCopyEligibleForVersion(version)
 	sourceJoin := "LEFT JOIN recording_clips c ON c.id=q.source_id"
 	etagSQL := "coalesce(c.etag,'')"
 	versionSQL := "''::text"
@@ -95,7 +105,6 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin + ` WHERE ` + eligible + rawOrder
 	kinds := nasR2DeliveryLeaseKinds(version)
 	if len(kinds) > 0 {
-		eligible = strings.Replace(eligible, "q.kind='raw'", "(q.kind='raw' OR (q.kind IN ("+nasR2CopyKindList(kinds)+") AND q.work_mode='copy'))", 1)
 		sourceJoin = "LEFT JOIN recording_clips c ON q.kind='raw' AND c.id=q.source_id LEFT JOIN recording_joined_artifacts a ON q.kind='joined' AND a.id=q.source_id" +
 			" LEFT JOIN delivery_keep_holds h ON q.kind='served' AND h.bucket=q.item->>'bucket' AND h.object_key=q.item->>'object_key'"
 		etagSQL = "coalesce(c.etag,a.etag,h.etag,'')"
