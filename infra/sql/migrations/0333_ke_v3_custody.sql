@@ -128,8 +128,8 @@ $$;
 
 -- The keys anything on the NAS names, in any state, load or date: a conservative superset of every route by which
 -- a NAS deletion could rely on the R2 object. An unknown dependency is a dependency. Set-based: one pass per batch.
--- Two by the NAS owner's ruling (Dec 4) count only while active: copy items not yet verified (a verified historical
--- copy is no R2 survival proof) and restore requests pending or leased.
+-- Two by the NAS owner's ruling (Dec 4) count only while active, as #797 counts them: copy items not verified or with
+-- a blocked reason (a verified historical copy is no R2 survival proof) and restore requests pending or leased.
 CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE sql STABLE AS $$
  WITH held AS MATERIALIZED (
   SELECT clip_id FROM nas_cleanup_ke_source_scope UNION SELECT clip_id FROM nas_cleanup_gss_source_holds
@@ -154,7 +154,7 @@ CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE
  UNION SELECT i.item ->> 'object_key' FROM nas_cleanup_items i WHERE i.item ->> 'object_key' = ANY(keys)
  UNION SELECT e ->> 'object_key' FROM nas_cleanup_plans p CROSS JOIN LATERAL jsonb_array_elements(p.manifest) e
    WHERE e ->> 'object_key' = ANY(keys)
- UNION SELECT i.item ->> 'object_key' FROM nas_r2_copy_items i WHERE i.state <> 'verified'
+ UNION SELECT i.item ->> 'object_key' FROM nas_r2_copy_items i WHERE (i.state <> 'verified' OR i.blocked_reason <> '')
    AND i.item ->> 'bucket' = 'stoarama' AND i.item ->> 'object_key' = ANY(keys)
  UNION SELECT x.object_key FROM nas_restore_requests x WHERE x.state IN ('pending', 'leased') AND x.object_key = ANY(keys)
  UNION SELECT x.source_object_key FROM nas_restore_requests x WHERE x.state IN ('pending', 'leased') AND x.source_object_key = ANY(keys)
@@ -238,12 +238,15 @@ BEGIN
  RETURN true;
 END $$;
 
--- A NAS day plan's admission and control take the same day-lane lock the permits and receipts take, so no plan can be
--- created, enabled or changed while a KE V3 wire batch holds the lane (NAS owner, Dec 4). Day plans are connection
--- 13's; the lock waits, it never refuses.
+-- A NAS day plan's admission, control and close take the GSS roster lock shared and then the same day-lane lock the
+-- permits and receipts take, first in their transaction (cleanupDayPlanLock), so no plan can be created, enabled,
+-- paused or closed while a KE V3 wire batch holds the lane (NAS owner, Dec 4). This trigger only proves the writer
+-- already holds the lane: it never waits, so a writer that skipped the lock fails at once instead of inverting.
 CREATE FUNCTION ke_v3_day_plan_lane() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- PERFORM pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), NEW.connection_id::int);
+ IF NOT pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), NEW.connection_id::int) THEN
+  RAISE EXCEPTION 'NAS day plan writes take the day lane first' USING ERRCODE = '55P03';
+ END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER ke_v3_day_plan_lane BEFORE INSERT OR UPDATE ON nas_cleanup_day_plans

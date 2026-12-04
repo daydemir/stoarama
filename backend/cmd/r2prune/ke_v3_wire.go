@@ -44,7 +44,13 @@ func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, 
 	inner.wireGuard = func(ctx context.Context, bucket string, keys []string, send func(context.Context) error) error {
 		return r2PruneLiveWireWith(ctx, bucket, s.endpointSHA, s.opened, keys, func(ctx context.Context, tx pgx.Tx) error {
 			return s.admit(ctx, tx, keys, &marked)
-		}, send)
+		}, func(ctx context.Context) error {
+			// The gate's age is checked once more at the send: a batch whose gate ages out after its attempt is held.
+			if err := keV3Fresh(s.gate, s.maxAge); err != nil {
+				return err
+			}
+			return send(ctx)
+		})
 	}
 	deleted, failed, err := inner.DeleteObjects(ctx, keys)
 	if !marked {
@@ -166,7 +172,9 @@ func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]stri
 	for i := range runs {
 		runs[i] = s.run
 	}
-	return held, keV3Absent(ctx, conn, absent, runs, s.endpointSHA)
+	return held, pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return keV3Absent(ctx, tx, absent, runs, s.endpointSHA)
+	})
 }
 
 // headExact is one no-retry HEAD and the exact status it answered: 200 with the object's size, ETag and version id,
