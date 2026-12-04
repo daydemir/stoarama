@@ -22,3 +22,6 @@ COPY (SELECT 'owner_keep_key',repaired_key FROM repair_recovery_scope WHERE buck
 COPY (SELECT 'owner_keep_scope',repair_recovery_manifest_pin()||':'||count(*)::text FROM repair_recovery_scope WHERE bucket='stoarama'
  HAVING count(*)=5037 AND EXISTS(SELECT 1 FROM repair_recovery_closed)
  AND NOT EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL AND completed_at IS NULL)) TO STDOUT;
+
+-- Existing permanent R2 survivor reservations hold independently of all policy picks.
+COPY (SELECT 'r2_survivor_key',location FROM storage_survivor_reservations WHERE store='r2' AND bucket='stoarama' ORDER BY location COLLATE "C") TO STDOUT;

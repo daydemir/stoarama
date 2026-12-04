@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Keep Everything stitched survivors for the NAS day lane (0286).
+// Keep Everything typed survivors for the NAS day lane (0286, 0320).
 //
 // Owner (Deniz): "Locked single copy"; "keep everything stitched (on r2)";
 // "stitched copy is enough". Chief of staff (Mooney): "a KE NAS raw outside
@@ -23,8 +23,10 @@ import (
 //
 // A KE day unit is admissible only when every NAS-present clip of its day is
 // covered by at least one output of the latest completed survivor load
-// (stoaramactl nas-ke-survivors load), and every covering output HEADs exactly
-// 200 at its recorded size and, when that etag is a single-part MD5, its etag.
+// (stoaramactl nas-ke-survivors load), or, for an ordinary outside-window
+// unit only, a separately approved permanent exact raw reservation. Every
+// covering object HEADs exactly 200 at its recorded size and, when that etag
+// is a single-part MD5, its etag. Raw always requires a single-part ETag.
 // This file is the only R2 authority: cleanupDayKEVerdicts HEADs each covering
 // output through the delete-authority client, which never follows a redirect
 // and never retries. Every failure - a 404, a 3xx, a 5xx, a timeout, a
@@ -35,7 +37,7 @@ import (
 
 // nasCleanupKECoverBlock is the refusal for a clip the latest survivor load
 // does not cover.
-const nasCleanupKECoverBlock = "Keep Everything clip has no loaded stitched survivor"
+const nasCleanupKECoverBlock = "Keep Everything clip has no loaded stitched survivor or approved exact raw survivor"
 
 // The verdicts one clip's KE check records. Only present releases a clip; every
 // other verdict (and every error) holds it. The comparison is the day lane's
@@ -55,17 +57,30 @@ const (
 // a KE check of the same unit at the same phase write their receipts under the
 // same plan, unit and phase. An empty Phase writes no receipt (a read-only
 // pre-filter, which is not delete authority).
-type cleanupDayKEProof = cleanupDayGSSProof
-
-// cleanupDayKEOutput is one stitched output of the latest completed survivor
-// load that covers a clip, at the load's key, size and (single-part MD5) etag.
-type cleanupDayKEOutput struct {
-	OutputID  int64
-	Key       string
-	SizeBytes int64
-	ETag      string
-	SHA256    string
+type cleanupDayKEProof struct {
+	Phase          string
+	PlanID, UnitID int64
+	Attempt        int
+	// Raw reservations never widen the swap lane. The actual checked unit
+	// also binds the reservation to its approved local date.
+	StitchedOnly bool
+	LocalDate    string
 }
+
+// cleanupDayKEOutput is one typed survivor: a stitched output of the latest
+// completed load, or an exact permanently reserved raw. Raw never pretends to
+// be a stitched output ID.
+type cleanupDayKEOutput struct {
+	OutputID               int64
+	RawReservationID       *int64
+	Key                    string
+	SizeBytes              int64
+	ETag                   string
+	SHA256                 string
+	Bucket, EndpointSHA256 string
+}
+
+func (o cleanupDayKEOutput) raw() bool { return o.RawReservationID != nil }
 
 // cleanupDayKEVerdict is the outcome of one covering output's live R2 check,
 // exactly as it is receipted. An uncovered verdict names no output: the clip
@@ -83,15 +98,22 @@ type cleanupDayKEVerdict struct {
 func (v cleanupDayKEVerdict) held() bool { return v.Verdict != cleanupDayKEPresent }
 
 // cleanupDayKESources reads, per clip, the stitched outputs of the latest
-// completed survivor load that cover it. No rows mean the clip is not covered:
+// completed survivor load, or an approved raw if no stitched cover exists.
+// No rows mean the clip is not covered:
 // unknown is not proof, so the clip stays.
-func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64) (map[int64][]cleanupDayKEOutput, error) {
+func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64, proof cleanupDayKEProof) (map[int64][]cleanupDayKEOutput, error) {
 	if len(clips) == 0 {
 		return nil, nil
 	}
-	rows, err := q.Query(ctx, `SELECT clip_id,output_id,object_key,size_bytes,etag,sha256
- FROM nas_cleanup_ke_survivor_covers($1::bigint[])
- ORDER BY clip_id,object_key`, clips)
+	// Keep 0319's same-statement batched scope validation for stitched
+	// covers. A scoped hold may never fall back to a raw reservation.
+	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text
+ FROM nas_cleanup_ke_survivor_covers($1::bigint[]) s
+ UNION ALL
+ SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256
+ FROM unnest($1::bigint[]) c(clip) CROSS JOIN LATERAL nas_cleanup_ke_raw_cover(c.clip) s
+ WHERE NOT $2 AND ($3='' OR s.local_date::text=$3)
+ ORDER BY 1,3`, clips, proof.StitchedOnly, proof.LocalDate)
 	if err != nil {
 		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 	}
@@ -100,7 +122,7 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	for rows.Next() {
 		var clip int64
 		var o cleanupDayKEOutput
-		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256); err != nil {
+		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256); err != nil {
 			return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 		}
 		out[clip] = append(out[clip], o)
@@ -117,8 +139,8 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 // its own output, never a failure of the check, so one unreachable key cannot
 // hide the rest. Each HEAD is the delete-authority read: it never follows a
 // redirect, and a 3xx is an error verdict.
-func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64) ([]cleanupDayKEVerdict, error) {
-	sources, err := cleanupDayKESources(ctx, q, clips)
+func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64, proof cleanupDayKEProof) ([]cleanupDayKEVerdict, error) {
+	sources, err := cleanupDayKESources(ctx, q, clips, proof)
 	if err != nil {
 		return nil, err
 	}
@@ -126,11 +148,14 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 		status int
 		size   int64
 		etag   string
+		sha256 string
 	}
 	keys := map[string]bool{}
 	for _, outputs := range sources {
 		for _, o := range outputs {
-			keys[o.Key] = true
+			if !o.raw() || store != nil && o.Bucket == store.Bucket() && o.EndpointSHA256 == store.EndpointSHA256() {
+				keys[o.Key] = true
+			}
 		}
 	}
 	heads := map[string]head{}
@@ -144,7 +169,7 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 			key := key
 			group.Go(func() error {
 				answer, err := store.HeadRefusingRedirect(groupCtx, key)
-				h := head{status: cleanupDayHeadStatus(err), etag: strings.Trim(answer.ETag, `"`)}
+				h := head{status: cleanupDayHeadStatus(err), etag: strings.Trim(answer.ETag, `"`), sha256: answer.SHA256Metadata}
 				if err == nil {
 					h.size = answer.SizeBytes
 				}
@@ -168,13 +193,20 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 			// No store, an unanswered key (its HEAD timed out) or a transport
 			// failure is an error: the clip stays held.
 			h, ok := heads[o.Key]
-			if !ok {
+			if !ok || o.raw() && (store == nil || o.Bucket != store.Bucket() || o.EndpointSHA256 != store.EndpointSHA256()) {
 				v.Verdict = cleanupDayKEError
 				verdicts = append(verdicts, v)
 				continue
 			}
 			v.HeadStatus, v.HeadSize, v.HeadETag = h.status, h.size, h.etag
 			v.Verdict = cleanupDayVerdictOf(o.SizeBytes, o.ETag, h.status, h.size, h.etag)
+			if o.raw() && v.Verdict == cleanupDayKEPresent {
+				if h.etag != o.ETag {
+					v.Verdict = cleanupDayKEETag
+				} else if h.sha256 != "" && !strings.EqualFold(h.sha256, o.SHA256) {
+					v.Verdict = cleanupDayKEError
+				}
+			}
 			verdicts = append(verdicts, v)
 		}
 	}
@@ -182,11 +214,11 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 }
 
 // cleanupDayKEHeld is the server's authoritative check for one KE unit: the
-// clips it would delete that have no live stitched survivor, and the receipts
+// clips it would delete that have no live qualifying survivor, and the receipts
 // of the check. One held clip refuses the whole unit. An error holds, never
 // releases.
 func cleanupDayKEHeld(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64, proof cleanupDayKEProof) (held []int64, unanswered bool, err error) {
-	verdicts, err := cleanupDayKEVerdicts(ctx, q, store, clips)
+	verdicts, err := cleanupDayKEVerdicts(ctx, q, store, clips, proof)
 	if err != nil {
 		return nil, false, err
 	}
@@ -224,6 +256,8 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 		unitID = &proof.UnitID
 	}
 	outputs := make([]int64, len(verdicts))
+	rawReservations := make([]*int64, len(verdicts))
+	kinds := make([]string, len(verdicts))
 	keys := make([]string, len(verdicts))
 	clips := make([]int64, len(verdicts))
 	sizes := make([]int64, len(verdicts))
@@ -235,14 +269,18 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 	outcomes := make([]string, len(verdicts))
 	for i, v := range verdicts {
 		outputs[i], keys[i], clips[i] = v.Output.OutputID, v.Output.Key, v.Clip
+		rawReservations[i], kinds[i] = v.Output.RawReservationID, "stitched"
+		if v.Output.raw() {
+			kinds[i] = "raw"
+		}
 		sizes[i], etags[i] = v.Output.SizeBytes, v.Output.ETag
 		statuses[i], headSizes[i], headETags[i] = int32(v.HeadStatus), v.HeadSize, strings.Trim(v.HeadETag, `"`)
 		phases[i], outcomes[i] = proof.Phase, v.Verdict
 	}
 	if _, err := q.Exec(ctx, `INSERT INTO nas_cleanup_ke_receipts(phase,plan_id,unit_id,output_id,object_key,clip_id,
- expected_size,expected_etag,head_status,head_size,head_etag,verdict)
- SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[])
-  x(p,o,k,c,s,e,st,hs,he,v)`, planID, unitID, phases, outputs, keys, clips, sizes, etags, statuses, headSizes, headETags, outcomes); err != nil {
+ expected_size,expected_etag,head_status,head_size,head_etag,verdict,evidence_kind,raw_reservation_id,raw_permit_attempt)
+ SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v,kind,raw,CASE WHEN kind='raw' AND p='permit' THEN $15::integer END FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[],$13::text[],$14::bigint[])
+  x(p,o,k,c,s,e,st,hs,he,v,kind,raw)`, planID, unitID, phases, outputs, keys, clips, sizes, etags, statuses, headSizes, headETags, outcomes, kinds, rawReservations, proof.Attempt); err != nil {
 		return fmt.Errorf("Keep Everything day receipt failed: %w", err)
 	}
 	return nil
@@ -276,13 +314,14 @@ func cleanupDayBest14(ctx context.Context, q cleanupDayQuerier, stream int64, da
 }
 
 // handleServiceNASCleanupDayKEHeld is the read-only KE pre-filter the preparer
-// and the runner plan with: for these clips, which have no live stitched
+// and the runner plan with: for these clips, which have no live qualifying
 // survivor in R2. It applies the same live HEAD proof the server itself uses,
 // writes no receipt (it is not delete authority), and never refuses a unit the
 // server would release, so neither caller plans work the server will refuse.
 func (s *Server) handleServiceNASCleanupDayKEHeld(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Clips []int64 `json:"clips"`
+		Clips        []int64 `json:"clips"`
+		StitchedOnly bool    `json:"stitched_only"`
 	}
 	if util.DecodeJSON(r, &req) != nil || len(req.Clips) < 1 || len(req.Clips) > nasCleanupDayGSSHeldMaxClips {
 		util.WriteError(w, 400, "1 to 100000 distinct clips required")
@@ -296,7 +335,7 @@ func (s *Server) handleServiceNASCleanupDayKEHeld(w http.ResponseWriter, r *http
 		}
 		seen[clip] = true
 	}
-	verdicts, err := cleanupDayKEVerdicts(r.Context(), s.pool, s.r2, req.Clips)
+	verdicts, err := cleanupDayKEVerdicts(r.Context(), s.pool, s.r2, req.Clips, cleanupDayKEProof{StitchedOnly: req.StitchedOnly})
 	if err != nil {
 		util.WriteError(w, 500, err.Error())
 		return

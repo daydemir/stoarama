@@ -70,6 +70,12 @@ const nasKESurvivorsUsage = `usage:
       and rollback is a copy with no protected primary, so it is refused. Any
       mismatch refuses the whole load and nothing commits. Additive; it never
       releases a hold.
+  stoaramactl nas-ke-survivors raw --survivors FILE --expected-sha256 SHA --k KEYS.TSV.GZ --expected-k-sha256 SHA
+      Read-only full SHA readback and exact HEAD proof for an approved raw candidate batch.
+      At most 256 clips / 16 GiB. Each row names exact clip_id, recording_id, stream_id,
+      relative_path, local_date, bucket, object_key, size_bytes, sha256 and single-part etag.
+      Output is candidate proof only, not a day eligibility/permit. Separate owner approval
+      and --apply --expected-proof-sha256 SHA are needed to install permanent reservations.
   stoaramactl nas-ke-survivors status [--json]`
 
 // K sources that name a protected primary: the served generation, a rollback,
@@ -670,6 +676,8 @@ func runNASKESurvivors(ctx context.Context, cfg config.Config, args []string) {
 		log.Fatal(nasKESurvivorsUsage)
 	}
 	switch args[0] {
+	case "raw":
+		runNASKERawSurvivors(ctx, cfg, args[1:])
 	case "load":
 		fs := flag.NewFlagSet("nas-ke-survivors load", flag.ExitOnError)
 		survivors := fs.String("survivors", "", "JSONL of Keep Everything stitched survivors")

@@ -74,12 +74,23 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 	for i, k := range keys {
 		ids[i] = types.ObjectIdentifier{Key: aws.String(k)}
 	}
-	out, err := s.s3.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(s.bucket),
-		Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(false)}}, func(o *s3.Options) {
-		o.Retryer = noRetry()
+	if s.wireGuard == nil {
+		return nil, nil, errors.New("direct R2 delete requires live survivor admission")
+	}
+	var out *s3.DeleteObjectsOutput
+	err := s.wireGuard(ctx, s.bucket, keys, func(wireCtx context.Context) error {
+		var err error
+		out, err = s.s3.DeleteObjects(wireCtx, &s3.DeleteObjectsInput{Bucket: aws.String(s.bucket),
+			Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(false)}}, func(o *s3.Options) {
+			o.Retryer = noRetry()
+		})
+		return err
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	if out == nil {
+		return nil, nil, errors.New("direct R2 delete returned no wire result")
 	}
 	// A 200 is the only answer that means the batch may have happened. Anything
 	// else is reported as a failure for every key, never read from an empty body.
@@ -151,6 +162,9 @@ const (
 var newObjectStore = func(proof repairScopeProof) (objectStore, error) {
 	if err := proof.permits(nil); err != nil {
 		return nil, err
+	}
+	if os.Getenv("PGHOST") == "" || os.Getenv("PGDATABASE") == "" || os.Getenv("PGUSER") == "" {
+		return nil, errors.New("direct R2 delete requires existing PG environment for live survivor admission")
 	}
 	st, err := storeFromEnv()
 	st.repairProof = proof

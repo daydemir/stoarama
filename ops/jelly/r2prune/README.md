@@ -224,3 +224,69 @@ STOARAMA_TEST_DATABASE_URL=... /usr/bin/python3 -I ops/jelly/r2prune/test_cycle.
 
 With a test database it also checks the chunked vetoes equal the old JSON-literal
 statement on a stub catalog, and that chunks read one snapshot.
+
+### Permanent KE raw custody and the remaining wire boundary (0320)
+
+An ordinary outside-keep-20 KE names-mode NAS day may use an approved exact
+raw R2 survivor only when no registered stitched cover is loaded for that
+clip. The existing `storage_survivor_reservations` is the permanent custody
+record: the new explicit KE raw purpose does not turn an old generic
+reservation into a day approval. It binds the precise catalogue clip, local
+day/path, fresh NAS verified SHA, bucket/endpoint, exact key, size, SHA and
+single-part ETag to the approved roster and K digests. All existing day holds,
+current window/guard, Best-14, complete day coverage, name/size and pilot gates
+still apply. Swaps and the explicit 0319 source-hold scope remain
+stitched-only; even a preexisting raw reservation cannot substitute for
+a missing or failing scoped stitched proof.
+
+The remaining supported S3 batch-delete call now takes a live, same-host PG
+connection using existing PG* environment variables, verifies the exact
+reviewed repair scope in that primary database, and invokes the existing
+writer and exact-key survivor guards under their transaction locks through
+the bounded wire call. Missing/unreachable/wrong DB, the active writer fence,
+a protected key, or busy admission blocks the whole batch. A stale offline
+export cannot authorize the wire. Both read-only protection exports also
+classify all permanent R2 survivor reservations independent of KE flags or
+picks. Existing ledger and writer guards are unchanged; the previously
+retired single-object/delete/stitch methods stay retired.
+
+**No R2 deletion thaw is authorized.** The active writer fence must have
+drained before a raw reservation can be inserted and the existing reservation
+guard prevents its release thereafter. While the fence exists (as it does for
+the repair recovery), the only supported wire delete route refuses every
+batch, even unrelated keys. Any future R2 deletion needs a separately reviewed
+change that preserves the permanent dependencies; this PR cannot thaw R2. The repo cannot fence an arbitrary
+external provider credential, an older installed binary or a removed external
+xdel script. Before the first live use, independently prove those stay
+disabled/drained; never restore the frozen pending-xdel path, or route any
+future authorized wire deletion around the central guarded boundary. A
+future separately approved raw-to-stitched replacement must keep continuous
+custody and prove the registered replacement's exact live bytes before any
+reservation reconciliation. This change has no release operation.
+
+Review an exact JSONL batch using (no apply, no writes, no media saved):
+
+```sh
+stoaramactl nas-ke-survivors raw --survivors RAW.jsonl --expected-sha256 REVIEWED_SHA \
+  --k keys.tsv.gz --expected-k-sha256 REVIEWED_K_SHA
+```
+
+One row is `{"clip_id":N,"recording_id":N,"stream_id":N,"relative_path":"...",
+"local_date":"YYYY-MM-DD","bucket":"stoarama","object_key":"managed/...",
+"size_bytes":N,"sha256":"<64 lowercase hex>","etag":"<32 lowercase hex>"}`.
+At most 256 clips/16 GiB in any batch. Read-only proof uses the actual current
+catalogue and NAS verified inventory, exact K membership, the delete-authority
+HEAD, a conditional full streaming SHA/MD5 readback, then a second live HEAD.
+No proof from LIST, metadata only, multipart ETag, or name/size alone.
+The JSON includes exact prospective survivor rows and the proof digest. The
+report describes raw custody only, not an admitted day. First report the
+reviewed 78-day campaign's bounded batches (including any refusals), without
+reserving or permitting anything.
+
+Only after an explicit separate owner decision on an exact batch, the same
+invocation with `--apply --expected-proof-sha256 REVIEWED_PROOF_SHA` repeats
+that proof and reserves the batch atomically under the writer lock and
+another exact HEAD. It neither creates nor enables a day plan. The existing
+normal day admission, enable, and permit verify every clip again and
+receipt the typed raw reservation and the next permit attempt. No media
+deletion happens in this CLI.

@@ -130,6 +130,7 @@ func fail(err error) {
 
 type store struct {
 	repairProof repairScopeProof
+	wireGuard   wireDeleteGuard
 	s3          *s3.Client
 	bucket      string
 }
@@ -154,7 +155,7 @@ func storeFromEnv() (store, error) {
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
-	return store{s3: client, bucket: bucket}, nil
+	return store{s3: client, bucket: bucket, wireGuard: r2PruneLiveWireGuard}, nil
 }
 
 // noRedirectClient refuses to follow a redirect and turns any 3xx into an

@@ -201,6 +201,10 @@ jobs:
           STOARAMA_TEST_DATABASE_URL: postgres://stoarama@localhost:5432/stoarama_test?sslmode=disable
         run: |
           go test -p 1 -timeout 15m ./internal/kearchive ./internal/r2 ./cmd/r2prune ./cmd/stoaramactl -run '^Test(Registration|ArchiveChecksumHeadExact|ArchiveOpenExactStrict|KEArchive|NASKEsurvivorsLoaderRefusesEveryUnprovenRow)' -count=1 -v
+      - name: Test permanent KE raw survivor and live R2 wire refusal with PostgreSQL
+        env:
+          STOARAMA_TEST_DATABASE_URL: postgres://stoarama@localhost:5432/stoarama_test?sslmode=disable
+        run: go test -p 1 -timeout 15m ./cmd/r2prune ./cmd/stoaramactl ./internal/api -run '^Test(R2PruneLiveWireFencePostgres|ProviderDeleteRequiresLiveFence|PermanentSurvivorExport|KERaw|NASCleanupDayKE|NASKE[Ss]urvivor|NASKEExact)' -count=1 -v
       - name: Test hands-free finish feeder with PostgreSQL
         env:
           STOARAMA_TEST_DATABASE_URL: postgres://stoarama@localhost:5432/stoarama_test?sslmode=disable

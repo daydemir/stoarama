@@ -52,7 +52,7 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 	f.exec(`ALTER TABLE nas_cleanup_ke_source_scope ENABLE ALWAYS TRIGGER nas_cleanup_ke_source_scope_insert`)
 	held(false)
 	for _, phase := range []string{"admission", "enable", "permit"} {
-		entries, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11), f.store, cleanupDayKEProof{Phase: phase, UnitID: 99})
+		entries, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11), f.store, cleanupDayGSSProof{Phase: phase, UnitID: 99})
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("%s: exact scoped day was refused: %v", phase, err)
 		}
@@ -91,7 +91,7 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 		} else {
 			f.bucket.put(two.key, broken)
 		}
-		if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11), f.store, cleanupDayKEProof{Phase: "permit", UnitID: 99}); err == nil || !strings.Contains(err.Error(), nasCleanupKECoverBlock) {
+		if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11), f.store, cleanupDayGSSProof{Phase: "permit", UnitID: 99}); err == nil || !strings.Contains(err.Error(), nasCleanupKECoverBlock) {
 			t.Fatalf("missing/changed second contributor qualified: %v", err)
 		}
 	}
@@ -103,7 +103,7 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 	f.keCatalogue(t, other)
 	f.keSurvivors(t, one, two, other)
 	f.bucket.put(other.key, other.body)
-	if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11), f.store, cleanupDayKEProof{}); err == nil || !strings.Contains(err.Error(), "outside the approved roster") {
+	if _, _, err := cleanupDayCheck(ctx, f.pool, f.keUnit(11), f.store, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), "outside the approved roster") {
 		t.Fatalf("scope admitted extra NAS media: %v", err)
 	}
 	f.exec(`UPDATE nas_inventory_files SET state='missing' WHERE connection_id=13 AND clip_id=12`)
@@ -159,7 +159,7 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 	f.exec(`UPDATE nas_inventory_files SET size_bytes=101 WHERE connection_id=13 AND clip_id=11`)
 	resized := f.keUnit(11)
 	resized.Bytes, resized.Names[0].SizeBytes = 101, 101
-	if _, _, err := cleanupDayCheck(ctx, f.pool, resized, f.store, cleanupDayKEProof{}); err == nil || !strings.Contains(err.Error(), "resized or ambiguous") {
+	if _, _, err := cleanupDayCheck(ctx, f.pool, resized, f.store, cleanupDayGSSProof{}); err == nil || !strings.Contains(err.Error(), "resized or ambiguous") {
 		t.Fatalf("resized scope admitted: %v", err)
 	}
 	f.exec(`UPDATE nas_inventory_files SET size_bytes=100 WHERE connection_id=13 AND clip_id=11`)
@@ -183,7 +183,7 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 	f.keCatalogue(t, newCover)
 	f.exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind,sha256)
  VALUES('stoarama',$1,'etag',$2,31,'collated',$3)`, newCover.key, newCover.size(), cleanupSHA(newCover.body))
-	sources, err := cleanupDayKESources(ctx, f.pool, []int64{11})
+	sources, err := cleanupDayKESources(ctx, f.pool, []int64{11}, cleanupDayKEProof{})
 	if err != nil || len(sources[11]) != 0 {
 		t.Fatalf("new contributor escaped same-statement check: %+v %v", sources, err)
 	}
