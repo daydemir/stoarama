@@ -12,7 +12,8 @@ import (
 )
 
 // TestNASCleanupDayPlanWritesTakeTheLaneFirst: admission, control and close wait for the day lane before they lock
-// any plan row (the order a permit and the KE V3 wire use), and a plan write that skipped the lane fails at once.
+// any plan row (the order a permit and the KE V3 wire use); a plan or unit write that skipped the lane fails at once,
+// and a unit with no plan behind it is refused (a plan's connection is 13 by its own CHECK).
 func TestNASCleanupDayPlanWritesTakeTheLaneFirst(t *testing.T) {
 	pool, _, clip := dayFixture(t)
 	ctx := context.Background()
@@ -87,7 +88,30 @@ func TestNASCleanupDayPlanWritesTakeTheLaneFirst(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "take the day lane first") {
 		t.Fatalf("a plan write without the lane: %v", err)
 	}
+	// So is a unit write (0334), and a unit with no plan behind it is refused outright.
+	unitWrite := func(sql string, args ...any) error {
+		_, err := pool.Exec(ctx, sql, args...)
+		return err
+	}
+	if err := unitWrite("UPDATE nas_cleanup_day_units SET files=files WHERE plan_id=$1", planID); err == nil || !strings.Contains(err.Error(), "take the day lane first") {
+		t.Fatalf("a unit write without the lane: %v", err)
+	}
 	if _, err := lane.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
 		t.Fatal(err)
+	}
+	if err := unitWrite("UPDATE nas_cleanup_day_units SET files=files WHERE plan_id=$1", planID); err != nil {
+		t.Fatalf("a unit write with the lane free: %v", err)
+	}
+	dangling := `INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes)
+ VALUES($1,99,3,'x','2026-09-12',1,100)`
+	err = pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL session_replication_role=replica"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, dangling, planID+1000)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "not a connection 13 day plan") {
+		t.Fatalf("a unit with no plan behind it: %v", err)
 	}
 }
