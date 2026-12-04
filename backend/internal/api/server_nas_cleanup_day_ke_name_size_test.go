@@ -16,6 +16,12 @@ import (
 )
 
 func TestNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testing.T) {
+	for _, version := range []string{nasDayAccountedClientVersion, nasServeCheckClientVersion} {
+		t.Run(version, func(t *testing.T) { testNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t, version) })
+	}
+}
+
+func testNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testing.T, version string) {
 	f := dayKEReady(t)
 	ctx := context.Background()
 	srv := httptest.NewServer(f.bucket)
@@ -109,7 +115,7 @@ func TestNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 	if err = f.pool.QueryRow(ctx, `SELECT state,(SELECT count(*) FROM nas_cleanup_ke_receipts r WHERE r.unit_id=u.id AND r.phase='permit') FROM nas_cleanup_day_units u WHERE plan_id=$1`, admitted.ID).Scan(&state, &n); err != nil || state != "pending" || n != 0 {
 		t.Fatal("old client changed permit authority", state, n, err)
 	}
-	w = permit(nasDayAccountedClientVersion)
+	w = permit(version)
 	var result struct {
 		Unit *nasCleanupDayPermit `json:"unit"`
 	}

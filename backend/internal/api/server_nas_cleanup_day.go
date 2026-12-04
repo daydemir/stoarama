@@ -1748,7 +1748,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// unlink. Use the receipts written by this exact permit-time check,
 		// including mixed exact-SHA/name-size days. Incompatible clients leave
 		// the unit pending and roll back the whole prospective permit.
-		if permitWindow.KeepEverything && req.ClientVersion != nasDayAccountedClientVersion {
+		if permitWindow.KeepEverything && !nasDayAccountedVersion(req.ClientVersion) {
 			var nameSize bool
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts
     WHERE unit_id=$1 AND phase='permit' AND raw_permit_attempt=$2 AND evidence_kind='raw_name_size')`, unitID, nextAttempt).Scan(&nameSize); err != nil {
