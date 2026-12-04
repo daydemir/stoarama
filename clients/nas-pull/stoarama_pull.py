@@ -91,7 +91,10 @@ DELIVERY_SERVE_CLIENT_VERSION = "r2-copy-v8-delivery-serve"
 RANGE_RESUME_CLIENT_VERSION = "r2-copy-v8-range-resume"
 RECEIPT_RECOVERY_CLIENT_VERSION = "r2-copy-v8-receipt-recovery"
 DAY_ACCOUNTED_CLIENT_VERSION = "r2-copy-v8-day-accounted"
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION))
+SERVE_CHECK_CLIENT_VERSION = "r2-copy-v8-serve-check"
+DAY_ACCOUNTED_VERSIONS = frozenset((DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION))
+DAY_RECEIPT_RECOVERY_VERSIONS = DAY_ACCOUNTED_VERSIONS | {RECEIPT_RECOVERY_CLIENT_VERSION}
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION))
 NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
@@ -1298,6 +1301,8 @@ class Inventory:
             self.db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS r2_copy_blocks(item_id INTEGER PRIMARY KEY, token TEXT NOT NULL, reason TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS r2_copy_partial_recovered(item_id INTEGER PRIMARY KEY,
+                    old_token_sha256 TEXT NOT NULL, old_reason TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS r2_fast_copy_resume(item_id INTEGER PRIMARY KEY, object_key TEXT NOT NULL, etag TEXT NOT NULL,
                     sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL, partial_bytes INTEGER NOT NULL,
                     partial_sha256 TEXT NOT NULL, partial_identity TEXT NOT NULL, kept_at REAL NOT NULL,
@@ -20071,7 +20076,7 @@ def cleanup_day_select(descriptor, permit):
         for entry in permit["entries"]:
             if cleanup_day_file_date(permit["relative_dir"], cleanup_day_media_name(entry["name"])[0], zone) != day:
                 return None, "permitted name %r does not name the permitted date" % entry["name"]
-        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             media_names = {entry["name"] for entry in permit["entries"] if not entry["sidecar"]}
             if any(entry["sidecar"] and cleanup_day_media_name(entry["name"])[0] not in media_names
                    for entry in permit["entries"]):
@@ -20114,7 +20119,7 @@ def cleanup_day_select(descriptor, permit):
             if media.get(name) != declared.get(name):
                 return None, "media %r is not the inventoried file (%s on the NAS, %s declared)" % (
                     name, media.get(name), declared.get(name))
-    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
         # A sidecar of media already removed by a prior accounted partial is
         # not a new media survivor. Leave that orphan on the NAS; it cannot
         # authorize deleting anything outside the approved media set.
@@ -20165,7 +20170,7 @@ def cleanup_day_receipt(descriptor, intent, outcome=None, refusal=""):
     receipt = dict(unit_id=intent["unit_id"], attempt=intent["attempt"], permit_token=intent["permit_token"],
                    client_version=CLIENT_VERSION, media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
                    remaining_files=0, refusal=refusal)
-    exact = CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION and outcome is None
+    exact = CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS and outcome is None
     if exact:
         receipt["removed"], receipt["remaining"] = [], []
     for name, size, sidecar in intent.get("files", ()):
@@ -20324,7 +20329,7 @@ def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
         intent = json.loads(body)
     except (ValueError, TypeError) as exc:
         raise CleanupDayUnresolved("day cleanup intent is not readable") from exc
-    if (not isinstance(intent, dict) or intent.get("client_version") != DAY_ACCOUNTED_CLIENT_VERSION
+    if (not isinstance(intent, dict) or intent.get("client_version") not in DAY_ACCOUNTED_VERSIONS
             or type(intent.get("unit_id")) is not int or intent["unit_id"] != unit_id
             or type(intent.get("attempt")) is not int or intent["attempt"] <= 0
             or not re.fullmatch(r"[a-f0-9]{64}", str(intent.get("permit_token")))
@@ -20365,7 +20370,7 @@ def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
             if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and recovery_ready and cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
                 continue
             raise CleanupResponseError("NAS day unit %d has an unacknowledged rejected receipt; reconcile before retry" % unit_id)
-        if phase == "intent" and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if phase == "intent" and CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             cleanup_day_replay_intent(cfg, inventory, unit_id, body)
         elif phase != "receipt":
             unresolved.append(unit_id)
@@ -20376,7 +20381,7 @@ def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
 
 
 def cleanup_day_update_safe(cfg, inventory, runtime):
-    if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
+    if CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS:
         return True
     try:
         rows = cleanup_day_journal(inventory, None)
@@ -20414,7 +20419,7 @@ def cleanup_day_update_safe(cfg, inventory, runtime):
 
 def cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker,
                                inventory_stop_event, joined_stop_event):
-    if (CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION and update_ready.is_set()
+    if (CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS and update_ready.is_set()
             and not inventory_stop_event.is_set()
             and (cleanup_worker is None or not cleanup_worker.is_alive())
             and cleanup_day_update_safe(cfg, inventory, runtime)):
@@ -20435,7 +20440,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         listed = time.monotonic()
         if refusal is None:
             try:
-                if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                     cleanup_day_mount_root(cfg.output_dir)
                 descriptor = cleanup_day_open(cfg.output_dir, permit["relative_dir"])
             except FileNotFoundError:
@@ -20448,12 +20453,12 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             try:
                 files, refusal = cleanup_day_select(descriptor, permit)
             except OSError as exc:
-                if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
+                if CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS:
                     raise
                 refusal = "directory selection changed or unavailable: %s" % type(exc).__name__
         if refusal is None and cleanup_day_swap(permit):
             refusal = cleanup_day_cover_refusal(cfg.output_dir, permit["covers"])
-        if refusal is None and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if refusal is None and CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             try:
                 scope_identity = cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor)
             except (OSError, CleanupResponseError, InventoryProgressError) as exc:
@@ -20464,7 +20469,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             return
         intent = dict(base, plan_id=permit["plan_id"], plan_sha256=permit["plan_sha256"], relative_dir=permit["relative_dir"],
                       local_date=permit["local_date"], stream_id=permit["stream_id"], files=files, client_version=CLIENT_VERSION)
-        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             intent["scope_identity"] = scope_identity
         cleanup_timed(timings, "intent_ledger_ms", cleanup_ledger_append, cfg, dict(
             {k: v for k, v in intent.items() if k != "permit_token"}, event="day_intent",
@@ -20479,17 +20484,17 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         # copy links new names without overwriting. Everything selected is
         # out-of-window media of the permitted date (for KE, listed names only).
         if descriptor is not None:
-            if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                 cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
             unlinked, started = 0, time.monotonic()
             mismatch = ""
             for name, size, _ in files:
-                if ((CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION and stop_event.is_set())
+                if ((CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS and stop_event.is_set())
                         or (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
                         <= CLEANUP_DAY_PERMIT_MARGIN_SEC):
                     break  # Once issued, finish the day unless its permit expires or a mismatch occurs.
                 try:
-                    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                         info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                         if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
                             mismatch = ("permitted name %r changed before unlink" % name)[:500]
@@ -20498,7 +20503,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
                             break
                     os.unlink(name, dir_fd=descriptor)
                 except FileNotFoundError:
-                    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                         mismatch = ("permitted name %r disappeared during unlink pass" % name)[:500]
                         intent["refusal"] = mismatch
                         cleanup_day_journal(inventory, permit["unit_id"], "intent", intent)
@@ -20508,7 +20513,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             timings.update(unlink_ms=round(elapsed * 1000), unlink_files=unlinked,
                            unlink_mean_ms=round(elapsed * 1000 / unlinked, 2) if unlinked else 0)
             cleanup_timed(timings, "dir_fsync_ms", os.fsync, descriptor)
-        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             receipt = cleanup_timed(timings, "account_ms", cleanup_day_account_exact, cfg, inventory, descriptor, intent, intent["scope_identity"])
         else:
             receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent)
@@ -20556,22 +20561,22 @@ def cleanup_day_valid_scope(permit):
 
 def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
     """Replay day receipts, then run at most one day permit. True when a unit ran."""
-    if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION) and not recovery_ready:
+    if CLIENT_VERSION in DAY_RECEIPT_RECOVERY_VERSIONS and not recovery_ready:
         # A candidate may start its cleanup worker before its first heartbeat
         # has bound the new release. Do not latch a saved receipt on that 403.
         return False
     timings = {}
-    if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
+    if CLIENT_VERSION in DAY_RECEIPT_RECOVERY_VERSIONS:
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory, recovery_ready=True)
     else:
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory)
     if cfg.dry_run or stop_event.is_set():
         return False
-    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
         cleanup_day_mount_root(cfg.output_dir)
         if stop_event.is_set():
             return False
-    permit_options = {"stop_event": stop_event} if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else {}
+    permit_options = {"stop_event": stop_event} if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS else {}
     response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH,
                              {"client_version": CLIENT_VERSION}, **permit_options)
     permit = response.get("unit") if isinstance(response, dict) else None
@@ -20600,7 +20605,7 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
                 day_completed = False
-                ready = (CLIENT_VERSION not in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION) or
+                ready = (CLIENT_VERSION not in DAY_RECEIPT_RECOVERY_VERSIONS or
                          recovery_ready is not None and recovery_ready())
                 if ready and CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
@@ -54541,12 +54546,29 @@ def delivery_nas_path_valid(path):
             and path != ".." and not path.startswith("../"))
 
 
+class DeliveryCheckOutcome(Enum):
+    MISSING = -1
+    WRONG_SIZE = -2
+    UNMAPPED = -3
+    UNREADABLE = -4
+
+
+class DeliverySizeMismatch(OSError):
+    pass
+
+
 def delivery_map(output_dir, body):
-    """(generation, {delivery path: DeliveryFile}, report): served files on the NAS by path and size."""
+    generation, files, report, _ = delivery_map_checked(output_dir, body)
+    return generation, files, report
+
+
+def delivery_map_checked(output_dir, body):
+    """One nofollow stat pass, including exact per-map-position results."""
+
     generation = body["generation"]
     if not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{32}", generation):
         raise ValueError("invalid delivery generation")
-    files, seen = {}, set()
+    files, seen, results = {}, set(), []
     report = {"served": 0, "present": 0, "missing": 0, "unmapped": 0, "present_bytes": 0, "missing_bytes": 0}
     for entry in body["files"]:
         path, sha, size, candidates = entry["path"], entry["sha256"], entry["size_bytes"], entry["nas_paths"]
@@ -54557,15 +54579,25 @@ def delivery_map(output_dir, body):
         seen.add(path)
         report["served"] += 1
         found = None
-        for candidate in candidates:
+        outcome = DeliveryCheckOutcome.MISSING if candidates else DeliveryCheckOutcome.UNMAPPED
+        for index, candidate in enumerate(candidates):
             # The same link-refusing open the server uses, so both count the same files.
             try:
                 os.close(open_delivery_file(output_dir, DeliveryFile(candidate, size, sha)))
+            except DeliverySizeMismatch:
+                if outcome is not DeliveryCheckOutcome.UNREADABLE:
+                    outcome = DeliveryCheckOutcome.WRONG_SIZE
+                continue
+            except FileNotFoundError:
+                continue
             except OSError:
+                outcome = DeliveryCheckOutcome.UNREADABLE
                 continue
             found = candidate
+            results.append(index)
             break
         if found is None:
+            results.append(outcome.value)
             report["missing"] += 1
             report["missing_bytes"] += size
             report["unmapped"] += not candidates
@@ -54573,7 +54605,7 @@ def delivery_map(output_dir, body):
         files[path] = DeliveryFile(found, size, sha)
         report["present"] += 1
         report["present_bytes"] += size
-    return generation, files, report
+    return generation, files, report, results
 
 
 def open_delivery_file(output_dir, entry):
@@ -54590,9 +54622,12 @@ def open_delivery_file(output_dir, entry):
     finally:
         os.close(directory)
     info = os.fstat(descriptor)
-    if not stat_module.S_ISREG(info.st_mode) or info.st_size != entry.size_bytes:
+    if not stat_module.S_ISREG(info.st_mode):
         os.close(descriptor)
-        raise FileNotFoundError(entry.nas_path)
+        raise OSError("delivery file is not regular")
+    if info.st_size != entry.size_bytes:
+        os.close(descriptor)
+        raise DeliverySizeMismatch("delivery file has different size")
     return descriptor
 
 
@@ -54952,10 +54987,13 @@ def delivery_serve_loop(cfg, stop_event):
     """Follow the API switch: off stops everything; check refreshes and reports the map; serve also serves it."""
     serve = DeliveryServe(cfg)
     mode, relay, confirmed_at, mapped_at = DeliveryServeMode.OFF, None, time.monotonic(), None
+    pending_report = None
+    dns_streak, longest_dns_streak, dns_started_at = 0, 0, None
     watching = threading.Event()
     threading.Thread(target=serve.state.watch, args=(watching,), daemon=True, name="nas-delivery-deadline").start()
     try:
         while not stop_event.is_set():
+            failure = None
             try:
                 mode, relay = delivery_serve_settings(request_json(cfg, "GET", "/account/connections/delivery-serve"))
                 confirmed_at = time.monotonic()
@@ -54963,9 +55001,21 @@ def delivery_serve_loop(cfg, stop_event):
                 if exc.code == 404:  # an API without this switch: off
                     mode, relay, confirmed_at = DeliveryServeMode.OFF, None, time.monotonic()
                 else:
-                    log("WARN", "delivery-serve switch unavailable: HTTP %d" % exc.code)
+                    failure = OutageClass.HTTP
             except Exception as exc:
-                log("WARN", "delivery-serve switch unavailable: %s" % exc)
+                failure = classify_transport_error(exc)
+            if failure is OutageClass.DNS:
+                if dns_streak == 0:
+                    dns_started_at = time.monotonic()
+                dns_streak += 1
+                longest_dns_streak = max(longest_dns_streak, dns_streak)
+            elif dns_streak:
+                log("INFO", "delivery-serve dns_streak_ended=%d longest_dns_streak=%d elapsed_s=%.1f next=%s" %
+                    (dns_streak, longest_dns_streak, time.monotonic() - dns_started_at, failure.value if failure else "confirmed"))
+                dns_streak = 0
+            if failure is not None:
+                log("WARN", "delivery-serve switch unavailable: class=%s dns_streak=%d longest_dns_streak=%d unconfirmed_s=%.1f" %
+                    (failure.value, dns_streak, longest_dns_streak, time.monotonic() - confirmed_at))
             if time.monotonic() - confirmed_at > DELIVERY_SERVE_CONFIRM_SEC:
                 mode, relay = DeliveryServeMode.OFF, None
             if mode is DeliveryServeMode.SERVE:
@@ -54973,17 +55023,34 @@ def delivery_serve_loop(cfg, stop_event):
             else:
                 serve.state.refuse()
             if mode is DeliveryServeMode.OFF:
-                serve.state.files, mapped_at = {}, None
+                serve.state.files, mapped_at, pending_report = {}, None, None
             elif mapped_at is None or time.monotonic() - mapped_at >= DELIVERY_MAP_REFRESH_SEC:
                 try:
-                    generation, serve.state.files, report = delivery_map(cfg.output_dir, fetch_delivery_map(cfg))
+                    body = fetch_delivery_map(cfg)
+                    generation, serve.state.files, report, results = delivery_map_checked(cfg.output_dir, body)
                     mapped_at = time.monotonic()
+                    if (CLIENT_VERSION == SERVE_CHECK_CLIENT_VERSION and "map_sha256" in body
+                            and "observed_at" in body):
+                        pending_report = dict(generation=generation, map_sha256=body["map_sha256"],
+                                              observed_at=body["observed_at"], client_version=CLIENT_VERSION,
+                                              results=results)
                     log("INFO", "delivery-serve mode=%s generation=%s %s" % (mode.value, generation, " ".join("%s=%d" % item for item in report.items())))
                 except Exception as exc:
                     log("WARN", "delivery-serve map refresh failed: %s" % exc)
                     if mapped_at is not None and time.monotonic() - mapped_at > DELIVERY_MAP_MAX_AGE_SEC:
                         serve.state.files, mapped_at = {}, None
                         log("ERROR", "delivery-serve map older than %d s: serving nothing until a refresh succeeds" % DELIVERY_MAP_MAX_AGE_SEC)
+            if pending_report is not None and failure is None and mode is not DeliveryServeMode.OFF:
+                try:
+                    request_json(cfg, "POST", "/account/connections/delivery-serve/check",
+                                 body=pending_report, timeout=HTTP_TIMEOUT_SEC)
+                    pending_report = None
+                except Exception as exc:
+                    # A stale map is not recoverable evidence. Rescan on the next
+                    # regular cycle rather than continually POSTing a rejected map.
+                    if isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
+                        pending_report = None
+                    log("WARN", "delivery-serve check report unavailable: class=%s" % classify_transport_error(exc).value)
             try:
                 if mode is DeliveryServeMode.SERVE:
                     serve.start(relay)
@@ -55020,7 +55087,7 @@ def run(cfg):
     stop_event = threading.Event()
     inventory_stop_event = threading.Event()
     joined_stop_event = threading.Event()
-    cleanup_stop_event = threading.Event() if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else inventory_stop_event
+    cleanup_stop_event = threading.Event() if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS else inventory_stop_event
     update_ready = threading.Event()
 
     def stop(_signum, _frame):
@@ -55059,7 +55126,7 @@ def run(cfg):
         # Per-file work stays verification-only. Only the live-window release
         # also polls for an independently permitted directory-day.
         cleanup_kwargs = {"verification_only": True}
-        if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
+        if CLIENT_VERSION in DAY_RECEIPT_RECOVERY_VERSIONS:
             cleanup_kwargs["recovery_ready"] = lambda: runtime.heartbeat_succeeded and runtime.stable_marked
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, cleanup_stop_event, cleanup_verified),
                                           kwargs=cleanup_kwargs, daemon=True)
@@ -55068,7 +55135,7 @@ def run(cfg):
     if not cfg.dry_run:
         stitch_worker = threading.Thread(target=stitch_loop, args=(cfg, inventory, inventory_stop_event), daemon=True, name="nas-v85r-stitch")
         stitch_worker.start()
-    updater_options = {"kwargs": {"cleanup_stop_event": cleanup_stop_event}} if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else {}
+    updater_options = {"kwargs": {"cleanup_stop_event": cleanup_stop_event}} if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS else {}
     updater = threading.Thread(
         target=update_loop,
         args=(cfg, runtime, stop_event, inventory_stop_event, update_ready, joined_stop_event),
@@ -55105,7 +55172,7 @@ def run(cfg):
             # provided the inventory thread has reached its stop checkpoint.
             if not stop_event.is_set() and not runtime.handoff_final_check_requested.is_set():
                 cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker, inventory_stop_event, joined_stop_event)
-            if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
+            if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
                 runtime.set_phase(Phase.UPDATING)
                 exec_candidate(cfg, runtime)
             if not heartbeat.is_alive():
@@ -55149,7 +55216,7 @@ def run(cfg):
                     runtime.stable_marked = True
                 if not stop_event.is_set() and not runtime.handoff_final_check_requested.is_set():
                     cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker, inventory_stop_event, joined_stop_event)
-                if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
+                if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
                     runtime.set_phase(Phase.UPDATING)
                     exec_candidate(cfg, runtime)
                 set_idle_unless_capacity_blocked(runtime)
@@ -55187,7 +55254,7 @@ def run(cfg):
         if stitch_worker is not None:
             stitch_worker.join(timeout=HTTP_TIMEOUT_SEC + 5)
         if cleanup_worker is not None:
-            cleanup_worker.join(timeout=(CLEANUP_DAY_PERMIT_TTL_SEC + HTTP_TIMEOUT_SEC + 5 if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION
+            cleanup_worker.join(timeout=(CLEANUP_DAY_PERMIT_TTL_SEC + HTTP_TIMEOUT_SEC + 5 if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS
                                          else HTTP_TIMEOUT_SEC + 5))
         if copy_worker is not None:
             copy_worker.join(timeout=10)
@@ -56769,8 +56836,42 @@ class R2FastCopyNoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def r2_fast_copy_partial_name(item):
+def r2_fast_copy_recovery_prefix(item, task):
+    if (CLIENT_VERSION != SERVE_CHECK_CLIENT_VERSION or item["kind"] != "served"
+            or type(task["id"]) is not int or task["id"] <= 0
+            or r2_copy_work_mode(task) is not R2CopyWorkMode.COPY):
+        raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+    return ".%s.r2-copy-%d-recovery-%d-" % (item["relative_path"].split("/")[-1], item["source_id"], task["id"])
+
+
+def r2_fast_copy_partial_name(item, task=None):
+    if task is not None and task.get("partial_recovery") is True:
+        prefix = r2_fast_copy_recovery_prefix(item, task)
+        name = task.get("_recovery_partial", "")
+        if not isinstance(name, str) or not re.fullmatch(re.escape(prefix) + r"[a-f0-9]{32}\.part", name):
+            raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+        return name
     return ".%s.r2-copy-%d.part" % (item["relative_path"].split("/")[-1], item["source_id"])
+
+
+def r2_fast_copy_recovery_latch(inventory, task):
+    """Archive exactly the old partial-conflict latch once; later latches stay terminal."""
+    with inventory.lock:
+        row = inventory.db.execute("SELECT token,reason FROM r2_copy_blocks WHERE item_id=?", (task["id"],)).fetchone()
+        if task.get("partial_recovery") is not True:
+            return row[1] if row else None
+        r2_fast_copy_recovery_prefix(task["item"], task)  # validate typed recovery first
+        recovered = inventory.db.execute("SELECT 1 FROM r2_copy_partial_recovered WHERE item_id=?", (task["id"],)).fetchone()
+        if recovered is not None:
+            return row[1] if row else None
+        if row is not None and row[1] != R2CopyBlockReason.PARTIAL.value:
+            return row[1]
+        with inventory.db:
+            inventory.db.execute("INSERT INTO r2_copy_partial_recovered VALUES(?,?,?)",
+                                 (task["id"], hashlib.sha256(row[0].encode()).hexdigest() if row else "", row[1] if row else ""))
+            if row is not None:
+                inventory.db.execute("DELETE FROM r2_copy_blocks WHERE item_id=?", (task["id"],))
+        return None
 
 
 def r2_fast_copy_row(inventory, item_id):
@@ -56794,7 +56895,13 @@ def r2_fast_copy_reset(inventory, task, fd, guard):
     os.ftruncate(fd, 0)
     guard.cleanup_first()
     os.fsync(fd)
-    r2_fast_copy_forget(inventory, task["id"])
+    if task.get("partial_recovery") is True:
+        # Preserve the durable inode claim even at zero bytes: normal retry
+        # opens this exact owned private file rather than consuming recovery.
+        with inventory.lock:
+            r2_fast_copy_bind(inventory, task, cleanup_identity(os.fstat(fd)), 0, hashlib.sha256())
+    else:
+        r2_fast_copy_forget(inventory, task["id"])
 
 
 def r2_fast_copy_bind(inventory, task, identity, offset, digest):
@@ -56803,7 +56910,7 @@ def r2_fast_copy_bind(inventory, task, identity, offset, digest):
     inventory.db.execute("INSERT OR REPLACE INTO r2_fast_copy_resume VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
         task["id"], item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"],
         offset, digest.hexdigest(), json.dumps(identity), time.time(),
-        item["relative_path"], r2_fast_copy_partial_name(item)))
+        item["relative_path"], r2_fast_copy_partial_name(item, task)))
     inventory.db.commit()
     if offset:
         inventory.fast_copy_digests[task["id"]] = (identity, digest.copy())
@@ -56881,7 +56988,7 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
         if (identity is None or not isinstance(relative, str)
                 or any(not p or p.startswith(".") or "\x00" in p for p in relative.split("/"))
                 or not isinstance(partial, str)
-                or not re.fullmatch(r"\." + re.escape(relative.split("/")[-1]) + r"\.r2-copy-[1-9][0-9]*\.part", partial)):
+                or not re.fullmatch(r"\." + re.escape(relative.split("/")[-1]) + r"\.r2-copy-[1-9][0-9]*(?:-recovery-" + str(item_id) + r"-[a-f0-9]{32})?\.part", partial)):
             r2_fast_copy_forget(inventory, item_id)
             continue
         try:
@@ -56926,7 +57033,7 @@ def r2_fast_copy_resume_point(inventory, task, fd, guard):
     identity = cleanup_identity(os.fstat(fd))
     saved = r2_fast_copy_saved_identity(row[6]) if row is not None else None
     owns = (saved is not None and saved[3:] == identity[3:]
-            and row[7:] == (item["relative_path"], r2_fast_copy_partial_name(item)))
+            and row[7:] == (item["relative_path"], r2_fast_copy_partial_name(item, task)))
     # The claim was committed before any GET writes. A crash can leave extra
     # unrecorded bytes on that inode, but another inode or unclaimed nonempty
     # private name is not ours to truncate.
@@ -57081,7 +57188,16 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
             parent = r2_copy_parent(cfg, item["relative_path"], guard, create=not verify_only)
             resources.callback(os.close, parent)
             name = item["relative_path"].split("/")[-1]
-            partial = r2_fast_copy_partial_name(item)
+            saved = None
+            if task.get("partial_recovery") is True:
+                saved = r2_fast_copy_row(inventory, task["id"])
+                if saved is not None and saved[7] != item["relative_path"]:
+                    raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+                # A crash before recording ownership leaves its unowned name
+                # untouched. A later lease creates a different exclusive name.
+                prefix = r2_fast_copy_recovery_prefix(item, task)
+                task = dict(task, _recovery_partial=saved[8] if saved else prefix + uuid.uuid4().hex + ".part")
+            partial = r2_fast_copy_partial_name(item, task)
             flags = os.O_NOFOLLOW | os.O_NONBLOCK
             committed = 0
             from_partial = False
@@ -57091,8 +57207,21 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                 if verify_only:
                     raise R2CopyBlocked(R2CopyBlockReason.VERIFY_MISSING)
                 from_partial = True
-                fd = r2_copy_namespace(parent, guard, lambda: os.open(
-                    partial, os.O_RDWR | os.O_CREAT | flags, 0o644, dir_fd=parent))
+                if task.get("partial_recovery") is True:
+                    try:
+                        fd = r2_copy_namespace(parent, guard, lambda: os.open(
+                            partial, os.O_RDWR | flags | (os.O_CREAT | os.O_EXCL if saved is None else 0),
+                            0o644, dir_fd=parent))
+                    except FileExistsError:
+                        raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+                    if saved is not None:
+                        identity = r2_fast_copy_saved_identity(saved[6])
+                        if identity is None or identity[3:] != cleanup_identity(os.fstat(fd))[3:]:
+                            os.close(fd)
+                            raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+                else:
+                    fd = r2_copy_namespace(parent, guard, lambda: os.open(
+                        partial, os.O_RDWR | os.O_CREAT | flags, 0o644, dir_fd=parent))
                 resources.callback(os.close, fd)
                 opened = os.fstat(fd)
                 if not stat_module.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > item["size_bytes"]:
@@ -57215,10 +57344,9 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
 
         try:
             for task in tasks:
-                with inventory.lock:
-                    latch = inventory.db.execute("SELECT reason FROM r2_copy_blocks WHERE item_id=?", (task["id"],)).fetchone()
+                latch = r2_fast_copy_recovery_latch(inventory, task)
                 if latch:
-                    report_block(task, R2CopyBlockReason(latch[0]))
+                    report_block(task, R2CopyBlockReason(latch))
                     continue
                 try:
                     owned.enter_context(NAS_COPY_PATHS.own(task["item"]["relative_path"]))

@@ -78,6 +78,7 @@ func daySwapFixture(t *testing.T) (*pgxpool.Pool, func(string, ...any), nasClean
 		clip(int64(i+1), swapDay, hhmmss, int64(100*(i+1)), at.Add(time.Duration(i)*time.Minute), at.Add(time.Duration(i+1)*time.Minute))
 	}
 	covered := daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	daySwapPhysicalCheck(t, exec, 30, swapDay, covered, 150)
 	unacked := daySwapOutput(t, ctx, pool, 8, 250, false, 3)
 	d := dayDate(swapDay)
 	unit := dayNamed(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), LocalDate: swapDay, StreamID: 3},
@@ -291,6 +292,37 @@ func TestNASCleanupDaySwapPermit(t *testing.T) {
 		{Attempt: 2, Outcome: nasCleanupDayDeleted, MediaFiles: 2, MediaBytes: 300, ClientVersion: nasSwapDayClientVersion}}}
 	if files, bytes := cleanupDayDeletedMedia([]nasCleanupDayStatusUnit{status}); files != 2 || bytes != 300 {
 		t.Fatalf("swap deleted media %d files %d bytes", files, bytes)
+	}
+}
+
+func TestNASCleanupDaySwapMissingPhysicalCheckDefersWithoutHalt(t *testing.T) {
+	pool, exec, _, _, permit, state := daySwapEnabled(t)
+	ctx := context.Background()
+	// A newer physical observation is incomplete for this particular day.
+	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,issues,checked_files,checked_bytes)
+	SELECT repeat('3',64),generation,repeat('2',64),'[]'::jsonb,1,123 FROM gss_public_generation_pin;
+	INSERT INTO nas_delivery_checks(result_sha256,observed_at,client_version)
+	VALUES(repeat('3',64),now(),'r2-copy-v8-serve-check')`)
+	w := permit(nasSwapDayClientVersion)
+	var out struct {
+		Unit *nasCleanupDayPermit `json:"unit"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Unit != nil {
+		t.Fatalf("missing proof permit: %d %s", w.Code, w.Body)
+	}
+	if st, attempt, spent := state(); st != "pending" || attempt != 0 || spent != 0 {
+		t.Fatalf("deferral changed state: %s %d %d", st, attempt, spent)
+	}
+	var halts int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_swap_halts`).Scan(&halts); err != nil || halts != 0 {
+		t.Fatalf("deferral halted lane: %d %v", halts, err)
+	}
+	// A new complete observation restores eligibility without a new plan.
+	exec(`INSERT INTO nas_delivery_checks(result_sha256,observed_at,client_version)
+	VALUES(repeat('f',64),now(),'r2-copy-v8-serve-check')`)
+	w = permit(nasSwapDayClientVersion)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Unit == nil {
+		t.Fatalf("fresh proof permit: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -631,7 +663,8 @@ func TestNASCleanupDaySwapResumedHaltLeavesLaterUnitPermittable(t *testing.T) {
 	for i, hhmmss := range []string{"100000", "100100"} {
 		clip(int64(i+1), swapDay, hhmmss, int64(100*(i+1)), at.Add(time.Duration(i)*time.Minute), at.Add(time.Duration(i+1)*time.Minute))
 	}
-	daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	covered := daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	daySwapPhysicalCheck(t, exec, 30, swapDay, covered, 150)
 	d := dayDate(swapDay)
 	swap := dayNamed(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), LocalDate: swapDay, StreamID: 3},
 		dayMedia(d, "100000", 100), dayMedia(d, "100100", 200))

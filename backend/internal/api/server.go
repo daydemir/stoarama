@@ -361,6 +361,7 @@ func (s *Server) router() http.Handler {
 			account.Post("/connections/listing", s.handleAccountConnectionListing)
 			account.Get("/connections/delivery-serve", s.handleAccountConnectionDeliveryServe)
 			account.Get("/connections/delivery-serve/map", s.handleAccountConnectionDeliveryServeMap)
+			account.Post("/connections/delivery-serve/check", s.handleAccountConnectionDeliveryCheck)
 			account.Post("/connections/stitch-certifications/claim", s.handleAccountNativeStitchClaim)
 			account.Post("/connections/stitch-certifications/complete", s.handleAccountNativeStitchComplete)
 			account.Post("/connections/space-audit", s.handleAccountConnectionSpaceAudit)

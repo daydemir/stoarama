@@ -353,14 +353,14 @@ func TestInventoryScratchHasNoCleanupEvidenceOrExecution(t *testing.T) {
 	}
 }
 
-// The cleanup recovery-evidence list must be exactly the pre-change copy list
-// minus the inventory-scratch label. Every version that qualified before must
-// still qualify; only scratch is excluded.
+// The cleanup recovery-evidence list must be exactly the reviewed copy
+// versions, including the named serve-check successor but not inventory-scratch.
+// Every version that qualified before must still qualify; only scratch is excluded.
 func TestCleanupRecoveryEvidenceMatrixKeepsPriorVersions(t *testing.T) {
 	prior := []string{
 		nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion,
 		nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion,
-		nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion, nasDayAccountedClientVersion,
+		nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion, nasDayAccountedClientVersion, nasServeCheckClientVersion,
 	}
 	for _, version := range prior {
 		if !nasCleanupRecoveryNameSizeLine(version) {

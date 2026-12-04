@@ -118,24 +118,11 @@ func (s *Server) handleAccountConnectionDeliveryServeMap(w http.ResponseWriter, 
 		util.WriteError(w, http.StatusNotFound, "delivery serving is off")
 		return
 	}
-	reg, err := s.loadPublicDeliveryRegistry(r.Context(), "")
-	if err != nil {
-		util.WriteError(w, http.StatusServiceUnavailable, "delivery registry unavailable")
-		return
-	}
-	served := make([]NASDeliveryServed, 0, len(reg.Files))
-	for _, f := range reg.Files {
-		served = append(served, NASDeliveryServed{Key: f.Key, Path: f.Path, SHA256: f.SHA256, SizeBytes: f.SizeBytes})
-	}
-	files, err := NASDeliveryServeMap(r.Context(), s.pool, cid, served)
+	_, body, err := s.nasDeliveryMap(r.Context())
 	if err != nil {
 		util.WriteError(w, http.StatusServiceUnavailable, "delivery map unavailable")
 		return
 	}
-	body := struct {
-		Generation string            `json:"generation"`
-		Files      []NASDeliveryFile `json:"files"`
-	}{reg.Generation, files}
 	w.Header().Set("Content-Type", "application/json")
 	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		_ = json.NewEncoder(w).Encode(body)

@@ -1687,7 +1687,28 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		}
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
-		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID, Attempt: nextAttempt})
+		var entries []nasCleanupDayEntry
+		var covers, servedCovers []nasCleanupDayCover
+		err = nil
+		if swapUnit {
+			// Admission and enable are prospective; only a permit authorizes
+			// unlink. Missing physical proof defers this day, never the lane.
+			servedCovers, err = cleanupDayServeCheck(ctx, tx, unit)
+		}
+		if err == nil {
+			entries, covers, err = cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID, Attempt: nextAttempt})
+		}
+		if err == nil && swapUnit {
+			covers, err = mergeDeliveryCheckCovers(covers, servedCovers)
+		}
+		if swapUnit && errors.Is(err, errCleanupDayServeCheck) {
+			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
+				util.WriteError(w, 500, "day cleanup swap check unavailable")
+				return
+			}
+			deferred = append(deferred, unitID)
+			continue
+		}
 		if err != nil && swapUnit && cleanupDayTransient(err) {
 			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
 				util.WriteError(w, 500, "day cleanup swap check unavailable")
@@ -1727,7 +1748,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// unlink. Use the receipts written by this exact permit-time check,
 		// including mixed exact-SHA/name-size days. Incompatible clients leave
 		// the unit pending and roll back the whole prospective permit.
-		if permitWindow.KeepEverything && req.ClientVersion != nasDayAccountedClientVersion {
+		if permitWindow.KeepEverything && !nasDayAccountedVersion(req.ClientVersion) {
 			var nameSize bool
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts
     WHERE unit_id=$1 AND phase='permit' AND raw_permit_attempt=$2 AND evidence_kind='raw_name_size')`, unitID, nextAttempt).Scan(&nameSize); err != nil {
@@ -1818,7 +1839,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			expires = until
 		}
 		var permitEntries []byte
-		if req.ClientVersion == nasDayAccountedClientVersion {
+		if nasDayAccountedVersion(req.ClientVersion) {
 			permitEntries, err = json.Marshal(entries)
 			if err != nil || len(permitEntries) > 4<<20 {
 				util.WriteError(w, 409, "day permit exact receipt manifest exceeds its bound")
@@ -1914,7 +1935,7 @@ func (rc nasCleanupDayReceipt) valid() bool {
 		// external disappearance of the last name). Preserve the refusal,
 		// never report clean deletion or account it as terminal.
 		return counts && (rc.RemainingFiles > 0 ||
-			rc.ClientVersion == nasDayAccountedClientVersion && rc.RemainingFiles == 0 && rc.Refusal != "")
+			nasDayAccountedVersion(rc.ClientVersion) && rc.RemainingFiles == 0 && rc.Refusal != "")
 	case nasCleanupDayRefused:
 		return counts && rc.MediaFiles == 0 && rc.SidecarFiles == 0 && rc.Refusal != ""
 	default:
@@ -2034,7 +2055,7 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 		next = "retired"
 	}
 	exact := false
-	if req.ClientVersion == nasDayAccountedClientVersion && (req.Outcome == nasCleanupDayPartial || req.Outcome == nasCleanupDayDeleted) {
+	if nasDayAccountedVersion(req.ClientVersion) && (req.Outcome == nasCleanupDayPartial || req.Outcome == nasCleanupDayDeleted) {
 		exact, err = cleanupDayExactReceipt(ctx, tx, permitEntries, receipt, namesMode)
 		if err != nil {
 			util.WriteError(w, 503, "day cleanup exact receipt unavailable")

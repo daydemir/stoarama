@@ -795,3 +795,34 @@ Change it without a redeploy with `stoaramactl nas-fast-copy set
 the client applies it to its next batch. The heartbeat's `cleanup.r2_copy` reports
 `workers` (the count in use) and `bytes_per_sec` (fast GET bytes over the last
 five minutes), stored in `connections.nas_cleanup_status`.
+
+### Exact served pre-range partial recovery
+
+The normal `r2-copy-v8-serve-check` release preserves the day-accounted
+protocol and adds the reviewed recovery of the 28 pre-range served partial
+conflicts (root evidence SHA ddb5a7489395114d326db59283043a60d92c6cc81ffa179b06d707375c10d4af,
+13,881,462,474 bytes). No migration requeues anything. Only after the new
+client is installed and stable, a fresh exact physical-check result flags
+the selected files as absent, and the exact subset is independently reviewed,
+run the read-only command first:
+
+```
+stoaramactl nas-r2-copy recover-served-partials --input <sorted-item-ids.json> --sha256 <file-sha256> --check-result-sha256 <current-result-sha256>
+```
+
+One explicitly approved invocation with `--apply` records the immutable
+batch and old identity, moves only the selected still-blocked rows to pending,
+and retains their R2 keep veto until normal copy verification. The manifest
+is a sorted JSON integer array of 1–28 of the pinned IDs; the database checks
+all source IDs, sizes, blocked reasons, fresh missing results and installed
+client, and refuses a second batch. Wrong size, unreadable or unmapped is not
+proof of absence; never overwrite a conflict. Keep the existing capacity
+and owner-approved floor/telemetry gates.
+
+The new client archives only an old exact partial-conflict latch once and
+uses an item-specific random private recovery name with exclusive create. It
+never opens the old unowned partial for writing, trims, renames or unlinks
+it. Resume, expiry and publication operate only on the new owned name; resetting an owned prefix keeps its zero-byte claim. A crash before the claim leaves the unowned name untouched and a later lease chooses a new private name.
+An exact final already present is verified in place on receipt replay,
+without examining the unowned old name. Subsequent conflicts stay terminal.
+No old files are reclaimed by this feature.

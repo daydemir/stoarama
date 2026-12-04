@@ -255,3 +255,33 @@ Tests:
    files.
 4. SCL hosts the folder. stoarama.com's page links to it. R2 copies stay until Deniz approves
    retiring them.
+
+## Physical check and Best-14 raw swaps
+
+The `r2-copy-v8-serve-check` successor to day-accounted checks the exact
+live registry's sorted map with the same read-only, no-follow regular-file
+open and exact size check used to serve a request. This is user's approved
+name-and-size evidence, not a new SHA readback, copy receipt or NAS write.
+The report carries one candidate index or typed missing/size mismatch/
+unmapped/unreadable outcome per map position. The API recomputes the exact
+map and verifies its SHA, generation, count, installed client and freshness.
+Identical results deduplicate; only issues, counts and complete-day covers are stored, with time receipts. The NAS stores no
+report on disk. A failed report can be resent in memory without rescanning.
+Check mode still refuses serving and never starts a tunnel.
+
+Best-14 raw swaps additionally require the newest physical check to be at
+most two hours old, for the current public generation pin (the existing GSS roster gates also remain).
+Every served file of that recording/day must have a checked joined path;
+an unknown or absent day, bad path, different size or missing file keeps
+the raw. The server reconstructs days from canonical delivery names (month
+week and weekday, not UTC clip time) and the exact ledger recording ID.
+The permit also carries every checked day path as a cover, along with the
+existing stitched clip covers; the client still re-stats all covers before
+unlinks. Never treat a stale copy receipt, a report aggregate or a missing
+day as permission. A missing physical-check proof defers a pending swap
+at permit time without halting unrelated cleanup. Admission and enable are prospective only. The existing mismatch
+halts and all other custody, KE and hold checks are unchanged.
+
+The switch logs typed poll failures with consecutive DNS count, longest
+streak and elapsed time since confirmation; recovery logs the observed
+streak duration. The independent 600-second serving cutoff does not change.

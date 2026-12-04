@@ -60,6 +60,8 @@ func pullPathAllowed(method, path string) bool {
 		return true
 	case method == http.MethodGet && (path == "/api/v1/account/connections/delivery-serve" || path == "/api/v1/account/connections/delivery-serve/map"):
 		return true
+	case method == http.MethodPost && path == "/api/v1/account/connections/delivery-serve/check":
+		return true
 	case method == http.MethodPost && path == "/api/v1/account/connections/stitch-certifications/claim":
 		return true
 	case method == http.MethodPost && path == "/api/v1/account/connections/stitch-certifications/complete":
