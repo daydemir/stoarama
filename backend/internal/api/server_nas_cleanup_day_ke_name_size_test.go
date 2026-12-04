@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/config"
 	"github.com/daydemir/stoarama/backend/internal/r2"
@@ -24,7 +26,17 @@ func TestNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 func testNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testing.T, version string) {
 	f := dayKEReady(t)
 	ctx := context.Background()
-	srv := httptest.NewServer(f.bucket)
+	var slow atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() && r.Method == http.MethodHead {
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		f.bucket.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
 	store, err := r2.New(ctx, r2.Config{AccessKey: "key", SecretKey: "secret", Region: "auto", Bucket: "stoarama", Endpoint: srv.URL})
 	if err != nil {
@@ -92,13 +104,21 @@ func testNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 	units := []nasCleanupDayUnit{f.keUnit(11)}
 	digest := cleanupDayDigest(units)
 	s := &Server{pool: f.pool, r2: store, cfg: config.Config{NASCleanupDayKEEnabled: true, R2Bucket: "stoarama"}}
-	w := dayCall(s.handleServiceNASCleanupDayCreate, "", map[string]any{"label": "ke-name-size-fixture", "policy_sha256": cleanupPolicySHA, "plan_sha256": digest, "files": 1, "bytes": 100, "units": units})
+	planBody := map[string]any{"label": "ke-name-size-fixture", "policy_sha256": cleanupPolicySHA, "plan_sha256": digest, "files": 1, "bytes": 100, "units": units}
+	slow.Store(true)
+	w := dayDeadlineCall(t, s.handleServiceNASCleanupDayCreate, "", planBody, 100*time.Millisecond)
+	var absent int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_day_plans WHERE label='ke-name-size-fixture'`).Scan(&absent); err != nil || w.Code == 200 || absent != 0 {
+		t.Fatalf("deadline did not roll back admission: %d %s rows=%d err=%v", w.Code, w.Body, absent, err)
+	}
+	w = dayDeadlineCall(t, s.handleServiceNASCleanupDayCreate, "", planBody, 5*time.Second)
 	var admitted struct{ ID int64 }
 	if json.Unmarshal(w.Body.Bytes(), &admitted) != nil || w.Code != 200 {
 		t.Fatalf("admission: %d %s", w.Code, w.Body)
 	}
 	f.exec(`UPDATE connections SET client_version=$1,client_boot_id='fixture-boot',last_seen_at=now() WHERE id=13`, nasDayInventoryClientVersion)
-	w = dayCall(s.handleServiceNASCleanupDayControl, fmt.Sprint(admitted.ID), map[string]any{"plan_sha256": digest, "mode": "enabled", "reason": "fixture", "approval_hours": 1})
+	w = dayDeadlineCall(t, s.handleServiceNASCleanupDayControl, fmt.Sprint(admitted.ID), map[string]any{"plan_sha256": digest, "mode": "enabled", "reason": "fixture", "approval_hours": 1}, 5*time.Second)
+	slow.Store(false)
 	if w.Code != 200 {
 		t.Fatalf("enable: %d %s", w.Code, w.Body)
 	}
@@ -115,11 +135,99 @@ func testNASCleanupDayKENameSizeRequiresAccountedClientAndTypedReceipt(t *testin
 	if err = f.pool.QueryRow(ctx, `SELECT state,(SELECT count(*) FROM nas_cleanup_ke_receipts r WHERE r.unit_id=u.id AND r.phase='permit') FROM nas_cleanup_day_units u WHERE plan_id=$1`, admitted.ID).Scan(&state, &n); err != nil || state != "pending" || n != 0 {
 		t.Fatal("old client changed permit authority", state, n, err)
 	}
+	// Stale or absent telemetry must not consume authority or a pilot
+	// charge; a later fresh heartbeat resumes the very same enabled plan.
+	var initialUnits, initialBytes int64
+	if err = f.pool.QueryRow(ctx, `SELECT spent_units,spent_bytes FROM nas_cleanup_day_pilot_bounds WHERE singleton`).Scan(&initialUnits, &initialBytes); err != nil {
+		t.Fatal(err)
+	}
+	setReady := func() {
+		f.exec(`UPDATE connections SET nas_host=jsonb_build_object('cpu_count',8,'load1',7.0,'mem_available_bytes',500000000),
+ nas_host_reported_at=clock_timestamp(),nas_storage_budget_at=clock_timestamp(),nas_storage_client_version=$1,
+ nas_storage_total_bytes=3000000000000,nas_storage_free_bytes=2300000000000,nas_storage_reported_at=clock_timestamp() WHERE id=13`, version)
+	}
+	for _, tc := range []struct{ name, sql string }{
+		{"missing storage proof", `UPDATE connections SET nas_storage_budget_at=NULL,nas_storage_client_version='' WHERE id=13`},
+		{"stale host", `UPDATE connections SET nas_host_reported_at=clock_timestamp()-interval '181 seconds' WHERE id=13`},
+		{"stale budget", `UPDATE connections SET nas_storage_budget_at=clock_timestamp()-interval '181 seconds' WHERE id=13`},
+		{"future proof", `UPDATE connections SET nas_host_reported_at=clock_timestamp()+interval '1 hour' WHERE id=13`},
+		{"memory", `UPDATE connections SET nas_host=jsonb_set(nas_host,'{mem_available_bytes}','402653183') WHERE id=13`},
+		{"load", `UPDATE connections SET nas_host=jsonb_set(nas_host,'{load1}','12') WHERE id=13`},
+		{"disk", `UPDATE connections SET nas_storage_free_bytes=1299999999999 WHERE id=13`},
+	} {
+		setReady()
+		f.exec(tc.sql)
+		f.bucket.mu.Lock()
+		beforeHeads := f.bucket.heads
+		f.bucket.mu.Unlock()
+		w = permit(version)
+		f.bucket.mu.Lock()
+		gotHeads := f.bucket.heads
+		f.bucket.mu.Unlock()
+		if gotHeads != beforeHeads {
+			t.Fatalf("%s rechecked R2 while resource proof not ready", tc.name)
+		}
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), nasCleanupDayNameSizeResourceBlock) || !strings.Contains(w.Body.String(), `"unit":null`) {
+			t.Fatalf("%s: %d %s", tc.name, w.Code, w.Body)
+		}
+		var attempt int
+		var mode string
+		var spentUnits, spentBytes int64
+		if err = f.pool.QueryRow(ctx, `SELECT p.mode,u.state,u.attempt,(SELECT count(*) FROM nas_cleanup_ke_receipts r WHERE r.unit_id=u.id AND r.phase='permit'),b.spent_units,b.spent_bytes
+ FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id CROSS JOIN nas_cleanup_day_pilot_bounds b WHERE p.id=$1 AND b.singleton`, admitted.ID).Scan(&mode, &state, &attempt, &n, &spentUnits, &spentBytes); err != nil || mode != "enabled" || state != "pending" || attempt != 0 || n != 0 || spentUnits != initialUnits || spentBytes != initialBytes {
+			t.Fatal("resource deferral changed plan, receipt or budget", tc.name, mode, state, attempt, n, spentUnits, spentBytes, err)
+		}
+	}
+	setReady()
+	// An unanswered R2 check at permit time is a transient hold, not a
+	// data refusal. Its prospective receipt and budget charge roll back.
+	f.bucket.mu.Lock()
+	f.bucket.headStatus = 500
+	f.bucket.mu.Unlock()
+	w = permit(version)
+	f.bucket.mu.Lock()
+	f.bucket.headStatus = 0
+	f.bucket.mu.Unlock()
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"unit":null`) || !strings.Contains(w.Body.String(), "survivor re-check incomplete") {
+		t.Fatalf("transient HEAD: %d %s", w.Code, w.Body)
+	}
+	var mode string
+	var attempt int
+	var spentUnits, spentBytes int64
+	if err = f.pool.QueryRow(ctx, `SELECT p.mode,u.state,u.attempt,(SELECT count(*) FROM nas_cleanup_ke_receipts r WHERE r.unit_id=u.id AND r.phase='permit'),b.spent_units,b.spent_bytes
+ FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id CROSS JOIN nas_cleanup_day_pilot_bounds b WHERE p.id=$1 AND b.singleton`, admitted.ID).Scan(&mode, &state, &attempt, &n, &spentUnits, &spentBytes); err != nil || mode != "enabled" || state != "pending" || attempt != 0 || n != 0 || spentUnits != initialUnits || spentBytes != initialBytes {
+		t.Fatal("unanswered HEAD changed plan, receipt or budget", mode, state, attempt, n, spentUnits, spentBytes, err)
+	}
+	setReady()
 	w = permit(version)
 	var result struct {
 		Unit *nasCleanupDayPermit `json:"unit"`
 	}
 	if json.Unmarshal(w.Body.Bytes(), &result) != nil || w.Code != 200 || result.Unit == nil || len(result.Unit.Entries) != 1 || result.Unit.Entries[0].SizeBytes != 100 || result.Unit.Mode != nasCleanupDayNames {
 		t.Fatalf("accounted permit: %d %s", w.Code, w.Body)
+	}
+	// No next permit while a name-size attempt is outstanding, even if
+	// its response was lost. Expiry never reissues it, and an accounted
+	// partial must halt before any later unit could be permitted.
+	w = permit(version)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
+		t.Fatalf("outstanding permit did not hold successor: %d %s", w.Code, w.Body)
+	}
+	f.exec(`UPDATE nas_cleanup_day_units SET permit_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, result.Unit.UnitID)
+	w = permit(version)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
+		t.Fatalf("expired permit was not held: %d %s", w.Code, w.Body)
+	}
+	w = cleanupCall(t, s.handleAccountNASCleanupDayReceipt, 47, 47, "", "", map[string]any{
+		"client_version": version, "unit_id": result.Unit.UnitID, "attempt": result.Unit.Attempt, "permit_token": result.Unit.Token,
+		"outcome": "partial", "media_files": 0, "media_bytes": 0, "sidecar_files": 0, "sidecar_bytes": 0,
+		"remaining_files": 1, "refusal": "", "removed": []nasCleanupDayEntry{}, "remaining": result.Unit.Entries,
+	}, "fixture-boot "+version)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"accounted"`) {
+		t.Fatalf("accounted partial: %d %s", w.Code, w.Body)
+	}
+	w = permit(version)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), nasCleanupDayHaltBlock) {
+		t.Fatalf("accounted partial did not halt lane: %d %s", w.Code, w.Body)
 	}
 }
