@@ -897,7 +897,12 @@ func (c *Client) DeleteObjectExact(ctx context.Context, key, etag string) error 
 // EndpointSHA256 binds an operator capability proof without recording account
 // identifiers from the credential-backed endpoint in logs or manifests.
 func (c *Client) EndpointSHA256() string {
-	sum := sha256.Sum256([]byte(strings.TrimRight(aws.ToString(c.s3.Options().BaseEndpoint), "/")))
+	return EndpointSHA256(aws.ToString(c.s3.Options().BaseEndpoint))
+}
+
+// EndpointSHA256 is the endpoint identity the R2 writer fence row stores.
+func EndpointSHA256(endpoint string) string {
+	sum := sha256.Sum256([]byte(strings.TrimRight(endpoint, "/")))
 	return hex.EncodeToString(sum[:])
 }
 

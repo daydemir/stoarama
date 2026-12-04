@@ -65,7 +65,7 @@ func TestR2RetireHeadGuardProofMode(t *testing.T) {
 
 func TestR2RetireHeadGuardUngatedWritersVeto(t *testing.T) {
 	for _, key := range []string{"repaired/a", "nas-releases/a", "relay-releases/a", "staging/a", "nas-probes/a", "nas-space-audits/a", ".stoarama-verify/a", "r2-retire-probes/a"} {
-		if err := r2RetireCheckUngatedPrefix(key); err == nil {
+		if err := r2.CheckUngatedPrefix(key); err == nil {
 			t.Fatalf("ungated credential authority accepted for %s", key)
 		}
 	}

@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daydemir/stoarama/backend/internal/db"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestProviderDeleteRequiresLiveFenceBeforeAnyWire(t *testing.T) {
@@ -54,6 +57,59 @@ func TestProviderDeleteRequiresLiveFenceBeforeAnyWire(t *testing.T) {
 	}
 }
 
+// writeMultipartList answers a ListMultipartUploads request with n uploads.
+func writeMultipartList(w http.ResponseWriter, r *http.Request, n int) bool {
+	if r.Method != http.MethodGet || !r.URL.Query().Has("uploads") {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	body := `<ListMultipartUploadsResult><Bucket>stoarama</Bucket><IsTruncated>false</IsTruncated>`
+	for i := 0; i < n; i++ {
+		body += `<Upload><Key>joined/x.mp4</Key><UploadId>u</UploadId></Upload>`
+	}
+	w.Write([]byte(body + `</ListMultipartUploadsResult>`))
+	return true
+}
+
+func TestDeleteRefusesUnknownWritersBeforeTheWire(t *testing.T) {
+	var deletes atomic.Int32
+	uploads := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if writeMultipartList(w, r, uploads) {
+			return
+		}
+		deletes.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	st, err := storeFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
+	guarded := 0
+	st.wireGuard = func(ctx context.Context, _ string, _ []string, send func(context.Context) error) error {
+		guarded++
+		return send(ctx)
+	}
+	if _, _, err := st.DeleteObjects(context.Background(), []string{"joined/a.mp4", "stitch-staging/b.mp4"}); err == nil ||
+		!strings.Contains(err.Error(), "ungated writer prefix") || guarded != 0 {
+		t.Fatalf("an ungated-prefix key must refuse the batch before admission, got %v", err)
+	}
+	if _, _, err := st.DeleteObjects(context.Background(), []string{"joined/a.mp4"}); err == nil ||
+		!strings.Contains(err.Error(), "multipart uploads have not drained") || deletes.Load() != 0 {
+		t.Fatalf("a live multipart upload must refuse before DeleteObjects, got %v", err)
+	}
+	uploads = 0
+	if _, _, err := st.DeleteObjects(context.Background(), []string{"joined/a.mp4"}); err == nil || deletes.Load() != 1 {
+		t.Fatalf("with no multipart upload the one DeleteObjects call goes out, got %v", err)
+	}
+}
+
 func TestPermanentSurvivorExportIgnoresPolicy(t *testing.T) {
 	f := writeFile(t, t.TempDir(), "protect.tsv", "r2_survivor_key\tmanaged/ke/approved-raw.mp4\n")
 	src, err := newInputSet().file(f)
@@ -70,70 +126,75 @@ func TestPermanentSurvivorExportIgnoresPolicy(t *testing.T) {
 	}
 }
 
-// Exercise the production SQL and advisory locks against a real isolated test
-// database. Only the tables consulted by the wire gate are seeded; the actual
-// writer/key guard and repair pin functions come from the deployed migrations.
+// Exercise the production SQL and advisory locks against a fresh schema with
+// every migration applied. Seeding runs as the superuser with triggers off so
+// the fixture can stand in for the closed 5037-row repair scope and an aged
+// fence; every CHECK still applies and the guard runs the real functions.
 func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("STOARAMA_TEST_DATABASE_URL"))
 	if dsn == "" {
 		t.Skip("set STOARAMA_TEST_DATABASE_URL")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	admin, err := pgx.Connect(ctx, dsn)
+	admin, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatal("test database unavailable")
 	}
-	defer admin.Close(context.Background())
+	defer admin.Close()
 	schema := fmt.Sprintf("r2_wire_guard_%d", time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-	cfg := admin.Config()
-	cfg.RuntimeParams["search_path"] = schema
-	conn, err := pgx.ConnectConfig(ctx, cfg)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.MigrateUp(ctx, pool, filepath.Join("..", "..", "..", "infra", "sql", "migrations")); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.ConnectConfig(ctx, cfg.ConnConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background())
-	peer, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	peer, err := pgx.ConnectConfig(ctx, cfg.ConnConfig.Copy())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close(context.Background())
 	exec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := conn.Exec(ctx, q, args...); err != nil {
+		if _, err := peer.Exec(ctx, "SET session_replication_role=replica"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peer.Exec(ctx, q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+		if _, err := peer.Exec(ctx, "SET session_replication_role=origin"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exec(`CREATE TABLE r2_retirement_writer_fences (singleton boolean PRIMARY KEY);
-        CREATE TABLE repair_recovery_scope (bucket text NOT NULL);
-        CREATE TABLE repair_recovery_closed (singleton boolean PRIMARY KEY);
-        CREATE TABLE r2_retirement_writer_operations (repair_recovery_scope_id bigint, completed_at timestamptz);
-        CREATE TABLE storage_survivor_reservations (store text, bucket text, location text, nas_ke_raw boolean)`)
-	for _, f := range []struct{ file, name string }{
-		{"0187_r2_writer_admission_fence.sql", "r2_retirement_admit_writer"},
-		{"0223_r2_stitch_key_locks.sql", "nas_stitch_r2_hold_lock"},
-		{"0277_storage_survivor_r2_writes.sql", "storage_survivor_guard_r2_write"},
-		{"0317_keep20_exact_repair_recovery.sql", "repair_recovery_manifest_pin"},
-	} {
-		body, err := os.ReadFile(filepath.Join("..", "..", "..", "infra", "sql", "migrations", f.file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		start := "CREATE FUNCTION " + f.name + "("
-		_, rest, ok := strings.Cut(string(body), start)
-		def, _, ended := strings.Cut(rest, "$$;")
-		if !ok || !ended {
-			t.Fatalf("migration function missing: %s", f.name)
-		}
-		exec(start + def + "$$;")
+	for _, table := range []string{"repair_recovery_scope", "repair_recovery_closed", "r2_retirement_writer_fences",
+		"r2_retirement_writer_operations", "storage_survivor_reservations", "r2_owner_keep_prefixes", "delivery_keep_holds"} {
+		exec("ALTER TABLE " + table + " DISABLE TRIGGER ALL")
 	}
-	exec("INSERT INTO repair_recovery_scope SELECT 'stoarama' FROM generate_series(1,$1::int)", repairScopeCount)
-	const key = "managed/ke/approved-raw.mp4"
-	keys := []string{"managed/other.mp4", key}
+	endpoint := r2.EndpointSHA256("https://example.r2.cloudflarestorage.com/")
+	sha := strings.Repeat("a", 64)
+	exec(`INSERT INTO repair_recovery_scope(clip_id,bucket,endpoint_sha256,original_key,original_size,original_sha256,
+ repaired_key,repaired_size,repaired_sha256,kind)
+ SELECT i,'stoarama',$1,'raw/'||i,1,$2,'repaired/raw/'||i,1,$2,'historical_restore' FROM generate_series(1,$3::int) i`,
+		endpoint, sha, repairScopeCount)
+	exec("INSERT INTO repair_recovery_closed DEFAULT VALUES")
+
+	keys := []string{"joined/nightly-collation-v2/objects/a.mp4", "joined/nightly-collation-v2/objects/b.mp4"}
 	check := func(want string) {
 		t.Helper()
 		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
@@ -141,104 +202,89 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(context.Background())
-		err = r2PruneCheckWireFence(ctx, tx, "stoarama", keys)
+		err = r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, keys)
 		if want == "" {
 			if err != nil {
-				t.Fatal("valid synthetic guard refused:", err)
+				t.Fatal("drained exact fence refused:", err)
 			}
 		} else if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("guard wanted %q, got %v", want, err)
 		}
 	}
+	const notDrained = "writer fence missing or writers not drained"
 
-	check("reviewed protection scope unavailable") // scope not closed
-	exec("INSERT INTO repair_recovery_closed VALUES(true)")
+	check(notDrained) // no fence: an unfenced bucket never admits a DELETE
+	exec(`INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256,activated_at,drain_not_before)
+ VALUES('stoarama',$1,now()-interval '9 days',now()-interval '2 days')`, strings.Repeat("b", 64))
+	check(notDrained) // another endpoint's fence
+	exec("UPDATE r2_retirement_writer_fences SET endpoint_sha256=$1,drain_not_before=now()+interval '1 day'", endpoint)
+	check(notDrained) // drain window still open
+	exec("UPDATE r2_retirement_writer_fences SET drain_not_before=now()-interval '2 days'")
 	check("")
-	exec("INSERT INTO repair_recovery_scope VALUES('stoarama')")
-	check("reviewed protection scope unavailable") // wrong cardinality
-	exec("DELETE FROM repair_recovery_scope WHERE ctid=(SELECT ctid FROM repair_recovery_scope LIMIT 1)")
-	exec("INSERT INTO r2_retirement_writer_operations VALUES (1,NULL)")
-	check("reviewed protection scope unavailable") // unresolved repair write
-	exec("DELETE FROM r2_retirement_writer_operations")
-	exec("INSERT INTO r2_retirement_writer_fences VALUES(true)")
-	check("live writer fence")
-	exec("DELETE FROM r2_retirement_writer_fences")
+	exec("INSERT INTO r2_retirement_writer_operations(bucket) VALUES('stoarama')")
+	check(notDrained) // an open writer intent
+	exec("UPDATE r2_retirement_writer_operations SET completed_at=now()")
+	check("")
 
-	// Model even an inconsistent fixture with the fence missing: the
-	// permanent key alone rejects the entire batch, independently of KE.
-	exec("INSERT INTO storage_survivor_reservations VALUES('r2','stoarama',$1,true)", key)
-	check("live survivor protection")
-	exec("DELETE FROM storage_survivor_reservations")
-
-	// A concurrent exclusive key admission fails closed before the wire.
-	lock, err := peer.Begin(ctx)
+	// A writer admission in flight holds the shared transition lock.
+	busy, err := peer.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback(context.Background())
-	var acquired bool
-	if err := lock.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(nas_stitch_r2_hold_lock('stoarama',$1))", key).Scan(&acquired); err != nil || !acquired {
-		t.Fatal("test key lock not acquired", err)
+	if _, err := busy.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(7343226011187)"); err != nil {
+		t.Fatal(err)
 	}
-	check("live survivor protection")
-	if err := lock.Rollback(ctx); err != nil {
+	check("writer transition in flight")
+	if err := busy.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	// Conversely, the accepted read-only guard must retain both shared
-	// locks until the wire transaction finishes: an exclusive survivor
-	// admission must not slip between the check and the provider call.
+	// Live holds added after any export refuse the whole batch.
+	exec(`INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256)
+ VALUES('r2','stoarama',$1,$2,'collated',1,1,$3,'e',$3)`, endpoint, keys[1], sha)
+	check("live survivor protection")
+	exec("DELETE FROM storage_survivor_reservations")
+	exec("INSERT INTO r2_owner_keep_prefixes(bucket,prefix,decision) VALUES('stoarama','joined/nightly-collation-v2/','test')")
+	check("live owner keep: " + keys[0])
+	exec("DELETE FROM r2_owner_keep_prefixes")
+	exec("INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind) VALUES('stoarama',$1,'e',1,'page')", keys[1])
+	check("live page_link hold: " + keys[1])
+	exec("DELETE FROM delivery_keep_holds")
+	check("")
+
+	// The accepted guard keeps the exclusive transition lock until the wire
+	// transaction ends: no writer admission or fence change can slip in.
 	wire, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer wire.Rollback(context.Background())
-	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", keys); err != nil {
+	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", endpoint, keys); err != nil {
 		t.Fatal(err)
 	}
-	reserve, err := peer.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reserve.Rollback(context.Background())
-	for _, q := range []string{
-		"SELECT pg_try_advisory_xact_lock(7343226011187)",
-		"SELECT pg_try_advisory_xact_lock(nas_stitch_r2_hold_lock('stoarama','managed/ke/approved-raw.mp4'))",
-	} {
-		if err := reserve.QueryRow(ctx, q).Scan(&acquired); err != nil || acquired {
-			t.Fatal("concurrent exclusive admission crossed the wire guard", err)
-		}
-	}
-
-	if err := reserve.Rollback(ctx); err != nil {
-		t.Fatal(err)
+	var acquired bool
+	if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_lock_shared(7343226011187)").Scan(&acquired); err != nil || acquired {
+		t.Fatal("a writer admission crossed the wire guard", err)
 	}
 	if err := wire.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Reservation admission also holds the exclusive writer-transition
-	// lock. A bounded wire check can wait, but cannot admit while held.
-	lock, err = peer.Begin(ctx)
-	if err != nil {
+	if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_lock_shared(7343226011187)").Scan(&acquired); err != nil || !acquired {
+		t.Fatal("the transition lock outlived the wire transaction", err)
+	}
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_shared(7343226011187)"); err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback(context.Background())
-	if err := lock.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(7343226011187)").Scan(&acquired); err != nil || !acquired {
-		t.Fatal("test writer lock not acquired", err)
+}
+
+func TestLiveHoldQueryCoversEveryExportSet(t *testing.T) {
+	if got, want := strings.Count(liveHoldQuery, "SELECT * FROM ("), strings.Count(protectSQL, "COPY ("); got != want || want == 0 {
+		t.Fatalf("live hold query runs %d of %d export sets", got, want)
 	}
-	blocked, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blocked.Rollback(context.Background())
-	short, stop := context.WithTimeout(ctx, 500*time.Millisecond)
-	err = r2PruneCheckWireFence(short, blocked, "stoarama", keys)
-	stop()
-	if err == nil || !strings.Contains(err.Error(), "live writer fence") {
-		t.Fatal("exclusive writer lock failed to block live admission", err)
-	}
-	_ = blocked.Rollback(ctx)
-	if err := lock.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("an unparseable export statement must stop r2prune")
+		}
+	}()
+	mustLiveHoldQuery(protectSQL + "\nCOPY (SELECT 1) TO STDOUT WITH CSV;")
 }

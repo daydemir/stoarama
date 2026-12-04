@@ -16,16 +16,6 @@ type r2RetireSingleDeleteStore interface {
 	DeleteObjectOnce(context.Context, string, *stitchproof.Authority) error
 }
 
-// Operator acknowledgment never waives these known writer destinations.
-func r2RetireCheckUngatedPrefix(key string) error {
-	for _, prefix := range []string{"repaired/", "nas-releases/", "relay-releases/", "staging/", "stitch-staging/", "nas-probes/", "nas-space-audits/", ".stoarama-verify/", "r2-retire-probes/"} {
-		if strings.HasPrefix(key, prefix) {
-			return fmt.Errorf("key overlaps ungated writer prefix %s; acknowledgment cannot waive prefix exclusion", prefix)
-		}
-	}
-	return nil
-}
-
 type r2RetireMultipartInventory interface{ RequireNoMultipartUploads(context.Context) error }
 
 func r2RetireCheckMultipart(ctx context.Context, store r2RetireStore) error {
@@ -272,5 +262,5 @@ func (a *r2RetireApplier) checkWriterState(ctx context.Context, q r2RetireQuerie
 	if err := r2RetireCheckMultipart(ctx, a.store); err != nil {
 		return err
 	}
-	return r2RetireCheckUngatedPrefix(key)
+	return r2.CheckUngatedPrefix(key)
 }
