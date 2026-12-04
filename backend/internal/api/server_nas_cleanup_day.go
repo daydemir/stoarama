@@ -70,7 +70,10 @@ const (
 	// lane. A swap refused by its permit-time re-check halts the swap lane only
 	// (nas_cleanup_day_swap_halts, 0306), even when it was resumed.
 	nasCleanupDayHaltSQL = `SELECT u.id FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id=u.plan_id
- WHERE p.connection_id=$1 AND p.mode<>'retired' AND u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired','accounted')
+ WHERE p.connection_id=$1 AND p.mode<>'retired'
+  AND ((u.attempt>0 AND u.state NOT IN ('deleted','permitted','retired','accounted'))
+   OR (u.state IN ('refused','accounted','permitted')
+    AND EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts r WHERE r.unit_id=u.id AND r.evidence_kind='raw_name_size')))
   AND NOT EXISTS(SELECT 1 FROM nas_cleanup_day_swap_halts h WHERE h.unit_id=u.id)
  ORDER BY u.plan_id,u.ordinal LIMIT 1`
 	nasCleanupDayPilotBlock = "day cleanup pilot bound is exhausted"
@@ -1397,6 +1400,13 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 		// exact stream-day inventory of that day must be what the permit covers.
 		entries, _, err := cleanupDayCheck(ctx, tx, p.unit, s.r2, cleanupDayGSSProof{Phase: "enable", PlanID: id, UnitID: p.id})
 		if err == nil {
+			var nameSize bool
+			if checkErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts WHERE unit_id=$1 AND phase='enable' AND evidence_kind='raw_name_size')`, p.id).Scan(&nameSize); checkErr != nil {
+				return errors.New("day cleanup name-size enable proof unavailable")
+			}
+			if files, bytes := cleanupDayMedia(entries); nameSize && (files != p.unit.Files || bytes != p.unit.Bytes) {
+				return errors.New("Keep Everything name-size unit differs from its exact reviewed media")
+			}
 			w, _, _, werr := cleanupDayStatic(ctx, tx, p.unit)
 			if werr != nil {
 				err = werr
@@ -1414,6 +1424,15 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 	}
 	if eligible == 0 {
 		return errors.New("no pending unit still qualifies")
+	}
+	if eligible != len(units) {
+		var nameSize bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts WHERE plan_id=$1 AND phase='enable' AND evidence_kind='raw_name_size')`, id).Scan(&nameSize); err != nil {
+			return errors.New("day cleanup name-size plan check unavailable")
+		}
+		if nameSize {
+			return errors.New("Keep Everything name-size plan has a refused unit; no authority granted")
+		}
 	}
 	// The plan's admitted total is fixed at its first enable: no later permit
 	// may push permitted+deleted bytes above it.
@@ -1676,12 +1695,36 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			continue
 		}
 		checks--
-		// A swap's re-check runs under a savepoint: one that could not complete
-		// is not a mismatch, so everything it wrote rolls back, nothing is
-		// permitted or recorded, and the unit stays pending for the next request.
-		if swapUnit {
+		// The typed enable proof identifies name-size days before doing HEADs.
+		// A cheap unlocked resource read avoids rechecking hundreds of objects
+		// while a heartbeat is stale; the locked final check still gates mint.
+		var nameSizeAtEnable bool
+		if permitWindow.KeepEverything {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts WHERE unit_id=$1 AND phase='enable' AND evidence_kind='raw_name_size')`, unitID).Scan(&nameSizeAtEnable); err != nil {
+				util.WriteError(w, 503, "day cleanup name-size enable proof unavailable")
+				return
+			}
+		}
+		if nameSizeAtEnable {
+			if !nasDayAccountedVersion(req.ClientVersion) {
+				util.WriteError(w, 409, "Keep Everything name-size raw survivor requires the day-accounted client")
+				return
+			}
+			ready, err := cleanupDayNameSizeResources(ctx, tx, cid, req.ClientVersion, false)
+			if err != nil {
+				util.WriteError(w, 503, "day cleanup name-size resource proof unavailable")
+				return
+			}
+			if !ready {
+				util.WriteJSON(w, http.StatusOK, map[string]any{"unit": nil, "reason": nasCleanupDayNameSizeResourceBlock})
+				return
+			}
+		}
+		// A swap or name-size re-check that could not complete is not a
+		// mismatch: roll it back, without recording a refusal or granting a permit.
+		if swapUnit || nameSizeAtEnable {
 			if _, err = tx.Exec(ctx, `SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
-				util.WriteError(w, 500, "day cleanup swap check unavailable")
+				util.WriteError(w, 500, "day cleanup re-check unavailable")
 				return
 			}
 		}
@@ -1708,6 +1751,14 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			}
 			deferred = append(deferred, unitID)
 			continue
+		}
+		if err != nil && nameSizeAtEnable && cleanupDayTransient(err) {
+			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
+				util.WriteError(w, 503, "day cleanup name-size re-check unavailable")
+				return
+			}
+			util.WriteJSON(w, http.StatusOK, map[string]any{"unit": nil, "reason": "Keep Everything name-size survivor re-check incomplete; retry"})
+			return
 		}
 		if err != nil && swapUnit && cleanupDayTransient(err) {
 			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
@@ -1748,15 +1799,30 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		// unlink. Use the receipts written by this exact permit-time check,
 		// including mixed exact-SHA/name-size days. Incompatible clients leave
 		// the unit pending and roll back the whole prospective permit.
-		if permitWindow.KeepEverything && !nasDayAccountedVersion(req.ClientVersion) {
-			var nameSize bool
+		var nameSize bool
+		if permitWindow.KeepEverything {
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts
-    WHERE unit_id=$1 AND phase='permit' AND raw_permit_attempt=$2 AND evidence_kind='raw_name_size')`, unitID, nextAttempt).Scan(&nameSize); err != nil {
+    WHERE unit_id=$1 AND evidence_kind='raw_name_size'
+     AND (phase='enable' OR (phase='permit' AND raw_permit_attempt=$2)))`, unitID, nextAttempt).Scan(&nameSize); err != nil {
 				util.WriteError(w, 500, "day cleanup name-size receipt check unavailable")
 				return
 			}
-			if nameSize {
+			if nameSize && !nasDayAccountedVersion(req.ClientVersion) {
 				util.WriteError(w, 409, "Keep Everything name-size raw survivor requires the day-accounted client")
+				return
+			}
+		}
+		if nameSize {
+			files, bytes := cleanupDayMedia(entries)
+			if files != unit.Files || bytes != unit.Bytes {
+				// A bulk twin plan may not silently drop a reviewed name. Keep
+				// the whole unit and halt before the next permit.
+				const refusal = "Keep Everything name-size unit differs from its exact reviewed media"
+				if _, err = tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET state='refused',refusal=$2,updated_at=now() WHERE id=$1`, unitID, refusal); err != nil || tx.Commit(ctx) != nil {
+					util.WriteError(w, 500, "day cleanup refusal failed")
+					return
+				}
+				util.WriteError(w, 409, refusal)
 				return
 			}
 		}
@@ -1843,6 +1909,20 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			permitEntries, err = json.Marshal(entries)
 			if err != nil || len(permitEntries) > 4<<20 {
 				util.WriteError(w, 409, "day permit exact receipt manifest exceeds its bound")
+				return
+			}
+		}
+		if nameSize {
+			// A pending resource hold is not a data refusal. It rolls back
+			// the prospective permit and its proof/charge, and the already
+			// enabled plan automatically becomes runnable on a fresh heartbeat.
+			ready, err := cleanupDayNameSizeResources(ctx, tx, cid, req.ClientVersion, true)
+			if err != nil {
+				util.WriteError(w, 503, "day cleanup name-size resource proof unavailable")
+				return
+			}
+			if !ready {
+				util.WriteJSON(w, http.StatusOK, map[string]any{"unit": nil, "reason": nasCleanupDayNameSizeResourceBlock})
 				return
 			}
 		}
