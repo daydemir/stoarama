@@ -88,6 +88,8 @@ func keV3Schema(t *testing.T) (context.Context, *pgx.ConnConfig, func(string, ..
 	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
  clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/flat.mp4',10,'2026-10-05T14:00:00Z',
  '2026-10-05T14:00:00Z','2026-10-05T14:00:00Z','S7/October/05/flat.mp4')`) // an empty interval proves no day
+	exec(`INSERT INTO nas_cleanup_day_plans(id,account_id,connection_id,label,policy_sha256,plan_sha256,units,files,bytes,mode)
+ VALUES (1,47,13,'kev3-day','bcc670a34024c2f8e2ba3df2566397f370d03e93ff33a7bb828c4b83eb123393',$1,1,1,10,'retired')`, strings.Repeat("d", 64))
 	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
  VALUES (1,1,7,'S7/October/03','2026-10-03',1,10,'retired')`)
 	return ctx, cfg.ConnConfig, exec
