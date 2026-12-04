@@ -35,6 +35,7 @@ def pinned(path, digest):
 def batch_lines(body):
     rows = {}
     clip_ids = set()
+    source_keys = set()
     for line in body.splitlines(keepends=True):
         if len(line) > 4 * 1024 * 1024 or not line.endswith(b"\n"):
             raise ValueError("invalid worklist line")
@@ -50,6 +51,10 @@ def batch_lines(body):
             clip_id, n = c["clip_id"], c["size_bytes"]
             if type(clip_id) is not int or clip_id <= 0 or clip_id in clip_ids or type(n) is not int or n <= 0:
                 raise ValueError("source identity or duplicate clip refused")
+            key = (c["bucket"], c["object_key"])
+            if key[0] != "stoarama" or not key[1] or key in source_keys:
+                raise ValueError("duplicate or foreign source key refused")
+            source_keys.add(key)
             clip_ids.add(clip_id)
             size += n
         if size > 2_500_000_000:
@@ -89,6 +94,14 @@ def require_space(where, required):
         raise ValueError("batch disk guard refused")
 
 
+def require_admission(base):
+    if (base / "STOP-A").exists() or (base / "FLEET-SEAL").exists():
+        raise ValueError("batch admission stopped")
+    xdel = Path.home() / "stoarama-r2-execution-20261201/xdel"
+    if not (Path.home() / "stoarama-r2prune-lane/STOP").is_file() or (xdel / "xdel.py").exists() or not (xdel / "xdel.py.frozen-20261202").is_file():
+        raise ValueError("ordinary deletion freeze differs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worklist", required=True, type=Path)
@@ -123,16 +136,15 @@ def main():
     exclusive(exact, body)
     # The old serial run must be naturally drained by the external reviewed
     # gate before this exact batch is dispatched. STOP-A seals new batches.
-    if (base / "STOP-A").exists() or (base / "FLEET-SEAL").exists():
-        raise ValueError("batch admission stopped")
-    if not (Path.home() / "stoarama-r2prune-lane/STOP").is_file() or (Path.home() / "stoarama-r2-execution-20261201/xdel/xdel.py").exists():
-        raise ValueError("ordinary deletion freeze differs")
+    require_admission(base)
     spec = importlib.util.spec_from_file_location("batch_credential_shim", shim)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     env = module.credential_env(fleet=True)
     pinned(binary, args.binary_sha256)
+    pinned(exact, args.worklist_sha256)
     require_space(base, required_bytes(rows))
+    require_admission(base)
     started = time.monotonic()
     with (root / "run.log").open("xb") as log:
         run = subprocess.run([str(binary), "collation-v2", "run", "--worklist", str(exact),
@@ -148,6 +160,8 @@ def main():
     if (base / "FLEET-SEAL").exists():
         raise ValueError("incident seal present; reconcile")
     for hour, (line, n) in rows.items():
+        if (base / "FLEET-SEAL").exists():
+            raise ValueError("incident seal present; reconcile")
         work = root / (hour + ".jsonl")
         exclusive(work, line)
         pinned(binary, args.binary_sha256)
@@ -156,7 +170,7 @@ def main():
                                   env=env, capture_output=True)
         exclusive(root / (hour + ".register.log"), register.stderr)
         summary = json.loads(register.stdout.strip().splitlines()[-1]) if register.stdout else {}
-        if register.returncode or summary.get("registered") != 1 or summary.get("already_registered") != 0:
+        if register.returncode or summary.get("hours") != 1 or summary.get("registered") != 1 or summary.get("already_registered") != 0 or summary.get("manifest_missing") != 0:
             raise ValueError("exact batch registration refused; reconcile")
         receipt = {"hour_id": hour, "state": "registered", "src_bytes": n, "run_s": results[hour]["seconds"],
                    "reg_s": round(time.monotonic()-before, 3), "result": results[hour], "register": summary}
