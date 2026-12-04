@@ -244,6 +244,15 @@ func (s *Server) handleAccountConnectionDeliveryCheck(w http.ResponseWriter, r *
 	digest := sha256.Sum256(append([]byte(body.Generation+"\n"+body.MapSHA+"\n"), data...))
 	resultSHA := hex.EncodeToString(digest[:])
 	dayData, _ := json.Marshal(days)
+	issues := make([]nasDeliveryCheckedFile, 0)
+	var checkedBytes int64
+	for _, f := range files {
+		checkedBytes += f.SizeBytes
+		if f.Outcome != "present" {
+			issues = append(issues, f)
+		}
+	}
+	issueData, _ := json.Marshal(issues)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		util.WriteError(w, 503, "delivery check unavailable")
@@ -255,13 +264,13 @@ func (s *Server) handleAccountConnectionDeliveryCheck(w http.ResponseWriter, r *
 	// copy/ACK or deletion authority.
 	var valid bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gss_public_generation_pin p,connections c
-	 WHERE p.singleton AND p.generation=$1 AND c.id=13 AND c.client_version=$2)`, body.Generation, req.ClientVersion).Scan(&valid)
+	 WHERE p.singleton AND p.generation=$1 AND c.id=$3 AND c.client_version=$2)`, body.Generation, req.ClientVersion, nasDeliveryServeConnectionID).Scan(&valid)
 	if err != nil || !valid {
 		util.WriteError(w, 409, "delivery pin or client changed")
 		return
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,files)
-	 VALUES($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING`, resultSHA, body.Generation, body.MapSHA, string(data))
+	tag, err := tx.Exec(ctx, `INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,issues,checked_files,checked_bytes)
+	 VALUES($1,$2,$3,$4::jsonb,$5,$6) ON CONFLICT DO NOTHING`, resultSHA, body.Generation, body.MapSHA, string(issueData), len(files), checkedBytes)
 	if err == nil && tag.RowsAffected() == 1 {
 		_, err = tx.Exec(ctx, `INSERT INTO nas_delivery_check_days(result_sha256,recording_id,local_date,covers)
 		 SELECT $1,recording_id,local_date,covers FROM jsonb_to_recordset($2::jsonb) AS d(recording_id bigint,local_date date,covers jsonb)`, resultSHA, string(dayData))

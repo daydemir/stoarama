@@ -820,9 +820,9 @@ proof of absence; never overwrite a conflict. Keep the existing capacity
 and owner-approved floor/telemetry gates.
 
 The new client archives only an old exact partial-conflict latch once and
-uses an item-specific private recovery name with exclusive create. It
+uses an item-specific random private recovery name with exclusive create. It
 never opens the old unowned partial for writing, trims, renames or unlinks
-it. Resume, expiry and publication operate only on the new owned name.
+it. Resume, expiry and publication operate only on the new owned name; resetting an owned prefix keeps its zero-byte claim. A crash before the claim leaves the unowned name untouched and a later lease chooses a new private name.
 An exact final already present is verified in place on receipt replay,
 without examining the unowned old name. Subsequent conflicts stay terminal.
 No old files are reclaimed by this feature.

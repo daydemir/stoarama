@@ -1,6 +1,7 @@
 import hashlib
 import http.client
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -439,6 +440,15 @@ class LoopTests(DeliveryServeTestCase):
         with mock.patch.object(pull, "DeliveryServer", side_effect=AssertionError("served in check mode")):
             logs = self.run_loop({"mode": "check"})
         self.assertEqual(logs, [("INFO", "delivery-serve mode=check generation=%s served=1 present=1 missing=0 unmapped=0 present_bytes=%d missing_bytes=0" % ("c" * 32, len(self.body)))])
+
+    def test_dns_streak_is_logged_and_ends_on_confirmation(self):
+        failures = [urllib.error.URLError(socket.gaierror(-2, "DNS")) for _ in range(2)]
+        logs = self.run_loop(failures + [{"mode": "off"}], polls=3)
+        self.assertEqual(len(logs), 3)
+        self.assertIn("dns_streak=1", logs[0][1])
+        self.assertIn("dns_streak=2", logs[1][1])
+        self.assertIn("dns_streak_ended=2", logs[2][1])
+        self.assertIn("next=confirmed", logs[2][1])
 
     def test_check_posts_exact_map_report_and_retries_without_rescan(self):
         body = self.map_body(self.entry())

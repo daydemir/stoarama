@@ -616,6 +616,48 @@ class FastCopyTests(unittest.TestCase):
                                       (task["id"], task["token"], "partial_conflict"))
         self.assertEqual(pull.r2_fast_copy_recovery_latch(self.inventory, task), "partial_conflict")
 
+    def test_recovery_refused_resume_preserves_ownership_and_retries(self):
+        task = self.task()
+        item = task["item"]
+        item.update(kind="served", relative_path="joined/stitching-confident-repairs/folder/September/Sunday/2_hour_08_part_01.mp4",
+                    object_key="experimental/stitching-confident-repairs/20261009/2/" + item["sha256"] + "/2_v799.mp4")
+        task["clip"].update(item)
+        task["partial_recovery"] = True
+        self.patch("CLIENT_VERSION", pull.SERVE_CHECK_CLIENT_VERSION)
+        self.path(task).parent.mkdir(parents=True)
+        old = self.partial(task)
+        old.write_bytes(b"old unowned bytes")
+        # A missing old latch (e.g. a rebuilt inventory) is not a new conflict.
+        self.assertIsNone(pull.r2_fast_copy_recovery_latch(self.inventory, task))
+        # Crash after exclusive create but before durable ownership: never
+        # touch that orphan; a retry chooses a fresh private name.
+        with mock.patch.object(pull, "r2_fast_copy_bind", side_effect=RuntimeError("simulated crash")), \
+             self.assertRaisesRegex(RuntimeError, "simulated crash"):
+            self.local(task)
+        orphans = list(self.path(task).parent.glob(".*-recovery-*.part"))
+        self.assertEqual(len(orphans), 1)
+        orphan = orphans[0]
+        before = orphan.stat()
+        with self.opener(self.truncated(8)), self.assertRaisesRegex(pull.R2CopyHold, "copy GET truncated"):
+            self.local(task)
+        saved = pull.r2_fast_copy_row(self.inventory, task["id"])
+        claimed = self.path(task).parent / saved[8]
+        self.assertNotEqual(claimed, orphan)
+        self.assertEqual(claimed.read_bytes(), self.body[:8])
+        refused = mock.Mock(side_effect=urllib.error.HTTPError(task["url"], 403, "signature", {}, None))
+        with self.opener(refused), self.assertRaises(pull.R2FastCopyRestart):
+            self.local(task)
+        saved_after = pull.r2_fast_copy_row(self.inventory, task["id"])
+        self.assertEqual(saved_after[8], saved[8])
+        self.assertEqual(saved_after[4], 0)
+        with self.opener(self.open):
+            self.local(task)
+        self.assertEqual(self.path(task).read_bytes(), self.body)
+        self.assertEqual(old.read_bytes(), b"old unowned bytes")
+        self.assertEqual(orphan.stat().st_ino, before.st_ino)
+        self.assertEqual(orphan.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertFalse(claimed.exists())
+
     def test_interrupted_readback_verifies_locally_next_lease(self):
         task = self.task()
         self.interrupt(task, 8)

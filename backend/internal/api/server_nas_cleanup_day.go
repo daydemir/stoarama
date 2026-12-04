@@ -674,13 +674,6 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// keep-20 swap lies inside the window by definition: its named raw clips
 	// leave only against stitched copies on the NAS.
 	swap := cleanupDaySwap(w, u)
-	var servedCovers []nasCleanupDayCover
-	if swap {
-		servedCovers, err = cleanupDayServeCheck(ctx, q, u)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 	if !swap {
 		if err := cleanupDayBest14(ctx, q, u.StreamID, u.LocalDate); err != nil {
 			return nil, nil, err
@@ -885,10 +878,6 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 	// A swap's named raw clips leave only against their stitched copies on the
 	// NAS; the permit carries those covers for the client to check first.
 	covers, err := cleanupDaySwapCovers(ctx, q, dated, kept, w.KeepEverything)
-	if err != nil {
-		return nil, nil, err
-	}
-	covers, err = mergeDeliveryCheckCovers(covers, servedCovers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1698,7 +1687,20 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 		}
 		// The last GSS proof is taken here, immediately before this permit: an
 		// output that vanished since enable refuses the unit.
-		entries, covers, err := cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID, Attempt: nextAttempt})
+		var entries []nasCleanupDayEntry
+		var covers, servedCovers []nasCleanupDayCover
+		err = nil
+		if swapUnit {
+			// Admission and enable are prospective; only a permit authorizes
+			// unlink. Missing physical proof defers this day, never the lane.
+			servedCovers, err = cleanupDayServeCheck(ctx, tx, unit)
+		}
+		if err == nil {
+			entries, covers, err = cleanupDayCheck(ctx, tx, unit, s.r2, cleanupDayGSSProof{Phase: "permit", PlanID: permit.PlanID, UnitID: unitID, Attempt: nextAttempt})
+		}
+		if err == nil && swapUnit {
+			covers, err = mergeDeliveryCheckCovers(covers, servedCovers)
+		}
 		if swapUnit && errors.Is(err, errCleanupDayServeCheck) {
 			if _, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT nas_cleanup_day_swap_check`); err != nil {
 				util.WriteError(w, 500, "day cleanup swap check unavailable")

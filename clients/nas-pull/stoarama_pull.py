@@ -55029,7 +55029,8 @@ def delivery_serve_loop(cfg, stop_event):
                     body = fetch_delivery_map(cfg)
                     generation, serve.state.files, report, results = delivery_map_checked(cfg.output_dir, body)
                     mapped_at = time.monotonic()
-                    if CLIENT_VERSION == SERVE_CHECK_CLIENT_VERSION:
+                    if (CLIENT_VERSION == SERVE_CHECK_CLIENT_VERSION and "map_sha256" in body
+                            and "observed_at" in body):
                         pending_report = dict(generation=generation, map_sha256=body["map_sha256"],
                                               observed_at=body["observed_at"], client_version=CLIENT_VERSION,
                                               results=results)
@@ -56835,15 +56836,22 @@ class R2FastCopyNoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def r2_fast_copy_recovery_prefix(item, task):
+    if (CLIENT_VERSION != SERVE_CHECK_CLIENT_VERSION or item["kind"] != "served"
+            or type(task["id"]) is not int or task["id"] <= 0
+            or r2_copy_work_mode(task) is not R2CopyWorkMode.COPY):
+        raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+    return ".%s.r2-copy-%d-recovery-%d-" % (item["relative_path"].split("/")[-1], item["source_id"], task["id"])
+
+
 def r2_fast_copy_partial_name(item, task=None):
-    stem = ".%s.r2-copy-%d" % (item["relative_path"].split("/")[-1], item["source_id"])
     if task is not None and task.get("partial_recovery") is True:
-        if (CLIENT_VERSION != SERVE_CHECK_CLIENT_VERSION or item["kind"] != "served"
-                or type(task["id"]) is not int or task["id"] <= 0
-                or r2_copy_work_mode(task) is not R2CopyWorkMode.COPY):
+        prefix = r2_fast_copy_recovery_prefix(item, task)
+        name = task.get("_recovery_partial", "")
+        if not isinstance(name, str) or not re.fullmatch(re.escape(prefix) + r"[a-f0-9]{32}\.part", name):
             raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
-        return stem + "-recovery-%d.part" % task["id"]
-    return stem + ".part"
+        return name
+    return ".%s.r2-copy-%d.part" % (item["relative_path"].split("/")[-1], item["source_id"])
 
 
 def r2_fast_copy_recovery_latch(inventory, task):
@@ -56852,15 +56860,17 @@ def r2_fast_copy_recovery_latch(inventory, task):
         row = inventory.db.execute("SELECT token,reason FROM r2_copy_blocks WHERE item_id=?", (task["id"],)).fetchone()
         if task.get("partial_recovery") is not True:
             return row[1] if row else None
-        r2_fast_copy_partial_name(task["item"], task)  # validate typed recovery first
+        r2_fast_copy_recovery_prefix(task["item"], task)  # validate typed recovery first
         recovered = inventory.db.execute("SELECT 1 FROM r2_copy_partial_recovered WHERE item_id=?", (task["id"],)).fetchone()
         if recovered is not None:
             return row[1] if row else None
-        if row is None or row[1] != R2CopyBlockReason.PARTIAL.value:
-            return row[1] if row else R2CopyBlockReason.PARTIAL.value
+        if row is not None and row[1] != R2CopyBlockReason.PARTIAL.value:
+            return row[1]
         with inventory.db:
-            inventory.db.execute("INSERT INTO r2_copy_partial_recovered VALUES(?,?,?)", (task["id"], hashlib.sha256(row[0].encode()).hexdigest(), row[1]))
-            inventory.db.execute("DELETE FROM r2_copy_blocks WHERE item_id=?", (task["id"],))
+            inventory.db.execute("INSERT INTO r2_copy_partial_recovered VALUES(?,?,?)",
+                                 (task["id"], hashlib.sha256(row[0].encode()).hexdigest() if row else "", row[1] if row else ""))
+            if row is not None:
+                inventory.db.execute("DELETE FROM r2_copy_blocks WHERE item_id=?", (task["id"],))
         return None
 
 
@@ -56885,7 +56895,13 @@ def r2_fast_copy_reset(inventory, task, fd, guard):
     os.ftruncate(fd, 0)
     guard.cleanup_first()
     os.fsync(fd)
-    r2_fast_copy_forget(inventory, task["id"])
+    if task.get("partial_recovery") is True:
+        # Preserve the durable inode claim even at zero bytes: normal retry
+        # opens this exact owned private file rather than consuming recovery.
+        with inventory.lock:
+            r2_fast_copy_bind(inventory, task, cleanup_identity(os.fstat(fd)), 0, hashlib.sha256())
+    else:
+        r2_fast_copy_forget(inventory, task["id"])
 
 
 def r2_fast_copy_bind(inventory, task, identity, offset, digest):
@@ -56972,7 +56988,7 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
         if (identity is None or not isinstance(relative, str)
                 or any(not p or p.startswith(".") or "\x00" in p for p in relative.split("/"))
                 or not isinstance(partial, str)
-                or not re.fullmatch(r"\." + re.escape(relative.split("/")[-1]) + r"\.r2-copy-[1-9][0-9]*(?:-recovery-" + str(item_id) + r")?\.part", partial)):
+                or not re.fullmatch(r"\." + re.escape(relative.split("/")[-1]) + r"\.r2-copy-[1-9][0-9]*(?:-recovery-" + str(item_id) + r"-[a-f0-9]{32})?\.part", partial)):
             r2_fast_copy_forget(inventory, item_id)
             continue
         try:
@@ -57172,6 +57188,15 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
             parent = r2_copy_parent(cfg, item["relative_path"], guard, create=not verify_only)
             resources.callback(os.close, parent)
             name = item["relative_path"].split("/")[-1]
+            saved = None
+            if task.get("partial_recovery") is True:
+                saved = r2_fast_copy_row(inventory, task["id"])
+                if saved is not None and saved[7] != item["relative_path"]:
+                    raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
+                # A crash before recording ownership leaves its unowned name
+                # untouched. A later lease creates a different exclusive name.
+                prefix = r2_fast_copy_recovery_prefix(item, task)
+                task = dict(task, _recovery_partial=saved[8] if saved else prefix + uuid.uuid4().hex + ".part")
             partial = r2_fast_copy_partial_name(item, task)
             flags = os.O_NOFOLLOW | os.O_NONBLOCK
             committed = 0
@@ -57183,9 +57208,6 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                     raise R2CopyBlocked(R2CopyBlockReason.VERIFY_MISSING)
                 from_partial = True
                 if task.get("partial_recovery") is True:
-                    saved = r2_fast_copy_row(inventory, task["id"])
-                    if saved is not None and saved[7:] != (item["relative_path"], partial):
-                        raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
                     try:
                         fd = r2_copy_namespace(parent, guard, lambda: os.open(
                             partial, os.O_RDWR | flags | (os.O_CREAT | os.O_EXCL if saved is None else 0),

@@ -5,7 +5,9 @@ CREATE TABLE nas_delivery_check_results (
  result_sha256 text PRIMARY KEY CHECK(result_sha256 ~ '^[a-f0-9]{64}$'),
  generation text NOT NULL CHECK(generation ~ '^[a-f0-9]{32}$'),
  map_sha256 text NOT NULL CHECK(map_sha256 ~ '^[a-f0-9]{64}$'),
- files jsonb NOT NULL CHECK(jsonb_typeof(files)='array' AND jsonb_array_length(files)>0)
+ issues jsonb NOT NULL CHECK(jsonb_typeof(issues)='array'),
+ checked_files integer NOT NULL CHECK(checked_files>0 AND jsonb_array_length(issues)<=checked_files),
+ checked_bytes bigint NOT NULL CHECK(checked_bytes>0)
 );
 CREATE TABLE nas_delivery_check_days (
  result_sha256 text NOT NULL REFERENCES nas_delivery_check_results(result_sha256),
@@ -186,7 +188,7 @@ CREATE FUNCTION nas_r2_copy_partial_recovery_count(ids bigint[],result_sha text)
   SELECT f.object_key,f.sha256,f.size_bytes
   FROM latest l JOIN nas_delivery_check_results r ON r.result_sha256=l.result_sha256
   JOIN gss_public_generation_pin p ON p.singleton AND p.generation=r.generation
-  CROSS JOIN LATERAL jsonb_to_recordset(r.files) AS f(object_key text,sha256 text,size_bytes bigint,outcome text)
+  CROSS JOIN LATERAL jsonb_to_recordset(r.issues) AS f(object_key text,sha256 text,size_bytes bigint,outcome text)
   WHERE l.result_sha256=result_sha AND l.observed_at BETWEEN clock_timestamp()-interval '2 hours' AND clock_timestamp()
     AND f.outcome='missing'
  )

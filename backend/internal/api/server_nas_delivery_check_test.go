@@ -67,8 +67,8 @@ func TestDeliveryCheckBest14Guard(t *testing.T) {
 	if _, err := cleanupDayServeCheck(ctx, pool, unit); !errors.Is(err, errCleanupDayServeCheck) {
 		t.Fatalf("missing proof: %v", err)
 	}
-	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,files)
- SELECT repeat('1',64),generation,repeat('2',64),'[{}]'::jsonb FROM gss_public_generation_pin;
+	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,issues,checked_files,checked_bytes)
+ SELECT repeat('1',64),generation,repeat('2',64),'[]'::jsonb,1,123 FROM gss_public_generation_pin;
  INSERT INTO nas_delivery_checks(result_sha256,observed_at,client_version)
  VALUES(repeat('1',64),now()-interval '3 hours','r2-copy-v8-serve-check')`)
 	covers := []nasCleanupDayCover{{"joined/physical/file.mp4", 123}}
@@ -85,8 +85,8 @@ func TestDeliveryCheckBest14Guard(t *testing.T) {
 		t.Fatalf("fresh proof %+v %v", got, err)
 	}
 	// A later check missing this day supersedes the old present observation.
-	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,files)
- SELECT repeat('3',64),generation,repeat('2',64),'[{}]'::jsonb FROM gss_public_generation_pin;
+	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,issues,checked_files,checked_bytes)
+ SELECT repeat('3',64),generation,repeat('2',64),'[]'::jsonb,1,123 FROM gss_public_generation_pin;
  INSERT INTO nas_delivery_checks(result_sha256,observed_at,client_version)
  VALUES(repeat('3',64),now(),'r2-copy-v8-serve-check')`)
 	if _, err := cleanupDayServeCheck(ctx, pool, unit); !errors.Is(err, errCleanupDayServeCheck) {
@@ -102,8 +102,8 @@ func TestDeliveryCheckBest14Guard(t *testing.T) {
 func daySwapPhysicalCheck(t *testing.T, exec func(string, ...any), recording int64, day, path string, size int64) {
 	t.Helper()
 	covers, _ := json.Marshal([]nasCleanupDayCover{{RelativePath: path, SizeBytes: size}})
-	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,files)
- SELECT repeat('f',64),generation,repeat('e',64),'[{}]'::jsonb FROM gss_public_generation_pin;
+	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,issues,checked_files,checked_bytes)
+ SELECT repeat('f',64),generation,repeat('e',64),'[]'::jsonb,1,123 FROM gss_public_generation_pin;
  INSERT INTO nas_delivery_checks(result_sha256,observed_at,client_version)
  VALUES(repeat('f',64),now(),'r2-copy-v8-serve-check')`)
 	exec(`INSERT INTO nas_delivery_check_days(result_sha256,recording_id,local_date,covers)
@@ -125,8 +125,8 @@ func TestExactServedPartialRecovery(t *testing.T) {
 	}
 	f := nasDeliveryCheckedFile{Path: "f", Key: item.ObjectKey, SHA256: item.SHA256, SizeBytes: item.SizeBytes, Outcome: "missing"}
 	files, _ := json.Marshal([]nasDeliveryCheckedFile{f})
-	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,files)
- SELECT repeat('1',64),generation,repeat('2',64),$1::jsonb FROM gss_public_generation_pin`, string(files))
+	exec(`INSERT INTO nas_delivery_check_results(result_sha256,generation,map_sha256,issues,checked_files,checked_bytes)
+ SELECT repeat('1',64),generation,repeat('2',64),$1::jsonb,1,921844954 FROM gss_public_generation_pin`, string(files))
 	exec(`INSERT INTO nas_delivery_checks(result_sha256,observed_at,client_version)
  VALUES(repeat('1',64),now(),'r2-copy-v8-serve-check')`)
 	if err := pool.QueryRow(ctx, query, []int64{510411, 510412}, false).Scan(&n); err == nil {
