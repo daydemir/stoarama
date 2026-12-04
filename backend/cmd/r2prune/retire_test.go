@@ -217,3 +217,16 @@ func TestRetireRefusesEmptyK(t *testing.T) {
 		t.Fatalf("want empty-K refusal, got %v", err)
 	}
 }
+
+func TestRetireReleaseNeverWaivesAStrongerHoldInEitherOrder(t *testing.T) {
+	for _, protect := range []string{"page_link\tx/a\nnas_copy_pending\tx/a\n", "nas_copy_pending\tx/a\npage_link\tx/a\n"} {
+		f := newRetireFixture(t, "x/a\t10\n")
+		writeRetireFile(t, f.protect, protect)
+		if err := runRetire(context.Background(), f.args(t)); err == nil || !strings.Contains(err.Error(), "nas_copy_pending") {
+			t.Fatalf("order %q: want nas_copy_pending refusal, got %v", protect, err)
+		}
+		if f.fake.deleteCount() != 0 {
+			t.Fatal("nothing may be sent")
+		}
+	}
+}

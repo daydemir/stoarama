@@ -164,11 +164,13 @@ func runRetire(ctx context.Context, args []string) error {
 	if err := r.loadDBProtect(protect); err != nil {
 		return err
 	}
-	// loadDBProtect lets a NAS cleanup hold pass for delete's window classes;
-	// retire has no window, so every held key refuses.
+	// Every DB key hold refuses on its own row, whatever order the export
+	// lists it in: loadDBProtect keeps one reason per key (and lets a NAS
+	// cleanup hold pass for delete's window classes), so a page_link row could
+	// otherwise stand in for a stronger hold that the release would waive.
 	if err := protect.eachTSV(2, func(c []string) error {
-		if c[0] == "nas_cleanup_hold" {
-			refuse[c[1]] = "db:nas_cleanup_hold"
+		if retireKeyHolds[c[0]] {
+			refuse[c[1]] = "db:" + c[0]
 		}
 		return nil
 	}); err != nil {
@@ -232,6 +234,11 @@ func runRetire(ctx context.Context, args []string) error {
 	}
 	return retireRows(ctx, st, rows, live, pins, *limit, record)
 }
+
+// retireKeyHolds are the DB protect sets that hold a key outright. page_link is
+// the one omitted: it restates the roster, and --roster-release lifts it.
+var retireKeyHolds = map[string]bool{"stitch_input_hold": true, "nas_copy_pending": true, "nas_restore_pending": true,
+	"nas_incident": true, "nas_cleanup_hold": true, "r2_survivor_key": true, "owner_keep_key": true}
 
 // retireRefusal names why a key may not leave, or "" when no input holds it.
 func retireRefusal(key string, allowed []string, refuse map[string]string, served, roster, release map[string]bool, r *rules) string {
