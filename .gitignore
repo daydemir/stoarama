@@ -69,3 +69,4 @@ credentials.json
 # backend/bin/; /bin/ covers ad-hoc builds at the repo root)
 /bin/
 /backend/bin/
+backend/cmd/r2prune/r2prune

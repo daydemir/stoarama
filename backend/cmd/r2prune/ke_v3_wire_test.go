@@ -1,0 +1,328 @@
+package main
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/daydemir/stoarama/backend/internal/r2"
+	"github.com/jackc/pgx/v5"
+)
+
+// keV3FakeR2 answers HEAD, ListMultipartUploads and DeleteObjects for the bucket. status overrides a key's HEAD;
+// onDelete runs before a DeleteObjects is answered.
+type keV3FakeR2 struct {
+	mu       sync.Mutex
+	objects  map[string]keV3FakeObject
+	status   map[string]int
+	deletes  int
+	uploads  int
+	errKeys  map[string]bool // answered as per-key errors although deleted
+	onDelete func(keys []string)
+	onHead   func()
+	reg      *keV3RegistryFake
+}
+
+type keV3FakeObject struct {
+	size          int64
+	etag, version string
+}
+
+func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if writeMultipartList(w, r, f.uploads) || (f.reg != nil && f.reg.serve(w, r)) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+		var req struct {
+			Objects []struct{ Key string } `xml:"Object"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		keys := make([]string, len(req.Objects))
+		body := "<DeleteResult>"
+		for i, o := range req.Objects {
+			keys[i] = o.Key
+			delete(f.objects, o.Key)
+			if f.errKeys[o.Key] {
+				body += "<Error><Key>" + o.Key + "</Key><Code>InternalError</Code><Message>x</Message></Error>"
+				continue
+			}
+			body += "<Deleted><Key>" + o.Key + "</Key></Deleted>"
+		}
+		f.deletes++
+		if f.onDelete != nil {
+			f.onDelete(keys)
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.Write([]byte(body + "</DeleteResult>"))
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/stoarama/")
+	if r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if f.onHead != nil {
+		f.onHead()
+	}
+	if code := f.status[key]; code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	o, ok := f.objects[key]
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(o.size, 10))
+	w.Header().Set("ETag", `"`+o.etag+`"`)
+	if o.version != "" {
+		w.Header().Set("x-amz-version-id", o.version)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// TestKEV3RetireWirePostgres drives keV3Store through the real #797 guard on a migrated schema and a fake R2.
+func TestKEV3RetireWirePostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	keV3PGEnv(t, cfg)
+	endpoint := r2.EndpointSHA256(srv.URL)
+	keV3Fence(exec, endpoint)
+	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/c.mp4',10,'2026-10-04T14:00:00Z',
+ '2026-10-04T14:00:00Z','2026-10-04T14:01:00Z','S7/October/04/c.mp4')`)
+	etag := strings.Repeat("a", 32)
+	members := []keV3Member{{"managed/k/a.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"},
+		{"managed/k/b.mp4", 10, etag, 7, "2026-10-02", "2026-10-02"},
+		{"managed/k/eve.mp4", 10, etag, 7, "2026-11-09", "2026-11-09"},
+		{"managed/k/c.mp4", 10, etag, 7, "2026-10-04", "2026-10-04"}}
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	recorded, recordedAt := strings.Repeat("5", 64), time.Now().Add(-time.Hour)
+	if err := keV3Record(ctx, conn, members, func(r *keV3Receipt) {
+		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt = endpoint, recorded, recordedAt
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]keV3Custody{}
+	for _, m := range members {
+		want[m.key] = keV3Custody{Key: m.key, Size: m.size, ETag: m.etag}
+		fake.objects[m.key] = keV3FakeObject{size: m.size, etag: m.etag}
+	}
+	fake.objects["managed/k/a.mp4"] = keV3FakeObject{10, strings.Repeat("b", 32), ""} // rewritten since the gate
+	fake.objects["managed/k/b.mp4"] = keV3FakeObject{10, etag, "v1"}                  // a versioned object
+
+	live, err := storeFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
+	fresh := keV3Gate{ReceiptSHA: strings.Repeat("6", 64), VerifiedAt: time.Now()}
+	list := strings.Repeat("7", 64)
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	keV3RegistryChain(t, fake.reg, pinned)
+	reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runReg := func(gate keV3Gate, reg keV3Registry, id string, keys ...string) ([]string, map[string]string, error) {
+		return keV3Store{store: live, want: want, gate: gate, maxAge: keV3GateMaxAge, run: id, list: list, reg: reg}.DeleteObjects(ctx, keys)
+	}
+	runWith := func(gate keV3Gate, id string, keys ...string) ([]string, map[string]string, error) {
+		return runReg(gate, reg, id, keys...)
+	}
+	run := func(id string, keys ...string) ([]string, map[string]string, error) {
+		return runWith(fresh, id, keys...)
+	}
+	count := func(q, key string) (n int) {
+		t.Helper()
+		if err := conn.QueryRow(ctx, q, key).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	attempts := func(key string) int {
+		return count(`SELECT count(*) FROM ke_v3_retire_attempts a JOIN ke_v3_custody c ON c.id=a.custody_id
+ WHERE c.object_key=$1`, key)
+	}
+	absent := func(key string) int {
+		return count(`SELECT count(*) FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id=x.attempt_id
+ JOIN ke_v3_custody c ON c.id=a.custody_id WHERE c.object_key=$1`, key)
+	}
+	wantErr := func(name string, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: want %q, got %v", name, want, err)
+		}
+	}
+
+	// A busy NAS day lane refuses before any attempt is written.
+	peer, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close(context.Background())
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = run("run-lane-busy", "managed/k/c.mp4")
+	wantErr("lane busy", err, "is busy")
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The gate must be within its age, and newer than the receipt that recorded the custody.
+	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: time.Now().Add(-25 * time.Hour)}, "run-stale", "managed/k/c.mp4")
+	wantErr("stale gate", err, "is not within")
+	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: time.Now().Add(time.Hour)}, "run-future", "managed/k/c.mp4")
+	wantErr("future gate", err, "is not within")
+	_, _, err = runWith(keV3Gate{ReceiptSHA: recorded, VerifiedAt: time.Now()}, "run-reused", "managed/k/c.mp4")
+	wantErr("record gate reused", err, "gate_not_newer_than_custody")
+	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: recordedAt.Add(-time.Minute)}, "run-older", "managed/k/c.mp4")
+	wantErr("gate older than custody", err, "gate_not_newer_than_custody")
+
+	// The exact HEAD comes before the attempt: a rewritten object, or one carrying a version id, burns no key.
+	_, _, err = run("run-0001", "managed/k/a.mp4")
+	wantErr("etag", err, "not its V3 custody object")
+	_, _, err = run("run-0001b", "managed/k/b.mp4")
+	wantErr("version", err, "not its V3 custody object")
+	for _, k := range []string{"managed/k/a.mp4", "managed/k/b.mp4", "managed/k/c.mp4"} {
+		if attempts(k) != 0 {
+			t.Fatalf("a refused admission wrote an attempt for %s", k)
+		}
+	}
+	if fake.deletes != 0 {
+		t.Fatal("a refused admission sent a DELETE")
+	}
+
+	// An open multipart upload, or a gate that ages out while the HEADs run, refuses before any attempt.
+	fake.uploads = 1
+	_, _, err = run("run-0002", "managed/k/c.mp4")
+	wantErr("multipart", err, "refused before its attempt")
+	fake.uploads = 0
+	fake.onHead = func() { clock = func() time.Time { return time.Now().Add(48 * time.Hour) } }
+	_, _, err = run("run-0002b", "managed/k/c.mp4")
+	wantErr("aged during HEAD", err, "is not within")
+	fake.onHead, clock = nil, time.Now
+	// A gate still fresh now but due to age out before the wire's clock runs out is refused before its attempt too.
+	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list, reg: reg}.
+		DeleteObjects(ctx, []string{"managed/k/c.mp4"})
+	wantErr("ages out on the wire", err, "refused before its attempt: gate verified")
+	// The served set is the R2 registry the run read: a public pin that is not its live generation, a pin row a
+	// writer holds, or a generation published since the read, refuses before any attempt.
+	moved := reg
+	moved.Live = strings.Repeat("f", 32)
+	_, _, err = runReg(fresh, moved, "run-0002d", "managed/k/c.mp4")
+	wantErr("pin moved", err, "registry's current generation is "+moved.Live)
+	fake.reg.generation(t, strings.Repeat("6", 32), pinned, 7, "joined/new.mp4")
+	_, _, err = run("run-0002f", "managed/k/c.mp4")
+	wantErr("published", err, "published since")
+	if reg, err = keV3ReadRegistry(ctx, live.s3, live.bucket); err != nil {
+		t.Fatal(err)
+	}
+	pinTx, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinTx.Exec(ctx, "SELECT 1 FROM gss_public_generation_pin WHERE singleton FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = run("run-0002e", "managed/k/c.mp4")
+	wantErr("pin busy", err, "pin is busy")
+	if err := pinTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
+		t.Fatal("a refusal after the HEADs wrote an attempt or sent a DELETE")
+	}
+
+	// The happy path: the attempt is committed before the wire, and only the exact 404 readback records absence.
+	fake.onDelete = func(keys []string) {
+		var n int
+		if err := peer.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts WHERE run_id='run-0003'`).Scan(&n); err != nil || n != len(keys) {
+			t.Errorf("DELETE sent before its %d attempt rows were committed (%d, %v)", len(keys), n, err)
+		}
+	}
+	deleted, failed, err := run("run-0003", "managed/k/eve.mp4")
+	if err != nil || len(deleted) != 1 || len(failed) != 0 || absent("managed/k/eve.mp4") != 1 {
+		t.Fatalf("exact custody key not retired: %v %v %v", deleted, failed, err)
+	}
+	// A per-key wire error whose readback is an exact 404 is recorded deleted, in the database and the ledger.
+	fake.objects["managed/k/b.mp4"] = keV3FakeObject{size: 10, etag: etag}
+	fake.errKeys = map[string]bool{"managed/k/b.mp4": true}
+	deleted, failed, err = run("run-0006", "managed/k/b.mp4")
+	if err != nil || fmt.Sprint(deleted) != "[managed/k/b.mp4]" || len(failed) != 0 || absent("managed/k/b.mp4") != 1 {
+		t.Fatalf("readback 404 after a per-key error: %v %v %v", deleted, failed, err)
+	}
+	fake.errKeys = nil
+	fake.objects["managed/k/eve.mp4"] = keV3FakeObject{size: 10, etag: etag} // even if it came back, never twice
+	_, _, err = run("run-0005", "managed/k/eve.mp4")
+	wantErr("retry", err, "attempted_before")
+
+	// A readback that is not an exact 404 leaves the key held and reported, never absent.
+	fake.onDelete = func(keys []string) { fake.status["managed/k/c.mp4"] = http.StatusInternalServerError }
+	deleted, failed, err = run("run-0004", "managed/k/c.mp4")
+	if err != nil || !strings.Contains(failed["managed/k/c.mp4"], "held: readback HTTP 500") || absent("managed/k/c.mp4") != 0 {
+		t.Fatalf("non-404 readback was not held: %v %v %v", deleted, failed, err)
+	}
+	unresolved, err := keV3Unresolved(ctx, conn)
+	if err != nil || len(unresolved) != 1 || unresolved[0].Key != "managed/k/c.mp4" || unresolved[0].Run != "run-0004" ||
+		unresolved[0].Endpoint != endpoint {
+		t.Fatalf("unresolved attempts %+v %v", unresolved, err)
+	}
+	if fake.deletes != 3 {
+		t.Fatalf("want exactly three DELETEs, got %d", fake.deletes)
+	}
+
+	// Reconcile: HEAD only, only bucket stoarama on the custody's own endpoint, under the wire's locks.
+	delete(fake.status, "managed/k/c.mp4") // the object is gone: HEAD now answers 404
+	d := t.TempDir()
+	t.Setenv("R2_BUCKET", "other")
+	wantErr("wrong bucket", runKEV3Reconcile(ctx, []string{"--out", d + "/bucket", "--apply"}), "only bucket stoarama")
+	t.Setenv("R2_BUCKET", "stoarama")
+	other := httptest.NewServer(&keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}})
+	defer other.Close()
+	t.Setenv("R2_ENDPOINT", other.URL)
+	wantErr("wrong endpoint", runKEV3Reconcile(ctx, []string{"--out", d + "/endpoint", "--apply"}), "another endpoint")
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
+		t.Fatal(err)
+	}
+	wantErr("racing a wire", runKEV3Reconcile(ctx, []string{"--out", d + "/locked", "--apply"}), "busy")
+	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runKEV3Reconcile(ctx, []string{"--out", d + "/dry"}); err != nil || absent("managed/k/c.mp4") != 0 {
+		t.Fatalf("dry reconcile recorded: %v", err)
+	}
+	if err := runKEV3Reconcile(ctx, []string{"--out", d + "/apply", "--apply"}); err != nil || absent("managed/k/c.mp4") != 1 {
+		t.Fatalf("exact 404 not reconciled: %v", err)
+	}
+	if fake.deletes != 3 {
+		t.Fatal("reconcile sent a DELETE")
+	}
+}

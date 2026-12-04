@@ -1,0 +1,327 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daydemir/stoarama/backend/internal/db"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// keV3Schema migrates a fresh schema and seeds three streams: 7 is keep-everything with a live keep-20 window
+// Nov 10-30 (New York days), 8 has a window but is not keep-everything, 9 has no window row. The window view is
+// replaced by a table so a test can move it.
+func keV3Schema(t *testing.T) (context.Context, *pgx.ConnConfig, func(string, ...any)) {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("STOARAMA_TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("set STOARAMA_TEST_DATABASE_URL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	schema := fmt.Sprintf("ke_v3_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := db.MigrateUp(ctx, pool, filepath.Join("..", "..", "..", "infra", "sql", "migrations")); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := pgx.ConnectConfig(ctx, cfg.ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { seed.Close(context.Background()) })
+	exec := func(q string, args ...any) {
+		t.Helper()
+		for _, s := range []string{"SET session_replication_role=replica", q, "SET session_replication_role=origin"} {
+			a := args
+			if s != q {
+				a = nil
+			}
+			if _, err := seed.Exec(ctx, s, a...); err != nil {
+				t.Fatal(s, err)
+			}
+		}
+	}
+	exec(`DROP VIEW nas_media_keep20_effective_windows CASCADE`)
+	exec(`CREATE TABLE nas_media_keep20_effective_windows(stream_id bigint, timezone text, keep_everything boolean,
+ first_keep_day date, last_keep_day date)`)
+	exec(`INSERT INTO nas_media_keep20_effective_windows VALUES (7,'America/New_York',true,'2026-11-10','2026-11-30'),
+ (8,'America/New_York',false,'2026-11-10','2026-11-30')`)
+	exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr)
+ VALUES (70,1,1,'r70','u',7,'* * * * *'),(80,1,1,'r80','u',8,'* * * * *'),(90,1,1,'r90','u',9,'* * * * *')`)
+	exec(`INSERT INTO connections(id,account_id,kind,api_key_id) VALUES (13,1,'nas_pull',1)`)
+	clip := func(rec int, key, start, display string) {
+		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES ($1,1,'e','stoarama',$2,10,$3::timestamptz,$3::timestamptz,$3::timestamptz+interval '1 minute',$4)`,
+			rec, key, start, display)
+	}
+	clip(70, "managed/k/a.mp4", "2026-10-01T14:00:00Z", "S7/October/01/a.mp4")
+	clip(70, "managed/k/b.mp4", "2026-10-02T14:00:00Z", "S7/October/02/b.mp4")
+	clip(70, "managed/k/eve.mp4", "2026-11-10T02:00:00Z", "S7/November/09/eve.mp4") // Nov 9 in New York: outside
+	clip(70, "managed/k/live.mp4", "2026-11-10T06:00:00Z", "S7/November/10/live.mp4")
+	clip(80, "managed/k/nonke.mp4", "2026-10-01T14:00:00Z", "S8/October/01/n.mp4")
+	clip(90, "managed/k/nowin.mp4", "2026-10-01T14:00:00Z", "S9/October/01/w.mp4")
+	clip(70, "managed/k/nas.mp4", "2026-10-03T14:00:00Z", "S7/October/03/nas.mp4")
+	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/flat.mp4',10,'2026-10-05T14:00:00Z',
+ '2026-10-05T14:00:00Z','2026-10-05T14:00:00Z','S7/October/05/flat.mp4')`) // an empty interval proves no day
+	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
+ VALUES (1,1,7,'S7/October/03','2026-10-03',1,10,'retired')`)
+	return ctx, cfg.ConnConfig, exec
+}
+
+type keV3Member struct {
+	key      string
+	size     int64
+	etag     string
+	stream   int64
+	from, to string
+}
+
+func keV3Record(ctx context.Context, conn *pgx.Conn, members []keV3Member, mutate func(*keV3Receipt)) error { // mutate may be nil
+	rec := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
+		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
+		ReceiptSHA: fmt.Sprintf("%064x", time.Now().UnixNano()), VerifiedAt: time.Now()}
+	for _, m := range members {
+		rec.Members = append(rec.Members, keV3Custody{Key: m.key, Size: m.size, ETag: m.etag, NFD: []byte(m.key),
+			Stream: m.stream, FirstDay: m.from, LastDay: m.to})
+	}
+	if mutate != nil {
+		mutate(&rec)
+	}
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return recordKEV3Receipt(ctx, tx, rec) })
+}
+
+func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, total int64, seal string) error {
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return insertKEV3Receipt(ctx, tx, rec, keys, total, seal) })
+}
+
+func TestKEV3CustodyPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	etag := strings.Repeat("a", 32)
+	a := keV3Member{"managed/k/a.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}
+	eve := keV3Member{"managed/k/eve.mp4", 10, etag, 7, "2026-11-09", "2026-11-09"}
+	wantErr := func(name string, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: want %q, got %v", name, want, err)
+		}
+	}
+
+	// Every NAS source names a key that is otherwise eligible: each one alone refuses it.
+	sha := strings.Repeat("c", 64)
+	for i, c := range []struct{ name, sql string }{
+		{"plan manifest without its item", `INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256)
+ VALUES (1,13,'p-orphan','` + sha + `','[{"object_key":"managed/n/0.mp4"}]','` + sha + `')`},
+		{"active copy item", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state)
+ VALUES (13,'raw',1,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/1.mp4"}','blocked')`},
+		{"pending restore source", `INSERT INTO nas_restore_requests(connection_id,clip_id,recording_id,target,object_key,source_object_key,
+ relative_path,content_type,size_bytes,sha256,label) VALUES (13,999,70,'test','nas-restore-test/x.mp4','managed/n/2.mp4','x.mp4','video/mp4',1,'` + sha + `','r-2')`},
+		{"GSS source output", `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes) VALUES ('g','managed/n/3.mp4',999,1)`},
+		{"released stitch input hold", `INSERT INTO nas_stitch_r2_input_holds(hour_id,bucket,object_key,catalog_clip_id,sha256,size_bytes,etag,released_at)
+ VALUES (1,'stoarama','managed/n/4.mp4',999,'` + sha + `',1,'e',now())`},
+		{"plan source hold on its clip", `INSERT INTO nas_cleanup_source_holds(plan_id,clip_id)
+ SELECT 1,id FROM recording_clips WHERE object_key='managed/n/5.mp4'`},
+		{"delivery source hold on its clip", `INSERT INTO delivery_nas_source_holds(clip_id) SELECT id FROM recording_clips WHERE object_key='managed/n/6.mp4'`},
+		{"verified copy item with a blocked reason", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,blocked_reason)
+ VALUES (13,'raw',2,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/7.mp4"}','verified','checksum_mismatch')`},
+	} {
+		key := fmt.Sprintf("managed/n/%d.mp4", i)
+		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama',$1,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z',$2)`, key, fmt.Sprintf("S7/October/06/n%d.mp4", i))
+		why := func() (w *string) {
+			t.Helper()
+			if err := conn.QueryRow(ctx, `SELECT why FROM ke_v3_refusals(ARRAY[$1], ARRAY[7::bigint], ARRAY['2026-10-06'::date],
+ ARRAY['2026-10-06'::date])`, key).Scan(&w); err != nil {
+				t.Fatal(err)
+			}
+			return w
+		}
+		if w := why(); w != nil {
+			t.Fatalf("%s: refused before its NAS row: %s", c.name, *w)
+		}
+		exec(c.sql)
+		if w := why(); w == nil || *w != "nas_dependent" {
+			t.Fatalf("%s: not refused as nas_dependent: %v", c.name, w)
+		}
+	}
+	// Refusals at record: every live reason, before anything is sealed.
+	for _, c := range []struct {
+		m    keV3Member
+		want string
+	}{
+		{keV3Member{"managed/k/live.mp4", 10, etag, 7, "2026-11-10", "2026-11-10"}, "live_keep20_window"},
+		{keV3Member{"managed/k/nonke.mp4", 10, etag, 8, "2026-10-01", "2026-10-01"}, "not_keep_everything"},
+		{keV3Member{"managed/k/nowin.mp4", 10, etag, 9, "2026-10-01", "2026-10-01"}, "no_window_row"},
+		{keV3Member{"managed/k/nas.mp4", 10, etag, 7, "2026-10-03", "2026-10-03"}, "nas_dependent"},
+		{keV3Member{"managed/k/none.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "no_identity"},
+		{keV3Member{"managed/k/b.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "identity_changed"},
+		{keV3Member{"managed/k/b.mp4", 10, etag, 8, "2026-10-02", "2026-10-02"}, "identity_changed"},
+		{keV3Member{"managed/k/flat.mp4", 10, etag, 7, "2026-10-05", "2026-10-05"}, "bad_interval"},
+	} {
+		wantErr(c.m.key, keV3Record(ctx, conn, []keV3Member{c.m}, nil), c.want)
+	}
+	exec(`INSERT INTO r2_owner_keep_prefixes(bucket,prefix,decision) VALUES ('stoarama','managed/hold/','test')`)
+	wantErr("owner keep", keV3Record(ctx, conn, []keV3Member{{"managed/hold/b.mp4", 10, etag, 7, "2026-10-02", "2026-10-02"}}, nil), "owner_keep")
+
+	// The seal: a wrong count, byte total or members hash refuses at commit.
+	one := []keV3Custody{{Key: a.key, Size: 10, ETag: etag, NFD: []byte(a.key), Stream: 7, FirstDay: a.from, LastDay: a.to}}
+	base := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
+		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
+		ReceiptSHA: strings.Repeat("5", 64), VerifiedAt: time.Now(), Members: one}
+	wantErr("count", keV3Insert(ctx, conn, base, 2, 10, keV3MembersSHA(one)), "seals their receipt")
+	wantErr("bytes", keV3Insert(ctx, conn, base, 1, 11, keV3MembersSHA(one)), "seals their receipt")
+	other := []keV3Custody{one[0]}
+	other[0].ETag = strings.Repeat("b", 32)
+	wantErr("hash", keV3Insert(ctx, conn, base, 1, 10, keV3MembersSHA(other)), "seals their receipt")
+	empty := base
+	empty.Members = nil
+	wantErr("no members", keV3Insert(ctx, conn, empty, 1, 10, keV3MembersSHA(one)), "sealed count")
+	// Checking the seal early cannot open the receipt to a second statement in the same transaction.
+	wantErr("extended", pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := recordKEV3Receipt(ctx, tx, base); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SET CONSTRAINTS ke_v3_receipt_seal IMMEDIATE"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
+ SELECT id,'managed/k/b.mp4',10,$1,'managed/k/b.mp4'::bytea,7,'2026-10-02','2026-10-02' FROM ke_v3_receipts`, etag)
+		return err
+	}), "seals their receipt")
+	if err := keV3Record(ctx, conn, []keV3Member{a, eve}, nil); err != nil {
+		t.Fatal("eligible keys (one a timezone boundary) refused:", err)
+	}
+	var receipt int64
+	if err := conn.QueryRow(ctx, "SELECT id FROM ke_v3_receipts").Scan(&receipt); err != nil {
+		t.Fatal(err)
+	}
+	// A member cannot join a sealed receipt later.
+	_, err = conn.Exec(ctx, `INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
+ VALUES ($1,'managed/k/b.mp4',10,$2,'managed/k/b.mp4'::bytea,7,'2026-10-02','2026-10-02')`, receipt, etag)
+	wantErr("late member", err, "seals their receipt")
+	for _, q := range []string{"UPDATE ke_v3_custody SET size_bytes=11", "DELETE FROM ke_v3_custody", "TRUNCATE ke_v3_custody CASCADE",
+		"UPDATE ke_v3_receipts SET keys=3", "DELETE FROM ke_v3_receipts"} {
+		_, err := conn.Exec(ctx, q)
+		wantErr(q, err, "append-only")
+	}
+
+	// The wire: an attempt by this run and gate is required, one per key ever, and every refusal is re-read live.
+	run, gate, list := "run-0001", strings.Repeat("6", 64), strings.Repeat("7", 64)
+	admit := func(key, r, g string) error {
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.Background())
+		_, err = tx.Exec(ctx, "SELECT ke_v3_retire_admit($1,$2,$3)", []string{key}, r, g)
+		return err
+	}
+	wantErr("no attempt", admit(a.key, run, gate), "no attempt")
+	if err := keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate); err != nil {
+		t.Fatal(err)
+	}
+	wantErr("second attempt", keV3Attempts(ctx, conn, []string{a.key}, "run-0002", list, gate), "unique")
+	wantErr("other run", admit(a.key, "run-0002", gate), "no attempt")
+	wantErr("other gate", admit(a.key, run, strings.Repeat("8", 64)), "no attempt")
+	if err := admit(a.key, run, gate); err != nil {
+		t.Fatal("eligible attempted key refused:", err)
+	}
+	exec(`UPDATE nas_media_keep20_effective_windows SET first_keep_day='2026-09-30' WHERE stream_id=7`)
+	wantErr("window moved", admit(a.key, run, gate), "live_keep20_window")
+	exec(`UPDATE nas_media_keep20_effective_windows SET first_keep_day='2026-11-10' WHERE stream_id=7`)
+	exec(`UPDATE nas_media_keep20_effective_windows SET keep_everything=false WHERE stream_id=7`)
+	wantErr("no longer KE", admit(a.key, run, gate), "not_keep_everything")
+	exec(`UPDATE nas_media_keep20_effective_windows SET keep_everything=true WHERE stream_id=7`)
+	exec(`INSERT INTO nas_cleanup_items(plan_id,ordinal,state,item) VALUES (1,1,'keep','{"object_key":"managed/k/a.mp4"}')`)
+	wantErr("new NAS item", admit(a.key, run, gate), "nas_dependent")
+	if err := admit(eve.key, run, gate); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := strings.Repeat("e", 64)
+	wantErr("absent from another endpoint", keV3Absent(ctx, conn, []string{eve.key}, []string{run}, strings.Repeat("f", 64)), "absent rows 0")
+	wantErr("absent for another run", keV3Absent(ctx, conn, []string{eve.key}, []string{"run-other"}, endpoint), "absent rows 0")
+	if err := keV3Absent(ctx, conn, []string{eve.key}, []string{run}, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	wantErr("retired", admit(eve.key, run, gate), "already retired")
+	wantErr("absent twice", keV3Absent(ctx, conn, []string{eve.key}, []string{run}, endpoint), "duplicate key")
+
+	// Locks: every one is a try-lock, so a peer holding any of them makes the wire refuse, never wait.
+	peer, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close(context.Background())
+	locks := func() bool {
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.Background())
+		var ok bool
+		if err := tx.QueryRow(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key, eve.key}).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if !locks() {
+		t.Fatal("free locks refused")
+	}
+	for _, q := range []string{"SELECT pg_advisory_lock(7343226011280)", "SELECT pg_advisory_lock(7343226011281)",
+		"SELECT pg_advisory_lock(7343226011282)", "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)",
+		"SELECT pg_advisory_lock_shared(nas_stitch_r2_hold_lock('stoarama','managed/k/eve.mp4'))"} {
+		if _, err := peer.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		if locks() {
+			t.Fatalf("held %s did not refuse", q)
+		}
+		if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO connections(id,account_id,kind,api_key_id) VALUES (14,2,'nas_pull',2)`)
+	tx, _ := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
+	tx.Rollback(context.Background())
+	wantErr("second NAS", err, "only NAS connection 13")
+	exec(`DELETE FROM connections`)
+	tx, _ = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
+	tx.Rollback(context.Background())
+	wantErr("no NAS connection", err, "must exist")
+	tx, _ = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
+	tx.Rollback(context.Background())
+	wantErr("isolation", err, "READ COMMITTED")
+}

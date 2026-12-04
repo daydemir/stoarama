@@ -36,14 +36,20 @@ import (
 // is the only per-key skip.
 type retireBasis string
 
-// basisOutsideKeep is the owner's Dec 4 rule above. It is the only basis.
-const basisOutsideKeep retireBasis = "outside-keep"
+// basisOutsideKeep is the owner's Dec 4 rule above. basisV3Custody retires keep-everything objects that Durham's V3
+// holds byte-exactly (lead ruling, Dec 4: "Copy everything to V3 regardless of phase; phases only gate deletes"):
+// --list is a fresh v3verify --md5 gate's manifest.tsv, and every batch goes through keV3Store's wire.
+const (
+	basisOutsideKeep retireBasis = "outside-keep"
+	basisV3Custody   retireBasis = "v3-custody"
+)
 
 func parseRetireBasis(s string) (retireBasis, error) {
-	if retireBasis(s) == basisOutsideKeep {
-		return basisOutsideKeep, nil
+	switch b := retireBasis(s); b {
+	case basisOutsideKeep, basisV3Custody:
+		return b, nil
 	}
-	return "", fmt.Errorf("--basis %q: the only basis is %q", s, basisOutsideKeep)
+	return "", fmt.Errorf("--basis %q: want %q or %q", s, basisOutsideKeep, basisV3Custody)
 }
 
 type retireRow struct {
@@ -76,6 +82,11 @@ func runRetire(ctx context.Context, args []string) error {
 	protectPath := fs.String("db-protect", "", "protect.sql export (DB holds, owner prefixes, repair scope)")
 	ledgerPath := fs.String("ledger", "", "new ledger JSONL path")
 	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
+	gateDir := fs.String("gate", "", "v3-custody: fresh v3verify --md5 receipt directory whose manifest.tsv is --list")
+	runID := fs.String("run-id", "", "v3-custody: this run's attempt id")
+	walker := fs.String("walker-sha256", "", "v3-custody: reviewed SHA-256 of v3walk.py")
+	root := fs.String("copier-root", "", "v3-custody: directory holding every v3copy ledger (ledger-*)")
+	maxAge := fs.Duration("gate-max-age", 0, "v3-custody: the reviewed oldest gate this run accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths, refusePaths, allowed multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Var(&refusePaths, "refuse-keys", "live delivery roster (repeatable); refused unless released")
@@ -91,6 +102,21 @@ func runRetire(ctx context.Context, args []string) error {
 	}
 	if *limit < 0 {
 		return errors.New("--limit cannot be negative")
+	}
+	v3Flags := 0
+	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != "", *maxAge != 0} {
+		if set {
+			v3Flags++
+		}
+	}
+	if (basis == basisV3Custody && v3Flags != 5) || (basis != basisV3Custody && v3Flags != 0) {
+		return errors.New("--gate, --run-id, --walker-sha256, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
+	}
+	if err := keV3MaxAge(*maxAge); basis == basisV3Custody && err != nil {
+		return err
+	}
+	if basis == basisV3Custody && !keV3RunID.MatchString(*runID) {
+		return fmt.Errorf("--run-id %q: want 8-128 of [A-Za-z0-9._:-]", *runID)
 	}
 	in := newInputSet()
 	pins := map[string]string{}
@@ -108,8 +134,29 @@ func runRetire(ctx context.Context, args []string) error {
 	if list.sha != *expected {
 		return fmt.Errorf("--list SHA-256 %s is not the reviewed %s", list.sha, *expected)
 	}
-	rows, err := parseRetireList(list)
-	if err != nil {
+	var gate keV3Gate
+	var rows []retireRow
+	if basis == basisV3Custody {
+		if gate, err = readKEV3Gate(read, *gateDir, *walker); err != nil {
+			return err
+		}
+		if list.sha != gate.ManifestSHA {
+			return errors.New("--list is not the gate's manifest.tsv")
+		}
+		if err := keV3Fresh(gate, *maxAge); err != nil {
+			return err
+		}
+		busy, err := keV3Copying(*root)
+		if err != nil {
+			return err
+		}
+		if err := keV3NotCopying(gate.Members, busy); err != nil {
+			return err
+		}
+		for _, m := range gate.Members {
+			rows = append(rows, retireRow{m.Key, m.Size})
+		}
+	} else if rows, err = parseRetireList(list); err != nil {
 		return err
 	}
 	refuse := map[string]string{}
@@ -207,6 +254,33 @@ func runRetire(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if basis == basisV3Custody {
+		live, ok := st.(store)
+		if !ok {
+			return errors.New("--basis v3-custody needs the live R2 store")
+		}
+		// The served set also comes from the R2 registry itself, beside --served: every key any generation registry
+		// names refuses the run, and every batch re-proves the registry and the pin unchanged.
+		reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if reg.Keys[row.Key] {
+				return fmt.Errorf("reviewed list key %q is served by an R2 registry generation (live %s): nothing is sent", row.Key, reg.Live)
+			}
+		}
+		pins["ke-v3-registry-live"], pins["ke-v3-registry-sha256"] = reg.Live, reg.Digest
+		pins["ke-v3-registry-generations"] = strconv.Itoa(reg.Generations)
+		want := map[string]keV3Custody{}
+		for _, m := range gate.Members {
+			want[m.Key] = m
+		}
+		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, reg: reg}
+		if err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil {
+			return err
+		}
+	}
 	f, err := os.OpenFile(*ledgerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -232,7 +306,15 @@ func runRetire(ctx context.Context, args []string) error {
 		}
 		return flushSync(w, f)
 	}
-	return retireRows(ctx, st, rows, live, pins, *limit, record)
+	batch := deleteBatchSize
+	if basis == basisV3Custody {
+		batch = keV3BatchSize
+	}
+	err = retireRows(ctx, st, rows, live, pins, *limit, batch, record)
+	if basis == basisV3Custody {
+		err = errors.Join(err, keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"))
+	}
+	return err
 }
 
 // retireKeyHolds are the DB protect sets that hold a key outright. page_link is
@@ -274,7 +356,7 @@ func retireRefusal(key string, allowed []string, refuse map[string]string, serve
 // key the fresh listing does not show at its listed size is skipped. A wire
 // error records the batch as failed and stops: deleting is never retried.
 func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pins map[string]string,
-	limit int, record func([]ledgerRow) error) error {
+	limit, batchSize int, record func([]ledgerRow) error) error {
 	var batch []retireRow
 	sent, failures := 0, 0
 	flush := func() error {
@@ -337,7 +419,7 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 		}
 		batch = append(batch, row)
 		sent++
-		if len(batch) == deleteBatchSize {
+		if len(batch) == batchSize {
 			if err := flush(); err != nil {
 				return err
 			}

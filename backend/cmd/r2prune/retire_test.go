@@ -160,7 +160,7 @@ func TestRetireRefusesUnreviewedListAndUnknownBasis(t *testing.T) {
 	}
 	args = f.args(t)
 	args[1] = "anything"
-	if err := runRetire(context.Background(), args); err == nil || !strings.Contains(err.Error(), "only basis") {
+	if err := runRetire(context.Background(), args); err == nil || !strings.Contains(err.Error(), `want "outside-keep" or "v3-custody"`) {
 		t.Fatalf("want basis refusal, got %v", err)
 	}
 	if f.fake.deleteCount() != 0 {

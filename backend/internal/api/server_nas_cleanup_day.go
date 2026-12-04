@@ -64,7 +64,8 @@ const (
 	nasCleanupDayNamesOnlyBlock  = "day cleanup unit names differ from its permit mode"
 	nasCleanupDayBudgetBlock     = "day cleanup plan's admitted bytes are exhausted"
 	nasCleanupDayHaltBlock       = "day cleanup halted at the first mismatch; reconcile the unit before any successor"
-	// nasCleanupDayLaneLockSQL serializes day permits with day receipts per connection.
+	// nasCleanupDayLaneLockSQL serializes day permits, receipts and plan admission, control and close per connection,
+	// and the KE V3 retire wire (0333) for connection 13.
 	nasCleanupDayLaneLockSQL = `SELECT pg_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), $1::int)`
 	// nasCleanupDayHaltSQL names the first unit that halts the connection's day
 	// lane. A swap refused by its permit-time re-check halts the swap lane only
@@ -960,6 +961,10 @@ func (s *Server) handleServiceNASCleanupDayCreate(w http.ResponseWriter, r *http
 		return
 	}
 	defer tx.Rollback(ctx)
+	if err = cleanupDayPlanLock(ctx, tx); err != nil {
+		util.WriteError(w, 500, "day cleanup lane lock unavailable")
+		return
+	}
 	// Pin the generations index in force at admission: enable and every permit
 	// then require a completed roster load that still covers it.
 	var gssIndex string
@@ -1143,6 +1148,10 @@ func (s *Server) handleServiceNASCleanupDayControl(w http.ResponseWriter, r *htt
 		return
 	}
 	defer tx.Rollback(ctx)
+	if err = cleanupDayPlanLock(ctx, tx); err != nil {
+		util.WriteError(w, 500, "day cleanup lane lock unavailable")
+		return
+	}
 	var mode string
 	if err = tx.QueryRow(ctx, `SELECT mode FROM nas_cleanup_day_plans WHERE id=$1 AND plan_sha256=$2 FOR UPDATE`, id, req.PlanSHA).Scan(&mode); err != nil {
 		util.WriteError(w, 409, "day cleanup plan digest differs")
@@ -1441,6 +1450,18 @@ func (s *Server) cleanupDayEnable(ctx context.Context, tx pgx.Tx, id int64, mode
 	return err
 }
 
+// cleanupDayPlanLock is the first thing a day plan's admission, control or close takes, in the order a permit takes
+// them: the GSS roster lock shared, then the day lane of connection 13 (every day plan's). No plan or unit row is
+// locked before it, so these never invert with a permit or the KE V3 wire; 0333's trigger refuses a plan write
+// without it.
+func cleanupDayPlanLock(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_gss_roster_lock(false)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, nasCleanupDayLaneLockSQL, 13)
+	return err
+}
+
 func (s *Server) handleServiceNASCleanupDayClose(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseInt64Path(w, r, "id")
 	if !ok {
@@ -1461,6 +1482,10 @@ func (s *Server) handleServiceNASCleanupDayClose(w http.ResponseWriter, r *http.
 		return
 	}
 	defer tx.Rollback(ctx)
+	if err = cleanupDayPlanLock(ctx, tx); err != nil {
+		util.WriteError(w, 500, "day cleanup lane lock unavailable")
+		return
+	}
 	var mode string
 	var live bool
 	if err = tx.QueryRow(ctx, `SELECT mode,EXISTS(SELECT 1 FROM nas_cleanup_day_units WHERE plan_id=p.id AND state='permitted'
