@@ -118,7 +118,9 @@ func runRetire(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		n := 0
 		if err := src.eachLine(func(line string) error {
+			n++
 			var row struct {
 				Key string `json:"key"`
 			}
@@ -129,6 +131,9 @@ func runRetire(ctx context.Context, args []string) error {
 			return nil
 		}); err != nil {
 			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%s names no K rows: an empty K export refuses the run", p)
 		}
 	}
 	served, err := readKeySet(read, "served", *servedPath, true)
@@ -157,6 +162,16 @@ func runRetire(ctx context.Context, args []string) error {
 	}
 	r := &rules{Keys: map[string]keyRule{}}
 	if err := r.loadDBProtect(protect); err != nil {
+		return err
+	}
+	// loadDBProtect lets a NAS cleanup hold pass for delete's window classes;
+	// retire has no window, so every held key refuses.
+	if err := protect.eachTSV(2, func(c []string) error {
+		if c[0] == "nas_cleanup_hold" {
+			refuse[c[1]] = "db:nas_cleanup_hold"
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	for k := range release {
@@ -234,7 +249,9 @@ func retireRefusal(key string, allowed []string, refuse map[string]string, serve
 	case roster[key] && !release[key]:
 		return "delivery_roster"
 	}
-	if k, ok := r.Keys[key]; ok {
+	// The DB page_link row restates the roster: a key the run released (and
+	// that no live or rollback page serves) loses that one hold, nothing else.
+	if k, ok := r.Keys[key]; ok && !(release[key] && k.Reason == "db:page_link") {
 		return k.Reason
 	}
 	for _, p := range r.Prefixes {
@@ -252,7 +269,7 @@ func retireRefusal(key string, allowed []string, refuse map[string]string, serve
 func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pins map[string]string,
 	limit int, record func([]ledgerRow) error) error {
 	var batch []retireRow
-	sent := 0
+	sent, failures := 0, 0
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -292,6 +309,11 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: "absent_from_wire_result"})
 			}
 		}
+		for _, row := range out {
+			if row.Outcome == outcomeFailed {
+				failures++
+			}
+		}
 		batch = batch[:0]
 		return record(out)
 	}
@@ -314,7 +336,13 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 			}
 		}
 	}
-	return flush()
+	if err := flush(); err != nil {
+		return err
+	}
+	if failures > 0 {
+		return fmt.Errorf("%d keys were not deleted: see the ledger", failures)
+	}
+	return nil
 }
 
 // parseRetireList reads key<TAB>size rows: positive sizes, no duplicates, no

@@ -177,3 +177,43 @@ func TestRetireLimitIsACanary(t *testing.T) {
 		t.Fatal("limit 2 must delete exactly the first two")
 	}
 }
+
+func TestRetireReleasedRosterKeyLosesOnlyItsPageLinkHold(t *testing.T) {
+	f := newRetireFixture(t, "x/a\t10\n")
+	writeRetireFile(t, f.protect, "page_link\tx/a\npage_link\tx/b\n")
+	if err := runRetire(context.Background(), f.args(t)); err != nil {
+		t.Fatal(err)
+	}
+	if f.fake.keeps("x/a") {
+		t.Fatal("released x/a must go despite its page_link row")
+	}
+	f = newRetireFixture(t, "x/b\t20\n")
+	writeRetireFile(t, f.protect, "page_link\tx/b\n")
+	if err := runRetire(context.Background(), f.args(t)); err == nil || !strings.Contains(err.Error(), "page_link") {
+		t.Fatalf("unreleased page_link key must refuse, got %v", err)
+	}
+	f = newRetireFixture(t, "x/a\t10\n")
+	writeRetireFile(t, f.protect, "page_link\tx/a\nnas_cleanup_hold\tx/a\n")
+	if err := runRetire(context.Background(), f.args(t)); err == nil || !strings.Contains(err.Error(), "nas_cleanup_hold") {
+		t.Fatalf("a NAS cleanup hold must refuse even a released key, got %v", err)
+	}
+}
+
+func TestRetireFailsWhenTheWireRefusesAKey(t *testing.T) {
+	f := newRetireFixture(t, "x/a\t10\nx/b\t20\n")
+	f.fake.failKeys["x/b"] = "AccessDenied"
+	if err := runRetire(context.Background(), f.args(t)); err == nil || !strings.Contains(err.Error(), "not deleted") {
+		t.Fatalf("want failure exit, got %v", err)
+	}
+	if got := ledgerOutcomes(t, f.ledger); got["x/a"] != outcomeDeleted || got["x/b"] != outcomeFailed {
+		t.Fatalf("ledger %v", got)
+	}
+}
+
+func TestRetireRefusesEmptyK(t *testing.T) {
+	f := newRetireFixture(t, "x/b\t20\n")
+	writeRetireFile(t, f.k, "")
+	if err := runRetire(context.Background(), f.args(t)); err == nil || !strings.Contains(err.Error(), "empty K") {
+		t.Fatalf("want empty-K refusal, got %v", err)
+	}
+}
