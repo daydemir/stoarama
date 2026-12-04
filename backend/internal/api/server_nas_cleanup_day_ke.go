@@ -73,6 +73,7 @@ type cleanupDayKEProof struct {
 type cleanupDayKEOutput struct {
 	OutputID               int64
 	RawReservationID       *int64
+	RawNameSize            bool
 	Key                    string
 	SizeBytes              int64
 	ETag                   string
@@ -107,11 +108,12 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	}
 	// Keep 0319's same-statement batched scope validation for stitched
 	// covers. A scoped hold may never fall back to a raw reservation.
-	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text
+	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false
  FROM nas_cleanup_ke_survivor_covers($1::bigint[]) s
  UNION ALL
- SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256
+ SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256,r.nas_ke_name_size
  FROM unnest($1::bigint[]) c(clip) CROSS JOIN LATERAL nas_cleanup_ke_raw_cover(c.clip) s
+ JOIN storage_survivor_reservations r ON r.id=s.reservation_id
  WHERE NOT $2 AND ($3='' OR s.local_date::text=$3)
  ORDER BY 1,3`, clips, proof.StitchedOnly, proof.LocalDate)
 	if err != nil {
@@ -122,7 +124,7 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	for rows.Next() {
 		var clip int64
 		var o cleanupDayKEOutput
-		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256); err != nil {
+		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256, &o.RawNameSize); err != nil {
 			return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 		}
 		out[clip] = append(out[clip], o)
@@ -271,7 +273,11 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 		outputs[i], keys[i], clips[i] = v.Output.OutputID, v.Output.Key, v.Clip
 		rawReservations[i], kinds[i] = v.Output.RawReservationID, "stitched"
 		if v.Output.raw() {
-			kinds[i] = "raw"
+			if v.Output.RawNameSize {
+				kinds[i] = "raw_name_size"
+			} else {
+				kinds[i] = "raw"
+			}
 		}
 		sizes[i], etags[i] = v.Output.SizeBytes, v.Output.ETag
 		statuses[i], headSizes[i], headETags[i] = int32(v.HeadStatus), v.HeadSize, strings.Trim(v.HeadETag, `"`)
@@ -279,7 +285,7 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 	}
 	if _, err := q.Exec(ctx, `INSERT INTO nas_cleanup_ke_receipts(phase,plan_id,unit_id,output_id,object_key,clip_id,
  expected_size,expected_etag,head_status,head_size,head_etag,verdict,evidence_kind,raw_reservation_id,raw_permit_attempt)
- SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v,kind,raw,CASE WHEN kind='raw' AND p='permit' THEN $15::integer END FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[],$13::text[],$14::bigint[])
+ SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v,kind,raw,CASE WHEN kind IN ('raw','raw_name_size') AND p='permit' THEN $15::integer END FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[],$13::text[],$14::bigint[])
   x(p,o,k,c,s,e,st,hs,he,v,kind,raw)`, planID, unitID, phases, outputs, keys, clips, sizes, etags, statuses, headSizes, headETags, outcomes, kinds, rawReservations, proof.Attempt); err != nil {
 		return fmt.Errorf("Keep Everything day receipt failed: %w", err)
 	}

@@ -78,11 +78,7 @@ func parseNASKERawRows(r io.Reader) ([]nasKERawRow, error) {
 		if err := d.Decode(&row); err != nil || d.Decode(new(any)) != io.EOF {
 			return nil, errors.New("raw survivor row is not one exact JSON object")
 		}
-		day, err := time.Parse(time.DateOnly, row.Day)
-		if err != nil || day.Year() < 2020 || day.Year() >= 2028 || row.ClipID <= 0 || row.RecordingID <= 0 || row.StreamID <= 0 ||
-			row.Bucket != "stoarama" || !nasKEManagedKey(row.Key) || !nasKERawSafePath(row.Key) || !nasKERawSafePath(row.Path) ||
-			row.Size <= 0 || row.Size > nasKERawMaxBytes || !nasKELowerHex(row.SHA256, 32) || !nasKELowerHex(row.ETag, 16) ||
-			keys[row.Key] || ids[row.ClipID] {
+		if !nasKERawIdentityValid(row) || !nasKELowerHex(row.SHA256, 32) || keys[row.Key] || ids[row.ClipID] {
 			return nil, fmt.Errorf("raw survivor row %d has invalid or duplicate identity (single-part etag required)", len(rows)+1)
 		}
 		total += row.Size
@@ -96,6 +92,14 @@ func parseNASKERawRows(r io.Reader) ([]nasKERawRow, error) {
 		return nil, errors.New("raw survivor roster empty or unreadable")
 	}
 	return rows, nil
+}
+
+// Common canonical identity grammar, independent of the evidence class.
+func nasKERawIdentityValid(row nasKERawRow) bool {
+	day, err := time.Parse(time.DateOnly, row.Day)
+	return err == nil && day.Year() >= 2020 && day.Year() < 2028 && row.ClipID > 0 && row.RecordingID > 0 && row.StreamID > 0 &&
+		row.Bucket == "stoarama" && nasKEManagedKey(row.Key) && nasKERawSafePath(row.Key) && nasKERawSafePath(row.Path) &&
+		row.Size > 0 && row.Size <= nasKERawMaxBytes && nasKELowerHex(row.ETag, 16)
 }
 
 func nasKERawSafePath(s string) bool {
@@ -148,6 +152,15 @@ func nasKERawCheckK(file, expected string, rows []nasKERawRow) (string, error) {
 	return nasRosterSHA(expected, hex.EncodeToString(hash.Sum(nil)), "raw survivor K")
 }
 
+const nasKERawConflictsSQL = ` AND NOT EXISTS(SELECT 1 FROM nas_cleanup_ke_survivors c WHERE c.clip_id=x.clip_id
+  AND c.load_id=(SELECT max(id) FROM nas_cleanup_ke_survivor_loads))
+ AND NOT EXISTS(SELECT 1 FROM storage_survivor_reservations s WHERE s.store='r2' AND (s.bucket,s.location)=(x.bucket,x.object_key))
+ AND NOT EXISTS(SELECT 1 FROM r2_retirement_reservations s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
+ AND NOT EXISTS(SELECT 1 FROM r2_object_retirements s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
+ AND NOT EXISTS(SELECT 1 FROM r2_inverse_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
+ AND NOT EXISTS(SELECT 1 FROM r2_keep28_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
+ AND NOT EXISTS(SELECT 1 FROM r2_nonraw_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))`
+
 // Catalogue and currently SHA-verified NAS inventory must agree exactly;
 // pending or completed retirement and any existing reservation block a new
 // approval. Never use a catalog SHA by itself as a proof of the remote bytes.
@@ -167,14 +180,7 @@ func nasKERawCheckRows(ctx context.Context, q r2RetireQuerier, rows []nasKERawRo
 	if err = q.QueryRow(ctx, `SELECT count(*) FROM jsonb_to_recordset($1::jsonb) AS x(
  clip_id bigint,recording_id bigint,stream_id bigint,relative_path text,local_date date,bucket text,object_key text,size_bytes bigint,sha256 text,etag text)
  WHERE nas_ke_raw_identity_valid(x.clip_id,x.recording_id,x.stream_id,x.relative_path,x.local_date,x.bucket,$2,x.object_key,x.size_bytes,x.sha256,x.etag)
- AND NOT EXISTS(SELECT 1 FROM nas_cleanup_ke_survivors c WHERE c.clip_id=x.clip_id
-  AND c.load_id=(SELECT max(id) FROM nas_cleanup_ke_survivor_loads))
- AND NOT EXISTS(SELECT 1 FROM storage_survivor_reservations s WHERE s.store='r2' AND (s.bucket,s.location)=(x.bucket,x.object_key))
- AND NOT EXISTS(SELECT 1 FROM r2_retirement_reservations s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
- AND NOT EXISTS(SELECT 1 FROM r2_object_retirements s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
- AND NOT EXISTS(SELECT 1 FROM r2_inverse_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
- AND NOT EXISTS(SELECT 1 FROM r2_keep28_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
- AND NOT EXISTS(SELECT 1 FROM r2_nonraw_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))`, raw, endpoint).Scan(&valid); err != nil || valid != len(rows) {
+`+nasKERawConflictsSQL, raw, endpoint).Scan(&valid); err != nil || valid != len(rows) {
 		return errors.New("raw survivor batch has unproven current catalogue/NAS SHA, window, stitched cover, or retirement identity")
 	}
 	return nil

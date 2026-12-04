@@ -76,6 +76,10 @@ const nasKESurvivorsUsage = `usage:
       relative_path, local_date, bucket, object_key, size_bytes, sha256 and single-part etag.
       Output is candidate proof only, not a day eligibility/permit. Separate owner approval
       and --apply --expected-proof-sha256 SHA are needed to install permanent reservations.
+  stoaramactl nas-ke-survivors raw-name-size --survivors FILE --expected-sha256 SHA --k KEYS.TSV.GZ --expected-k-sha256 SHA
+      Explicit name-size twin proof: same row identity as raw, but NO sha256 input.
+      Strict HEAD only; catalog SHA is metadata and historical ACK contradiction veto,
+      not a fresh hash. Existing guard, K, ETag and bounded separate apply remain.
   stoaramactl nas-ke-survivors status [--json]`
 
 // K sources that name a protected primary: the served generation, a rollback,
@@ -678,6 +682,8 @@ func runNASKESurvivors(ctx context.Context, cfg config.Config, args []string) {
 	switch args[0] {
 	case "raw":
 		runNASKERawSurvivors(ctx, cfg, args[1:])
+	case "raw-name-size":
+		runNASKERawNameSizeSurvivors(ctx, cfg, args[1:])
 	case "load":
 		fs := flag.NewFlagSet("nas-ke-survivors load", flag.ExitOnError)
 		survivors := fs.String("survivors", "", "JSONL of Keep Everything stitched survivors")

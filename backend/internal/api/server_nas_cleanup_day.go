@@ -1722,6 +1722,23 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			}
 			continue
 		}
+		// A name-size twin relies on the day-accounted client's literal
+		// nofollow stat of every named file and repeated check just before each
+		// unlink. Use the receipts written by this exact permit-time check,
+		// including mixed exact-SHA/name-size days. Incompatible clients leave
+		// the unit pending and roll back the whole prospective permit.
+		if permitWindow.KeepEverything && req.ClientVersion != nasDayAccountedClientVersion {
+			var nameSize bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts
+    WHERE unit_id=$1 AND phase='permit' AND raw_permit_attempt=$2 AND evidence_kind='raw_name_size')`, unitID, nextAttempt).Scan(&nameSize); err != nil {
+				util.WriteError(w, 500, "day cleanup name-size receipt check unavailable")
+				return
+			}
+			if nameSize {
+				util.WriteError(w, 409, "Keep Everything name-size raw survivor requires the day-accounted client")
+				return
+			}
+		}
 		// The check read the window again. A swap is decided by its covers, and
 		// they must agree with the window this permit carries: if the window
 		// moved between the two reads, nothing is permitted now (the unit stays
