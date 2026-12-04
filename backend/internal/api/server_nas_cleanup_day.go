@@ -1801,7 +1801,7 @@ func (s *Server) handleAccountNASCleanupDayPermit(w http.ResponseWriter, r *http
 			expires = until
 		}
 		var permitEntries []byte
-		if req.ClientVersion == nasDayAccountedClientVersion {
+		if nasDayAccountedVersion(req.ClientVersion) {
 			permitEntries, err = json.Marshal(entries)
 			if err != nil || len(permitEntries) > 4<<20 {
 				util.WriteError(w, 409, "day permit exact receipt manifest exceeds its bound")
@@ -1897,7 +1897,7 @@ func (rc nasCleanupDayReceipt) valid() bool {
 		// external disappearance of the last name). Preserve the refusal,
 		// never report clean deletion or account it as terminal.
 		return counts && (rc.RemainingFiles > 0 ||
-			rc.ClientVersion == nasDayAccountedClientVersion && rc.RemainingFiles == 0 && rc.Refusal != "")
+			nasDayAccountedVersion(rc.ClientVersion) && rc.RemainingFiles == 0 && rc.Refusal != "")
 	case nasCleanupDayRefused:
 		return counts && rc.MediaFiles == 0 && rc.SidecarFiles == 0 && rc.Refusal != ""
 	default:
@@ -2017,7 +2017,7 @@ func (s *Server) handleAccountNASCleanupDayReceipt(w http.ResponseWriter, r *htt
 		next = "retired"
 	}
 	exact := false
-	if req.ClientVersion == nasDayAccountedClientVersion && (req.Outcome == nasCleanupDayPartial || req.Outcome == nasCleanupDayDeleted) {
+	if nasDayAccountedVersion(req.ClientVersion) && (req.Outcome == nasCleanupDayPartial || req.Outcome == nasCleanupDayDeleted) {
 		exact, err = cleanupDayExactReceipt(ctx, tx, permitEntries, receipt, namesMode)
 		if err != nil {
 			util.WriteError(w, 503, "day cleanup exact receipt unavailable")

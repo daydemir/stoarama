@@ -111,6 +111,12 @@ INSERT INTO nas_stitch_r2_control VALUES(false);`); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// This legacy-only fixture intentionally predates the full native keeper
+	// migration; exact admission and readiness are tested on the migrated DB.
+	if _, err := f.pool.Exec(f.ctx, `ALTER TABLE nas_stitch_scopes ADD COLUMN class text NOT NULL DEFAULT 'ordinary';
+ CREATE FUNCTION nas_keep20_native_exact_task_ready(bigint) RETURNS boolean LANGUAGE sql STABLE AS $$SELECT false$$;`); err != nil {
+		t.Fatal(err)
+	}
 }
 func newNASStitchTaskFixture(t *testing.T) (*cleanupFixture, nasStitchPlan, nasStitchResult) {
 	f := newCleanupFixture(t, 1)

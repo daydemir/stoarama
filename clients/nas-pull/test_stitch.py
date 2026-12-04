@@ -500,6 +500,38 @@ class StitchIntegrationTests(unittest.TestCase):
     def build(self):
         return pull.stitch_build(self.cfg,self.inventory,self.task,self.stop,self.tools,admitted=lambda c,previous=None:True)
 
+    def test_native_exact_split_preserves_original_bytes_and_verifies_without_remux(self):
+        plan = self.task["plan"]
+        plan.update({"class": "keep20_exact", "revision": "v85r-exact-1",
+                     "manifest_sha256": "d"*64, "keep_policy_sha256": "d"*64,
+                     "exact": dict(hour_at="2026-09-01T00:00:00Z",scope_end="2026-09-01T01:00:00Z",
+                                   timezone="Asia/Tokyo",local_date="2026-09-01",delivery_hour=2),
+                     "eligible": [True]*len(self.clips), "joins": [False]*(len(self.clips)-1)})
+        for clip in self.clips:
+            clip["timezone"] = "Asia/Tokyo"
+        raw_paths = [self.cfg.output_dir / c["relative_path"] for c in self.clips]
+        side_paths = [Path(str(p)+".stoarama.json") for p in raw_paths]
+        before = [(p.stat().st_ino,hashlib.sha256(p.read_bytes()).hexdigest()) for p in raw_paths+side_paths]
+        with mock.patch.object(pull,"CLIENT_VERSION",pull.NATIVE_KEEP20_CLIENT_VERSION), \
+             mock.patch.object(pull,"stitch_v85r_measure",side_effect=AssertionError("unapproved join measured")), \
+             mock.patch.object(pull,"stitch_repair_local",side_effect=AssertionError("unsupported repair")), \
+             mock.patch.object(pull,"stitch_audit_output",side_effect=AssertionError("singleton remux")):
+            result = pull.stitch_build(self.cfg,self.inventory,self.task,self.stop,self.tools)
+        self.assertEqual(result["class"],"keep20_exact")
+        self.assertEqual(result["outputs"],[])
+        self.assertEqual(result["repairs"],[])
+        self.assertEqual(result["left_out"],[3])
+        self.assertEqual([o["input"]["clip_id"] for o in result["originals"]],[1,2,4])
+        self.assertTrue(all(o["full_decode"] and o["input"]["retirement_held"] and o["input"]["packets"] == o["input"]["frames"] for o in result["originals"]))
+        self.assertTrue(all(s["status"] == "HELD_plan_join_unmeasured" and not s["join"] for s in result["seams"]))
+        with mock.patch.object(pull,"restore_api",side_effect=[dict(recorded=True,id=7),dict(ready=True,id=7)]):
+            pull.stitch_register(self.cfg,self.inventory,7,result,self.stop)
+        receipt=self.cfg.output_dir / plan["output_folder"] / "originals.registered.json"
+        self.assertTrue(receipt.is_file())
+        self.assertEqual([x["clip_id"] for x in json.loads(receipt.read_bytes())["originals"]],[1,2,4])
+        self.assertFalse(list((self.cfg.output_dir/plan["output_folder"]).rglob("*.mp4")))
+        self.assertEqual(before,[(p.stat().st_ino,hashlib.sha256(p.read_bytes()).hexdigest()) for p in raw_paths+side_paths])
+
     def test_durham_strict_build_uses_private_scratch_without_nas_mount(self):
         self.task["plan"].update(clips=self.clips[:2], joins=[True], eligible=[True, True], feature_inputs=[{}, {}])
         self.cfg.durham_checkpoint = mock.Mock()

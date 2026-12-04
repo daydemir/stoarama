@@ -315,7 +315,7 @@ func usage() {
 	  stoaramactl nas-best14-days cutover --days TSV --expected-sha256 SHA --from GEN --to GEN [--json] | load --days TSV --expected-sha256 SHA [--generation GEN] [--json] | status [--json]
 	  stoaramactl nas-cleanup-day-pilot show [--json] | raise --max-units N --max-bytes N --actor NAME --reason TEXT [--json]
 	  stoaramactl r2-retirement-restoration record --retirement-id N --operator NAME --reason TEXT [--apply]
-	  stoaramactl nas-stitch status|approve|pause|import-corpus|backlog|mint-durham-key
+	  stoaramactl nas-stitch status|approve|pause|import-corpus|backlog|mint-durham-key|plan-exact|install-exact|exact-status
   stoaramactl nas-cleanup prepare --input PLAN.json | report --plan-id ID | verify-recovery --plan-id ID | pause|enable|close --plan-id ID --expected-plan-sha256 SHA --reason TEXT | retire-superseded --reason TEXT [--expected-plans N] | enable-batch --batch-input BATCH.json --expected-batch-sha256 SHA --reason TEXT --approval-hours H | pause-batch|batch-report --batch-id ID
 	  stoaramactl nas-cleanup recheck --plan-id ID --expected-plan-sha256 SHA --reason TEXT [--all]
 	  stoaramactl nas-client logs --connection-id ID [--since 1h] [--grep TEXT] [--limit N]

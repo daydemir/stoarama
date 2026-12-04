@@ -212,6 +212,7 @@ type nasStitchCaller struct {
 	accountID    int64
 	connectionID int64
 	dedicated    bool
+	nativeExact  bool
 }
 
 func (s *Server) ordinaryNASStitchCaller(w http.ResponseWriter, r *http.Request) (nasStitchCaller, bool) {
@@ -239,8 +240,11 @@ func (s *Server) ordinaryNASStitchCaller(w http.ResponseWriter, r *http.Request)
 			util.WriteError(w, 503, "stitch client version unavailable")
 			return nasStitchCaller{}, false
 		}
-		if nasLowMemoryRawCopyOnly(version) {
-			util.WriteError(w, 409, "low-memory client is copy-only")
+		caller.nativeExact = version == nasNativeKeep20ClientVersion &&
+			r.Header.Get(nasStitchExactHeader) == nasStitchExactCapability &&
+			r.UserAgent() == "stoarama-nas-pull/"+nasNativeKeep20ClientVersion
+		if nasLowMemoryRawCopyOnly(version) && !caller.nativeExact {
+			util.WriteError(w, 409, "client has no reviewed native stitch capability")
 			return nasStitchCaller{}, false
 		}
 	}

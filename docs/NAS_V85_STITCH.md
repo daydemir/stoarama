@@ -496,3 +496,66 @@ and drain live permits before rolling either side back.
 Before opening the queue beyond the pilot, verify that one full hour from a
 non-keep-everything stream has a connection-13 certificate and exact R2
 retirement evidence. Leave NAS deletion off during this rollout.
+
+## Exact NAS-local keep20 originals (split-only, default off)
+
+The typed `keep20_exact` class reuses the single native NAS worker, pinned
+FFmpeg/ffprobe and strict source verifier. It is not the broad legacy keep28
+pilot, Durham staging, a GSS output publisher or an R2 raw restore lane. It
+admits only reviewed **current live non-Keep-Everything** keep20 pad slots (not Best14). The
+initial implementation grants zero affirmative joins: even a zero-gap/frozen
+nomination remains an unmeasured boundary until a separately approved
+per-stream/method false-join bound can be enforced. Failed physical identity,
+strict decode, codec/audio, packet/frame or content-span checks retain the
+original and report HOLD, never a complete slot. The content span uses the
+existing two-frame tolerance, calculated from the verified average frame
+interval. A catalogued source crossing into the hour, a missing expected leaf,
+an unexpected extra leaf, or an oversize hour refuses the exact slot.
+
+For the pad, a verified singleton stays in its actual original NAS path. No
+concat/remux, replacement media, raw R2 PUT, fabricated collation output or
+R2 verification timestamp is produced. The common permanent source protection
+(IDs, paths and aliases) is installed before the task can lease and remains
+even if the scope expires or the keep window moves. The append-only original
+proof and durable local receipt are separate from that protection. Coverage
+is complete only after the bound result, readiness ACK and current exact NAS
+custody for every expected source; an absent/new source is not coverage.
+
+### Operator review workflow (no deployment or admission implied)
+
+Use independently selected 1–24 slots per bounded cohort from the reviewed
+audit. The exact canonical selection JSON contains `version:1`,
+`audit_sha256`, and `slots` with `recording_id`, `stream_id`,
+`local_date` (YYYY-MM-DD), `delivery_hour` (1–12, local 08:00–20:00), and
+`source_ids` (all audited clip IDs). Preserve that exact file and its SHA.
+The read-only CLI `nas-stitch plan-exact --input FILE --sha256 SHA`
+materializes the live catalogue and standard present inventory ACK identities
+into canonical JSON on stdout (manifest SHA on stderr). Review the exact
+materialized bytes, actual source window, custody, and any conflicts; never
+guess missing metadata or narrow the set to get admission. The CLI
+`nas-stitch install-exact --input MANIFEST --sha256 SHA --reason REFERENCE
+--approved-until RFC3339` is a read-only dry-run by default. Only a separately
+approved apply may add `--apply`; it atomically installs the exact protected
+sources, scopes and immutable plans under the existing native and protection
+fences. No task or source is installed by migration alone. An already-issued
+or pending cleanup/retirement conflict refuses admission, and a stale ACK,
+window change or new capture leaf refuses a lease rather than consuming a
+terminal slot. `nas-stitch exact-status --sha256 COHORT_MANIFEST_SHA` is the
+read-only task/custody/coverage projection, including remaining and unexpected
+source IDs; ordinary backlog reports do not count exact slots.
+
+The immutable client label `r2-copy-v8-native-keep20` retains the day-accounted
+copy/storage/receipt protocol. It explicitly negotiates exact-native leases;
+previous copy-only clients cannot lease these tasks, and old server code
+cannot move an exact task to leased. Do not stage or promote the new version
+until the NAS owner confirms all previous client permits/intent journals and
+normal duties are drained, the exact client/API/schema review and CI pass,
+and a separate canary GO is given. Native remains default off locally as well
+as on the server. The existing single thread and nice 19 / ionice idle,
+one decoder/filter thread and two-hour lease apply; the exact release never
+lowers the 384 MiB / 1.5× CPU load thresholds or the 1 TB copy floor. An
+already active copy, restore or directory permit has priority; do not start
+another native lane or increase caps to meet an ETA. Only a measured, owner
+released canary can qualify subsequent work. No source removal, KE archive
+admission, positive join, old-stream roster activation or R2 publication is
+authorized by this implementation.

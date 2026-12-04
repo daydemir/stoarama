@@ -14,23 +14,27 @@ import (
 // stream 3's live 20-day window, one standard NAS ACK and a purged R2 source.
 func nativeKeeperFixture(t *testing.T) (*pgxpool.Pool, func(string, ...any), string) {
 	t.Helper()
+	return nativeKeeperFixtureAt(t, swapDay)
+}
+func nativeKeeperFixtureAt(t *testing.T, day string) (*pgxpool.Pool, func(string, ...any), string) {
+	t.Helper()
 	pool, exec, clip := dayFixture(t)
-	at := dayAt(swapDay, "100000")
-	clip(1, swapDay, "100000", 100, at, at.Add(time.Minute))
+	at := dayAt(day, "100000")
+	clip(1, day, "100000", 100, at, at.Add(time.Minute))
 	exec(`UPDATE recording_clips SET bucket='stoarama',object_key='managed/fixture/1.mp4' WHERE id=1;
  UPDATE nas_inventory_files SET verified_at=now(),sidecar_relative_path=relative_path||'.stoarama.json',
  sidecar_size_bytes=50,sidecar_sha256=repeat('b',64) WHERE clip_id=1 AND connection_id=13`)
 	var sha string
 	err := pool.QueryRow(context.Background(), `
  WITH m AS (SELECT convert_to(jsonb_build_object('cohort_sha256',repeat('c',64),
- 'recording_id',30,'stream_id',3,'local_date','2026-09-25','delivery_hour',3,
+ 'recording_id',30,'stream_id',3,'local_date',$1::date,'delivery_hour',3,
  'hour_at',c.clip_start_at,'timezone','Asia/Tokyo','sources',jsonb_build_array(jsonb_build_object(
  'clip_id',c.id,'bucket',c.bucket,'object_key',c.object_key,'relative_path',c.display_path,
  'size_bytes',c.size_bytes,'sha256',c.sha256,'start_at',c.clip_start_at,'end_at',c.clip_end_at,
  'inventory_verified_at',f.verified_at)))::text,'UTF8') AS body,c.clip_start_at AS hour_at
  FROM recording_clips c JOIN nas_inventory_files f ON f.clip_id=c.id AND f.connection_id=13 WHERE c.id=1)
  INSERT INTO nas_keep20_native_slots(manifest_sha256,manifest,cohort_sha256,recording_id,stream_id,local_date,delivery_hour,hour_at,timezone)
- SELECT encode(sha256(body),'hex'),body,repeat('c',64),30,3,'2026-09-25',3,hour_at,'Asia/Tokyo' FROM m RETURNING manifest_sha256`).Scan(&sha)
+ SELECT encode(sha256(body),'hex'),body,repeat('c',64),30,3,$1::date,3,hour_at,'Asia/Tokyo' FROM m RETURNING manifest_sha256`, day).Scan(&sha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +177,7 @@ func TestNASNativeKeeperRefusesChangedIdentityAndBusyPermit(t *testing.T) {
 }
 
 func TestNASNativeKeeperCoverageRequiresBoundResultAndReady(t *testing.T) {
-	pool, exec, sha := nativeKeeperFixture(t)
+	pool, exec, sha := nativeKeeperFixtureAt(t, nativeExactPadDay)
 	ctx := context.Background()
 	exec(nativeKeeperInsert, sha)
 	check := func(want string, wantVerified int) {
@@ -189,15 +193,34 @@ func TestNASNativeKeeperCoverageRequiresBoundResultAndReady(t *testing.T) {
 	check("pending", 0)
 	// This tests the database projection only. C1 tests the real server
 	// validator and client strict decoder; a fixture result is not media proof.
-	exec(`INSERT INTO nas_stitch_scopes(id,stream_id,start_at,end_at,reason,approved_until)
- VALUES(70,3,'2026-09-25T01:00Z','2026-09-25T02:00Z','test original proof',now()+interval '1 day')`)
-	exec(`INSERT INTO nas_stitch_tasks(id,scope_id,recording_id,hour_at,plan,plan_sha256,state,result)
- SELECT 70,70,30,s.hour_at,jsonb_build_object('class','keep20_exact','manifest_sha256',s.manifest_sha256,'joins','[]'::jsonb),
+	exec(`INSERT INTO nas_stitch_scopes(id,stream_id,start_at,end_at,reason,approved_until,class,manifest_sha256)
+ SELECT 70,stream_id,hour_at,hour_at+interval '1 hour','test original proof',now()+interval '1 day','keep20_exact',manifest_sha256
+ FROM nas_keep20_native_slots WHERE manifest_sha256=$1`, sha)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT set_config('stoarama.native_keep20_exact_admission','v1',true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO nas_stitch_tasks(id,scope_id,recording_id,hour_at,plan,plan_sha256,state,result)
+ SELECT 70,70,30,s.hour_at,jsonb_build_object('class','keep20_exact','manifest_sha256',s.manifest_sha256,
+ 'revision','v85r-exact-1','keep_policy_sha256',s.manifest_sha256,'stream_id',3,'recording_id',30,
+ 'exact',jsonb_build_object('timezone',s.timezone,'hour_at',s.hour_at,'local_date',s.local_date,'delivery_hour',s.delivery_hour,'scope_end',s.hour_at+interval '1 hour'),
+ 'clips',jsonb_build_array(jsonb_build_object('kind','raw','source_id',n.clip_id,'recording_id',30,'stream_id',3,
+ 'bucket',n.bucket,'object_key',n.object_key,'relative_path',n.relative_path,'sha256',n.sha256,'size_bytes',n.size_bytes,
+ 'start_at',n.start_at,'end_at',n.end_at,'sidecar_required',true)),'eligible','[true]'::jsonb,'joins','[]'::jsonb),
  repeat('d',64),'verified',jsonb_build_object('class','keep20_exact','plan_sha256',repeat('d',64),'outputs','[]'::jsonb,'repairs','[]'::jsonb,'left_out','[]'::jsonb,'originals',jsonb_build_array(
  jsonb_build_object('relative_path',n.relative_path,'readback_sha256',n.sha256,'full_decode',true,'original_sources_no_audio',true,
  'input',jsonb_build_object('clip_id',n.clip_id,'sha256',n.sha256,'size_bytes',n.size_bytes,'retirement_held',true,'repaired',false,
  'packets',10,'frames',10,'packet_chain_sha256',repeat('e',64),'raw_proof',jsonb_build_object('sidecar',jsonb_build_object('sha256',repeat('b',64),'identity',jsonb_build_array(50,1,2,3,4)))))))
- FROM nas_keep20_native_slots s JOIN nas_keep20_native_sources n USING(manifest_sha256) WHERE s.manifest_sha256=$1`, sha)
+ FROM nas_keep20_native_slots s JOIN nas_keep20_native_sources n USING(manifest_sha256) WHERE s.manifest_sha256=$1`, sha); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO nas_keep20_native_original_proofs(clip_id,task_id,manifest_sha256,proof) VALUES(1,70,$1,'{}')`, sha); err == nil {
 		t.Fatal("unbound proof became keeper coverage")
 	}

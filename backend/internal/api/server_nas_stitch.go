@@ -64,13 +64,16 @@ func parseNASStitchEdge(raw []byte) (nasStitchEdge, error) {
 func stitchSHA(s string) bool { return len(s) == 64 && lowerHex(s) }
 
 type nasStitchPlan struct {
-	Policy      string           `json:"policy"`
-	Revision    string           `json:"revision"`
-	CorpusSHA   string           `json:"corpus_sha256"`
-	KeepSHA     string           `json:"keep_policy_sha256"`
-	StreamID    int64            `json:"stream_id"`
-	RecordingID int64            `json:"recording_id"`
-	Clips       []nasCleanupItem `json:"clips"`
+	Class       nasStitchScopeClass    `json:"class,omitempty"`
+	ManifestSHA string                 `json:"manifest_sha256,omitempty"`
+	Exact       *nasStitchExactBinding `json:"exact,omitempty"`
+	Policy      string                 `json:"policy"`
+	Revision    string                 `json:"revision"`
+	CorpusSHA   string                 `json:"corpus_sha256"`
+	KeepSHA     string                 `json:"keep_policy_sha256"`
+	StreamID    int64                  `json:"stream_id"`
+	RecordingID int64                  `json:"recording_id"`
+	Clips       []nasCleanupItem       `json:"clips"`
 	// Metadata bounds only; every joined seam also needs a V85r decision.
 	Eligible      []bool            `json:"eligible"`
 	Joins         []bool            `json:"joins"`
@@ -158,9 +161,12 @@ type nasStitchRepair struct {
 	ReadbackSHA  string              `json:"readback_sha256"`
 }
 type nasStitchResult struct {
-	Policy  string              `json:"policy"`
-	Seams   []nasStitchDecision `json:"seams"`
-	Repairs []nasStitchRepair   `json:"repairs"`
+	Class         nasStitchScopeClass `json:"class,omitempty"`
+	Originals     []nasStitchOriginal `json:"originals,omitempty"`
+	ReceiptFolder string              `json:"receipt_folder,omitempty"`
+	Policy        string              `json:"policy"`
+	Seams         []nasStitchDecision `json:"seams"`
+	Repairs       []nasStitchRepair   `json:"repairs"`
 
 	Token   string            `json:"lease_token"`
 	PlanSHA string            `json:"plan_sha256"`
@@ -357,6 +363,14 @@ func (s *Server) handleAccountNASStitchLease(w http.ResponseWriter, r *http.Requ
 		util.WriteError(w, 500, "stitch lane lookup failed")
 		return
 	}
+	if caller.nativeExact && !busy {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_r2_copy_items WHERE connection_id=13 AND state IN ('leased','refresh_leased') AND lease_expires_at>clock_timestamp())
+ OR EXISTS(SELECT 1 FROM nas_restore_requests WHERE state='leased' AND lease_expires_at>clock_timestamp())
+ OR EXISTS(SELECT 1 FROM nas_cleanup_day_units WHERE state='permitted' AND permit_expires_at>clock_timestamp())`).Scan(&busy); err != nil {
+			util.WriteError(w, 503, "native exact normal-duty gate unavailable")
+			return
+		}
+	}
 	if busy {
 		if tx.Commit(ctx) != nil {
 			util.WriteError(w, 500, "stitch advance commit failed")
@@ -367,8 +381,11 @@ func (s *Server) handleAccountNASStitchLease(w http.ResponseWriter, r *http.Requ
 	}
 	var t nasStitchTask
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT t.id,t.plan,t.plan_sha256,t.attempt FROM nas_stitch_tasks t JOIN nas_stitch_scopes s ON s.id=t.scope_id WHERE NOT s.paused AND s.approved_until>now() AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=s.stream_id) AND (t.state='pending' OR (t.state='leased' AND t.lease_expires_at<=now())) ORDER BY t.id LIMIT 1 FOR UPDATE OF t`).Scan(&t.ID, &raw, &t.PlanSHA, &t.Attempt)
-	if errors.Is(err, pgx.ErrNoRows) {
+	err = tx.QueryRow(ctx, `SELECT t.id,t.plan,t.plan_sha256,t.attempt FROM nas_stitch_tasks t JOIN nas_stitch_scopes s ON s.id=t.scope_id WHERE NOT s.paused AND s.approved_until>now() AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=s.stream_id)
+ AND (t.state='pending' OR (t.state='leased' AND t.lease_expires_at<=now()))
+ AND (($1 AND s.class='keep20_exact' AND nas_keep20_native_exact_task_ready(t.id)) OR (NOT $1 AND s.class='ordinary'))
+ ORDER BY t.id LIMIT 1 FOR UPDATE OF t`, caller.nativeExact).Scan(&t.ID, &raw, &t.PlanSHA, &t.Attempt)
+	if errors.Is(err, pgx.ErrNoRows) && !caller.nativeExact {
 		t, err = s.stitchPlanNext(ctx, tx)
 	} else if err == nil {
 		err = json.Unmarshal(raw, &t.Plan)
@@ -423,6 +440,17 @@ SELECT NOT s.paused AND s.approved_until > d.at AND k.revoked_at IS NULL
 	if caller.dedicated {
 		owner = &caller.keyID
 	}
+	if caller.nativeExact {
+		var ready bool
+		if err = tx.QueryRow(ctx, `SELECT nas_keep20_native_exact_task_ready($1)`, t.ID).Scan(&ready); err != nil || !ready {
+			util.WriteError(w, 409, "native exact slot custody or live window changed")
+			return
+		}
+		if _, err = tx.Exec(ctx, `SELECT set_config('stoarama.native_keep20_exact_lease','v1',true)`); err != nil {
+			util.WriteError(w, 503, "native exact lease gate unavailable")
+			return
+		}
+	}
 	_, err = tx.Exec(ctx, `UPDATE nas_stitch_tasks SET state='leased',attempt=$2,lease_token=$3,lease_expires_at=$4,lease_api_key_id=$5,
  lease_api_key_attempt=CASE WHEN $5::bigint IS NOT NULL THEN $2::integer END,updated_at=now()
  WHERE id=$1`, t.ID, t.Attempt, t.Token, t.Expires, owner)
@@ -476,7 +504,8 @@ func (s *Server) handleAccountNASStitchCheckpoint(w http.ResponseWriter, r *http
 	}
 	var owner *int64
 	err = tx.QueryRow(ctx, `SELECT CASE WHEN t.lease_api_key_attempt=t.attempt THEN t.lease_api_key_id END FROM nas_stitch_tasks t
-        WHERE t.id=$1 AND t.lease_token=$2 AND t.plan_sha256=$3`+lock, id, req.Token, req.PlanSHA).Scan(&owner)
+        WHERE t.id=$1 AND t.lease_token=$2 AND t.plan_sha256=$3
+ AND (coalesce(t.plan->>'class','')='keep20_exact')=$4`+lock, id, req.Token, req.PlanSHA, caller.nativeExact).Scan(&owner)
 	if err != nil || !caller.owns(owner) {
 		util.WriteError(w, 409, "stitch checkpoint identity unavailable")
 		return
@@ -511,6 +540,7 @@ func nasStitchLeaseCurrent(ctx context.Context, tx pgx.Tx, id int64) (bool, erro
 	err := tx.QueryRow(ctx, `SELECT t.state='leased' AND t.lease_expires_at>clock_timestamp()
  AND NOT s.paused AND s.approved_until>clock_timestamp()
  AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=s.stream_id)
+ AND (s.class='ordinary' OR nas_keep20_native_exact_task_ready(t.id))
  FROM nas_stitch_tasks t JOIN nas_stitch_scopes s ON s.id=t.scope_id WHERE t.id=$1`, id).Scan(&active)
 	return active, err
 }
@@ -529,7 +559,7 @@ func (s *Server) stitchPlanNext(ctx context.Context, tx pgx.Tx) (nasStitchTask, 
 	err := tx.QueryRow(ctx, `SELECT s.id,s.stream_id,r.id,date_trunc('hour',c.clip_start_at),s.start_at,s.end_at
  FROM nas_stitch_scopes s JOIN recordings r ON r.stream_id=s.stream_id AND r.account_id=47
  JOIN recording_clips c ON c.recording_id=r.id JOIN nas_inventory_files n ON n.clip_id=c.id AND n.connection_id=13 AND n.state='present' AND n.sha256=c.sha256 AND n.size_bytes=c.size_bytes
- WHERE NOT s.paused AND s.approved_until>now() AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=s.stream_id) AND c.clip_start_at>=s.start_at AND c.clip_end_at<=s.end_at
+ WHERE s.class='ordinary' AND NOT s.paused AND s.approved_until>now() AND NOT EXISTS(SELECT 1 FROM nas_cleanup_frozen_streams f WHERE f.stream_id=s.stream_id) AND c.clip_start_at>=s.start_at AND c.clip_end_at<=s.end_at
  AND NOT EXISTS(SELECT 1 FROM nas_stitch_tasks t WHERE t.recording_id=r.id AND t.hour_at=date_trunc('hour',c.clip_start_at))
  AND `+nasStitchHourPresentSQL+`
  AND (SELECT `+nasStitchHourBoundsSQL+` FROM recording_clips c2 WHERE `+nasStitchHourClipsSQL+`)
@@ -650,10 +680,16 @@ const (
 )
 
 func validateNASStitchResult(p nasStitchPlan, q nasStitchResult) ([]nasCleanupItem, error) {
+	if p.Class == nasStitchKeep20Exact {
+		return nil, validateNativeExactResult(p, q)
+	}
 	return validateNASStitchProof(p, q, nasStitchOnNAS)
 }
 
 func validateNASStitchProof(p nasStitchPlan, q nasStitchResult, origin nasStitchProofOrigin) ([]nasCleanupItem, error) {
+	if p.Class != "" || q.Class != "" || len(q.Originals) != 0 || q.ReceiptFolder != "" {
+		return nil, errors.New("ordinary stitch proof cannot carry native exact authority")
+	}
 	if p.Policy != nasStitchPolicy || p.Revision != nasStitchRevision || q.Policy != nasStitchPolicy || len(p.Eligible) != len(p.Clips) || len(p.Joins) != len(p.Clips)-1 || len(q.Seams) != len(p.Joins) || len(p.Frozen) != len(p.Joins) {
 		return nil, errors.New("incomplete policy admission")
 	}
@@ -819,6 +855,11 @@ func (s *Server) handleAccountNASStitchResult(w http.ResponseWriter, r *http.Req
 		util.WriteError(w, 403, "stitch key no longer active")
 		return
 	}
+	var p nasStitchPlan
+	if json.Unmarshal(raw, &p) != nil || caller.nativeExact != (p.Class == nasStitchKeep20Exact) {
+		util.WriteError(w, 409, "stitch task class differs from client capability")
+		return
+	}
 	if (state == "verified" || state == "held" || state == "completed_no_retirement") && nasSpaceAuditJSONEqual(old, body) {
 		util.WriteJSON(w, 200, map[string]any{"recorded": true, "id": id})
 		return
@@ -832,15 +873,16 @@ func (s *Server) handleAccountNASStitchResult(w http.ResponseWriter, r *http.Req
 		util.WriteError(w, 409, "stitch lease/scope inactive")
 		return
 	}
-	var p nasStitchPlan
-	if json.Unmarshal(raw, &p) != nil {
-		util.WriteError(w, 500, "invalid task plan")
-		return
-	}
 	_, err = validateNASStitchResult(p, q)
 	if err != nil {
 		util.WriteError(w, 400, err.Error())
 		return
+	}
+	if p.Class == nasStitchKeep20Exact {
+		if err = nativeExactOriginalsCurrent(ctx, tx, p, q.Originals); err != nil {
+			util.WriteError(w, 409, "native exact original custody changed")
+			return
+		}
 	}
 	// Persist verified output evidence atomically. Cleanup admission waits for
 	// the separate durable-local-receipt readiness ACK.
@@ -858,7 +900,21 @@ func (s *Server) handleAccountNASStitchResult(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE nas_stitch_tasks SET state=CASE WHEN $3::boolean THEN 'verified' ELSE 'held' END,result=$2::jsonb,updated_at=now() WHERE id=$1`, id, string(body), len(q.Outputs) > 0)
+	_, err = tx.Exec(ctx, `UPDATE nas_stitch_tasks SET state=CASE WHEN $3::boolean THEN 'verified' ELSE 'held' END,result=$2::jsonb,updated_at=now() WHERE id=$1`, id, string(body), len(q.Outputs) > 0 || len(q.Originals) > 0)
+	if err == nil && p.Class == nasStitchKeep20Exact {
+		for _, original := range q.Originals {
+			proof, marshalErr := json.Marshal(original)
+			if marshalErr != nil {
+				err = marshalErr
+				break
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO nas_keep20_native_original_proofs(clip_id,task_id,manifest_sha256,proof)
+ VALUES($1,$2,$3,$4::jsonb)`, original.Input.ID, id, p.ManifestSHA, string(proof))
+			if err != nil {
+				break
+			}
+		}
+	}
 	if err != nil || tx.Commit(ctx) != nil {
 		util.WriteError(w, 500, "stitch result commit failed")
 		return
@@ -930,19 +986,29 @@ func (s *Server) handleAccountNASStitchReady(w http.ResponseWriter, r *http.Requ
 		util.WriteError(w, 403, "stitch key no longer active")
 		return
 	}
+	var p nasStitchPlan
+	if json.Unmarshal(plan, &p) != nil || caller.nativeExact != (p.Class == nasStitchKeep20Exact) {
+		util.WriteError(w, 409, "stitch evidence or client class unavailable")
+		return
+	}
 	if pid != nil || state == "completed_no_retirement" {
 		util.WriteJSON(w, 200, map[string]any{"ready": true, "id": id})
 		return
 	}
-	var p nasStitchPlan
 	var q nasStitchResult
-	if json.Unmarshal(plan, &p) != nil || json.Unmarshal(result, &q) != nil {
-		util.WriteError(w, 500, "stitch evidence unavailable")
+	if json.Unmarshal(result, &q) != nil {
+		util.WriteError(w, 500, "stitch result evidence unavailable")
 		return
 	}
 	if _, err = validateNASStitchResult(p, q); err != nil {
 		util.WriteError(w, 409, err.Error())
 		return
+	}
+	if p.Class == nasStitchKeep20Exact {
+		if err = nativeExactOriginalsCurrent(ctx, tx, p, q.Originals); err != nil {
+			util.WriteError(w, 409, "native exact original custody changed before readiness")
+			return
+		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE nas_stitch_tasks SET state='completed_no_retirement',updated_at=now() WHERE id=$1`, id); err != nil {
 		util.WriteError(w, 500, "non-retiring completion failed")

@@ -162,7 +162,7 @@ GROUP BY s.stream_id ORDER BY s.stream_id`, nasStitchMaxClips, nasStitchMaxBytes
 
 func nasStitchBacklogWindows(ctx context.Context, q nasStitchBacklogQuerier) ([]nasStitchBacklogWindow, string, error) {
 	rows, err := q.Query(ctx, `SELECT id,stream_id,start_at,end_at FROM nas_stitch_scopes
- WHERE NOT paused AND approved_until>now() ORDER BY stream_id,id`)
+ WHERE class='ordinary' AND NOT paused AND approved_until>now() ORDER BY stream_id,id`)
 	if err != nil {
 		return nil, "", err
 	}
