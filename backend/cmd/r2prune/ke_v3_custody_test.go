@@ -138,23 +138,36 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		}
 	}
 
-	// Every NAS source names a key that is otherwise eligible: each one alone refuses it.
+	// Every NAS source names a key that is otherwise eligible: each one alone refuses it, with its exact branch label,
+	// and 0334's labelled branches name exactly the keys 0333's ke_v3_nas_dependent does (no-waiver equivalence).
 	sha := strings.Repeat("c", 64)
-	for i, c := range []struct{ name, sql string }{
+	equivalent := func(name string) {
+		t.Helper()
+		var diff int
+		if err := conn.QueryRow(ctx, `WITH k AS (SELECT array_agg(object_key) a FROM recording_clips),
+ a AS (SELECT k FROM ke_v3_nas_dependent((SELECT a FROM k))), b AS (SELECT DISTINCT k FROM ke_v3_nas_reasons((SELECT a FROM k)))
+ SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT SELECT * FROM b) x) + (SELECT count(*) FROM (SELECT * FROM b EXCEPT SELECT * FROM a) y)`).Scan(&diff); err != nil || diff != 0 {
+			t.Fatalf("%s: labelled reasons differ from ke_v3_nas_dependent on %d keys (%v)", name, diff, err)
+		}
+	}
+	for i, c := range []struct{ name, sql, want string }{
 		{"plan manifest without its item", `INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256)
- VALUES (1,13,'p-orphan','` + sha + `','[{"object_key":"managed/n/0.mp4"}]','` + sha + `')`},
+ VALUES (1,13,'p-orphan','` + sha + `','[{"object_key":"managed/n/0.mp4"}]','` + sha + `')`, "plan_manifest"},
 		{"active copy item", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state)
- VALUES (13,'raw',1,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/1.mp4"}','blocked')`},
+ VALUES (13,'raw',1,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/1.mp4"}','blocked')`, "copy_item"},
 		{"pending restore source", `INSERT INTO nas_restore_requests(connection_id,clip_id,recording_id,target,object_key,source_object_key,
- relative_path,content_type,size_bytes,sha256,label) VALUES (13,999,70,'test','nas-restore-test/x.mp4','managed/n/2.mp4','x.mp4','video/mp4',1,'` + sha + `','r-2')`},
-		{"GSS source output", `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes) VALUES ('g','managed/n/3.mp4',999,1)`},
+ relative_path,content_type,size_bytes,sha256,label) VALUES (13,999,70,'test','nas-restore-test/x.mp4','managed/n/2.mp4','x.mp4','video/mp4',1,'` + sha + `','r-2')`, "restore_source"},
+		{"GSS source output", `INSERT INTO nas_cleanup_gss_source_outputs(generation,object_key,clip_id,size_bytes) VALUES ('g','managed/n/3.mp4',999,1)`, "gss_source_output"},
 		{"released stitch input hold", `INSERT INTO nas_stitch_r2_input_holds(hour_id,bucket,object_key,catalog_clip_id,sha256,size_bytes,etag,released_at)
- VALUES (1,'stoarama','managed/n/4.mp4',999,'` + sha + `',1,'e',now())`},
+ VALUES (1,'stoarama','managed/n/4.mp4',999,'` + sha + `',1,'e',now())`, "stitch_input"},
 		{"plan source hold on its clip", `INSERT INTO nas_cleanup_source_holds(plan_id,clip_id)
- SELECT 1,id FROM recording_clips WHERE object_key='managed/n/5.mp4'`},
-		{"delivery source hold on its clip", `INSERT INTO delivery_nas_source_holds(clip_id) SELECT id FROM recording_clips WHERE object_key='managed/n/6.mp4'`},
+ SELECT 1,id FROM recording_clips WHERE object_key='managed/n/5.mp4'`, "clip_source_hold"},
+		{"delivery source hold on its clip", `INSERT INTO delivery_nas_source_holds(clip_id) SELECT id FROM recording_clips WHERE object_key='managed/n/6.mp4'`, "clip_delivery_hold"},
 		{"verified copy item with a blocked reason", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,blocked_reason)
- VALUES (13,'raw',2,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/7.mp4"}','verified','checksum_mismatch')`},
+ VALUES (13,'raw',2,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/7.mp4"}','verified','checksum_mismatch')`, "copy_item"},
+		// B1/F1: a unit in the key's directory on another day still names it (0333's dir join is never narrowed).
+		{"day unit in its directory on another day", `INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
+ VALUES (1,2,7,'S7/October/06','2026-10-07',1,10,'retired')`, "day_unit"},
 	} {
 		key := fmt.Sprintf("managed/n/%d.mp4", i)
 		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
@@ -172,9 +185,10 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 			t.Fatalf("%s: refused before its NAS row: %s", c.name, *w)
 		}
 		exec(c.sql)
-		if w := why(); w == nil || *w != "nas_dependent" {
-			t.Fatalf("%s: not refused as nas_dependent: %v", c.name, w)
+		if w := why(); w == nil || *w != c.want {
+			t.Fatalf("%s: not refused as %s: %v", c.name, c.want, w)
 		}
+		equivalent(c.name)
 	}
 	// Refusals at record: every live reason, before anything is sealed.
 	for _, c := range []struct {
@@ -184,7 +198,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		{keV3Member{"managed/k/live.mp4", 10, etag, 7, "2026-11-10", "2026-11-10"}, "live_keep20_window"},
 		{keV3Member{"managed/k/nonke.mp4", 10, etag, 8, "2026-10-01", "2026-10-01"}, "not_keep_everything"},
 		{keV3Member{"managed/k/nowin.mp4", 10, etag, 9, "2026-10-01", "2026-10-01"}, "no_window_row"},
-		{keV3Member{"managed/k/nas.mp4", 10, etag, 7, "2026-10-03", "2026-10-03"}, "nas_dependent"},
+		{keV3Member{"managed/k/nas.mp4", 10, etag, 7, "2026-10-03", "2026-10-03"}, "day_unit"},
 		{keV3Member{"managed/k/none.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "no_identity"},
 		{keV3Member{"managed/k/b.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "identity_changed"},
 		{keV3Member{"managed/k/b.mp4", 10, etag, 8, "2026-10-02", "2026-10-02"}, "identity_changed"},
@@ -265,7 +279,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	wantErr("no longer KE", admit(a.key, run, gate), "not_keep_everything")
 	exec(`UPDATE nas_media_keep20_effective_windows SET keep_everything=true WHERE stream_id=7`)
 	exec(`INSERT INTO nas_cleanup_items(plan_id,ordinal,state,item) VALUES (1,1,'keep','{"object_key":"managed/k/a.mp4"}')`)
-	wantErr("new NAS item", admit(a.key, run, gate), "nas_dependent")
+	wantErr("new NAS item", admit(a.key, run, gate), "cleanup_item")
 	if err := admit(eve.key, run, gate); err != nil {
 		t.Fatal(err)
 	}
