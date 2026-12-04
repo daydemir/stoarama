@@ -23,7 +23,7 @@ func TestR2InverseReservationGuardIndexedLookupMatchesViews(t *testing.T) {
  INSERT INTO nas_cleanup_plans(id,account_id,connection_id,label,report_sha256,manifest,plan_sha256,mode) VALUES
  (101,47,13,'guard-dry',repeat('a',64),'[{"kind":"raw","source_id":1001}]',repeat('b',64),'dry_run'),
  (102,47,13,'guard-paused',repeat('a',64),'[{"kind":"raw","source_id":"001002"}]',repeat('b',64),'paused'),
- (103,47,13,'guard-retired',repeat('a',64),'[{"kind":"raw","source_id":1003},{"kind":"raw","source_id":"001004"},{"kind":"raw","source_id":1005},{"kind":"raw","source_id":1006},{"kind":"raw","source_id":1006},{"kind":"collated","source_id":1008},{"kind":"raw","source_id":1009},{"kind":"raw","source_id":1010}]',repeat('b',64),'paused'),
+ (103,47,13,'guard-retired',repeat('a',64),'[{"kind":"raw","source_id":1003,"stream_id":3,"start_at":"2026-06-01T00:00:00Z","end_at":"2026-06-01T00:01:00Z"},{"kind":"raw","source_id":"001004"},{"kind":"raw","source_id":1005},{"kind":"raw","source_id":1006,"stream_id":3,"start_at":"2026-06-01T00:00:00Z","end_at":"2026-06-01T00:01:00Z"},{"kind":"raw","source_id":1006,"stream_id":3,"start_at":"2026-06-01T00:00:00Z","end_at":"2026-06-01T00:01:00Z"},{"kind":"collated","source_id":1008},{"kind":"raw","source_id":1009},{"kind":"raw","source_id":1010}]',repeat('b',64),'paused'),
  (104,48,14,'guard-foreign',repeat('a',64),'[{"kind":"raw","source_id":1007}]',repeat('b',64),'dry_run');
  INSERT INTO nas_cleanup_items(plan_id,ordinal,delete_ever_issued,state) VALUES(103,1,true,'deleted'),(103,2,false,'keep'),(103,4,false,'keep'),(103,5,true,'deleted'),(103,7,false,'unverified'),(103,8,false,'media_deleted_sidecar_failed');
  UPDATE nas_cleanup_plans SET mode='retired' WHERE id=103;`); err != nil {
@@ -54,7 +54,7 @@ func TestR2InverseReservationGuardIndexedLookupMatchesViews(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 	if _, err = tx.Exec(ctx, `INSERT INTO nas_cleanup_plans(id,account_id,connection_id,label,report_sha256,manifest,plan_sha256,mode) VALUES
- (105,47,13,'guard-released',repeat('a',64),'[{"kind":"raw","source_id":2001},{"kind":"raw","source_id":2002}]',repeat('b',64),'paused');
+ (105,47,13,'guard-released',repeat('a',64),'[{"kind":"raw","source_id":2001,"stream_id":3,"start_at":"2026-06-01T00:00:00Z","end_at":"2026-06-01T00:01:00Z"},{"kind":"raw","source_id":2002,"stream_id":3,"start_at":"2026-06-01T00:00:00Z","end_at":"2026-06-01T00:01:00Z"}]',repeat('b',64),'paused');
  INSERT INTO nas_cleanup_items(id,plan_id,ordinal,state,delete_ever_issued,recovery,outcome) VALUES
  (5001,105,1,'deleted',true,'r2_sha_verified','{"outcome":"deleted"}'),(5002,105,2,'deleted',true,'r2_sha_verified','{"outcome":"deleted"}');
  UPDATE nas_cleanup_plans SET mode='retired' WHERE id=105;

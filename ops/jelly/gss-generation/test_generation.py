@@ -158,6 +158,9 @@ class MockStore:
             return ''  # nothing held yet: every hold row must be inserted
         if not write and sql.startswith('SELECT object_key,etag,size_bytes FROM delivery_keep_holds'):
             return self.held()
+        if not write and sql.startswith("SELECT nas_keep20_publication_ready("):
+            generation = re.fullmatch(r"SELECT nas_keep20_publication_ready\('([a-f0-9]{32})'\)", sql)[1]
+            return 't' if generation in self.loads else 'f'
         if not write:
             assert sql == gss.PIN_STATE_SQL, sql
             if self.pin not in self.loads:
@@ -185,6 +188,10 @@ class MockStore:
         command = list(args)
         if command[0] == 'status':
             return subprocess.CompletedProcess([], 0, json.dumps({'authoritative_load': 1}), '')
+        if command[0] == 'check':
+            options = dict(zip(command[1::2], command[2::2]))
+            ok = hashlib.sha256(Path(options['--days']).read_bytes()).hexdigest() == options['--expected-sha256']
+            return subprocess.CompletedProcess([], 0 if ok else 1, '', '')
         if command[0] != 'cutover':
             raise AssertionError(command)
         options = dict(zip(command[1::2], command[2::2]))
@@ -813,11 +820,19 @@ class LedgerBindingTests(unittest.TestCase):
         self.assertEqual(self.store.cutovers, [(PARENT, CANDIDATE, self.sha)])
         self.assertEqual(self.store.loads[CANDIDATE], self.sha)
 
+    def test_frozen_date_preflight_refuses_before_pointer_write(self):
+        original = self.store.ctl
+        with patch.object(gss, 'ctl', lambda *a: subprocess.CompletedProcess([], 1, '', 'date drift')
+                          if a[0] == 'check' else original(*a)):
+            self.assertNotEqual(self.swap(), 0)
+        self.assertEqual(self.store.state(), (PARENT, PARENT))
+        self.assertEqual(self.store.cutovers, [])
+
     def test_cutover_receipt_must_name_this_movement(self):
         original = self.store.ctl
 
         def lying(*args):
-            if list(args)[0] == 'status':
+            if list(args)[0] in ('status', 'check'):
                 return original(*args)
             done = original(*args)
             receipt = json.loads(done.stdout)
@@ -829,7 +844,7 @@ class LedgerBindingTests(unittest.TestCase):
 
     def test_cutover_failure_leaves_the_pin_marker_set(self):
         original = self.store.ctl
-        with patch.object(gss, 'ctl', lambda *a: original(*a) if list(a)[0] == 'status'
+        with patch.object(gss, 'ctl', lambda *a: original(*a) if list(a)[0] in ('status', 'check')
                           else subprocess.CompletedProcess([], 1, '', 'refused')):
             self.assertEqual(self.swap(), 8)
         self.assertEqual(self.store.state(), (CANDIDATE, PARENT))

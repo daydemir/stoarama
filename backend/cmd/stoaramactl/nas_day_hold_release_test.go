@@ -37,14 +37,12 @@ const (
 // must run before the pin is moved to that generation.
 func dayReleaseBest14(t *testing.T, exec func(string, ...any), generation string) {
 	t.Helper()
-	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- VALUES(repeat('0',64),28,2,$1)`, generation)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
- SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,(date '2026-09-19' + n) FROM generate_series(0,13) n`)
-	// Stream 78 too, so its Keep Everything identity is the reason it refuses
-	// rather than the live window not naming it at all.
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
- SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,(date '2026-08-27' + n) FROM generate_series(0,13) n`)
+	exec(`WITH ins AS (INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ VALUES(repeat('0',64),28,2,$1) RETURNING id)
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT ins.id,v.stream_id,v.recording_id,v.first+n FROM ins,
+ (VALUES (3,30,date '2026-09-19'),(78,31,date '2026-08-27')) v(stream_id,recording_id,first),generate_series(0,13) n`, generation)
+
 }
 
 // dayReleaseFixture is a migrated schema with a non-Keep-Everything and a Keep
@@ -119,6 +117,8 @@ func dayReleaseFixture(t *testing.T) *pgxpool.Pool {
 	// 0290 refuses a pin movement to a generation with no completed ledger load,
 	// so the candidate's load lands first and the pin moves after it - the exact
 	// order publication must use.
+	reseedFrozenCTLFixture(t, pool, `(3,30,date '2026-09-19',date '2026-09-16',date '2026-10-05'),
+ (78,31,date '2026-08-27',date '2026-08-24',date '2026-09-12')`)
 	dayReleaseBest14(t, exec, dayReleaseLive)
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, dayReleaseLive)
 	return pool
@@ -201,11 +201,17 @@ func TestNASDayHoldReleaseWritesAndReadsThePinnedList(t *testing.T) {
 		t.Fatal("an approved list was overwritten")
 	}
 	for name, mutate := range map[string]func(nasDayHoldReleaseList) nasDayHoldReleaseList{
-		"no schema":    func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.SchemaVersion = 0; return l },
-		"no load":      func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.GSSLoadID = 0; return l },
-		"no clips":     func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = nil; return l },
-		"descending":   func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = []nasDayHoldReleaseRow{{2}, {1}}; return l },
-		"duplicate":    func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = []nasDayHoldReleaseRow{{2}, {2}}; return l },
+		"no schema": func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.SchemaVersion = 0; return l },
+		"no load":   func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.GSSLoadID = 0; return l },
+		"no clips":  func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = nil; return l },
+		"descending": func(l nasDayHoldReleaseList) nasDayHoldReleaseList {
+			l.Clips = []nasDayHoldReleaseRow{{2}, {1}}
+			return l
+		},
+		"duplicate": func(l nasDayHoldReleaseList) nasDayHoldReleaseList {
+			l.Clips = []nasDayHoldReleaseRow{{2}, {2}}
+			return l
+		},
 		"non-positive": func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = []nasDayHoldReleaseRow{{0}}; return l },
 	} {
 		p := filepath.Join(t.TempDir(), "bad.json")

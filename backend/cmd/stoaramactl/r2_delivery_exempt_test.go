@@ -1767,8 +1767,11 @@ func (f *nonrawFixture) addReleasedOutputHold(t *testing.T) {
 	// A cleanup plan reserves this exact collated output and is released by an
 	// effective R2 release, so only the wider view still lists it.
 	f.fixture(`INSERT INTO nas_cleanup_plans(id,account_id,connection_id,mode,label,report_sha256,manifest,plan_sha256)
-  VALUES(91,47,13,'paused','released-output',repeat('c',64),
-   jsonb_build_array(jsonb_build_object('kind','collated','source_id',$1::bigint,'relative_path','nightly/video.mp4')),repeat('b',64))`, f.outputID)
+  SELECT 91,47,13,'paused','released-output',repeat('c',64),
+   jsonb_build_array(jsonb_build_object('kind','collated','source_id',o.id,'relative_path',o.nas_relative_path,
+    'stream_id',r.stream_id,'start_at',o.start_at,'end_at',o.end_at)),repeat('b',64)
+  FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id
+  JOIN recordings r ON r.id=h.recording_id WHERE o.id=$1`, f.outputID)
 	f.fixture(`INSERT INTO nas_cleanup_items(id,plan_id,ordinal,state,delete_ever_issued,recovery,outcome)
   VALUES(9101,91,1,'deleted',true,'r2_sha_verified','{"outcome":"deleted"}')`)
 	f.fixture(`INSERT INTO nas_cleanup_r2_releases(item_id,manifest_sha256,picks_sha256,policy_sha256,reason,authority)

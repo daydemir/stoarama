@@ -13,7 +13,7 @@ import (
 // a stream whose ledger moved has a window that moved with it, and a stream the
 // load does not name has no window at all.
 func TestNASKeep20IsTheLiveLedgerPlusThreeDays(t *testing.T) {
-	f := dayKEReady(t)
+	f := dayKEReadyHistorical(t)
 	ctx := context.Background()
 	tokyo, _ := time.LoadLocation("Asia/Tokyo")
 	effective := func(stream int64) (start, end time.Time, ok bool) {
@@ -125,7 +125,7 @@ func TestNASKeep20IsTheLiveLedgerPlusThreeDays(t *testing.T) {
 // it does not move any window. Once the pin moves to that generation, the load
 // becomes the authority and the windows move with it.
 func TestNASKeep20FollowsPublication(t *testing.T) {
-	f := dayKEReady(t)
+	f := dayKEReadyHistorical(t)
 	ctx := context.Background()
 	tokyo, _ := time.LoadLocation("Asia/Tokyo")
 	effective := func(stream int64) (time.Time, time.Time) {

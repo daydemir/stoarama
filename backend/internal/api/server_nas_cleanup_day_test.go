@@ -307,9 +307,26 @@ var dayTokyo, _ = time.LoadLocation("Asia/Tokyo")
 // keep20 epoch. clip catalogues one NAS file in the directory named for day,
 // spanning [start, end).
 func dayFixture(t *testing.T) (pool *pgxpool.Pool, exec func(string, ...any), clip func(id int64, day, hhmmss string, size int64, start, end time.Time)) {
-	pool = dayTestPool(t)
+	return dayFixtureUsing(t, dayTestPool(t), true)
+}
+
+// Historical authority tests intentionally exercise the 0290/0292/0319
+// mechanisms before the new immutable dates, not the current frozen contract.
+func dayFixtureHistorical(t *testing.T) (pool *pgxpool.Pool, exec func(string, ...any), clip func(id int64, day, hhmmss string, size int64, start, end time.Time)) {
+	pool = dayTestPoolMigratedThrough(t, "0322_")
+	// These fixtures have no added band: current Go has an additional refusal
+	// query; the historical migration under test predates that function.
+	if _, err := pool.Exec(context.Background(), `CREATE FUNCTION nas_keep20_newly_protected_day(bigint,date) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT false';
+CREATE FUNCTION nas_keep20_newly_protected_media(bigint,timestamptz,timestamptz) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT false'`); err != nil {
+		t.Fatal(err)
+	}
+	return dayFixtureUsing(t, pool, false)
+}
+
+func dayFixtureUsing(t *testing.T, pool *pgxpool.Pool, freeze bool) (*pgxpool.Pool, func(string, ...any), func(id int64, day, hhmmss string, size int64, start, end time.Time)) {
+	var clip func(id int64, day, hhmmss string, size int64, start, end time.Time)
 	ctx := context.Background()
-	exec = func(sql string, args ...any) {
+	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql, args...); err != nil {
 			t.Fatal(err)
@@ -336,7 +353,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		t.Fatal(err)
 	}
 	exec(`SELECT activate_nas_media_keep20($1,'')`, cleanupPolicySHA)
-	dayBest14Seed(t, exec)
+	dayBest14Seed(t, exec, freeze)
 	clip = func(id int64, day, hhmmss string, size int64, start, end time.Time) {
 		t.Helper()
 		d := dayDate(day)
@@ -1793,7 +1810,7 @@ func TestNASCleanupDayRefusesWithoutGSSRoster(t *testing.T) {
 }
 
 func TestNASCleanupDayWindowMismatchDoesNotSpend(t *testing.T) {
-	pool, exec, clip := dayFixture(t)
+	pool, exec, clip := dayFixtureHistorical(t)
 	ctx := context.Background()
 	const day = "2026-08-17"
 	clip(1, day, "103000", 100, dayAt(day, "103000"), dayAt(day, "103100"))

@@ -335,6 +335,13 @@ func (s *Server) cleanupCurrentPolicyCheck(ctx context.Context, q interface {
 	if !policy.permitsCleanup(i, i.StartAt, i.EndAt) {
 		return errors.New("current media bounds overlap KEEP or are outside the certified keep window")
 	}
+	var newlyProtected bool
+	if err := q.QueryRow(ctx, `SELECT nas_keep20_newly_protected_media($1,$2,$3)`, i.StreamID, i.StartAt, i.EndAt).Scan(&newlyProtected); err != nil {
+		return err
+	}
+	if newlyProtected {
+		return errors.New("newly protected Keep-20 padding/guard media has no cleanup authority")
+	}
 	rankingStarted := time.Now()
 	var best []byte
 	var rankingsAt time.Time

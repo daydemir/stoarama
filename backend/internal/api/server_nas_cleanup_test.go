@@ -130,6 +130,11 @@ CREATE TABLE streams(id bigint PRIMARY KEY,local_timezone text);CREATE TABLE rec
 		t.Fatal(err)
 	}
 	installDeliveryFenceTestSchema(t, pool)
+	// This hand-picked legacy fixture has no expanded retention date set.
+	// Dedicated migrated tests exercise the real frozen interval refusal.
+	if _, err := pool.Exec(ctx, `CREATE FUNCTION nas_keep20_newly_protected_media(bigint,timestamptz,timestamptz) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT false'`); err != nil {
+		t.Fatal(err)
+	}
 	return pool
 }
 func cleanupCall(t *testing.T, h http.HandlerFunc, account, key int64, idParam, id string, body any, session ...string) *httptest.ResponseRecorder {

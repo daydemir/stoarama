@@ -121,9 +121,10 @@ func TestKERawReservationUsesActualWriterFenceAndProof(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	reseedFrozenCTLFixture(t, pool, `(78,31,date '2026-08-27',date '2026-08-24',date '2026-09-12')`)
 	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- SELECT repeat('a',64),14,1,generation FROM gss_public_generation_pin`)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT repeat('a',64),14,1,generation FROM gss_public_generation_pin;
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,date '2026-08-27'+n FROM generate_series(0,13)n`)
 	exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,etag,sha256,
  fire_at,clip_start_at,clip_end_at,display_path)

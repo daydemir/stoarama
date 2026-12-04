@@ -399,6 +399,13 @@ func cleanupDayStatic(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayU
 	if err != nil || day.Year() < 2020 || day.Year() >= 2028 {
 		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("invalid local date")
 	}
+	var newlyProtected bool
+	if err := q.QueryRow(ctx, `SELECT nas_keep20_newly_protected_day($1,$2::date)`, u.StreamID, u.LocalDate).Scan(&newlyProtected); err != nil {
+		return cleanupKeepWindow{}, time.Time{}, nil, err
+	}
+	if newlyProtected {
+		return cleanupKeepWindow{}, time.Time{}, nil, errors.New("newly protected Keep-20 padding/guard day has no cleanup authority")
+	}
 	if m := cleanupDayPlazaDir.FindStringSubmatch(u.RelativeDir); m != nil {
 		if dd, _ := strconv.Atoi(m[2]); day.Month().String() != m[1] || day.Day() != dd || day.Weekday().String() != m[3] {
 			return cleanupKeepWindow{}, time.Time{}, nil, errors.New("directory does not name the local date")

@@ -81,7 +81,7 @@ func dayHoldLedger(t *testing.T, exec func(string, ...any), streamDays map[int64
 // source hold and one approved stitched output naming it a source.
 func dayHoldFixture(t *testing.T, attribution map[int64]string) (*pgxpool.Pool, func(string, ...any)) {
 	t.Helper()
-	pool, exec, _ := dayFixture(t)
+	pool, exec, _ := dayFixtureHistorical(t)
 	if !dayHoldLedgerReady(t, pool) {
 		t.Skip("the authoritative Best-14 ledger (0287, #704) is not applied on this base yet")
 	}

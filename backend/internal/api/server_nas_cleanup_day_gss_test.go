@@ -46,12 +46,12 @@ func (o dayGSSOutput) etag() string {
 // nas_delivery_work_windows and blank account collated delivery.
 func dayGSSPublish(t *testing.T, exec func(string, ...any), generation string) {
 	t.Helper()
-	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- SELECT repeat('0',64),28,2,$1
- WHERE NOT EXISTS(SELECT 1 FROM nas_cleanup_best14_loads WHERE generation=$1)`, generation)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
- SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19' + n FROM generate_series(0,13) n
- WHERE NOT EXISTS(SELECT 1 FROM nas_cleanup_best14_days d WHERE d.load_id=(SELECT max(id) FROM nas_cleanup_best14_loads))`)
+	exec(`WITH prev AS (SELECT * FROM nas_cleanup_best14_loads WHERE id=nas_cleanup_best14_current()),
+ ins AS (INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT days_sha256,days,streams,$1 FROM prev
+ WHERE NOT EXISTS(SELECT 1 FROM nas_cleanup_best14_loads WHERE generation=$1) RETURNING id)
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT ins.id,d.stream_id,d.recording_id,d.local_date FROM ins,prev,nas_cleanup_best14_days d WHERE d.load_id=prev.id`, generation)
 	exec(`UPDATE gss_public_generation_pin SET generation=$1`, generation)
 }
 

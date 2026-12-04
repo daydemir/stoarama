@@ -487,6 +487,9 @@ def day_stream_rows(w, psql, swap_only=False, no_swaps=False):
    WHERE d.load_id=nas_cleanup_best14_current() AND d.stream_id=""" + str(sid) + """),
  'window',(SELECT json_build_object('timezone',timezone,'start_at',start_at,'end_at',end_at,'keep_everything',keep_everything)
    FROM nas_cleanup_day_window(""" + str(sid) + """)),
+ 'newly_protected_days',(SELECT coalesce(json_agg((a.keep_first-1+n)::text),'[]')
+   FROM nas_keep20_approved_windows a CROSS JOIN LATERAL generate_series(0,a.keep_last-a.keep_first+2) n
+   WHERE a.stream_id=""" + str(sid) + """ AND nas_keep20_newly_protected_day(a.stream_id,a.keep_first-1+n)),
  'keep20_active',EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13),
  'swap_halted',nas_cleanup_day_swap_halted(13) IS NOT NULL)""", psql)
     if facts['swap_halted'] or no_swaps:
@@ -691,8 +694,9 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None, swap_only=False):
         groups[directory, date].append((pg_timestamp(a), pg_timestamp(b), held, size, cid, name, seen, swap_held))
     # Swaps: raw days inside or adjacent to the window, naming only covered, NAS-present clips unheld by the swap hold.
     swaps = []
+    newly_protected = set(facts['newly_protected_days'])
     for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0])):
-        if (day_outside(zone, start, end, date) or directory in refused or directory in held_dirs
+        if (date.isoformat() in newly_protected or day_outside(zone, start, end, date) or directory in refused or directory in held_dirs
                 or (directory, date.isoformat()) in claimed):
             continue
         present = [c for c in clips if c[3] >= 0 and not c[7] and c[1] > c[0]]

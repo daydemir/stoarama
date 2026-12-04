@@ -306,6 +306,12 @@ def move(source, target, bodies, initial, owner, ledger=None, digest=None):
     to is backed, and the database - not this script - holds that invariant.
     """
     current, etag, pin, _ = initial
+    if ledger is not None:
+        checked = ctl('check', '--days', ledger, '--expected-sha256', digest)
+        if checked.returncode:
+            raise RuntimeError('candidate differs from approved Best-14 date set')
+    elif pg("SELECT nas_keep20_publication_ready('%s')" % generation_id(target)).strip() != 't':
+        raise RuntimeError('rollback generation differs from approved Best-14 date set')
     if current != target:
         put_current(source, etag, bodies[target], owner)
     # Check the object readback before touching the pin, and refuse unrelated
