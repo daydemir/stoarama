@@ -89,19 +89,21 @@ func DefaultSeamPolicy() SeamPolicy {
 
 // Clip is one source clip exactly as the planner froze it from the database.
 type Clip struct {
-	ClipID            int64     `json:"clip_id"`
-	RecordingID       int64     `json:"recording_id"`
-	JobID             int64     `json:"recording_job_id"`
-	CaptureAttemptID  string    `json:"capture_attempt_id,omitempty"`
-	CaptureLeaseToken string    `json:"capture_lease_token,omitempty"`
-	CaptureSequence   int64     `json:"capture_sequence,omitempty"`
-	StartUTC          time.Time `json:"start_utc"`
-	EndUTC            time.Time `json:"end_utc"`
-	Bucket            string    `json:"bucket"`
-	ObjectKey         string    `json:"object_key"`
-	ETag              string    `json:"etag,omitempty"`
-	SizeBytes         int64     `json:"size_bytes"`
-	SHA256            string    `json:"sha256,omitempty"`
+	ClipID            int64  `json:"clip_id"`
+	RecordingID       int64  `json:"recording_id"`
+	JobID             int64  `json:"recording_job_id"`
+	CaptureAttemptID  string `json:"capture_attempt_id,omitempty"`
+	CaptureLeaseToken string `json:"capture_lease_token,omitempty"`
+	// Fleet work uses hour-local equality classes, never raw lease tokens.
+	CaptureLeaseOrdinal uint32    `json:"capture_lease_ordinal,omitempty"`
+	CaptureSequence     int64     `json:"capture_sequence,omitempty"`
+	StartUTC            time.Time `json:"start_utc"`
+	EndUTC              time.Time `json:"end_utc"`
+	Bucket              string    `json:"bucket"`
+	ObjectKey           string    `json:"object_key"`
+	ETag                string    `json:"etag,omitempty"`
+	SizeBytes           int64     `json:"size_bytes"`
+	SHA256              string    `json:"sha256,omitempty"`
 	// NominalSeconds is the recording's configured clip length (0 = unknown).
 	NominalSeconds float64 `json:"nominal_seconds,omitempty"`
 	Purged         bool    `json:"purged,omitempty"`
@@ -174,9 +176,11 @@ func MetadataGate(policy SeamPolicy, prev, next Clip, pm, nm ClipMedia) string {
 		return "capture_attempt_indicator_changed"
 	case prev.CaptureAttemptID != next.CaptureAttemptID:
 		return "different_capture_attempt"
-	case (prev.CaptureLeaseToken == "") != (next.CaptureLeaseToken == ""):
+	case (prev.CaptureLeaseToken != "" && prev.CaptureLeaseOrdinal != 0) || (next.CaptureLeaseToken != "" && next.CaptureLeaseOrdinal != 0):
+		return "capture_lease_representation_mixed"
+	case (prev.CaptureLeaseToken == "" && prev.CaptureLeaseOrdinal == 0) != (next.CaptureLeaseToken == "" && next.CaptureLeaseOrdinal == 0):
 		return "capture_lease_indicator_changed"
-	case prev.CaptureLeaseToken != next.CaptureLeaseToken:
+	case prev.CaptureLeaseToken != next.CaptureLeaseToken || prev.CaptureLeaseOrdinal != next.CaptureLeaseOrdinal:
 		return "different_capture_lease"
 	case (prev.CaptureSequence == 0) != (next.CaptureSequence == 0):
 		return "capture_sequence_indicator_changed"

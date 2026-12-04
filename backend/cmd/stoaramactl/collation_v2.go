@@ -42,6 +42,8 @@ const collationV2Usage = `usage:
     An exact restore is refused if its registered source identities differ
     from the catalog and repair ledger; restore never changes its sources.
   stoaramactl collation-v2 run --worklist FILE|r2:KEY|r2prefix:PREFIX --scratch DIR --results FILE [--hour-workers N --cpu N --net N --publish-dir DIR --keep-scratch --recovery-scope]
+  stoaramactl collation-v2 fleet-build --worklist FILE --worklist-sha256 SHA --repair-ledger FILE --repair-ledger-sha256 SHA [--execute with exact pinned peer/artifact flags]
+  stoaramactl collation-v2 fleet-publish --worklist FILE --worklist-sha256 SHA --repair-ledger FILE --repair-ledger-sha256 SHA --receipt FILE --receipt-sha256 SHA --local-dir DIR [--apply]
   stoaramactl collation-v2 register --worklist FILE|r2:KEY|r2prefix:PREFIX [--dry-run]
   stoaramactl collation-v2 settle-recovery [--apply]
   stoaramactl collation-v2 put-worklist --worklist FILE --key r2-key`
@@ -57,6 +59,14 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 	defer stop()
 	fs := flag.NewFlagSet("collation-v2 "+args[0], flag.ExitOnError)
 	switch args[0] {
+	case "fleet-build":
+		if err := fleetBuild(ctx, cfg, args[1:]); err != nil {
+			log.Fatal(err)
+		}
+	case "fleet-publish":
+		if err := fleetPublish(ctx, cfg, args[1:]); err != nil {
+			log.Fatal(err)
+		}
 	case "plan":
 		scope := fs.String("scope", "", "backfill|nightly|days")
 		dayList := fs.String("day-list", "", "days: file of recording_id,YYYY-MM-DD[,delivery_hour] lines")
@@ -717,11 +727,15 @@ func readRepairLedger(path string) (map[int64]clipRepair, error) {
 	if path == "" {
 		return nil, nil
 	}
-	out := map[int64]clipRepair{}
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	return parseRepairLedger(path, body)
+}
+
+func parseRepairLedger(path string, body []byte) (map[int64]clipRepair, error) {
+	out := map[int64]clipRepair{}
 	lines := strings.Split(strings.TrimRight(string(body), "\n"), "\n")
 	if len(lines) == 0 || lines[0] != "clip_id\tstatus\torig_sha256\trepaired_key\trepaired_size\trepaired_sha256" {
 		return nil, fmt.Errorf("%s: header must be clip_id, status, orig_sha256, repaired_key, repaired_size, repaired_sha256", path)

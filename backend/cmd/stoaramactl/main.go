@@ -46,6 +46,14 @@ func main() {
 	}
 
 	ctx := context.Background()
+	// Fleet worker has deliberately no configuration/credential loader. Its
+	// stdout is the private framed SSH pipe, not CLI logs.
+	if len(os.Args) >= 3 && os.Args[1] == "collation-v2" && os.Args[2] == "fleet-worker" {
+		if err := fleetWorker(ctx, os.Args[3:], os.Stdin, os.Stdout); err != nil {
+			log.Fatal("fleet local worker refused or failed")
+		}
+		return
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("load config: %v", err)
