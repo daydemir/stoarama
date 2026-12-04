@@ -25,8 +25,9 @@ type keV3Querier interface {
 }
 
 // keV3Refusals is why each member may not enter custody now, by key: already in custody, in K, served by the live
-// or rollback generation, or 0333's live refusal. It fills each member's identity from the live catalog first.
-func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, served map[string]bool) (map[string]string, error) {
+// or rollback generation, or the live refusal under the record's class (ke_v3_refusals_under: a day-unit reason
+// the class would waive is set aside). It fills each member's identity from the live catalog first.
+func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, served map[string]bool, class keV3Supersede) (map[string]string, error) {
 	keys := make([]string, len(members))
 	at := map[string]*keV3Custody{}
 	for i := range members {
@@ -70,14 +71,8 @@ func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	streams, firsts, lasts := make([]*int64, len(keys)), make([]*string, len(keys)), make([]*string, len(keys))
-	for i, m := range members {
-		if m.Stream != 0 && m.FirstDay != "" && m.LastDay != "" {
-			streams[i], firsts[i], lasts[i] = &members[i].Stream, &members[i].FirstDay, &members[i].LastDay
-		}
-	}
-	rows, err = q.Query(ctx, `SELECT k, why FROM ke_v3_refusals($1::text[], $2::bigint[], $3::text[]::date[], $4::text[]::date[]) WHERE why IS NOT NULL`,
-		keys, streams, firsts, lasts)
+	rows, err = q.Query(ctx, `SELECT k, why FROM ke_v3_refusals_under($1::ke_v3_waiver_class, $2::text[], $3::bigint[],
+ $4::text[]::date[], $5::text[]::date[], $6::bigint[]) WHERE why IS NOT NULL`, append([]any{class.class()}, keV3Identities(members)...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -93,15 +88,66 @@ func keV3Refusals(ctx context.Context, q keV3Querier, members []keV3Custody, k, 
 	return why, rows.Err()
 }
 
+// keV3Identities are each member's key, catalog identity (NULL when unknown) and size, as the SQL judges take them.
+func keV3Identities(members []keV3Custody) []any {
+	n := len(members)
+	keys, streams, firsts, lasts, sizes := make([]string, n), make([]*int64, n), make([]*string, n), make([]*string, n), make([]int64, n)
+	for i, m := range members {
+		keys[i], sizes[i] = m.Key, m.Size
+		if m.Stream != 0 && m.FirstDay != "" && m.LastDay != "" {
+			streams[i], firsts[i], lasts[i] = &members[i].Stream, &members[i].FirstDay, &members[i].LastDay
+		}
+	}
+	return []any{keys, streams, firsts, lasts, sizes}
+}
+
+// keV3Evidence reports the nas_terminal evidence of every day unit naming a member, from the same SQL judge the
+// record's statement waives with: waived.tsv (key, size, unit, kind, evidence) for the eligible keys, held.tsv (key,
+// size, unit, cause) for each unit that cannot be waived, and each eligible waived key's kind (legacy when any of its
+// units is legacy_names_terminal).
+func keV3Evidence(ctx context.Context, q keV3Querier, members []keV3Custody, why map[string]string) (waived, held string, kinds map[string]string, err error) {
+	rows, err := q.Query(ctx, `SELECT e.k, e.unit_id, coalesce(e.kind::text, ''), coalesce(e.cause::text, ''), e.evidence_sha256
+ FROM ke_v3_nas_terminal_evidence($1::text[], $2::bigint[], $3::text[]::date[], $4::text[]::date[], $5::bigint[]) e
+ ORDER BY e.k COLLATE "C", e.unit_id`, keV3Identities(members)...)
+	if err != nil {
+		return "", "", nil, err
+	}
+	size := map[string]int64{}
+	for _, m := range members {
+		size[m.Key] = m.Size
+	}
+	var w, h strings.Builder
+	kinds = map[string]string{}
+	for rows.Next() {
+		var key, kind, cause, evidence string
+		var unit int64
+		if err := rows.Scan(&key, &unit, &kind, &cause, &evidence); err != nil {
+			return "", "", nil, err
+		}
+		switch {
+		case cause != "":
+			fmt.Fprintf(&h, "%s\t%d\t%d\t%s\n", key, size[key], unit, cause)
+		case why[key] == "":
+			fmt.Fprintf(&w, "%s\t%d\t%d\t%s\t%s\n", key, size[key], unit, kind, evidence)
+			if kinds[key] != "legacy_names_terminal" {
+				kinds[key] = kind
+			}
+		}
+	}
+	return w.String(), h.String(), kinds, rows.Err()
+}
+
 // runKEV3Record seals one verified V3 batch as custody. The gate must be within the reviewed --gate-max-age. The dry
 // run (the default) reports on the live catalog. --apply does it again inside one transaction under the #797 drained
 // fence and 0333's loader, NAS day-lane and key locks: the gate is still fresh, every input file still hashes to what
 // was read, no copier may still write a key, and no answer moved; then it records the eligible keys in one receipt. Either way it writes, in --out:
-// refused.tsv, eligible.tsv (key, size, ETag: the next retire gate's manifest), unresolved.tsv and summary.json, and
-// on --apply custody-exclude.txt (every custody key, for the next copier run).
+// refused.tsv, eligible.tsv (key, size, ETag: the next retire gate's manifest), waived.tsv and held.tsv (each day
+// unit's nas_terminal evidence), unresolved.tsv and summary.json, and on --apply custody-exclude.txt (every custody
+// key, for the next copier run). --supersede nas_terminal (0334) sets aside each day-unit reason whose unit passes
+// and writes its waiver in the record's one statement; the database re-judges and seals them.
 //
 //	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
-//	                     --copier-root C --keep K... --served V --gate-max-age D --out O [--apply]
+//	                     --copier-root C --keep K... --served V --gate-max-age D --out O [--supersede nas_terminal] [--apply]
 //
 // The served set is --served plus every key of every generation the R2 registry holds (keV3ReadRegistry); --apply
 // also requires the public pin to be that registry's live generation, and the registry unchanged.
@@ -116,6 +162,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	servedPath := fs.String("served", "", "keys the live and rollback generations serve, one per line")
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
+	supersedeName := fs.String("supersede", "", "waiver class to apply: nas_terminal (default: none)")
 	maxAge := fs.Duration("gate-max-age", 0, "the reviewed oldest gate this record accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
@@ -123,6 +170,10 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if *gateDir == "" || *walker == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
 		*servedPath == "" || *outDir == "" || len(keepPaths) == 0 {
 		return errors.New("--gate, --walker-sha256, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --served, --keep and --out are required")
+	}
+	supersede, err := parseKEV3Supersede(*supersedeName)
+	if err != nil {
+		return err
 	}
 	in := newInputSet()
 	read := func(_, path string) (sourceFile, error) { return in.file(path) }
@@ -205,7 +256,11 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err := os.Mkdir(*outDir, 0o755); err != nil {
 		return err
 	}
-	why, err := keV3Refusals(ctx, conn, gate.Members, k, served)
+	why, err := keV3Refusals(ctx, conn, gate.Members, k, served, supersede)
+	if err != nil {
+		return err
+	}
+	waived, held, kinds, err := keV3Evidence(ctx, conn, gate.Members, why)
 	if err != nil {
 		return err
 	}
@@ -217,13 +272,12 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	}
 	custody := []string(nil)
 	if *apply && len(eligible) > 0 {
-		opened := clock()
 		err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 			keys := make([]string, len(eligible))
 			for i, m := range eligible {
 				keys[i] = m.Key
 			}
-			if err := r2PruneCheckWireFence(ctx, tx, "stoarama", endpointSHA, opened, keys); err != nil {
+			if err := r2PruneCheckWireFence(ctx, tx, "stoarama", endpointSHA, st.opened, keys); err != nil {
 				return err
 			}
 			var ok bool
@@ -250,7 +304,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 				return err
 			}
 			again := append([]keV3Custody(nil), eligible...)
-			moved, err := keV3Refusals(ctx, tx, again, k, served)
+			moved, err := keV3Refusals(ctx, tx, again, k, served, supersede)
 			if err != nil {
 				return err
 			}
@@ -261,7 +315,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			}
 			if err := recordKEV3Receipt(ctx, tx, keV3Receipt{EndpointSHA: endpointSHA, KEManifestSHA: ke.sha,
 				ManifestSHA: gate.ManifestSHA, WalkSHA: gate.WalkSHA, WalkerSHA: gate.WalkerSHA, ReceiptSHA: gate.ReceiptSHA,
-				VerifiedAt: gate.VerifiedAt, Members: eligible}); err != nil {
+				VerifiedAt: gate.VerifiedAt, Members: eligible, Supersede: supersede}); err != nil {
 				return err
 			}
 			rows, err := tx.Query(ctx, `SELECT object_key FROM ke_v3_custody ORDER BY object_key COLLATE "C"`)
@@ -281,6 +335,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	}
 	var refused, elig strings.Builder
 	reasons := map[string]int{}
+	waivedKeys, waivedBytes := map[string]int{}, map[string]int64{}
 	var bytes int64
 	for _, m := range gate.Members {
 		if r := why[m.Key]; r != "" {
@@ -290,9 +345,13 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(&elig, "%s\t%d\t%s\n", m.Key, m.Size, m.ETag)
 		bytes += m.Size
+		if kind := kinds[m.Key]; kind != "" {
+			waivedKeys[kind]++
+			waivedBytes[kind] += m.Size
+		}
 	}
 	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": elig.String(),
-		"unresolved.tsv": keV3AttemptLines(unresolved)}
+		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held}
 	if custody != nil {
 		files["custody-exclude.txt"] = keV3Lines(custody)
 	}
@@ -305,7 +364,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "ke_manifest_sha256": ke.sha,
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
-		"refused": reasons, "unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
+		"refused": reasons, "supersede": *supersedeName, "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
+		"unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
 		"registry_live": reg.Live, "registry_sha256": reg.Digest, "registry_generations": reg.Generations, "registry_keys": len(reg.Keys)}
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))

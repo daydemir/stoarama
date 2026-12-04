@@ -66,6 +66,17 @@ const (
 	keV3SupersedeNASTerminal
 )
 
+// parseKEV3Supersede is the --supersede flag: empty for none, or exactly nas_terminal.
+func parseKEV3Supersede(name string) (keV3Supersede, error) {
+	switch name {
+	case "":
+		return keV3SupersedeNone, nil
+	case "nas_terminal":
+		return keV3SupersedeNASTerminal, nil
+	}
+	return keV3SupersedeNone, fmt.Errorf("--supersede %q: the only class is nas_terminal", name)
+}
+
 // class is the SQL ke_v3_waiver_class, or NULL for none.
 func (s keV3Supersede) class() *string {
 	if s == keV3SupersedeNone {

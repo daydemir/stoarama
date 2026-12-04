@@ -252,6 +252,17 @@ LANGUAGE sql STABLE AS $$
  SELECT m.k, (SELECT min(r.reason)::text FROM r WHERE r.k = m.k) FROM unnest(keys) m(k)
 $$;
 
+-- Why each key may not enter custody now under a record's class (NULL: none): ke_v3_refusals' order, with every
+-- day-unit reason the class would waive set aside (its unit passes on this identity and size). r2prune's record
+-- judges with it; the record's one statement then writes exactly those waivers, and the custody admission re-judges.
+CREATE FUNCTION ke_v3_refusals_under(class ke_v3_waiver_class, keys text[], streams bigint[], firsts date[], lasts date[],
+ sizes bigint[]) RETURNS TABLE (k text, why text) LANGUAGE sql STABLE AS $$
+ WITH r AS MATERIALIZED (SELECT * FROM ke_v3_reasons(keys, streams, firsts, lasts)
+  EXCEPT SELECT e.k, 'day_unit', e.unit_id FROM ke_v3_nas_terminal_evidence(keys, streams, firsts, lasts, sizes) e
+   WHERE class = 'nas_terminal' AND e.cause IS NULL)
+ SELECT m.k, (SELECT min(r.reason)::text FROM r WHERE r.k = m.k) FROM unnest(keys) m(k)
+$$;
+
 -- R1: a waiver is born only in the one statement that records its custody row and that row's receipt (the same
 -- xmin and cmin, read from the tables, never the transition table), and only as the live evidence of its unit. A
 -- waiver alone, in a later statement, in a savepoint or in a later transaction refuses at once.

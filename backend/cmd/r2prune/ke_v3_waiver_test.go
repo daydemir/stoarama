@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -289,5 +292,97 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 	}
 	if why := refusal(c.key); why != "" {
 		t.Fatalf("c: refusal %q", why)
+	}
+}
+
+// TestKEV3RecordSupersedePostgres: ke-v3-record --supersede nas_terminal reports each day unit's evidence from the
+// same SQL judge, admits exactly the keys whose every unit passes, and records their waivers in the record's one
+// statement; without the class, or for a unit that does not pass, the day-unit reason refuses.
+func TestKEV3RecordSupersedePostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	keV3RecordRegistry(t, ctx, cfg, exec)
+	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/c.mp4',10,'2026-10-04T14:00:00Z',
+ '2026-10-04T14:00:00Z','2026-10-04T14:01:00Z','S7/October/04/c.mp4')`)
+	keV3AddUnit(exec, 10, keV3BaseUnit("S7/October/01", "a.mp4"))
+	legacy := keV3BaseUnit("S7/October/04", "c.mp4")
+	legacy.day, legacy.entries = "2026-10-04", nil
+	keV3AddUnit(exec, 12, legacy)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	unit := func(ordinal int) (id int64) {
+		t.Helper()
+		if err := conn.QueryRow(ctx, `SELECT id FROM nas_cleanup_day_units WHERE ordinal=$1`, ordinal).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	e := strings.Repeat("a", 32)
+	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/c.mp4", "10", e}, {"managed/k/eve.mp4", "10", e},
+		{"managed/k/nas.mp4", "10", e}}
+	d := t.TempDir()
+	_, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`, "x/none\n")
+	report := func(out, name string) string { t.Helper(); return mustRead(t, filepath.Join(d, out, name)) }
+	// waived reads waived.tsv without its evidence hashes, which the evidence test pins.
+	waived := func(out string) string {
+		t.Helper()
+		var b strings.Builder
+		for _, l := range strings.SplitAfter(report(out, "waived.tsv"), "\n") {
+			if f := strings.Split(strings.TrimSuffix(l, "\n"), "\t"); len(f) == 5 && len(f[4]) == 64 {
+				fmt.Fprintf(&b, "%s\n", strings.Join(f[:4], "\t"))
+			}
+		}
+		return b.String()
+	}
+	held := fmt.Sprintf("managed/k/nas.mp4\t10\t%d\tnot_deleted\n", unit(1))
+
+	if err := runKEV3Record(ctx, args("plain")); err != nil {
+		t.Fatal(err)
+	}
+	if got := report("plain", "refused.tsv"); got != "managed/k/a.mp4\t10\tday_unit\nmanaged/k/c.mp4\t10\tday_unit\nmanaged/k/nas.mp4\t10\tday_unit\n" ||
+		report("plain", "eligible.tsv") != "managed/k/eve.mp4\t10\t"+e+"\n" || waived("plain") != "" || report("plain", "held.tsv") != held {
+		t.Fatalf("plain record: refused %q eligible %q waived %q held %q", got, report("plain", "eligible.tsv"), waived("plain"), report("plain", "held.tsv"))
+	}
+	if err := runKEV3Record(ctx, args("bad", "--supersede", "nas")); err == nil || !strings.Contains(err.Error(), "the only class") {
+		t.Fatalf("unknown class: %v", err)
+	}
+	if err := runKEV3Record(ctx, args("dry", "--supersede", "nas_terminal")); err != nil {
+		t.Fatal(err)
+	}
+	wantWaived := fmt.Sprintf("managed/k/a.mp4\t10\t%d\texact_partition\nmanaged/k/c.mp4\t10\t%d\tlegacy_names_terminal\n", unit(10), unit(12))
+	if got := report("dry", "refused.tsv"); got != "managed/k/nas.mp4\t10\tday_unit\n" || waived("dry") != wantWaived ||
+		report("dry", "held.tsv") != held || report("dry", "eligible.tsv") != "managed/k/a.mp4\t10\t"+e+"\nmanaged/k/c.mp4\t10\t"+e+"\nmanaged/k/eve.mp4\t10\t"+e+"\n" {
+		t.Fatalf("supersede dry run: refused %q waived %q held %q", got, waived("dry"), report("dry", "held.tsv"))
+	}
+	var summary struct {
+		Keys  map[string]int   `json:"waived_keys"`
+		Bytes map[string]int64 `json:"waived_bytes"`
+	}
+	if err := json.Unmarshal([]byte(report("dry", "summary.json")), &summary); err != nil || summary.Keys["exact_partition"] != 1 ||
+		summary.Keys["legacy_names_terminal"] != 1 || summary.Bytes["legacy_names_terminal"] != 10 {
+		t.Fatalf("summary %+v %v", summary, err)
+	}
+	var n int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("dry run recorded %d (%v)", n, err)
+	}
+	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply")); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := conn.QueryRow(ctx, `SELECT string_agg(c.object_key || ' ' || w.source_id || ' ' || w.kind || ' ' || x.waivers, ',' ORDER BY c.object_key)
+ FROM ke_v3_waivers w JOIN ke_v3_custody c ON c.id=w.custody_id JOIN ke_v3_receipts x ON x.id=c.receipt_id`).Scan(&got); err != nil ||
+		got != fmt.Sprintf("managed/k/a.mp4 %d exact_partition 2,managed/k/c.mp4 %d legacy_names_terminal 2", unit(10), unit(12)) {
+		t.Fatalf("recorded waivers %q %v", got, err)
+	}
+	if got := report("apply", "custody-exclude.txt"); got != "managed/k/a.mp4\nmanaged/k/c.mp4\nmanaged/k/eve.mp4\n" {
+		t.Fatalf("custody %q", got)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody c, ke_v3_refusals(ARRAY[c.object_key], ARRAY[c.stream_id],
+ ARRAY[c.first_day], ARRAY[c.last_day]) x WHERE x.why IS NOT NULL`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d recorded keys refuse (%v)", n, err)
 	}
 }
