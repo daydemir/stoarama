@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -406,4 +408,37 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
 	tx.Rollback(context.Background())
 	wantErr("isolation", err, "READ COMMITTED")
+}
+
+// TestKEV3BoundedPostgres: no KE V3 NAS reason call takes more keys than one record receipt (Mooney, Dec 4: an
+// unbounded array restarted the prod DB). Every entry point refuses keV3RecordMax+1 keys with 54000 and takes keV3RecordMax.
+func TestKEV3BoundedPostgres(t *testing.T) {
+	ctx, cfg, _ := keV3Schema(t)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	args := func(n int) []any {
+		keys, streams, days, sizes := make([]string, n), make([]int64, n), make([]string, n), make([]int64, n)
+		for i := range keys {
+			keys[i], streams[i], days[i], sizes[i] = fmt.Sprintf("managed/b/%d.mp4", i), 7, "2026-10-01", 10
+		}
+		return []any{keys, streams, days, days, sizes}
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM ke_v3_nas_dependent($1) WHERE $2::bigint[] IS NOT NULL AND $3::text[] = $4::text[] AND $5::bigint[] IS NOT NULL`,
+		`SELECT count(*) FROM ke_v3_nas_reasons($1) WHERE $2::bigint[] IS NOT NULL AND $3::text[] = $4::text[] AND $5::bigint[] IS NOT NULL`,
+		`SELECT count(*) FROM ke_v3_refusals($1, $2, $3::text[]::date[], $4::text[]::date[]) WHERE $5::bigint[] IS NOT NULL`,
+		`SELECT count(*) FROM ke_v3_nas_terminal_evidence($1, $2, $3::text[]::date[], $4::text[]::date[], $5)`,
+	} {
+		var n int
+		if err := conn.QueryRow(ctx, q, args(keV3RecordMax)...).Scan(&n); err != nil {
+			t.Fatalf("%d keys refused: %v\n%s", keV3RecordMax, err, q)
+		}
+		var pe *pgconn.PgError
+		if err := conn.QueryRow(ctx, q, args(keV3RecordMax+1)...).Scan(&n); !errors.As(err, &pe) || pe.Code != "54000" {
+			t.Fatalf("%d keys not refused with 54000: %v\n%s", keV3RecordMax+1, err, q)
+		}
+	}
 }

@@ -447,3 +447,16 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 		t.Fatal("nothing may be sent")
 	}
 }
+
+// TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4).
+func TestKEV3RecordBounded(t *testing.T) {
+	rows := make([][3]string, keV3RecordMax+1)
+	for i := range rows {
+		rows[i] = [3]string{fmt.Sprintf("managed/k/%05d.mp4", i), "10", strings.Repeat("a", 32)}
+	}
+	_, args := keV3RecordInputs(t, t.TempDir(), rows, `{"key":"managed/k/none.mp4","source":"ke-sole-copy"}`, "")
+	want := fmt.Sprintf("gate has %d keys: record at most %d per receipt", keV3RecordMax+1, keV3RecordMax)
+	if err := runKEV3Record(context.Background(), args("out")); err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+}

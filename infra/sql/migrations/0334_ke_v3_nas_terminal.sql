@@ -39,9 +39,25 @@ CREATE TYPE ke_v3_reason AS ENUM (
  'output_incident_source', 'output_stitch_input', 'output_gss_source_output', 'output_incident_file', 'output_reserved_file',
  'no_identity', 'no_window_row', 'bad_interval', 'not_keep_everything', 'identity_changed', 'live_keep20_window');
 
+-- Every NAS reason call is bounded (Mooney, Dec 4): one read-only measure passing all 539,056 KE keys to
+-- ke_v3_nas_dependent restarted the 4 GB prod DB at 21:15:38Z. 1,000 is ke-v3-record's per-receipt cap
+-- (keV3RecordMax, tested equal); the wire sends 100. Bulk measures page through bounded temp tables instead.
+CREATE FUNCTION ke_v3_bounded(keys text[]) RETURNS text[] LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+ IF cardinality(keys) > 1000 THEN
+  RAISE EXCEPTION 'KE V3: % keys in one call; at most 1000 (page the keys)', cardinality(keys) USING ERRCODE = '54000';
+ END IF;
+ RETURN keys;
+END $$;
+ALTER FUNCTION ke_v3_nas_dependent(text[]) RENAME TO ke_v3_nas_dependent_unbounded;
+CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE sql STABLE AS $$
+ SELECT * FROM ke_v3_nas_dependent_unbounded(ke_v3_bounded(keys))
+$$;
+
 -- ke_v3_nas_dependent, labelled: the same branches, one row per (key, reason, source). source_id is the day unit for
 -- day_unit, the held clip for clip_*/output_*, and 0 otherwise. Its key set equals ke_v3_nas_dependent's (tested).
-CREATE FUNCTION ke_v3_nas_reasons(keys text[]) RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint)
+-- Only ke_v3_nas_reasons (bounded, below) calls it.
+CREATE FUNCTION ke_v3_nas_reasons_unbounded(keys text[]) RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint)
 LANGUAGE sql STABLE AS $$
  WITH held(clip_id, why) AS MATERIALIZED (
   SELECT clip_id, 'clip_ke_source_scope' FROM nas_cleanup_ke_source_scope
@@ -83,6 +99,10 @@ LANGUAGE sql STABLE AS $$
   UNION SELECT o.object_key, replace(h.why, 'clip_', 'output_'), h.clip_id FROM recording_collation_outputs o
     JOIN held h ON h.clip_id = ANY(o.source_clip_ids) WHERE o.object_key = ANY(keys)
  ) x(k, why, src)
+$$;
+CREATE FUNCTION ke_v3_nas_reasons(keys text[]) RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint)
+LANGUAGE sql STABLE AS $$
+ SELECT * FROM ke_v3_nas_reasons_unbounded(ke_v3_bounded(keys))
 $$;
 
 -- Every reason, not the first: owner keep, every NAS branch, every identity check (0333's CASE conditions, each
