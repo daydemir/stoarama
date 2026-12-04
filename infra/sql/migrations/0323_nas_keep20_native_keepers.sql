@@ -92,6 +92,11 @@ BEGIN
    AND m->>'timezone'=NEW.timezone
    AND jsonb_typeof(m->'sources')='array'
    AND jsonb_array_length(m->'sources') BETWEEN 1 AND 200,false)
+   OR (SELECT array_agg((e->>'clip_id')::bigint ORDER BY ord) FROM jsonb_array_elements(m->'sources') WITH ORDINALITY x(e,ord))
+     IS DISTINCT FROM (SELECT array_agg(c.id ORDER BY c.clip_start_at,c.id) FROM recording_clips c
+       WHERE c.recording_id=NEW.recording_id AND c.clip_start_at>=NEW.hour_at AND c.clip_start_at<NEW.hour_at+interval '1 hour')
+   OR EXISTS(SELECT 1 FROM recording_clips c WHERE c.recording_id=NEW.recording_id
+        AND c.clip_start_at<NEW.hour_at AND c.clip_end_at>NEW.hour_at)
    OR NOT EXISTS(SELECT 1 FROM recordings r JOIN nas_media_keep20_effective_windows w ON w.stream_id=r.stream_id
     WHERE r.id=NEW.recording_id AND r.account_id=47 AND r.stream_id=NEW.stream_id
      AND w.timezone=NEW.timezone AND NOT w.keep_everything
@@ -130,6 +135,7 @@ BEGIN
   AND f.recording_id=r.id AND f.state='present' AND f.relative_path=NEW.relative_path
   AND f.size_bytes=NEW.size_bytes AND f.sha256=NEW.sha256 AND f.verified_at=NEW.inventory_verified_at
   AND f.verified_at BETWEEN statement_timestamp()-interval '24 hours' AND statement_timestamp()
+  AND f.server_received_at BETWEEN statement_timestamp()-interval '24 hours' AND statement_timestamp()
   AND f.sidecar_relative_path=NEW.relative_path||'.stoarama.json' AND f.sidecar_size_bytes>0
   AND f.sidecar_sha256 ~ '^[a-f0-9]{64}$'
   AND NOT nas_cleanup_day_receipted_absent(13,NEW.relative_path,NEW.size_bytes,f.verified_at)
@@ -158,12 +164,63 @@ ALTER TABLE nas_keep20_native_sources ENABLE ALWAYS TRIGGER c_nas_keep20_native_
 -- remains held, not a new route to the original bytes. Preserve distinct IDs
 -- and the original incident roster/key facts; no release is added.
 CREATE OR REPLACE VIEW nas_cleanup_incident_sources AS
- SELECT DISTINCT unnest(raw_source_ids) AS clip_id FROM nas_cleanup_incident_roster
- UNION
- SELECT clip_id FROM nas_keep20_native_sources
- UNION
+ WITH incident AS (SELECT DISTINCT unnest(raw_source_ids) AS clip_id FROM nas_cleanup_incident_roster)
+ SELECT clip_id FROM incident
+ UNION ALL
+ SELECT n.clip_id FROM nas_keep20_native_sources n
+ WHERE NOT EXISTS(SELECT 1 FROM incident i WHERE i.clip_id=n.clip_id)
+ UNION ALL
  SELECT c.id FROM nas_keep20_native_sources n JOIN recording_clips c ON c.display_path=n.relative_path
- WHERE c.id<>n.clip_id;
+ WHERE c.id<>n.clip_id AND c.display_path<>''
+  AND NOT EXISTS(SELECT 1 FROM nas_keep20_native_sources k WHERE k.clip_id=c.id)
+  AND NOT EXISTS(SELECT 1 FROM incident i WHERE i.clip_id=c.id);
+
+-- The old per-file planner does not uniformly consult incident sources.
+-- Block native originals (including an alias of their physical path) at the
+-- DB plan/permit boundaries as well. Existing incident behaviour is unchanged;
+-- a close/receipt for an unrelated pre-existing plan is never obstructed.
+CREATE FUNCTION nas_keep20_native_source_held(clip bigint,p text) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT EXISTS(SELECT 1 FROM nas_keep20_native_sources n
+  WHERE n.clip_id=clip OR n.relative_path=p
+   OR n.relative_path=(SELECT c.display_path FROM recording_clips c WHERE c.id=clip))
+$$;
+CREATE FUNCTION guard_nas_keep20_native_file_plan() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='INSERT' OR NEW.mode='enabled' THEN
+  IF current_setting('transaction_isolation')<>'read committed'
+   OR NOT pg_try_advisory_xact_lock_shared(7343226011103) THEN
+   RAISE EXCEPTION 'native keep20 file admission gate busy' USING ERRCODE='55P03';
+  END IF;
+  IF EXISTS(SELECT 1 FROM jsonb_array_elements(NEW.manifest) x
+   WHERE x->>'kind' IN ('raw','certified_stitch_raw')
+    AND nas_keep20_native_source_held((x->>'source_id')::bigint,x->>'relative_path')) THEN
+   RAISE EXCEPTION 'retention protected: native keep20 original';
+  END IF;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER nas_keep20_native_file_plan BEFORE INSERT OR UPDATE OF mode ON nas_cleanup_plans
+ FOR EACH ROW EXECUTE FUNCTION guard_nas_keep20_native_file_plan();
+ALTER TABLE nas_cleanup_plans ENABLE ALWAYS TRIGGER nas_keep20_native_file_plan;
+CREATE FUNCTION guard_nas_keep20_native_file_permit() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE item jsonb;
+BEGIN
+ IF NEW.state='delete_issued' THEN
+  IF current_setting('transaction_isolation')<>'read committed'
+   OR NOT pg_try_advisory_xact_lock_shared(7343226011101) THEN
+   RAISE EXCEPTION 'native keep20 file permit gate busy' USING ERRCODE='55P03';
+  END IF;
+  SELECT coalesce(NEW.item,manifest->(NEW.ordinal-1)) INTO STRICT item FROM nas_cleanup_plans WHERE id=NEW.plan_id;
+  IF item->>'kind' IN ('raw','certified_stitch_raw') AND
+   nas_keep20_native_source_held((item->>'source_id')::bigint,item->>'relative_path') THEN
+   RAISE EXCEPTION 'retention protected: native keep20 original';
+  END IF;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER nas_keep20_native_file_permit BEFORE INSERT OR UPDATE OF state,delete_ever_issued ON nas_cleanup_items
+ FOR EACH ROW EXECUTE FUNCTION guard_nas_keep20_native_file_permit();
+ALTER TABLE nas_cleanup_items ENABLE ALWAYS TRIGGER nas_keep20_native_file_permit;
 
 -- Strict original verification is a separate attestation: neither an enrolled
 -- identity nor a merely present ACK is a decoded keep20 continuous part.
@@ -189,8 +246,16 @@ BEGIN
  IF NOT EXISTS(SELECT 1 FROM nas_keep20_native_sources n
   JOIN nas_keep20_native_slots s ON s.manifest_sha256=n.manifest_sha256
   JOIN nas_stitch_tasks t ON t.id=NEW.task_id AND t.recording_id=s.recording_id AND t.hour_at=s.hour_at
+  JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=n.clip_id
   WHERE n.clip_id=NEW.clip_id AND n.manifest_sha256=NEW.manifest_sha256
    AND t.state='verified' AND t.plan->>'class'='keep20_exact' AND t.plan->>'manifest_sha256'=s.manifest_sha256
+   AND t.result->>'plan_sha256'=t.plan_sha256 AND t.result->>'class'='keep20_exact'
+   AND jsonb_typeof(t.result->'left_out')='array' AND jsonb_typeof(t.result->'originals')='array'
+   AND t.result->'outputs'='[]'::jsonb AND t.result->'repairs'='[]'::jsonb
+   AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(t.plan->'joins') j WHERE j<>'false'::jsonb)
+   AND f.relative_path=n.relative_path AND f.sha256=n.sha256 AND f.size_bytes=n.size_bytes AND f.state='present'
+   AND f.sidecar_sha256=NEW.proof->'input'->'raw_proof'->'sidecar'->>'sha256'
+   AND f.sidecar_size_bytes=(NEW.proof->'input'->'raw_proof'->'sidecar'->'identity'->>0)::bigint
    AND NEW.proof->>'relative_path'=n.relative_path
    AND NEW.proof->>'readback_sha256'=n.sha256
    AND (NEW.proof->'input'->>'clip_id')::bigint=n.clip_id
@@ -216,18 +281,25 @@ ALTER TABLE nas_keep20_native_original_proofs ENABLE ALWAYS TRIGGER nas_keep20_n
 CREATE VIEW nas_keep20_native_slot_coverage AS
  SELECT s.manifest_sha256,s.cohort_sha256,s.recording_id,s.stream_id,s.local_date,s.delivery_hour,s.hour_at,
  jsonb_array_length(convert_from(s.manifest,'UTF8')::jsonb->'sources') AS expected_sources,
- x.protected_sources,x.verified_sources,x.unverified_source_ids,
+ x.protected_sources,x.verified_sources,x.unverified_source_ids,extra.unexpected_source_ids,
  CASE
   WHEN NOT nas_media_keep20_scope(s.stream_id,s.hour_at,s.hour_at+interval '1 hour') THEN 'window_moved'
   WHEN t.id IS NULL OR t.state IN ('pending','leased','verified') THEN 'pending'
   WHEN NOT coalesce(t.plan->>'class'='keep20_exact' AND t.plan->>'manifest_sha256'=s.manifest_sha256,false) THEN 'held'
   WHEN t.state='held' OR x.verified_sources=0 THEN 'held'
   WHEN t.state='completed_no_retirement' AND x.protected_sources=jsonb_array_length(convert_from(s.manifest,'UTF8')::jsonb->'sources')
-   AND x.verified_sources=x.protected_sources THEN 'verified_complete'
+   AND x.verified_sources=x.protected_sources AND cardinality(extra.unexpected_source_ids)=0 THEN 'verified_complete'
   ELSE 'partial'
  END AS status
  FROM nas_keep20_native_slots s
  LEFT JOIN nas_stitch_tasks t ON t.recording_id=s.recording_id AND t.hour_at=s.hour_at
+ CROSS JOIN LATERAL (
+  SELECT coalesce(array_agg(c.id ORDER BY c.clip_start_at,c.id),ARRAY[]::bigint[]) AS unexpected_source_ids
+  FROM recording_clips c WHERE c.recording_id=s.recording_id
+   AND ((c.clip_start_at>=s.hour_at AND c.clip_start_at<s.hour_at+interval '1 hour'
+     AND NOT EXISTS(SELECT 1 FROM nas_keep20_native_sources n WHERE n.manifest_sha256=s.manifest_sha256 AND n.clip_id=c.id))
+    OR (c.clip_start_at<s.hour_at AND c.clip_end_at>s.hour_at))
+ ) extra
  CROSS JOIN LATERAL (
   SELECT count(*)::integer AS protected_sources,count(*) FILTER(WHERE ok)::integer AS verified_sources,
    coalesce(array_agg(clip_id ORDER BY clip_id) FILTER(WHERE NOT ok),ARRAY[]::bigint[]) AS unverified_source_ids
@@ -239,7 +311,9 @@ CREATE VIEW nas_keep20_native_slot_coverage AS
     AND f.state='present' AND f.recording_id=s.recording_id AND f.relative_path=n.relative_path AND f.size_bytes=n.size_bytes
     AND f.sha256=n.sha256 AND f.verified_at>=n.inventory_verified_at
     AND f.sidecar_relative_path=n.relative_path||'.stoarama.json' AND f.sidecar_size_bytes>0
-    AND f.sidecar_sha256 ~ '^[a-f0-9]{64}$'
+    AND f.sidecar_sha256=p.proof->'input'->'raw_proof'->'sidecar'->>'sha256'
+    AND f.sidecar_size_bytes=(p.proof->'input'->'raw_proof'->'sidecar'->'identity'->>0)::bigint
+    AND NOT EXISTS(SELECT 1 FROM recording_clips a WHERE a.display_path=n.relative_path AND a.id<>n.clip_id)
     AND NOT nas_cleanup_day_receipted_absent(13,n.relative_path,n.size_bytes,f.verified_at),false) AS ok
    FROM nas_keep20_native_sources n
    LEFT JOIN nas_keep20_native_original_proofs p ON p.clip_id=n.clip_id
