@@ -45,6 +45,14 @@ func keV3JSON(v any) any {
 	return b
 }
 
+// keV3AddUnit seeds u as day unit ordinal.
+func keV3AddUnit(exec func(string, ...any), ordinal int, u keV3Unit) {
+	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state,attempt,permit_token_sha256,
+ permit_expires_at,dropped_names,names,permit_entries,receipts) VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,$9,$10,$11::timestamptz,$12,$13::jsonb,$14::jsonb,$15::jsonb)`,
+		u.plan, ordinal, u.stream, u.dir, u.day, u.files, u.bytes, u.state, u.attempt, u.token, u.expires, u.dropped,
+		keV3JSON(u.names), keV3JSON(u.entries), keV3JSON(u.receipts))
+}
+
 // TestKEV3NASTerminalEvidencePostgres: every (key, unit) pair 0333's dir joins find gets exactly one cause, or a
 // kind when it passes; exact_partition wins when both kinds pass; each rule alone holds the pair.
 func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
@@ -69,10 +77,7 @@ func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
 	judge := func(key string, stream int64, size int64, u keV3Unit) want {
 		t.Helper()
 		ordinal++
-		exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state,attempt,permit_token_sha256,
- permit_expires_at,dropped_names,names,permit_entries,receipts) VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,$9,$10,$11::timestamptz,$12,$13::jsonb,$14::jsonb,$15::jsonb)`,
-			u.plan, ordinal, u.stream, u.dir, u.day, u.files, u.bytes, u.state, u.attempt, u.token, u.expires, u.dropped,
-			keV3JSON(u.names), keV3JSON(u.entries), keV3JSON(u.receipts))
+		keV3AddUnit(exec, ordinal, u)
 		var kind, cause *string
 		if err := conn.QueryRow(ctx, `SELECT e.kind::text, e.cause::text FROM ke_v3_nas_terminal_evidence(ARRAY[$1], ARRAY[$2::bigint],
  ARRAY['2026-10-01'::date], ARRAY['2026-10-01'::date], ARRAY[$3::bigint]) e

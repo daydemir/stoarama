@@ -104,6 +104,14 @@ type keV3Member struct {
 }
 
 func keV3Record(ctx context.Context, conn *pgx.Conn, members []keV3Member, mutate func(*keV3Receipt)) error { // mutate may be nil
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return keV3RecordIn(ctx, tx, members, mutate) })
+}
+
+func keV3RecordIn(ctx context.Context, tx pgx.Tx, members []keV3Member, mutate func(*keV3Receipt)) error {
+	return recordKEV3Receipt(ctx, tx, keV3Rec(members, mutate))
+}
+
+func keV3Rec(members []keV3Member, mutate func(*keV3Receipt)) keV3Receipt {
 	rec := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
 		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
 		ReceiptSHA: fmt.Sprintf("%064x", time.Now().UnixNano()), VerifiedAt: time.Now()}
@@ -114,7 +122,7 @@ func keV3Record(ctx context.Context, conn *pgx.Conn, members []keV3Member, mutat
 	if mutate != nil {
 		mutate(&rec)
 	}
-	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return recordKEV3Receipt(ctx, tx, rec) })
+	return rec
 }
 
 func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, total int64, seal string) error {

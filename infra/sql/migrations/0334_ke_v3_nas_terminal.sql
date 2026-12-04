@@ -187,3 +187,144 @@ LANGUAGE sql STABLE AS $$
    CASE WHEN j.cause IS NULL THEN CASE WHEN j.exact_ok THEN 'exact_partition' ELSE 'legacy_names_terminal' END END)::text, 'UTF8')), 'hex')
  FROM judged j
 $$;
+
+-- A waiver: one nas_terminal day_unit reason of one custody key, sealed with the evidence it was judged on (the NAS
+-- owner's ruling (c), RULING-20261204-nas-terminal.md). Append-only; revoked only by a later migration that makes
+-- the class predicate false. No other reason, class or attempt can be written.
+CREATE TYPE ke_v3_waiver_class AS ENUM ('nas_terminal');
+CREATE TABLE ke_v3_waivers (
+ id bigserial PRIMARY KEY,
+ custody_id bigint NOT NULL REFERENCES ke_v3_custody(id) ON DELETE RESTRICT,
+ class ke_v3_waiver_class NOT NULL,
+ reason ke_v3_reason NOT NULL CHECK (reason = 'day_unit'),
+ source_id bigint NOT NULL CHECK (source_id > 0),
+ attempt integer NOT NULL CHECK (attempt = 1),
+ kind ke_v3_evidence_kind NOT NULL,
+ evidence_sha256 text NOT NULL CHECK (evidence_sha256 ~ '^[a-f0-9]{64}$'),
+ ruling_sha256 text NOT NULL DEFAULT '55a639a07ca9156e9b0f721d749d96eb758b34a31e9de696b109f74c31b8813a'
+  CHECK (ruling_sha256 = '55a639a07ca9156e9b0f721d749d96eb758b34a31e9de696b109f74c31b8813a'),
+ UNIQUE (custody_id, reason, source_id)
+);
+CREATE TRIGGER ke_v3_waivers_rows BEFORE UPDATE OR DELETE ON ke_v3_waivers FOR EACH ROW EXECUTE FUNCTION ke_v3_append_only();
+CREATE TRIGGER ke_v3_waivers_truncate BEFORE TRUNCATE ON ke_v3_waivers FOR EACH STATEMENT EXECUTE FUNCTION ke_v3_append_only();
+ALTER TABLE ke_v3_waivers ENABLE ALWAYS TRIGGER ke_v3_waivers_rows;
+ALTER TABLE ke_v3_waivers ENABLE ALWAYS TRIGGER ke_v3_waivers_truncate;
+
+-- Every receipt seals its waivers too: their count and the sha256 of their lines sorted by key bytes, reason and unit
+-- (no serial id of this database; the ruling is one fixed value). Phase-1 receipts seal none.
+CREATE FUNCTION ke_v3_waiver_line(k text, class ke_v3_waiver_class, reason ke_v3_reason, source_id bigint, attempt integer,
+ kind ke_v3_evidence_kind, evidence_sha256 text) RETURNS text LANGUAGE sql STABLE AS $$
+ SELECT k || E'\t' || class || E'\t' || reason || E'\t' || source_id || E'\t' || attempt || E'\t' || kind || E'\t' || evidence_sha256 || E'\n'
+$$;
+ALTER TABLE ke_v3_receipts
+ ADD COLUMN waivers bigint NOT NULL DEFAULT 0 CHECK (waivers >= 0),
+ ADD COLUMN waivers_sha256 text NOT NULL DEFAULT 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  CHECK (waivers_sha256 ~ '^[a-f0-9]{64}$');
+
+-- A receipt's waivers are exactly what it sealed (0333's ke_v3_receipt_sealed still seals its members).
+CREATE FUNCTION ke_v3_waivers_sealed(r bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT coalesce((SELECT x.waivers = count(w.id) AND x.waivers_sha256 = encode(sha256(convert_to(coalesce(string_agg(
+     ke_v3_waiver_line(c.object_key, w.class, w.reason, w.source_id, w.attempt, w.kind, w.evidence_sha256), ''
+     ORDER BY c.object_key COLLATE "C", w.reason, w.source_id), ''), 'UTF8')), 'hex')
+  FROM ke_v3_receipts x LEFT JOIN ke_v3_custody c ON c.receipt_id = x.id LEFT JOIN ke_v3_waivers w ON w.custody_id = c.id
+  WHERE x.id = r GROUP BY x.id, x.waivers, x.waivers_sha256), false)
+$$;
+
+-- The live waivers of these custody keys: each waiver whose unit still passes with exactly the kind and evidence
+-- it was sealed with, judged on the identity and size recorded in custody. A unit that moved does not waive.
+CREATE FUNCTION ke_v3_live_waivers(keys text[]) RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint)
+LANGUAGE sql STABLE AS $$
+ WITH w AS MATERIALIZED (SELECT c.object_key k, c.stream_id s, c.first_day f, c.last_day l, c.size_bytes n, w.reason,
+   w.source_id, w.kind, w.evidence_sha256 FROM ke_v3_custody c JOIN ke_v3_waivers w ON w.custody_id = c.id
+   WHERE c.object_key = ANY(keys)),
+ ks AS MATERIALIZED (SELECT DISTINCT k, s, f, l, n FROM w)
+ SELECT w.k, w.reason, w.source_id FROM w JOIN ke_v3_nas_terminal_evidence(ARRAY(SELECT k FROM ks ORDER BY k),
+   ARRAY(SELECT s FROM ks ORDER BY k), ARRAY(SELECT f FROM ks ORDER BY k), ARRAY(SELECT l FROM ks ORDER BY k),
+   ARRAY(SELECT n FROM ks ORDER BY k)) e
+  ON e.k = w.k AND e.unit_id = w.source_id AND e.cause IS NULL AND e.kind = w.kind AND e.evidence_sha256 = w.evidence_sha256
+$$;
+
+-- Why each key may not leave R2 now: its first unwaived reason in 0333's order (NULL: it may leave).
+CREATE OR REPLACE FUNCTION ke_v3_refusals(keys text[], streams bigint[], firsts date[], lasts date[]) RETURNS TABLE (k text, why text)
+LANGUAGE sql STABLE AS $$
+ WITH r AS MATERIALIZED (SELECT * FROM ke_v3_reasons(keys, streams, firsts, lasts)
+  EXCEPT SELECT * FROM ke_v3_live_waivers(keys))
+ SELECT m.k, (SELECT min(r.reason)::text FROM r WHERE r.k = m.k) FROM unnest(keys) m(k)
+$$;
+
+-- R1: a waiver is born only in the one statement that records its custody row and that row's receipt (the same
+-- xmin and cmin, read from the tables, never the transition table), and only as the live evidence of its unit. A
+-- waiver alone, in a later statement, in a savepoint or in a later transaction refuses at once.
+CREATE FUNCTION ke_v3_waiver_admit() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE bad record;
+BEGIN
+ WITH w AS MATERIALIZED (SELECT n.custody_id, n.reason, n.source_id, c.object_key k,
+   NOT (t.xmin = c.xmin AND t.xmin = x.xmin AND t.cmin = c.cmin AND t.cmin = x.cmin) late
+  FROM n JOIN ke_v3_waivers t ON t.id = n.id JOIN ke_v3_custody c ON c.id = n.custody_id JOIN ke_v3_receipts x ON x.id = c.receipt_id),
+ live AS MATERIALIZED (SELECT * FROM ke_v3_live_waivers(ARRAY(SELECT DISTINCT k FROM w)))
+ SELECT w.k, w.source_id, CASE WHEN w.late THEN 'was not recorded in the statement that recorded its custody and receipt'
+   ELSE 'is not the live nas_terminal evidence of its unit' END why INTO bad
+ FROM w WHERE w.late OR NOT EXISTS(SELECT 1 FROM live l WHERE l.k = w.k AND l.reason = w.reason AND l.source_id = w.source_id)
+ LIMIT 1;
+ IF FOUND THEN
+  RAISE EXCEPTION 'KE V3 waiver of key % unit % %', bad.k, bad.source_id, bad.why;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER ke_v3_waiver_admit AFTER INSERT ON ke_v3_waivers REFERENCING NEW TABLE AS n
+ FOR EACH STATEMENT EXECUTE FUNCTION ke_v3_waiver_admit();
+ALTER TABLE ke_v3_waivers ENABLE ALWAYS TRIGGER ke_v3_waiver_admit;
+
+-- At commit, every receipt's members and waivers must be exactly what it sealed, including a receipt that declares
+-- none (an unexpected waiver fails). A receipt with waivers also takes, never waiting, the #797 wire's own locks in
+-- its order (epoch row shared, writer transition 1187, admissions 1103/1101/1220 shared, ke_v3_wire_locks, the
+-- public pin row shared), held to commit: taking them is the proof (fence owner F2, NAS owner B2). Under them it
+-- re-runs the drained exact-endpoint fence, the survivor guard and every refusal. This is DB-local evidence
+-- validation of a direct writer; the Go record path's full guard (fence time, repair scope, protect.sql holds, the
+-- R2 registry) stays the only supported route.
+CREATE OR REPLACE FUNCTION ke_v3_check_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE keys text[]; a bigint; bad record;
+BEGIN
+ IF NOT ke_v3_receipt_sealed(NEW.id) THEN
+  RAISE EXCEPTION 'V3 receipt members differ from its sealed count, bytes or hash';
+ END IF;
+ IF NOT ke_v3_waivers_sealed(NEW.id) THEN
+  RAISE EXCEPTION 'V3 receipt waivers differ from its sealed count or hash';
+ END IF;
+ IF NEW.waivers = 0 THEN
+  RETURN NULL;
+ END IF;
+ PERFORM 1 FROM r2_inverse_ke_epoch FOR SHARE NOWAIT;
+ IF NOT FOUND THEN
+  RAISE EXCEPTION 'KE V3 waivers need the R2 protection epoch row';
+ END IF;
+ IF NOT pg_try_advisory_xact_lock(7343226011187) THEN
+  RAISE EXCEPTION 'KE V3 waivers blocked: R2 writer transition in flight' USING ERRCODE = '55P03';
+ END IF;
+ FOREACH a IN ARRAY ARRAY[7343226011103, 7343226011101, 7343226011220] LOOP
+  IF NOT pg_try_advisory_xact_lock_shared(a) THEN
+   RAISE EXCEPTION 'KE V3 waivers blocked: R2 protection admission in flight' USING ERRCODE = '55P03';
+  END IF;
+ END LOOP;
+ keys := ARRAY(SELECT object_key FROM ke_v3_custody WHERE receipt_id = NEW.id ORDER BY object_key);
+ IF NOT ke_v3_wire_locks(keys) THEN
+  RAISE EXCEPTION 'KE V3 waivers blocked: a loader, the NAS day lane or a key lock is busy' USING ERRCODE = '55P03';
+ END IF;
+ PERFORM 1 FROM gss_public_generation_pin WHERE singleton FOR SHARE NOWAIT;
+ IF NOT FOUND THEN
+  RAISE EXCEPTION 'KE V3 waivers need the public generation pin row';
+ END IF;
+ IF NOT r2_retirement_writes_blocked('stoarama', NEW.endpoint_sha256) THEN
+  RAISE EXCEPTION 'KE V3 waivers blocked: exact R2 writer fence missing or writers not drained';
+ END IF;
+ PERFORM storage_survivor_guard_r2_write('stoarama', k) FROM unnest(keys) k;
+ SELECT x.* INTO bad FROM ke_v3_refusals(keys,
+   ARRAY(SELECT stream_id FROM ke_v3_custody WHERE receipt_id = NEW.id ORDER BY object_key),
+   ARRAY(SELECT first_day FROM ke_v3_custody WHERE receipt_id = NEW.id ORDER BY object_key),
+   ARRAY(SELECT last_day FROM ke_v3_custody WHERE receipt_id = NEW.id ORDER BY object_key)) x
+  WHERE x.why IS NOT NULL LIMIT 1;
+ IF FOUND THEN
+  RAISE EXCEPTION 'KE key % may not enter V3 custody: %', bad.k, bad.why;
+ END IF;
+ RETURN NULL;
+END $$;

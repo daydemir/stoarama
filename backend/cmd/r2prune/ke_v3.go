@@ -54,6 +54,25 @@ type keV3Receipt struct {
 	EndpointSHA, KEManifestSHA, ManifestSHA, WalkSHA, WalkerSHA, ReceiptSHA string
 	VerifiedAt                                                              time.Time
 	Members                                                                 []keV3Custody
+	Supersede                                                               keV3Supersede
+}
+
+// keV3Supersede is the waiver class a record applies (0334): none (phase 1), or nas_terminal, which waives each
+// member's day_unit reasons whose units pass ke_v3_nas_terminal_evidence.
+type keV3Supersede int
+
+const (
+	keV3SupersedeNone keV3Supersede = iota
+	keV3SupersedeNASTerminal
+)
+
+// class is the SQL ke_v3_waiver_class, or NULL for none.
+func (s keV3Supersede) class() *string {
+	if s == keV3SupersedeNone {
+		return nil
+	}
+	c := "nas_terminal"
+	return &c
 }
 
 // keV3MembersSHA is the seal 0333's ke_v3_receipt_sealed recomputes: key, size, ETag and NFD path hex per line,
@@ -77,28 +96,46 @@ func recordKEV3Receipt(ctx context.Context, tx pgx.Tx, rec keV3Receipt) error {
 	return insertKEV3Receipt(ctx, tx, rec, int64(len(rec.Members)), total, keV3MembersSHA(rec.Members))
 }
 
-// insertKEV3Receipt writes the receipt, then every member in one statement: 0333 seals the receipt after that
-// statement, so no later statement can add a member.
+// keV3RecordSQL writes the receipt, every member and, under a supersede class, a waiver for each (member, day unit)
+// whose evidence passes, all in one statement: 0333/0334 seal the receipt's members and waivers after it (and a
+// waiver is born only with its custody row's statement), so no later statement can add either. A member with any
+// day-unit reason left unwaived is refused by the custody admission, and the whole statement with it.
+const keV3RecordSQL = `WITH m AS MATERIALIZED (SELECT u.k, u.sz, u.e, u.p, u.s, u.f::date f, u.l::date l
+  FROM unnest($11::text[],$12::bigint[],$13::text[],$14::bytea[],$15::bigint[],$16::text[],$17::text[]) u(k,sz,e,p,s,f,l)),
+ mw AS MATERIALIZED (SELECT * FROM m WHERE $18::ke_v3_waiver_class IS NOT NULL),
+ ev AS MATERIALIZED (SELECT e.k, e.unit_id, e.kind, e.evidence_sha256,
+   ke_v3_waiver_line(e.k, $18::ke_v3_waiver_class, 'day_unit', e.unit_id, 1, e.kind, e.evidence_sha256) line
+  FROM ke_v3_nas_terminal_evidence(ARRAY(SELECT k FROM mw ORDER BY k), ARRAY(SELECT s FROM mw ORDER BY k),
+   ARRAY(SELECT f FROM mw ORDER BY k), ARRAY(SELECT l FROM mw ORDER BY k), ARRAY(SELECT sz FROM mw ORDER BY k)) e
+  WHERE e.cause IS NULL),
+ r AS (INSERT INTO ke_v3_receipts(bucket,endpoint_sha256,volume_uuid,mount,fs_type,ke_manifest_sha256,manifest_sha256,
+   walk_sha256,walker_sha256,receipt_sha256,keys,bytes,members_sha256,verified_at,waivers,waivers_sha256)
+  SELECT 'stoarama',$1,'` + keV3VolumeUUID + `','/Volumes/V3','hfs',$2,$3,$4,$5,$6,$7,$8,$9,$10,(SELECT count(*) FROM ev),
+   encode(sha256(convert_to(coalesce((SELECT string_agg(line, '' ORDER BY k COLLATE "C", unit_id) FROM ev), ''), 'UTF8')), 'hex')
+  RETURNING id),
+ c AS (INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
+  SELECT r.id, m.k, m.sz, m.e, m.p, m.s, m.f, m.l FROM r, m RETURNING id, object_key),
+ w AS (INSERT INTO ke_v3_waivers(custody_id,class,reason,source_id,attempt,kind,evidence_sha256)
+  SELECT c.id, $18::ke_v3_waiver_class, 'day_unit', ev.unit_id, 1, ev.kind, ev.evidence_sha256 FROM ev JOIN c ON c.object_key = ev.k
+  RETURNING 1)
+ SELECT count(*) FROM w`
+
+// insertKEV3Receipt runs keV3RecordSQL with the declared member count, bytes and seal.
 func insertKEV3Receipt(ctx context.Context, tx pgx.Tx, rec keV3Receipt, keys, total int64, seal string) error {
-	var id int64
-	if err := tx.QueryRow(ctx, `INSERT INTO ke_v3_receipts(bucket,endpoint_sha256,volume_uuid,mount,fs_type,ke_manifest_sha256,
- manifest_sha256,walk_sha256,walker_sha256,receipt_sha256,keys,bytes,members_sha256,verified_at)
- VALUES ('stoarama',$1,$2,'/Volumes/V3','hfs',$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
-		rec.EndpointSHA, keV3VolumeUUID, rec.KEManifestSHA, rec.ManifestSHA, rec.WalkSHA, rec.WalkerSHA, rec.ReceiptSHA,
-		keys, total, seal, rec.VerifiedAt).Scan(&id); err != nil {
-		return err
-	}
+	_, err := tx.Exec(ctx, keV3RecordSQL, keV3RecordArgs(rec, keys, total, seal)...)
+	return err
+}
+
+// keV3RecordArgs are keV3RecordSQL's parameters.
+func keV3RecordArgs(rec keV3Receipt, keys, total int64, seal string) []any {
 	n := len(rec.Members)
 	k, sz, e, p, s, f, l := make([]string, n), make([]int64, n), make([]string, n), make([][]byte, n), make([]int64, n),
 		make([]string, n), make([]string, n)
 	for i, m := range rec.Members {
 		k[i], sz[i], e[i], p[i], s[i], f[i], l[i] = m.Key, m.Size, m.ETag, m.NFD, m.Stream, m.FirstDay, m.LastDay
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
- SELECT $1,u.k,u.sz,u.e,u.p,u.s,u.f::date,u.l::date
- FROM unnest($2::text[],$3::bigint[],$4::text[],$5::bytea[],$6::bigint[],$7::text[],$8::text[]) u(k,sz,e,p,s,f,l)`,
-		id, k, sz, e, p, s, f, l)
-	return err
+	return []any{rec.EndpointSHA, rec.KEManifestSHA, rec.ManifestSHA, rec.WalkSHA, rec.WalkerSHA, rec.ReceiptSHA, keys, total,
+		seal, rec.VerifiedAt, k, sz, e, p, s, f, l, rec.Supersede.class()}
 }
 
 // keV3Attempts commits this run's one attempt per key, all or none. A key attempted before, by any run, refuses the
