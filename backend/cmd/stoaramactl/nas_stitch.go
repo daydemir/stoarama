@@ -24,9 +24,18 @@ import (
 
 func runNASStitch(ctx context.Context, cfg config.Config, args []string) {
 	if len(args) == 0 {
-		log.Fatal("usage: nas-stitch status|proof-plan|verify-proof|approve|pause|import-corpus|backlog|mint-durham-key|plan-durham|import-durham|control-durham|retire-durham-stage")
+		log.Fatal("usage: nas-stitch status|proof-plan|verify-proof|approve|pause|import-corpus|backlog|mint-durham-key|plan-exact|install-exact|exact-status|plan-durham|import-durham|control-durham|retire-durham-stage")
 	}
 	switch args[0] {
+	case "plan-exact":
+		runNASKeep20NativeExactPlan(ctx, cfg, args[1:])
+		return
+	case "install-exact":
+		runNASKeep20NativeExactInstall(ctx, cfg, args[1:])
+		return
+	case "exact-status":
+		runNASKeep20NativeExactStatus(ctx, cfg, args[1:])
+		return
 	case "mint-durham-key":
 		runMintDurhamStitchKey(ctx, cfg, args[1:])
 		return

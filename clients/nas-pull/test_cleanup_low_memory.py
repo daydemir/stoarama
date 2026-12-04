@@ -7,6 +7,7 @@ since v85r-nas-proof-v2.2, run under the new immutable literal.
 import ast
 import hashlib
 import json
+import os
 import threading
 import time
 import unittest
@@ -101,6 +102,83 @@ class LowMemoryReleaseTests(unittest.TestCase):
                 self.assertFalse(pull.StitchSwitches().local_enabled)
         with mock.patch.object(pull, 'CLIENT_VERSION', pull.CLEANUP_CERTIFIED_STITCH_VERSION):
             self.assertTrue(pull.StitchSwitches().local_enabled)
+
+    def test_native_exact_release_is_explicit_opt_in_and_keeps_day_contract(self):
+        version = pull.NATIVE_KEEP20_CLIENT_VERSION
+        self.assertIn(version,pull.FAST_COPY_READ_VERSIONS)
+        self.assertIn(version,pull.DAY_ACCOUNTED_VERSIONS)
+        with mock.patch.object(pull,"CLIENT_VERSION",version), mock.patch.dict(os.environ,{},clear=True):
+            self.assertFalse(pull.StitchSwitches().local_enabled)
+            self.assertEqual(pull.cleanup_session_headers("/account/connections/stitch/lease"),
+                             {"X-Stoarama-Native-Keep20":"exact-v1"})
+            with mock.patch.dict(os.environ,{"STOARAMA_V85_STITCH_ENABLED":"true"}):
+                switches = pull.StitchSwitches()
+                self.assertTrue(switches.local_enabled)
+                self.assertFalse(switches.local_deletion_enabled)
+                switches.apply(dict(ok=True,stitch_enabled=False,stitch_proof_task_id=1))
+                self.assertIs(switches.proof[0],pull.NASStitchMode.DISABLED)
+        with mock.patch.object(pull,"CLIENT_VERSION",pull.DAY_ACCOUNTED_CLIENT_VERSION):
+            self.assertFalse(pull.StitchSwitches().local_enabled)
+            self.assertEqual(pull.cleanup_session_headers("/account/connections/stitch/lease"),{})
+
+    def test_native_exact_worker_does_not_interrupt_active_copy(self):
+        stop = threading.Event()
+        def wait(_seconds):
+            stop.set()
+            return True
+        self.assertFalse(pull.STITCH_ACTIVE.is_set())
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.NATIVE_KEEP20_CLIENT_VERSION), \
+             mock.patch.object(pull.R2_COPY_TELEMETRY, "active_copies", 1), \
+             mock.patch.object(pull, "stitch_priority"), \
+             mock.patch.object(self.cfg, "stitch_proof_enabled", False, create=True), \
+             mock.patch.object(stop, "wait", side_effect=wait), \
+             mock.patch.object(pull, "stitch_once", side_effect=AssertionError("copy must finish first")):
+            pull.stitch_loop(self.cfg, self.inventory, stop)
+        self.assertFalse(pull.STITCH_ACTIVE.is_set())
+
+    def test_native_exact_mid_task_copy_requests_lease_release(self):
+        stop = threading.Event()
+        task = dict(id=1, plan_sha256="a" * 64, lease_token="synthetic",
+                    plan={"class": "keep20_exact"})
+        self.cfg.stitch_enabled = True
+        pull.stitch_journal(self.inventory, 0, "")
+
+
+        def build(*args):
+            watchdog = pull.StitchStop(self.cfg, stop)
+            self.assertFalse(watchdog.is_set())
+            # Use the actual fast-copy guard, before any remote or filesystem work.
+            guard = pull.R2FastCopyGuard(self.cfg, None, stop, time.monotonic()+60, None, leased=True)
+            with pull.R2_COPY_TELEMETRY.copy_activity(), self.assertRaises(pull.R2CopyHold):
+                guard.check()
+            self.assertTrue(watchdog.is_set())
+            self.assertIn("copy demand", watchdog.reason)
+            raise pull.StitchResourceHold(watchdog.reason)
+
+        try:
+            pull.STITCH_ACTIVE.set()
+            pull.STITCH_COPY_DEMAND.clear()
+            with mock.patch.object(pull, "CLIENT_VERSION", pull.NATIVE_KEEP20_CLIENT_VERSION), \
+                 mock.patch.object(pull, "stitch_resources"), \
+                 mock.patch.object(pull, "cleanup_stitch_pins", return_value=({}, None)), \
+                 mock.patch.object(pull.NAS_MEDIA_FENCE, "wait_maintenance", return_value=True), \
+                 mock.patch.object(pull, "restore_api", return_value={"task":task}), \
+                 mock.patch.object(pull, "stitch_journal", return_value=None), \
+                 mock.patch.object(pull, "stitch_v85r_tools"), \
+                 mock.patch.object(pull, "stitch_build", side_effect=build), \
+                 mock.patch.object(pull, "stitch_release") as release, \
+                 mock.patch.object(pull, "stitch_hold_task") as hold, \
+                 mock.patch.object(pull, "stitch_register") as register:
+                with self.assertRaises(pull.StitchResourceHold):
+                    pull.stitch_once(self.cfg, self.inventory, stop)
+                release.assert_called_once_with(self.cfg, task)
+                hold.assert_not_called()
+                register.assert_not_called()
+            pull.STITCH_ACTIVE.clear()
+            self.assertFalse(pull.copy_yield_to_stitch())
+        finally:
+            pull.STITCH_ACTIVE.clear()
+            pull.STITCH_COPY_DEMAND.clear()
 
     def test_certified_stitch_cleanup_target_is_refused(self):
         replacement = self.cfg.output_dir / 'stitched-output.mp4'

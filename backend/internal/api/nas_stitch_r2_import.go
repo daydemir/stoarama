@@ -144,7 +144,7 @@ func PlanDurhamStitchHoldSet(ctx context.Context, tx pgx.Tx, scopes []int64, buc
  JOIN recording_clips c ON c.recording_id=r.id AND c.clip_start_at>=s.start_at AND c.clip_start_at<s.end_at
  LEFT JOIN nas_inventory_files f ON f.connection_id=13 AND f.clip_id=c.id AND f.state='present'
   AND f.size_bytes=c.size_bytes AND f.sha256=c.sha256 AND f.relative_path=c.display_path
- WHERE s.id=ANY($1) AND NOT s.paused AND s.approved_until>clock_timestamp()
+ WHERE s.class='ordinary' AND s.id=ANY($1) AND NOT s.paused AND s.approved_until>clock_timestamp()
   AND NOT EXISTS(SELECT 1 FROM nas_stitch_r2_hours h WHERE h.recording_id=r.id
    AND h.hour_at=date_trunc('hour',c.clip_start_at,'UTC'))
  GROUP BY s.id,r.id,6

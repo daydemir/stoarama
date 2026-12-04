@@ -657,6 +657,24 @@ class FastCopyTests(unittest.TestCase):
                     self.local(task)
                 self.assert_published(task)
 
+    def test_expiry_does_not_signal_copy_demand_without_lease(self):
+        task = self.task()
+        self.interrupt(task, 8)
+        with self.inventory.lock:
+            self.inventory.db.execute("UPDATE r2_fast_copy_resume SET kept_at=?",
+                                      (time.time() - pull.R2_FAST_COPY_RESUME_DAYS * 86400 - 1,))
+            self.inventory.db.commit()
+        try:
+            pull.STITCH_ACTIVE.set()
+            pull.STITCH_COPY_DEMAND.clear()
+            with mock.patch.object(pull, "CLIENT_VERSION", pull.NATIVE_KEEP20_CLIENT_VERSION):
+                pull.r2_fast_copy_expire(self.cfg, self.runtime, self.inventory, self.stop)
+            self.assertFalse(pull.STITCH_COPY_DEMAND.is_set())
+            self.assertIsNotNone(self.resume_row(task))
+        finally:
+            pull.STITCH_ACTIVE.clear()
+            pull.STITCH_COPY_DEMAND.clear()
+
     def test_expiry_keeps_claim_until_unlink_is_durable(self):
         task = self.task()
         self.interrupt(task, 8)

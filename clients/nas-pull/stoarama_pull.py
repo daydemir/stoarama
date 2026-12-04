@@ -91,7 +91,11 @@ DELIVERY_SERVE_CLIENT_VERSION = "r2-copy-v8-delivery-serve"
 RANGE_RESUME_CLIENT_VERSION = "r2-copy-v8-range-resume"
 RECEIPT_RECOVERY_CLIENT_VERSION = "r2-copy-v8-receipt-recovery"
 DAY_ACCOUNTED_CLIENT_VERSION = "r2-copy-v8-day-accounted"
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION))
+# Immutable opt-in release, identical day/copy accounting contract with one
+# additional exact native read/verify-only keep20 worker.
+NATIVE_KEEP20_CLIENT_VERSION = "r2-copy-v8-native-keep20"
+DAY_ACCOUNTED_VERSIONS = frozenset((DAY_ACCOUNTED_CLIENT_VERSION, NATIVE_KEEP20_CLIENT_VERSION))
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION, NATIVE_KEEP20_CLIENT_VERSION))
 NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
@@ -772,11 +776,15 @@ class StitchSwitches:
         # The scratch release is the installed inventory line, which keeps local
         # stitching off on connection 13; name it explicitly so it inherits that
         # exact switch rather than defaulting to on.
-        self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION) and
-                              CLIENT_VERSION not in FAST_COPY_READ_VERSIONS and
-                              CLIENT_VERSION != NAS_INVENTORY_SCRATCH_VERSION and
-                              env_str("STOARAMA_V85_STITCH_ENABLED", "true").lower() == "true")
-        self.local_deletion_enabled = env_str("STOARAMA_V85_STITCH_DELETION_ENABLED", "true").lower() == "true"
+        if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION:
+            self.local_enabled = env_str("STOARAMA_V85_STITCH_ENABLED", "false").lower() == "true"
+        else:
+            self.local_enabled = (CLIENT_VERSION not in (LOW_MEMORY_COPY_CLIENT_VERSION, LOW_MEMORY_CLEANUP_CLIENT_VERSION, KEEP20_CLEANUP_CLIENT_VERSION) and
+                                  CLIENT_VERSION not in FAST_COPY_READ_VERSIONS and
+                                  CLIENT_VERSION != NAS_INVENTORY_SCRATCH_VERSION and
+                                  env_str("STOARAMA_V85_STITCH_ENABLED", "true").lower() == "true")
+        self.local_deletion_enabled = (CLIENT_VERSION != NATIVE_KEEP20_CLIENT_VERSION and
+            env_str("STOARAMA_V85_STITCH_DELETION_ENABLED", "true").lower() == "true")
         cancel = threading.Event()
         cancel.set()
         self.state = (False, False, cancel)
@@ -796,7 +804,8 @@ class StitchSwitches:
         self.state = (enabled, deletion, cancel)
         raw = response.get("stitch_proof_task_id", 0) if valid else 0
         invalid = type(raw) is not int or raw not in tuple(NASStitchMode)
-        selector = NASStitchMode.DISABLED if invalid or enabled or not self.local_enabled else NASStitchMode(raw)
+        selector = NASStitchMode.DISABLED if (invalid or enabled or not self.local_enabled or
+            CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION) else NASStitchMode(raw)
         activation = response.get("stitch_proof_activation_id", "") if valid else ""
         if selector is NASStitchMode.NATIVE:
             try:
@@ -904,6 +913,8 @@ def cleanup_session_headers(path):
     # copy an identity out of a journal/checkpoint (replay uses /reconcile).
     if path.startswith("/account/connections/cleanup/"):
         return {"X-Stoarama-Client-Session": boot_id() + " " + CLIENT_VERSION}
+    if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION and path.startswith("/account/connections/stitch/"):
+        return {"X-Stoarama-Native-Keep20": "exact-v1"}
     return {}
 
 
@@ -20071,7 +20082,7 @@ def cleanup_day_select(descriptor, permit):
         for entry in permit["entries"]:
             if cleanup_day_file_date(permit["relative_dir"], cleanup_day_media_name(entry["name"])[0], zone) != day:
                 return None, "permitted name %r does not name the permitted date" % entry["name"]
-        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             media_names = {entry["name"] for entry in permit["entries"] if not entry["sidecar"]}
             if any(entry["sidecar"] and cleanup_day_media_name(entry["name"])[0] not in media_names
                    for entry in permit["entries"]):
@@ -20114,7 +20125,7 @@ def cleanup_day_select(descriptor, permit):
             if media.get(name) != declared.get(name):
                 return None, "media %r is not the inventoried file (%s on the NAS, %s declared)" % (
                     name, media.get(name), declared.get(name))
-    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
         # A sidecar of media already removed by a prior accounted partial is
         # not a new media survivor. Leave that orphan on the NAS; it cannot
         # authorize deleting anything outside the approved media set.
@@ -20165,7 +20176,7 @@ def cleanup_day_receipt(descriptor, intent, outcome=None, refusal=""):
     receipt = dict(unit_id=intent["unit_id"], attempt=intent["attempt"], permit_token=intent["permit_token"],
                    client_version=CLIENT_VERSION, media_files=0, media_bytes=0, sidecar_files=0, sidecar_bytes=0,
                    remaining_files=0, refusal=refusal)
-    exact = CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION and outcome is None
+    exact = CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS and outcome is None
     if exact:
         receipt["removed"], receipt["remaining"] = [], []
     for name, size, sidecar in intent.get("files", ()):
@@ -20324,7 +20335,7 @@ def cleanup_day_replay_intent(cfg, inventory, unit_id, body):
         intent = json.loads(body)
     except (ValueError, TypeError) as exc:
         raise CleanupDayUnresolved("day cleanup intent is not readable") from exc
-    if (not isinstance(intent, dict) or intent.get("client_version") != DAY_ACCOUNTED_CLIENT_VERSION
+    if (not isinstance(intent, dict) or intent.get("client_version") != CLIENT_VERSION
             or type(intent.get("unit_id")) is not int or intent["unit_id"] != unit_id
             or type(intent.get("attempt")) is not int or intent["attempt"] <= 0
             or not re.fullmatch(r"[a-f0-9]{64}", str(intent.get("permit_token")))
@@ -20365,7 +20376,7 @@ def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
             if CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION and recovery_ready and cleanup_day_rejected_replay(cfg, inventory, unit_id, body):
                 continue
             raise CleanupResponseError("NAS day unit %d has an unacknowledged rejected receipt; reconcile before retry" % unit_id)
-        if phase == "intent" and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if phase == "intent" and CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             cleanup_day_replay_intent(cfg, inventory, unit_id, body)
         elif phase != "receipt":
             unresolved.append(unit_id)
@@ -20376,7 +20387,7 @@ def cleanup_day_replay(cfg, inventory, *, recovery_ready=False):
 
 
 def cleanup_day_update_safe(cfg, inventory, runtime):
-    if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
+    if CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS:
         return True
     try:
         rows = cleanup_day_journal(inventory, None)
@@ -20414,7 +20425,7 @@ def cleanup_day_update_safe(cfg, inventory, runtime):
 
 def cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker,
                                inventory_stop_event, joined_stop_event):
-    if (CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION and update_ready.is_set()
+    if (CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS and update_ready.is_set()
             and not inventory_stop_event.is_set()
             and (cleanup_worker is None or not cleanup_worker.is_alive())
             and cleanup_day_update_safe(cfg, inventory, runtime)):
@@ -20435,7 +20446,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         listed = time.monotonic()
         if refusal is None:
             try:
-                if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                     cleanup_day_mount_root(cfg.output_dir)
                 descriptor = cleanup_day_open(cfg.output_dir, permit["relative_dir"])
             except FileNotFoundError:
@@ -20448,12 +20459,12 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             try:
                 files, refusal = cleanup_day_select(descriptor, permit)
             except OSError as exc:
-                if CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION:
+                if CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS:
                     raise
                 refusal = "directory selection changed or unavailable: %s" % type(exc).__name__
         if refusal is None and cleanup_day_swap(permit):
             refusal = cleanup_day_cover_refusal(cfg.output_dir, permit["covers"])
-        if refusal is None and CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if refusal is None and CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             try:
                 scope_identity = cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor)
             except (OSError, CleanupResponseError, InventoryProgressError) as exc:
@@ -20464,7 +20475,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             return
         intent = dict(base, plan_id=permit["plan_id"], plan_sha256=permit["plan_sha256"], relative_dir=permit["relative_dir"],
                       local_date=permit["local_date"], stream_id=permit["stream_id"], files=files, client_version=CLIENT_VERSION)
-        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             intent["scope_identity"] = scope_identity
         cleanup_timed(timings, "intent_ledger_ms", cleanup_ledger_append, cfg, dict(
             {k: v for k, v in intent.items() if k != "permit_token"}, event="day_intent",
@@ -20479,17 +20490,17 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
         # copy links new names without overwriting. Everything selected is
         # out-of-window media of the permitted date (for KE, listed names only).
         if descriptor is not None:
-            if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+            if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                 cleanup_day_scope_identity(cfg.output_dir, permit["relative_dir"], descriptor, intent["scope_identity"])
             unlinked, started = 0, time.monotonic()
             mismatch = ""
             for name, size, _ in files:
-                if ((CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION and stop_event.is_set())
+                if ((CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS and stop_event.is_set())
                         or (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
                         <= CLEANUP_DAY_PERMIT_MARGIN_SEC):
                     break  # Once issued, finish the day unless its permit expires or a mismatch occurs.
                 try:
-                    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                         info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                         if not stat_module.S_ISREG(info.st_mode) or info.st_size != size:
                             mismatch = ("permitted name %r changed before unlink" % name)[:500]
@@ -20498,7 +20509,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
                             break
                     os.unlink(name, dir_fd=descriptor)
                 except FileNotFoundError:
-                    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+                    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
                         mismatch = ("permitted name %r disappeared during unlink pass" % name)[:500]
                         intent["refusal"] = mismatch
                         cleanup_day_journal(inventory, permit["unit_id"], "intent", intent)
@@ -20508,7 +20519,7 @@ def cleanup_day_run(cfg, inventory, stop_event, permit, timings):
             timings.update(unlink_ms=round(elapsed * 1000), unlink_files=unlinked,
                            unlink_mean_ms=round(elapsed * 1000 / unlinked, 2) if unlinked else 0)
             cleanup_timed(timings, "dir_fsync_ms", os.fsync, descriptor)
-        if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+        if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
             receipt = cleanup_timed(timings, "account_ms", cleanup_day_account_exact, cfg, inventory, descriptor, intent, intent["scope_identity"])
         else:
             receipt = cleanup_timed(timings, "account_ms", cleanup_day_receipt, descriptor, intent)
@@ -20556,22 +20567,22 @@ def cleanup_day_valid_scope(permit):
 
 def cleanup_day_cycle(cfg, inventory, stop_event, *, recovery_ready=False):
     """Replay day receipts, then run at most one day permit. True when a unit ran."""
-    if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION) and not recovery_ready:
+    if (CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION or CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS) and not recovery_ready:
         # A candidate may start its cleanup worker before its first heartbeat
         # has bound the new release. Do not latch a saved receipt on that 403.
         return False
     timings = {}
-    if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
+    if (CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION or CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS):
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory, recovery_ready=True)
     else:
         cleanup_timed(timings, "replay_ms", cleanup_day_replay, cfg, inventory)
     if cfg.dry_run or stop_event.is_set():
         return False
-    if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION:
+    if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS:
         cleanup_day_mount_root(cfg.output_dir)
         if stop_event.is_set():
             return False
-    permit_options = {"stop_event": stop_event} if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else {}
+    permit_options = {"stop_event": stop_event} if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS else {}
     response = cleanup_timed(timings, "permit_ms", cleanup_api_retry, cfg, CLEANUP_DAY_PERMIT_PATH,
                              {"client_version": CLIENT_VERSION}, **permit_options)
     permit = response.get("unit") if isinstance(response, dict) else None
@@ -20600,7 +20611,7 @@ def cleanup_loop(cfg, inventory, stop_event, verified_event=None, *, verificatio
             while not stop_event.wait(wait):
                 v2 = time.monotonic() >= v2_after
                 day_completed = False
-                ready = (CLIENT_VERSION not in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION) or
+                ready = (not (CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION or CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS) or
                          recovery_ready is not None and recovery_ready())
                 if ready and CLIENT_VERSION in FAST_COPY_VERSIONS:
                     try:
@@ -49556,6 +49567,18 @@ def stitch_max_load_per_cpu():
 
 
 STITCH_ACTIVE = threading.Event()
+STITCH_COPY_DEMAND = threading.Event()
+
+
+def copy_yield_to_stitch():
+    """A copy arriving during exact verification requests an immediate lease yield."""
+    if not STITCH_ACTIVE.is_set():
+        return False
+    if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION:
+        STITCH_COPY_DEMAND.set()
+    return True
+
+
 STITCH_STATUS = CleanupStatus()
 
 
@@ -49669,7 +49692,11 @@ def stitch_resources(cfg, input_bytes=0, *, local_scratch=False):
     load = os.getloadavg()[0]
     # Read the operator overrides on every call: the mid-job refresh re-checks
     # them at the same rate the fixed values used to be read.
-    if memory < stitch_min_memory_bytes() or load > stitch_max_load_per_cpu() * max(1, cpus):
+    min_memory, max_load = stitch_min_memory_bytes(), stitch_max_load_per_cpu()
+    if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION:
+        # Never weaken the existing 384MiB/1.5x gate for the exact lane.
+        min_memory, max_load = max(min_memory, 384 * 1024 * 1024), min(max_load, 1.5)
+    if memory < min_memory or load > max_load * max(1, cpus):
         raise StitchResourceHold("NAS memory or load critical")
     if local_scratch:
         info = os.lstat(cfg.output_dir)
@@ -49677,7 +49704,10 @@ def stitch_resources(cfg, input_bytes=0, *, local_scratch=False):
             raise StitchResourceHold("Durham scratch root must be private")
     elif not os.path.ismount(str(cfg.output_dir)):
         raise StitchResourceHold("NAS output root is not mounted")
-    if shutil.disk_usage(cfg.output_dir).free < max(cfg.min_free_bytes, 1024**3) + int(input_bytes * 2.2):
+    reserve = max(cfg.min_free_bytes, 1024**3)
+    if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION:
+        reserve = max(reserve, R2_COPY_FLOOR)
+    if shutil.disk_usage(cfg.output_dir).free < reserve + int(input_bytes * 2.2):
         raise StitchResourceHold("NAS free-space reserve reached")
 
 
@@ -49742,6 +49772,9 @@ class StitchStop(StitchDeadline):
     def is_set(self):
         if self.stop.is_set():
             return True
+        if (CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION and self.kind is StitchRunKind.PRODUCTION
+                and STITCH_COPY_DEMAND.is_set()):
+            self.reason = "native verification yields to copy demand"
         if self.deadline_ns is not None and time.monotonic_ns() >= self.deadline_ns:
             self.reason = "proof deadline reached"
         if ((self.switch_cancel is not None and self.switch_cancel.is_set())
@@ -51132,15 +51165,44 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
         if proof_stop is None or proof_stop.task is not task or proof_stop.deadline is None:
             raise StitchHold("proof requires its original attempt deadline")
     plan = task["plan"]
+    exact = plan.get("class") == "keep20_exact"
+    if plan.get("class") not in (None, "", "keep20_exact") or (exact and
+            (kind is not StitchRunKind.PRODUCTION or admitted is not None or CLIENT_VERSION != NATIVE_KEEP20_CLIENT_VERSION)):
+        raise StitchTaskFailure("unsupported native stitch task class")
     # Native stitch plans keep the retained 28-day binding they were planned
     # under; the active 20-day cleanup window never widens stitch scope.
     pins, pin_error = cleanup_stitch_pins()
     if pin_error:
         raise StitchResourceHold("stitch policy pins unavailable")
-    if (plan.get("policy") != STITCH_POLICY or plan.get("revision") != STITCH_REVISION
-            or plan.get("corpus_sha256") != STITCH_CORPUS_SHA or plan.get("keep_policy_sha256") != CLEANUP_KEEP28_POLICY_SHA256):
+    if plan.get("policy") != STITCH_POLICY or plan.get("corpus_sha256") != STITCH_CORPUS_SHA:
+        raise StitchTaskFailure("unapproved V85 policy identity")
+    if exact:
+        binding = plan.get("exact")
+        digest = plan.get("manifest_sha256")
+        if (plan.get("revision") != "v85r-exact-1" or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest) or plan.get("keep_policy_sha256") != digest
+                or not isinstance(binding, dict)):
+            raise StitchTaskFailure("unapproved exact keep20 manifest")
+        try:
+            slot_start = parse_certification_timestamp(binding["hour_at"], "exact slot hour")
+            slot_end = parse_certification_timestamp(binding["scope_end"], "exact scope end")
+            zone = ZoneInfo(binding["timezone"])
+            local = slot_start.astimezone(zone)
+            hour = binding["delivery_hour"]
+            if (type(hour) is not int or not 1 <= hour <= 12 or local.hour != 7 + hour
+                    or local.date().isoformat() != binding["local_date"]
+                    or slot_start.minute or slot_start.second or slot_start.microsecond
+                    or local.utcoffset().total_seconds() % 3600
+                    or (slot_start + datetime.timedelta(hours=1)).astimezone(zone).utcoffset() != local.utcoffset()
+                    or slot_end < slot_start + datetime.timedelta(hours=1)):
+                raise ValueError("slot bounds")
+        except (KeyError, ValueError, TypeError, ZoneInfoNotFoundError) as exc:
+            raise StitchTaskFailure("exact local delivery slot mismatch") from exc
+    elif plan.get("revision") != STITCH_REVISION or plan.get("keep_policy_sha256") != CLEANUP_KEEP28_POLICY_SHA256:
         raise StitchTaskFailure("unapproved V85 policy identity")
     clips, joins = plan["clips"], plan["joins"]
+    if exact and (any(value is not False for value in joins) or any(value is not True for value in plan.get("eligible", []))):
+        raise StitchTaskFailure("exact native task must be split-only")
     input_bytes = sum(c["size_bytes"] for c in clips)
     if not 1 <= len(clips) <= 200 or len(joins) != len(clips) - 1 or len(plan.get("eligible", [])) != len(clips) or input_bytes > STITCH_MAX_INPUT:
         raise StitchTaskFailure("unbounded assembly unit")
@@ -51152,6 +51214,8 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
     expected = clips[0]["relative_path"].split("/")[0] + folder + str(plan["recording_id"]) + "/"
     if (not plan["output_folder"].startswith(expected) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}-00-00Z" + re.escape(suffix), plan["output_folder"][len(expected):])):
         raise StitchTaskFailure("output must be in the stream's new versioned sibling folder")
+    if exact and plan["output_folder"] != expected + slot_start.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H-00-00Z"):
+        raise StitchTaskFailure("exact native receipt path differs from slot")
     stop = proof_stop if kind is StitchRunKind.PROOF else StitchStop(cfg, stop_event, task if admitted is None else None, kind)
     deadline = (stop.deadline if kind is StitchRunKind.PROOF else min(time.monotonic() + 7000,
         time.monotonic() + (parse_certification_timestamp(task["expires_at"], "stitch lease")
@@ -51160,13 +51224,15 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
     if stop.is_set():
         raise StitchHold(stop.reason or "stitch cancelled")
     result = dict(policy=STITCH_POLICY, lease_token=task.get("lease_token", ""), plan_sha256=task["plan_sha256"], outputs=[], repairs=[], left_out=[], seams=[], error="")
+    if exact:
+        result.update({"class": "keep20_exact", "originals": [], "receipt_folder": plan["output_folder"]})
     with stitch_measure_stage(stop, StitchMeasureStage.PROVENANCE):
         if kind is StitchRunKind.DURHAM_R2:
             root, provenance = cfg.durham_v85r.verify(tools, stop)
         else:
             provenance = stitch_v85r_provenance(tools, stop)
     stitch_check(stop)
-    if kind is not StitchRunKind.DURHAM_R2:
+    if kind is not StitchRunKind.DURHAM_R2 and not exact:
         with stitch_measure_stage(stop, StitchMeasureStage.BUNDLE):
             root = stitch_v85r_bundle(cfg.state_dir, stop) if admitted is None else None
     stitch_check(stop)
@@ -51192,14 +51258,24 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
             (work / temporary).rename(stage)
             pending.append((str(stage.relative_to(directory.path)), name))
 
+        def clear_original_audit(index):
+            # Only disposable audit ledgers, never source media.
+            for suffix in (".json", ".packets", ".hidden", ".frames"):
+                (work / ("source-%03d" % index + suffix)).unlink(missing_ok=True)
+
         held = set()
-        if admitted is None:
+        if admitted is None and not exact:
             inputs = plan.get("feature_inputs", [])
             if len(inputs) != len(clips):
                 raise StitchTaskFailure("V85r feature metadata missing")
             clips = [dict(c, feature_input=f) for c, f in zip(clips, inputs)]
         for index in range(1, len(clips)):
             a, b = clips[index-1:index+1]
+            if exact:
+                result["seams"].append(dict(policy=STITCH_POLICY, decision="hold", join=False, nomination=False,
+                    status="HELD_plan_join_unmeasured", reason="no_approved_join_bound", frozen=False,
+                    left_id=a["source_id"], right_id=b["source_id"]))
+                continue
             decision = dict(policy=STITCH_POLICY, decision="hold", join=False, nomination=False, status="UNKNOWN_missing_input", reason="missing_input")
             try:
                 if admitted is not None:  # explicit synthetic corpus adapter in the fake-NAS harness
@@ -51285,11 +51361,17 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
             key = cleanup_folder_key(clip["relative_path"], "raw")
             if pins["folders"].get(key) != plan["stream_id"] or clip["stream_id"] != plan["stream_id"]:
                 raise StitchTaskFailure("raw folder is not owned by approved stream")
-            start, end, _ = pins["windows"][plan["stream_id"]]
             a = parse_certification_timestamp(clip["start_at"], "source start")
             b = parse_certification_timestamp(clip["end_at"], "source end")
-            if a < start or b > end or b <= a:
-                raise StitchTaskFailure("source crosses keep boundary")
+            if exact:
+                if (clip.get("recording_id") != plan["recording_id"] or clip.get("timezone") != binding["timezone"]
+                        or not slot_start <= a < slot_start + datetime.timedelta(hours=1)
+                        or b > slot_end or b <= a or clip.get("sidecar_required") is not True):
+                    raise StitchTaskFailure("source differs from exact keep20 slot")
+            else:
+                start, end, _ = pins["windows"][plan["stream_id"]]
+                if a < start or b > end or b <= a:
+                    raise StitchTaskFailure("source crosses keep boundary")
             path, info, _ = stitch_hash(cfg, clip["relative_path"], clip["size_bytes"], clip["sha256"], stop)
             if sys.platform.startswith("linux"):
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -51318,11 +51400,35 @@ def stitch_build(cfg, inventory, task, stop_event, tools, admitted=None, kind=St
                 if kind is StitchRunKind.PROOF or stop.is_set():
                     raise
                 flush()
-                repaired = stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop)
-                if repaired:
-                    result["repairs"].append(repaired)
+                if exact:
+                    clear_original_audit(index)
+                else:
+                    repaired = stitch_repair_local(clip, directory, work, stage_file, tools, deadline, stop)
+                    if repaired:
+                        result["repairs"].append(repaired)
                 result["left_out"].append(clip["source_id"])
                 log("WARN", "V85r source retained clip=%s: %s" % (clip["source_id"], exc))
+                continue
+            if exact:
+                # Same two-frame content-span tolerance used by collation's
+                # existing seam policy, based on the verified packet/frame
+                # count. Do not claim a valid but truncated original as full.
+                media_us = round(source["span"] * 1000000)
+                delta = b-a
+                stamped_us = (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+                if media_us <= 0 or abs(media_us-stamped_us) * source["count"] > 2*media_us+source["count"]:
+                    result["left_out"].append(clip["source_id"])
+                    log("WARN", "V85r source retained clip=%s: decoded span differs from catalogue" % clip["source_id"])
+                    clear_original_audit(index)
+                    continue
+                with CleanupFile(cfg, clip, stop, deadline) as current:
+                    raw_proof = current.proof(stitch_readback=True)
+                result["originals"].append(dict(relative_path=clip["relative_path"], readback_sha256=clip["sha256"],
+                    provenance=provenance, full_decode=True, original_sources_no_audio=True, media_duration_us=media_us,
+                    input=dict(clip_id=clip["source_id"],sha256=clip["sha256"],size_bytes=clip["size_bytes"],
+                        packet_chain_sha256=source["chain"],packets=source["count"],frames=source["count"],
+                        repaired=False,retirement_held=True,raw_proof=raw_proof)))
+                clear_original_audit(index)
                 continue
             if sources and (not result["seams"][index-1].get("join")
                             or sources[-1]["signature"] != source["signature"]):
@@ -53093,9 +53199,29 @@ def stitch_proof_validate(value):
 
 
 
-def stitch_register(cfg, inventory, task_id, result):
+def stitch_register(cfg, inventory, task_id, result, stop_event=None):
     for output in result["outputs"] + result.get("repairs", []):
         hash_certification_file(cfg.output_dir, output["relative_path"], output["size_bytes"], output["sha256"])
+    exact = result.get("class") == "keep20_exact"
+    if exact:
+        if stop_event is None:
+            raise StitchHold("exact native registration requires live cancellation gate")
+        stop = StitchStop(cfg, stop_event)
+        stop.refresh()
+        stitch_check(stop)
+        stop.start()
+        try:
+            for original in result["originals"]:
+                evidence = original["input"]
+                raw = evidence["raw_proof"]
+                _, info, _ = stitch_hash(cfg, original["relative_path"], evidence["size_bytes"], evidence["sha256"], stop)
+                side = raw["sidecar"]
+                _, scinfo, _ = stitch_hash(cfg, original["relative_path"] + ".stoarama.json", side["identity"][0], side["sha256"], stop)
+                if list(cleanup_identity(info)) != list(raw["identity"]) or list(cleanup_identity(scinfo)) != list(side["identity"]):
+                    raise StitchHold("exact native original or sidecar changed before registration")
+            stitch_check(stop)
+        finally:
+            stop.close()
     ack = restore_api(cfg, "/account/connections/stitch/%d/result" % task_id, result)
     if ack.get("recorded") is not True or ack.get("id") != task_id:
         raise StitchHold("server output registration not acknowledged")
@@ -53106,13 +53232,24 @@ def stitch_register(cfg, inventory, task_id, result):
             name = relative.name + ".registered.json"
             temporary, _ = write_private_joined_stage(directory.fds[-1], name, cleanup_json_bytes(receipt))
             directory.publish(temporary, name)
+    if exact:
+        with StitchDirectory(cfg, result["receipt_folder"], task_id, stop_event) as directory:
+            receipt = dict(recorded=True, task_id=task_id, plan_sha256=result["plan_sha256"],
+                originals=[dict(clip_id=o["input"]["clip_id"], sha256=o["input"]["sha256"]) for o in result["originals"]])
+            name = "originals.registered.json"
+            temporary, _ = write_private_joined_stage(directory.fds[-1], name, cleanup_json_bytes(receipt))
+            directory.publish(temporary, name)
     ready = restore_api(cfg, "/account/connections/stitch/%d/ready" % task_id,
                         dict(lease_token=result["lease_token"], plan_sha256=result["plan_sha256"], outputs_ready=True))
     if ready.get("ready") is not True or ready.get("id") != task_id:
         raise StitchHold("server cleanup readiness not acknowledged")
     stitch_journal(inventory, task_id, result["plan_sha256"], result, registered=True)
     STITCH_STATUS.update(state="registered", completed_at=utc_now())
-    log("INFO", "V85r task=%s registered outputs=%d retained=%d" % (task_id, len(result["outputs"]), len(result["left_out"])))
+    if exact:
+        log("INFO", "V85r exact task=%s verified_originals=%d unverified=%d media_us=%d video_outputs=0" %
+            (task_id, len(result["originals"]), len(result["left_out"]), sum(o["media_duration_us"] for o in result["originals"])))
+    else:
+        log("INFO", "V85r task=%s registered outputs=%d retained=%d" % (task_id, len(result["outputs"]), len(result["left_out"])))
 
 
 def stitch_hold_task(cfg, inventory, task, reason):
@@ -53122,14 +53259,19 @@ def stitch_hold_task(cfg, inventory, task, reason):
     leaves the task in the server's terminal `held` state with the reason
     recorded. No readiness/cleanup-plan path runs.
     """
+    reason = reason or "task data unavailable"
+    reason = reason.encode("utf-8",errors="replace")[:1000].decode("utf-8", "ignore")
+    seam_reason = reason.encode("utf-8")[:200].decode("utf-8", "ignore")
     result = dict(policy=STITCH_POLICY, lease_token=task["lease_token"], plan_sha256=task["plan_sha256"],
                   outputs=[], repairs=[], left_out=[c["source_id"] for c in task["plan"]["clips"]],
                   seams=[dict(policy=STITCH_POLICY, decision="hold", join=False, nomination=False,
-                              status="HELD_task_data", reason=reason[:200], frozen=False,
+                              status="HELD_task_data", reason=seam_reason, frozen=False,
                               left_id=task["plan"]["clips"][n]["source_id"],
                               right_id=task["plan"]["clips"][n + 1]["source_id"])
                          for n in range(len(task["plan"]["clips"]) - 1)],
                   error=reason[:1000])
+    if task["plan"].get("class") == "keep20_exact":
+        result.update({"class": "keep20_exact", "originals": [], "receipt_folder": task["plan"]["output_folder"]})
     ack = restore_api(cfg, "/account/connections/stitch/%d/result" % task["id"], result)
     if ack.get("recorded") is not True or ack.get("id") != task["id"]:
         raise StitchHold("server held-result registration not acknowledged")
@@ -53172,7 +53314,7 @@ def stitch_once(cfg, inventory, stop_event):
         pending = inventory.db.execute("SELECT task_id,result FROM stitch_jobs WHERE registered=0 AND result IS NOT NULL ORDER BY task_id LIMIT 1").fetchone()
     if pending:
         try:
-            stitch_register(cfg, inventory, pending[0], json.loads(pending[1]))
+            stitch_register(cfg, inventory, pending[0], json.loads(pending[1]), stop_event)
             return 30
         except urllib.error.HTTPError as exc:
             if exc.code != 409:
@@ -53195,7 +53337,8 @@ def stitch_once(cfg, inventory, stop_event):
     try:
         result = stitch_journal(inventory, task["id"], task["plan_sha256"])
         if result is None:
-            stitch_corpus(cfg)
+            if task["plan"].get("class") != "keep20_exact":
+                stitch_corpus(cfg)
             tools = stitch_v85r_tools(cfg, time.monotonic() + BENCHMARK_TOOL_INSTALL_SEC, stop_event)
             result = stitch_build(cfg, inventory, task, stop_event, tools)
     except MediaCertificationResourceError:
@@ -53218,7 +53361,7 @@ def stitch_once(cfg, inventory, stop_event):
         raise
     result["lease_token"] = task["lease_token"]
     stitch_journal(inventory, task["id"], task["plan_sha256"], result)
-    stitch_register(cfg, inventory, task["id"], result)
+    stitch_register(cfg, inventory, task["id"], result, stop_event)
     return 30
 
 
@@ -53237,7 +53380,18 @@ def stitch_loop(cfg, inventory, stop_event):
         retry = 60
         proof_mode = cfg.stitch_proof_enabled
         try:
-            STITCH_ACTIVE.set()
+            if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION:
+                with R2_COPY_TELEMETRY.lock:
+                    if R2_COPY_TELEMETRY.active_copies:
+                        retry = 30
+                    else:
+                        STITCH_COPY_DEMAND.clear()
+                        STITCH_ACTIVE.set()
+                if not STITCH_ACTIVE.is_set():
+                    stop_event.wait(retry)
+                    continue
+            else:
+                STITCH_ACTIVE.set()
             retry = stitch_proof_once(cfg, inventory, stop_event) if proof_mode else stitch_once(cfg, inventory, stop_event)
         except Exception as exc:
             STITCH_STATUS.update(state="paused")
@@ -55020,7 +55174,7 @@ def run(cfg):
     stop_event = threading.Event()
     inventory_stop_event = threading.Event()
     joined_stop_event = threading.Event()
-    cleanup_stop_event = threading.Event() if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else inventory_stop_event
+    cleanup_stop_event = threading.Event() if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS else inventory_stop_event
     update_ready = threading.Event()
 
     def stop(_signum, _frame):
@@ -55059,7 +55213,7 @@ def run(cfg):
         # Per-file work stays verification-only. Only the live-window release
         # also polls for an independently permitted directory-day.
         cleanup_kwargs = {"verification_only": True}
-        if CLIENT_VERSION in (RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION):
+        if (CLIENT_VERSION == RECEIPT_RECOVERY_CLIENT_VERSION or CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS):
             cleanup_kwargs["recovery_ready"] = lambda: runtime.heartbeat_succeeded and runtime.stable_marked
         cleanup_worker = threading.Thread(target=cleanup_loop, args=(cfg, inventory, cleanup_stop_event, cleanup_verified),
                                           kwargs=cleanup_kwargs, daemon=True)
@@ -55068,7 +55222,7 @@ def run(cfg):
     if not cfg.dry_run:
         stitch_worker = threading.Thread(target=stitch_loop, args=(cfg, inventory, inventory_stop_event), daemon=True, name="nas-v85r-stitch")
         stitch_worker.start()
-    updater_options = {"kwargs": {"cleanup_stop_event": cleanup_stop_event}} if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION else {}
+    updater_options = {"kwargs": {"cleanup_stop_event": cleanup_stop_event}} if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS else {}
     updater = threading.Thread(
         target=update_loop,
         args=(cfg, runtime, stop_event, inventory_stop_event, update_ready, joined_stop_event),
@@ -55105,7 +55259,7 @@ def run(cfg):
             # provided the inventory thread has reached its stop checkpoint.
             if not stop_event.is_set() and not runtime.handoff_final_check_requested.is_set():
                 cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker, inventory_stop_event, joined_stop_event)
-            if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
+            if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
                 runtime.set_phase(Phase.UPDATING)
                 exec_candidate(cfg, runtime)
             if not heartbeat.is_alive():
@@ -55149,7 +55303,7 @@ def run(cfg):
                     runtime.stable_marked = True
                 if not stop_event.is_set() and not runtime.handoff_final_check_requested.is_set():
                     cleanup_day_prepare_update(cfg, inventory, runtime, update_ready, cleanup_worker, inventory_stop_event, joined_stop_event)
-                if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION != DAY_ACCOUNTED_CLIENT_VERSION or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
+                if not runtime.handoff_final_check_requested.is_set() and (CLIENT_VERSION not in DAY_ACCOUNTED_VERSIONS or inventory_stop_event.is_set()) and update_can_exec(update_ready, inventory_worker, stop_event, joined_worker, cleanup_worker, copy_worker):
                     runtime.set_phase(Phase.UPDATING)
                     exec_candidate(cfg, runtime)
                 set_idle_unless_capacity_blocked(runtime)
@@ -55187,7 +55341,7 @@ def run(cfg):
         if stitch_worker is not None:
             stitch_worker.join(timeout=HTTP_TIMEOUT_SEC + 5)
         if cleanup_worker is not None:
-            cleanup_worker.join(timeout=(CLEANUP_DAY_PERMIT_TTL_SEC + HTTP_TIMEOUT_SEC + 5 if CLIENT_VERSION == DAY_ACCOUNTED_CLIENT_VERSION
+            cleanup_worker.join(timeout=(CLEANUP_DAY_PERMIT_TTL_SEC + HTTP_TIMEOUT_SEC + 5 if CLIENT_VERSION in DAY_ACCOUNTED_VERSIONS
                                          else HTTP_TIMEOUT_SEC + 5))
         if copy_worker is not None:
             copy_worker.join(timeout=10)
@@ -56562,7 +56716,7 @@ def execute_r2_copy(cfg, runtime, inventory, stop, task, control):
 def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
     started, downloaded, committed = time.monotonic(), 0, 0
     guard = R2CopyGuard(cfg, runtime, stop, task, control)
-    if STITCH_ACTIVE.is_set():
+    if copy_yield_to_stitch():
         raise R2CopyHold("copy yields to stitching")
     guard.check(remote=True)
     item = task["item"]
@@ -56740,13 +56894,14 @@ class R2FastCopyRestart(R2CopyHold):
 
 
 class R2FastCopyGuard(R2CopyGuard):
-    def __init__(self, cfg, runtime, stop, deadline, cut):
+    def __init__(self, cfg, runtime, stop, deadline, cut, *, leased):
         self.cfg, self.runtime, self.stop, self.deadline, self.cut = cfg, runtime, stop, deadline, cut
+        self.leased = leased
         self.checked = 0.0
 
     def check(self):
         now = time.monotonic()
-        if self.stop.is_set() or STITCH_ACTIVE.is_set() or now >= self.deadline:
+        if self.stop.is_set() or (copy_yield_to_stitch() if self.leased else STITCH_ACTIVE.is_set()) or now >= self.deadline:
             raise R2CopyHold("copy stopped or lease expired")
         if now - self.checked >= 2:
             # The object already owns its reservation. Check actual disk and
@@ -56875,7 +57030,7 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
     with inventory.lock:
         rows = inventory.db.execute("SELECT item_id,relative_path,partial_name,partial_identity FROM r2_fast_copy_resume "
                                     "WHERE kept_at<?", (time.time() - R2_FAST_COPY_RESUME_DAYS * 86400,)).fetchall()
-    guard = R2FastCopyGuard(cfg, runtime, stop, math.inf, threading.Event())
+    guard = R2FastCopyGuard(cfg, runtime, stop, math.inf, threading.Event(), leased=False)
     for item_id, relative, partial, raw_identity in rows:
         identity = r2_fast_copy_saved_identity(raw_identity)
         if (identity is None or not isinstance(relative, str)
@@ -57072,7 +57227,7 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
 def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, reread):
     item = task["item"]
     verify_only = r2_copy_work_mode(task) is R2CopyWorkMode.VERIFY_EXISTING
-    guard = R2FastCopyGuard(cfg, runtime, stop, deadline, cut)
+    guard = R2FastCopyGuard(cfg, runtime, stop, deadline, cut, leased=True)
     timings = {"id": task["id"], "size_bytes": item["size_bytes"]}
     started = time.monotonic()
     try:

@@ -63,7 +63,7 @@ func TestNASStitchBacklogCommandIsReadOnlyJSON(t *testing.T) {
  id bigserial PRIMARY KEY, stream_id bigint NOT NULL, start_at timestamptz NOT NULL, end_at timestamptz NOT NULL,
  reason text NOT NULL CHECK(length(reason) BETWEEN 1 AND 500), approved_until timestamptz NOT NULL,
  deletion_approved boolean NOT NULL DEFAULT false, paused boolean NOT NULL DEFAULT false,
- created_at timestamptz NOT NULL DEFAULT now(), CHECK(end_at>start_at AND end_at<=start_at+interval '29 days'))`,
+ created_at timestamptz NOT NULL DEFAULT now(), class text NOT NULL DEFAULT 'ordinary', CHECK(end_at>start_at AND end_at<=start_at+interval '29 days'))`,
 		`CREATE TABLE nas_stitch_tasks (
  id bigserial PRIMARY KEY, scope_id bigint NOT NULL, recording_id bigint NOT NULL, hour_at timestamptz NOT NULL,
  plan jsonb NOT NULL, plan_sha256 text NOT NULL CHECK(plan_sha256 ~ '^[a-f0-9]{64}$'), state text NOT NULL DEFAULT 'pending',
