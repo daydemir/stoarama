@@ -30,7 +30,7 @@ No credential leaves this machine: each object gets a GET-only SigV4 presigned U
 ~/.credentials/stoarama-r2-readonly.env, 30 min expiry) and the URL list is piped over SSH (Rolly -> Durham) into
 `curl --parallel -K -` on Durham, inside /Volumes/V3/stoarama, guarded by the copy marker and the volume UUID. URLs live
 only in pipes. The authoritative check is `v3verify.py --md5` afterwards."""
-import collections, concurrent.futures, datetime, hashlib, hmac, json, os, re, shlex, subprocess, sys, threading, unicodedata, urllib.parse
+import collections, concurrent.futures, datetime, functools, hashlib, hmac, json, os, re, shlex, subprocess, sys, threading, unicodedata, urllib.parse
 from pathlib import Path
 
 V3_UUID = sys.argv[sys.argv.index('--v3-uuid') + 1] if '--v3-uuid' in sys.argv else None
@@ -97,17 +97,17 @@ SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'rolly@roll
        'ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'deniz@durham-mac-mini']
 EXPIRES = 1800
 
+@functools.cache
 def env():
+    # Read on first use, not at import, so the finalizer and walker tests import this module without R2 credentials.
     out = subprocess.run(['/bin/sh', '-c', 'set -a; . "$0"; set +a; env -0',
                           os.path.expanduser('~/.credentials/stoarama-r2-readonly.env')], capture_output=True, check=True).stdout.decode()
-    return dict(x.split('=', 1) for x in out.split('\0') if '=' in x)
-
-E = env()
-HOST = '%s.r2.cloudflarestorage.com' % E['R2_ACCOUNT_ID']
-BUCKET = E['R2_BUCKET']
-assert BUCKET == 'stoarama'
+    e = dict(x.split('=', 1) for x in out.split('\0') if '=' in x)
+    assert e['R2_BUCKET'] == 'stoarama'
+    return e
 
 def presign(key, now):
+    E = env(); BUCKET = E['R2_BUCKET']; HOST = '%s.r2.cloudflarestorage.com' % E['R2_ACCOUNT_ID']
     amz = now.strftime('%Y%m%dT%H%M%SZ'); day = amz[:8]
     scope = '%s/auto/s3/aws4_request' % day
     path = '/%s/%s' % (BUCKET, urllib.parse.quote(key, safe='/~'))
@@ -256,6 +256,7 @@ def registry_ledger(name):
 def main():
     if '--close' in sys.argv:
         return close_killed(registry_ledger(sys.argv[sys.argv.index('--close') + 1]))
+    env()
     manifest, done = Path(sys.argv[1]), Path(sys.argv[2])
     streams = int(sys.argv[sys.argv.index('--streams') + 1]) if '--streams' in sys.argv else 3
     chunk_gb = float(sys.argv[sys.argv.index('--chunk-gb') + 1]) if '--chunk-gb' in sys.argv else 8
