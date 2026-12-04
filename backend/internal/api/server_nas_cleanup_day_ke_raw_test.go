@@ -79,6 +79,30 @@ func TestNASCleanupDayKERawPermanentExactSurvivor(t *testing.T) {
 	if err = f.pool.QueryRow(ctx, `SELECT evidence_kind,raw_reservation_id,object_key,head_etag FROM nas_cleanup_ke_receipts WHERE clip_id=11 ORDER BY id DESC LIMIT 1`).Scan(&kind, &id, &gotKey, &gotETag); err != nil || kind != "raw" || id <= 0 || gotKey != key || gotETag != etag {
 		t.Fatalf("typed receipt: %s %d %s %s %v", kind, id, gotKey, gotETag, err)
 	}
+	// 0319 is a stitched-only, exact contributor waiver. Even an earlier
+	// valid permanent raw reservation must not qualify a scoped clip when
+	// its stitched coverage is subsequently absent. Seed an intentionally
+	// invalid scoped fixture only in this rolled-back test transaction.
+	scoped, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scoped.Rollback(ctx)
+	if _, err = scoped.Exec(ctx, `INSERT INTO delivery_nas_source_holds(clip_id) VALUES(11) ON CONFLICT DO NOTHING;
+ INSERT INTO nas_cleanup_ke_survivor_loads(survivors_sha256,outputs,clips,covers) VALUES(repeat('a',64),1,1,1);
+ ALTER TABLE nas_cleanup_ke_source_scope DISABLE TRIGGER nas_cleanup_ke_source_scope_insert;
+ INSERT INTO nas_cleanup_ke_source_scope(clip_id,recording_id,stream_id,local_date,size_bytes,sha256,relative_path,survivor_load_id)
+ SELECT id,recording_id,78,date '2026-10-10',size_bytes,lower(sha256),display_path,
+ (SELECT max(id) FROM nas_cleanup_ke_survivor_loads) FROM recording_clips WHERE id=11;
+ ALTER TABLE nas_cleanup_ke_source_scope ENABLE ALWAYS TRIGGER nas_cleanup_ke_source_scope_insert`); err != nil {
+		t.Fatal(err)
+	}
+	if sources, err := cleanupDayKESources(ctx, scoped, []int64{11}, cleanupDayKEProof{}); err != nil || len(sources[11]) != 0 {
+		t.Fatalf("invalid scoped stitched proof substituted a raw reservation: %v %v", sources, err)
+	}
+	if err := scoped.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// The real ordinary day check accepts the exact raw only while every
 	// NAS-present name is covered. A newly present uncatalogued-by-survivor
 	// sibling keeps the entire day even if the requested names omit it.

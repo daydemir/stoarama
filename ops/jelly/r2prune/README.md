@@ -235,8 +235,9 @@ reservation into a day approval. It binds the precise catalogue clip, local
 day/path, fresh NAS verified SHA, bucket/endpoint, exact key, size, SHA and
 single-part ETag to the approved roster and K digests. All existing day holds,
 current window/guard, Best-14, complete day coverage, name/size and pilot gates
-still apply. Swaps remain stitched-only. A failing stitched HEAD is never
-replaced by a raw proof.
+still apply. Swaps and the explicit 0319 source-hold scope remain
+stitched-only; even a preexisting raw reservation cannot substitute for
+a missing or failing scoped stitched proof.
 
 The remaining supported S3 batch-delete call now takes a live, same-host PG
 connection using existing PG* environment variables, verifies the exact
