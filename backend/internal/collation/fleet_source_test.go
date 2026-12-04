@@ -312,3 +312,59 @@ func TestFleetLeaseOrdinalsPreserveGateAndSeam(t *testing.T) {
 		t.Fatal("ordinal order differs")
 	}
 }
+
+func TestFleetReadBenchmarkExactNoMediaFile(t *testing.T) {
+	l, mint := fleetFixture(t)
+	l.ReadBenchmark = true
+	c := l.Work.Clips[0]
+	g, err := mint(context.Background(), c, FleetGetTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewFleetSourceStore(l, nil, nil, "")
+	for _, tc := range []struct {
+		body string
+		want FleetClass
+	}{{"exact source", FleetOK}, {"wrong source", FleetIdentity}} {
+		s.client.Transport = fleetRoundTrip(func(req *http.Request) (*http.Response, error) { return fleetResponse(req, 200, tc.body), nil })
+		if got := s.fetch(context.Background(), c, "", g); got != tc.want {
+			t.Fatalf("class=%v want=%v", got, tc.want)
+		}
+	}
+	// The benchmark cannot accept a file destination.
+	if _, _, err := s.Download(context.Background(), c, filepath.Join(t.TempDir(), "media")); err == nil {
+		t.Fatal("benchmark accepted file destination")
+	}
+	// A terminal benchmark report requires every exact clip and the complete
+	// byte count, and cannot be mistaken for a publishable build.
+	for _, tc := range []struct {
+		name     string
+		measure  bool
+		messages []fleetMessage
+		ok       bool
+	}{
+		{"exact", true, []fleetMessage{{Kind: fleetRequest, ClipID: 1, Attempt: 1}, {Kind: fleetFinish, ClipID: 1, Attempt: 1, Class: FleetOK, Bytes: c.SizeBytes, StartedNS: 1, ElapsedNS: 1}, {Kind: fleetMeasured, Bytes: c.SizeBytes, ElapsedNS: 1}}, true},
+		{"incomplete", true, []fleetMessage{{Kind: fleetMeasured, Bytes: c.SizeBytes, ElapsedNS: 1}}, false},
+		{"wrong byte count", true, []fleetMessage{{Kind: fleetRequest, ClipID: 1, Attempt: 1}, {Kind: fleetFinish, ClipID: 1, Attempt: 1, Class: FleetOK, Bytes: c.SizeBytes + 1, StartedNS: 1, ElapsedNS: 1}}, false},
+		{"fake build", true, []fleetMessage{{Kind: fleetBuilt, ManifestSHA: strings.Repeat("a", 64)}}, false},
+		{"build refuses measurement", false, []fleetMessage{{Kind: fleetMeasured, Bytes: c.SizeBytes, ElapsedNS: 1}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease := l
+			lease.ReadBenchmark = tc.measure
+			var frames, out bytes.Buffer
+			for _, m := range tc.messages {
+				if err := WriteFleetFrame(&frames, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := ServeFleetSources(context.Background(), &frames, &out, lease, mint, func(context.Context) error { return nil }, time.Now, func(FleetAuditEvent) {})
+			if (err == nil) != tc.ok {
+				t.Fatalf("result refusal differs: %v", err)
+			}
+			if tc.ok && (result.ManifestSHA != "" || result.ReadMeasurement == nil || result.ReadMeasurement.Bytes != c.SizeBytes || len(result.VerifiedClipIDs) != 1) {
+				t.Fatal("measurement not exact")
+			}
+		})
+	}
+}
