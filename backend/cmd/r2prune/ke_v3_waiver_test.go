@@ -306,7 +306,8 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
  '2026-10-04T14:00:00Z','2026-10-04T14:01:00Z','S7/October/04/c.mp4')`)
 	keV3AddUnit(exec, 10, keV3BaseUnit("S7/October/01", "a.mp4"))
 	legacy := keV3BaseUnit("S7/October/04", "c.mp4")
-	legacy.day, legacy.entries = "2026-10-04", nil
+	legacy.day = "2026-10-04"
+	keV3Legacy(&legacy)
 	keV3AddUnit(exec, 12, legacy)
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
@@ -369,8 +370,30 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("dry run recorded %d (%v)", n, err)
 	}
+	// Evidence that moves under the record locks, while every key stays eligible, refuses the whole record.
+	keV3RecordLockedTest = func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET permit_token_sha256=repeat('8',64) WHERE ordinal=12`)
+		return err
+	}
+	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply"))
+	keV3RecordLockedTest = nil
+	if err == nil || !strings.Contains(err.Error(), "waiver evidence moved under the record locks") {
+		t.Fatalf("moved evidence: %v", err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("moved evidence recorded %d (%v)", n, err)
+	}
 	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply")); err != nil {
 		t.Fatal(err)
+	}
+	var sealed struct {
+		N   int64  `json:"sealed_waivers"`
+		SHA string `json:"sealed_waivers_sha256"`
+	}
+	var sha string
+	if err := conn.QueryRow(ctx, `SELECT waivers_sha256 FROM ke_v3_receipts`).Scan(&sha); err != nil ||
+		json.Unmarshal([]byte(report("apply", "summary.json")), &sealed) != nil || sealed.N != 2 || sealed.SHA != sha {
+		t.Fatalf("sealed report %+v, receipt %s (%v)", sealed, sha, err)
 	}
 	var got string
 	if err := conn.QueryRow(ctx, `SELECT string_agg(c.object_key || ' ' || w.source_id || ' ' || w.kind || ' ' || x.waivers, ',' ORDER BY c.object_key)

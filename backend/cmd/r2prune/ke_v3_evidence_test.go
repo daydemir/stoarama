@@ -36,6 +36,13 @@ func keV3BaseUnit(dir, base string) keV3Unit {
 			"remaining": []map[string]any{}}}}
 }
 
+// keV3Legacy makes u the historical counts-only shape: no permit entries and no removed or remaining lists.
+func keV3Legacy(u *keV3Unit) {
+	u.entries = nil
+	delete(u.receipts[0], "removed")
+	delete(u.receipts[0], "remaining")
+}
+
 // keV3JSON is v as raw JSON (pgx would encode a Go string as a JSON string), and SQL NULL for a nil slice.
 func keV3JSON(v any) any {
 	b, _ := json.Marshal(v)
@@ -113,7 +120,20 @@ func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
 		want         want
 	}{
 		{"both kinds pass: exact wins", clip, 7, 10, keV3BaseUnit(clipDir, "a.mp4"), want{kind: "exact_partition"}},
-		{"names only: legacy", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.entries = nil }), want{kind: "legacy_names_terminal"}},
+		{"counts-only: legacy", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), keV3Legacy), want{kind: "legacy_names_terminal"}},
+		// Exact evidence present but contradicting or incomplete never falls back to the names (fence owner, Dec 4).
+		{"permit entries without the receipt's lists", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			delete(u.receipts[0], "removed")
+			delete(u.receipts[0], "remaining")
+		}), want{cause: "no_terminal_proof"}},
+		{"receipt lists without permit entries", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.entries = nil }), want{cause: "no_terminal_proof"}},
+		{"exact partition contradicts matching names", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			files := []map[string]any{keV3Entry("a.mp4", 11), keV3Entry("other.mp4", 19)}
+			u.entries, u.receipts[0]["removed"] = files, files
+		}), want{cause: "no_terminal_proof"}},
+		{"current 0332 serve-check receipt", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			u.receipts[0]["client_version"] = "r2-copy-v8-serve-check"
+		}), want{kind: "exact_partition"}},
 		{"collated output passes", col, 7, 10, keV3BaseUnit(colDir, "col.mp4"), want{kind: "exact_partition"}},
 		{"wrong basename, right size", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { rename(u, "a.mp4", "z.mp4") }), want{cause: "no_terminal_proof"}},
 		{"custody size is not the catalog size", clip, 7, 11, keV3BaseUnit(clipDir, "a.mp4"), want{cause: "size_mismatch"}},
@@ -131,17 +151,20 @@ func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
 				"media_files": 1, "media_bytes": 20, "sidecar_files": 0, "sidecar_bytes": 0, "remaining_files": 1,
 				"removed": []map[string]any{keV3Entry("other.mp4", 20)}, "remaining": []map[string]any{keV3Entry("a.mp4", 10)}}}
 		}), want{cause: "receipt_not_deleted"}},
-		{"dropped names", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.entries, u.dropped = nil, 1 }), want{cause: "no_terminal_proof"}},
+		{"dropped names", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { keV3Legacy(u); u.dropped = 1 }), want{cause: "no_terminal_proof"}},
 		{"duplicate names", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
-			u.entries, u.names = nil, []map[string]any{{"name": "a.mp4", "size_bytes": 10}, {"name": "a.mp4", "size_bytes": 20}}
+			keV3Legacy(u)
+			u.names = []map[string]any{{"name": "a.mp4", "size_bytes": 10}, {"name": "a.mp4", "size_bytes": 20}}
 		}), want{cause: "no_terminal_proof"}},
 		{"names short of the admitted files", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
-			u.entries, u.names = nil, u.names[:1]
+			keV3Legacy(u)
+			u.names = u.names[:1]
 		}), want{cause: "no_terminal_proof"}},
 		{"names longer than the admitted files (same bytes)", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
-			u.entries, u.names = nil, append(u.names, map[string]any{"name": "zero.mp4", "size_bytes": 0})
+			keV3Legacy(u)
+			u.names = append(u.names, map[string]any{"name": "zero.mp4", "size_bytes": 0})
 		}), want{cause: "no_terminal_proof"}},
-		{"no names list and no exact entries", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.entries, u.names = nil, nil }), want{cause: "no_terminal_proof"}},
+		{"no names list and no exact entries", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { keV3Legacy(u); u.names = nil }), want{cause: "no_terminal_proof"}},
 		{"exact entry of another size", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
 			files := []map[string]any{keV3Entry("a.mp4", 11), keV3Entry("other.mp4", 19)}
 			u.names, u.entries, u.receipts[0]["removed"] = nil, files, files
@@ -154,13 +177,16 @@ func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
 			u.receipts[0]["media_files"], u.receipts[0]["media_bytes"], u.receipts[0]["sidecar_files"], u.receipts[0]["sidecar_bytes"] = 1, 20, 1, 10
 		}), want{cause: "no_terminal_proof"}},
 		{"legacy media files differ", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
-			u.entries, u.receipts[0]["media_files"] = nil, 3
+			keV3Legacy(u)
+			u.receipts[0]["media_files"] = 3
 		}), want{cause: "no_terminal_proof"}},
 		{"legacy media bytes differ", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
-			u.entries, u.receipts[0]["media_bytes"] = nil, 31
+			keV3Legacy(u)
+			u.receipts[0]["media_bytes"] = 31
 		}), want{cause: "no_terminal_proof"}},
 		{"names sum to other bytes", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
-			u.entries, u.names = nil, []map[string]any{{"name": "a.mp4", "size_bytes": 10}, {"name": "other.mp4", "size_bytes": 21}}
+			keV3Legacy(u)
+			u.names = []map[string]any{{"name": "a.mp4", "size_bytes": 10}, {"name": "other.mp4", "size_bytes": 21}}
 		}), want{cause: "no_terminal_proof"}},
 		{"receipt of attempt 2", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.receipts[0]["attempt"] = 2 }), want{cause: "not_one_receipt"}},
 	} {

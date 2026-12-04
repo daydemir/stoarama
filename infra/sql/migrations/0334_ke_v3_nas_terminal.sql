@@ -167,7 +167,10 @@ LANGUAGE sql STABLE AS $$
     u.permit_expires_at, u.files, u.bytes, u.dropped_names, u.stream_id, u.relative_dir, u.local_date, u.refusal,
     u.receipts, u.names, u.permit_entries)::text, 'UTF8')), 'hex') unit_sha,
    coalesce(u.permit_entries IS NOT NULL AND nas_cleanup_day_exact_receipt_valid(u.permit_entries, u.receipts -> 0, u.names IS NOT NULL), false) exact_unit,
-   coalesce(storage_survivor_day_receipt_valid(u.receipts -> 0) AND u.receipts -> 0 ->> 'refusal' = ''
+   -- legacy is the historical counts-only shape (fence owner, Dec 4): a unit that carries any exact field (permit
+   -- entries, a removed or remaining list) is judged by the exact proof alone and holds if that fails.
+   coalesce(u.permit_entries IS NULL AND NOT (u.receipts -> 0 ?| ARRAY['removed', 'remaining'])
+    AND storage_survivor_day_receipt_valid(u.receipts -> 0) AND u.receipts -> 0 ->> 'refusal' = ''
     AND (u.receipts -> 0 ->> 'remaining_files')::bigint = 0 AND (u.receipts -> 0 ->> 'media_files')::bigint = u.files
     AND (u.receipts -> 0 ->> 'media_bytes')::bigint = u.bytes AND u.dropped_names = 0 AND jsonb_typeof(u.names) = 'array'
     AND jsonb_array_length(u.names) = u.files

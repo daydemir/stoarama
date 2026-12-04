@@ -19,6 +19,9 @@ import (
 // keV3RecordMax bounds one recorded receipt: --apply takes every member's exact key lock in one transaction.
 const keV3RecordMax = 1000
 
+// keV3RecordLockedTest, set only by tests, runs inside the record's locked transaction before its evidence re-check.
+var keV3RecordLockedTest func(context.Context, pgx.Tx) error
+
 // keV3Querier is a connection or a transaction.
 type keV3Querier interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
@@ -271,6 +274,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 	}
 	custody := []string(nil)
+	var sealed int64
+	var sealedSHA string
 	if *apply && len(eligible) > 0 {
 		err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 			keys := make([]string, len(eligible))
@@ -313,10 +318,30 @@ func runKEV3Record(ctx context.Context, args []string) error {
 					return fmt.Errorf("KE key %s moved under the record locks (%s): nothing is recorded, run it again", m.Key, moved[m.Key])
 				}
 			}
+			if keV3RecordLockedTest != nil {
+				if err := keV3RecordLockedTest(ctx, tx); err != nil {
+					return err
+				}
+			}
+			// The waivers the statement seals are judged again under the locks: their evidence must be what was reported.
+			locked, _, _, err := keV3Evidence(ctx, tx, again, moved)
+			if err != nil {
+				return err
+			}
+			if locked != waived {
+				return errors.New("KE V3 waiver evidence moved under the record locks: nothing is recorded, run it again")
+			}
 			if err := recordKEV3Receipt(ctx, tx, keV3Receipt{EndpointSHA: endpointSHA, KEManifestSHA: ke.sha,
 				ManifestSHA: gate.ManifestSHA, WalkSHA: gate.WalkSHA, WalkerSHA: gate.WalkerSHA, ReceiptSHA: gate.ReceiptSHA,
 				VerifiedAt: gate.VerifiedAt, Members: eligible, Supersede: supersede}); err != nil {
 				return err
+			}
+			if err := tx.QueryRow(ctx, `SELECT waivers, waivers_sha256 FROM ke_v3_receipts WHERE members_sha256 = $1`,
+				keV3MembersSHA(eligible)).Scan(&sealed, &sealedSHA); err != nil {
+				return err
+			}
+			if sealed != int64(strings.Count(waived, "\n")) {
+				return fmt.Errorf("KE V3 receipt sealed %d waivers, the report has %d: nothing is recorded", sealed, strings.Count(waived, "\n"))
 			}
 			rows, err := tx.Query(ctx, `SELECT object_key FROM ke_v3_custody ORDER BY object_key COLLATE "C"`)
 			if err != nil {
@@ -366,6 +391,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
 		"refused": reasons, "supersede": *supersedeName, "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
 		"unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
+		"sealed_waivers": sealed, "sealed_waivers_sha256": sealedSHA,
 		"registry_live": reg.Live, "registry_sha256": reg.Digest, "registry_generations": reg.Generations, "registry_keys": len(reg.Keys)}
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
