@@ -554,7 +554,11 @@ and a separate canary GO is given. Native remains default off locally as well
 as on the server. The existing single thread and nice 19 / ionice idle,
 one decoder/filter thread and two-hour lease apply; the exact release never
 lowers the 384 MiB / 1.5× CPU load thresholds or the 1 TB copy floor. An
-already active copy, restore or directory permit has priority; do not start
+already active or queued copy, active restore or directory permit has priority.
+A copy arriving mid-verification requests a resource yield, stops the exact
+task without a terminal result and releases its lease; the copy is retried
+without waiting for the full hour verification. Do not roll back to a server
+without the exact-class lease filter after enrolling exact tasks. Do not start
 another native lane or increase caps to meet an ETA. Only a measured, owner
 released canary can qualify subsequent work. No source removal, KE archive
 admission, positive join, old-stream roster activation or R2 publication is

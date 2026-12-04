@@ -49567,6 +49567,18 @@ def stitch_max_load_per_cpu():
 
 
 STITCH_ACTIVE = threading.Event()
+STITCH_COPY_DEMAND = threading.Event()
+
+
+def copy_yield_to_stitch():
+    """A copy arriving during exact verification requests an immediate lease yield."""
+    if not STITCH_ACTIVE.is_set():
+        return False
+    if CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION:
+        STITCH_COPY_DEMAND.set()
+    return True
+
+
 STITCH_STATUS = CleanupStatus()
 
 
@@ -49760,6 +49772,9 @@ class StitchStop(StitchDeadline):
     def is_set(self):
         if self.stop.is_set():
             return True
+        if (CLIENT_VERSION == NATIVE_KEEP20_CLIENT_VERSION and self.kind is StitchRunKind.PRODUCTION
+                and STITCH_COPY_DEMAND.is_set()):
+            self.reason = "native verification yields to copy demand"
         if self.deadline_ns is not None and time.monotonic_ns() >= self.deadline_ns:
             self.reason = "proof deadline reached"
         if ((self.switch_cancel is not None and self.switch_cancel.is_set())
@@ -53244,10 +53259,13 @@ def stitch_hold_task(cfg, inventory, task, reason):
     leaves the task in the server's terminal `held` state with the reason
     recorded. No readiness/cleanup-plan path runs.
     """
+    reason = reason or "task data unavailable"
+    reason = reason.encode("utf-8")[:1000].decode("utf-8", "ignore")
+    seam_reason = reason.encode("utf-8")[:200].decode("utf-8", "ignore")
     result = dict(policy=STITCH_POLICY, lease_token=task["lease_token"], plan_sha256=task["plan_sha256"],
                   outputs=[], repairs=[], left_out=[c["source_id"] for c in task["plan"]["clips"]],
                   seams=[dict(policy=STITCH_POLICY, decision="hold", join=False, nomination=False,
-                              status="HELD_task_data", reason=reason[:200], frozen=False,
+                              status="HELD_task_data", reason=seam_reason, frozen=False,
                               left_id=task["plan"]["clips"][n]["source_id"],
                               right_id=task["plan"]["clips"][n + 1]["source_id"])
                          for n in range(len(task["plan"]["clips"]) - 1)],
@@ -53367,6 +53385,7 @@ def stitch_loop(cfg, inventory, stop_event):
                     if R2_COPY_TELEMETRY.active_copies:
                         retry = 30
                     else:
+                        STITCH_COPY_DEMAND.clear()
                         STITCH_ACTIVE.set()
                 if not STITCH_ACTIVE.is_set():
                     stop_event.wait(retry)
@@ -56697,7 +56716,7 @@ def execute_r2_copy(cfg, runtime, inventory, stop, task, control):
 def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
     started, downloaded, committed = time.monotonic(), 0, 0
     guard = R2CopyGuard(cfg, runtime, stop, task, control)
-    if STITCH_ACTIVE.is_set():
+    if copy_yield_to_stitch():
         raise R2CopyHold("copy yields to stitching")
     guard.check(remote=True)
     item = task["item"]
@@ -56881,7 +56900,7 @@ class R2FastCopyGuard(R2CopyGuard):
 
     def check(self):
         now = time.monotonic()
-        if self.stop.is_set() or STITCH_ACTIVE.is_set() or now >= self.deadline:
+        if self.stop.is_set() or copy_yield_to_stitch() or now >= self.deadline:
             raise R2CopyHold("copy stopped or lease expired")
         if now - self.checked >= 2:
             # The object already owns its reservation. Check actual disk and

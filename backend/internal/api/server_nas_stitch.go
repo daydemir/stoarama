@@ -364,7 +364,7 @@ func (s *Server) handleAccountNASStitchLease(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if caller.nativeExact && !busy {
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_r2_copy_items WHERE connection_id=13 AND state IN ('leased','refresh_leased') AND lease_expires_at>clock_timestamp())
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nas_r2_copy_items WHERE connection_id=13 AND (state IN ('pending','refresh_pending') OR (state IN ('leased','refresh_leased') AND lease_expires_at>clock_timestamp())))
  OR EXISTS(SELECT 1 FROM nas_restore_requests WHERE state='leased' AND lease_expires_at>clock_timestamp())
  OR EXISTS(SELECT 1 FROM nas_cleanup_day_units WHERE state='permitted' AND permit_expires_at>clock_timestamp())`).Scan(&busy); err != nil {
 			util.WriteError(w, 503, "native exact normal-duty gate unavailable")

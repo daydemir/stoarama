@@ -136,6 +136,50 @@ class LowMemoryReleaseTests(unittest.TestCase):
             pull.stitch_loop(self.cfg, self.inventory, stop)
         self.assertFalse(pull.STITCH_ACTIVE.is_set())
 
+    def test_native_exact_mid_task_copy_requests_lease_release(self):
+        stop = threading.Event()
+        task = dict(id=1, plan_sha256="a" * 64, lease_token="synthetic",
+                    plan={"class": "keep20_exact"})
+        self.cfg.stitch_enabled = True
+        pull.stitch_journal(self.inventory, 0, "")
+
+
+        def build(*args):
+            watchdog = pull.StitchStop(self.cfg, stop)
+            self.assertFalse(watchdog.is_set())
+            # Use the actual fast-copy guard, before any remote or filesystem work.
+            guard = pull.R2FastCopyGuard(self.cfg, None, stop, time.monotonic()+60, None)
+            with pull.R2_COPY_TELEMETRY.copy_activity(), self.assertRaises(pull.R2CopyHold):
+                guard.check()
+            self.assertTrue(watchdog.is_set())
+            self.assertIn("copy demand", watchdog.reason)
+            raise pull.StitchResourceHold(watchdog.reason)
+
+        try:
+            pull.STITCH_ACTIVE.set()
+            pull.STITCH_COPY_DEMAND.clear()
+            with mock.patch.object(pull, "CLIENT_VERSION", pull.NATIVE_KEEP20_CLIENT_VERSION), \
+                 mock.patch.object(pull, "stitch_resources"), \
+                 mock.patch.object(pull, "cleanup_stitch_pins", return_value=({}, None)), \
+                 mock.patch.object(pull.NAS_MEDIA_FENCE, "wait_maintenance", return_value=True), \
+                 mock.patch.object(pull, "restore_api", return_value={"task":task}), \
+                 mock.patch.object(pull, "stitch_journal", return_value=None), \
+                 mock.patch.object(pull, "stitch_v85r_tools"), \
+                 mock.patch.object(pull, "stitch_build", side_effect=build), \
+                 mock.patch.object(pull, "stitch_release") as release, \
+                 mock.patch.object(pull, "stitch_hold_task") as hold, \
+                 mock.patch.object(pull, "stitch_register") as register:
+                with self.assertRaises(pull.StitchResourceHold):
+                    pull.stitch_once(self.cfg, self.inventory, stop)
+                release.assert_called_once_with(self.cfg, task)
+                hold.assert_not_called()
+                register.assert_not_called()
+            pull.STITCH_ACTIVE.clear()
+            self.assertFalse(pull.copy_yield_to_stitch())
+        finally:
+            pull.STITCH_ACTIVE.clear()
+            pull.STITCH_COPY_DEMAND.clear()
+
     def test_certified_stitch_cleanup_target_is_refused(self):
         replacement = self.cfg.output_dir / 'stitched-output.mp4'
         replacement.write_bytes(b'certified output')

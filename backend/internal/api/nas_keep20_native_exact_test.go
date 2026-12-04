@@ -180,6 +180,13 @@ func TestNASNativeExactInstallLeaseAndProof(t *testing.T) {
 	if w := nativeExactCall(t, s.handleAccountNASStitchLease, 0, map[string]any{}, false); w.Code != 409 {
 		t.Fatalf("missing capability got lease %d", w.Code)
 	}
+	// A queued normal copy keeps exact verification out of the shared lane.
+	exec(`INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item)
+      VALUES(13,'raw',1,repeat('a',64),repeat('b',64),jsonb_build_object('stream_id',3,'start_at','2026-09-17T01:00:00Z','end_at','2026-09-17T01:01:00Z'))`)
+	if w := nativeExactCall(t, s.handleAccountNASStitchLease, 0, map[string]any{}, true); w.Code != 200 || !strings.Contains(w.Body.String(), `"task":null`) {
+		t.Fatalf("queued copy lost priority: %d %s", w.Code, w.Body.String())
+	}
+	exec(`DELETE FROM nas_r2_copy_items WHERE connection_id=13 AND source_id=1`)
 	// Drift is a HOLD, not an immutable terminal result or a hung lane.
 	exec(`UPDATE nas_inventory_files SET state='missing' WHERE clip_id=2 AND connection_id=13`)
 	if w := nativeExactCall(t, s.handleAccountNASStitchLease, 0, map[string]any{}, true); w.Code != 200 || !strings.Contains(w.Body.String(), `"task":null`) {
