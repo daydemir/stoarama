@@ -73,6 +73,23 @@ func readGen3Roster(path string) ([]gen3Target, error) {
 	}
 	return out, nil
 }
+
+// selectGen3Target chooses one exact member of the already SHA-pinned
+// predecessor roster. Planning a singleton uses the same checks as approval
+// without spending a live read-only window re-querying all 38 hours.
+func selectGen3Target(roster []gen3Target, hourID string) ([]gen3Target, error) {
+	var selected []gen3Target
+	for _, target := range roster {
+		if target.HourID == hourID {
+			selected = append(selected, target)
+		}
+	}
+	if len(selected) != 1 {
+		return nil, errors.New("predecessor not in reviewed roster exactly once")
+	}
+	return selected, nil
+}
+
 func gen3GSSState(ctx context.Context, pool *pgxpool.Pool) (gen3GSS, error) {
 	var g gen3GSS
 	err := pool.QueryRow(ctx, `SELECT c.p_id,c.p_generations,c.p_live,c.p_rollback FROM delivery_nas_source_hold_release_current() c
@@ -520,12 +537,16 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 	roster := fs.String("roster", "", "exact reviewed predecessor TSV")
 	ledger := fs.String("repair-ledger", "", "authoritative ledger snapshot")
 	output := fs.String("out", "", "local worklist output")
+	predecessor := fs.String("predecessor-hour-id", "", "optional exact reviewed predecessor for read-only gen3-plan")
 	worklist := fs.String("worklist", "", "local gen3 worklist (one hour for approval/publication)")
 	dir := fs.String("local-dir", "", "local prepublication build root")
 	apply := fs.Bool("apply", false, "explicitly apply (default read-only/dry-run)")
 	expected := fs.String("approval-sha256", "", "exact reviewed approval digest")
 	intent := fs.Int64("intent-id", 0, "one exact gen3 intent to settle by full readback")
 	_ = fs.Parse(args)
+	if *predecessor != "" && command != "gen3-plan" {
+		log.Fatal("--predecessor-hour-id only applies to gen3-plan")
+	}
 	pool, err := repairPool(ctx)
 	if err != nil {
 		log.Fatal(err)
@@ -548,6 +569,12 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 		targets, err := readGen3Roster(*roster)
 		if err != nil {
 			log.Fatal(err)
+		}
+		if *predecessor != "" {
+			targets, err = selectGen3Target(targets, *predecessor)
+			if err != nil {
+				log.Fatal(err)
+			}
 		}
 		work, err := planGen3(ctx, pool, targets, *ledger)
 		if err != nil {
@@ -611,14 +638,9 @@ func runCollationGen3(ctx context.Context, cfg config.Config, command string, ar
 		if err := pool.QueryRow(ctx, `SELECT hour_id FROM recording_collation_hours WHERE id=$1`, w.Supersession.PredecessorID).Scan(&old); err != nil {
 			log.Fatal("predecessor absent")
 		}
-		var selected []gen3Target
-		for _, target := range targets {
-			if target.HourID == old {
-				selected = append(selected, target)
-			}
-		}
-		if len(selected) != 1 {
-			log.Fatal("predecessor not in reviewed roster")
+		selected, err := selectGen3Target(targets, old)
+		if err != nil {
+			log.Fatal(err)
 		}
 		fresh, err := planGen3(ctx, pool, selected, *ledger)
 		if err != nil {

@@ -47,7 +47,7 @@ const collationV2Usage = `usage:
   stoaramactl collation-v2 register --worklist FILE|r2:KEY|r2prefix:PREFIX [--dry-run]
   stoaramactl collation-v2 settle-recovery [--apply]
   stoaramactl collation-v2 put-worklist --worklist FILE --key r2-key
-  stoaramactl collation-v2 gen3-plan --roster FILE --repair-ledger FILE --out FILE
+  stoaramactl collation-v2 gen3-plan --roster FILE --repair-ledger FILE --out FILE [--predecessor-hour-id EXACT]
   stoaramactl collation-v2 gen3-approve --worklist FILE --local-dir DIR --roster FILE --repair-ledger FILE [--apply --approval-sha256 SHA]
   stoaramactl collation-v2 gen3-publish --worklist FILE --local-dir DIR --apply
   stoaramactl collation-v2 gen3-register --worklist FILE [--apply]

@@ -693,8 +693,10 @@ exact conflicting work. Unknown or changed proof stops. The deployed r2prune/ xd
 reviewed proof includes the permanent gen3 prefix and exact repair key holds.
 
 1. `collation-v2 gen3-plan --roster <pinned-tsv> --repair-ledger <snapshot>
-   --out <worklist>` is read-only apart from its local output. Select one
-   exact hour at a time to keep bounded disk headroom. Use the existing
+   --out <worklist>` is read-only apart from its local output. For bounded
+   preflight use `--predecessor-hour-id <exact-hour-id>` to plan one member
+   of the same full SHA-pinned roster; no subset roster is accepted. Select
+   one exact hour at a time to keep bounded disk headroom. Use the existing
    `collation-v2 run --publish-dir <local-dir> --worklist <hour>` with unchanged
    seam toolchain and serial disk guard. Review complete local manifest
    coverage, SHA-pinned part bytes and seam results, never publish directly

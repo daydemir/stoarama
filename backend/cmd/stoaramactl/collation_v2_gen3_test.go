@@ -46,6 +46,26 @@ func TestGen3ReviewedRoster(t *testing.T) {
 	}
 }
 
+func TestGen3SelectExactReviewedPredecessor(t *testing.T) {
+	roster, err := readGen3Roster("../../../infra/collation-v2/keep20-gen3-predecessors.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const hour = "recovery-keep20pad-20261202__recording-442__date-2026-09-16__hour-09__generation-2"
+	selected, err := selectGen3Target(roster, hour)
+	if err != nil || len(selected) != 1 || selected[0].HourID != hour {
+		t.Fatal("exact reviewed predecessor refused")
+	}
+	for _, bad := range []string{"", "unreviewed", hour + "-extra"} {
+		if got, err := selectGen3Target(roster, bad); err == nil || got != nil {
+			t.Fatal("nonmember or prefix accepted")
+		}
+	}
+	if got, err := selectGen3Target(append(roster, selected[0]), hour); err == nil || got != nil {
+		t.Fatal("duplicate target accepted")
+	}
+}
+
 func TestGen3Supersession(t *testing.T) {
 	ctx := context.Background()
 	pool := joinedPurgeTestPool(t, "gen3")
