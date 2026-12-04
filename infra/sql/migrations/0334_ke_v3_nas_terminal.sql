@@ -50,9 +50,12 @@ BEGIN
  RETURN keys;
 END $$;
 ALTER FUNCTION ke_v3_nas_dependent(text[]) RENAME TO ke_v3_nas_dependent_unbounded;
-CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE sql STABLE AS $$
- SELECT * FROM ke_v3_nas_dependent_unbounded(ke_v3_bounded(keys))
-$$;
+-- plpgsql, so the bound runs once per call: inlined, it would run once per scanned row (Opus r2 S1).
+CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE plpgsql STABLE AS $$
+BEGIN
+ PERFORM ke_v3_bounded(keys);
+ RETURN QUERY SELECT * FROM ke_v3_nas_dependent_unbounded(keys);
+END $$;
 
 -- ke_v3_nas_dependent, labelled: the same branches, one row per (key, reason, source). source_id is the day unit for
 -- day_unit, the held clip for clip_*/output_*, and 0 otherwise. Its key set equals ke_v3_nas_dependent's (tested).
@@ -101,9 +104,11 @@ LANGUAGE sql STABLE AS $$
  ) x(k, why, src)
 $$;
 CREATE FUNCTION ke_v3_nas_reasons(keys text[]) RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint)
-LANGUAGE sql STABLE AS $$
- SELECT * FROM ke_v3_nas_reasons_unbounded(ke_v3_bounded(keys))
-$$;
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+ PERFORM ke_v3_bounded(keys);
+ RETURN QUERY SELECT * FROM ke_v3_nas_reasons_unbounded(keys);
+END $$;
 
 -- Every reason, not the first: owner keep, every NAS branch, every identity check (0333's CASE conditions, each
 -- evaluated on its own). Non-NAS reasons are never waived by any class.

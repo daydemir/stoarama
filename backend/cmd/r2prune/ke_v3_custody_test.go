@@ -429,7 +429,7 @@ func TestKEV3BoundedPostgres(t *testing.T) {
 	for _, q := range []string{
 		`SELECT count(*) FROM ke_v3_nas_dependent($1) WHERE $2::bigint[] IS NOT NULL AND $3::text[] = $4::text[] AND $5::bigint[] IS NOT NULL`,
 		`SELECT count(*) FROM ke_v3_nas_reasons($1) WHERE $2::bigint[] IS NOT NULL AND $3::text[] = $4::text[] AND $5::bigint[] IS NOT NULL`,
-		`SELECT count(*) FROM ke_v3_refusals($1, $2, $3::text[]::date[], $4::text[]::date[]) WHERE $5::bigint[] IS NOT NULL`,
+		`SELECT count(why) FROM ke_v3_refusals($1, $2, $3::text[]::date[], $4::text[]::date[]) WHERE $5::bigint[] IS NOT NULL`,
 		`SELECT count(*) FROM ke_v3_nas_terminal_evidence($1, $2, $3::text[]::date[], $4::text[]::date[], $5)`,
 	} {
 		var n int
@@ -440,5 +440,27 @@ func TestKEV3BoundedPostgres(t *testing.T) {
 		if err := conn.QueryRow(ctx, q, args(keV3RecordMax+1)...).Scan(&n); !errors.As(err, &pe) || pe.Code != "54000" {
 			t.Fatalf("%d keys not refused with 54000: %v\n%s", keV3RecordMax+1, err, q)
 		}
+	}
+	// Nested, as the seal and admit triggers call them (keys a parameter, not a folded constant), each bounded entry
+	// point checks once per call, never once per scanned row (Opus r2 S1): a 50-entry manifest is 50 filtered rows.
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	for _, q := range []string{`SET LOCAL track_functions = 'all'`, `SET LOCAL session_replication_role = replica`, // no parents
+		`INSERT INTO nas_cleanup_plans(account_id,connection_id,label,report_sha256,manifest,plan_sha256) SELECT 1,13,'p-bound',repeat('c',64),
+ jsonb_agg(jsonb_build_object('object_key','managed/m/'||i)),repeat('c',64) FROM generate_series(1,50) i`,
+		`SET LOCAL session_replication_role = origin`,
+		`CREATE FUNCTION pg_temp.kev3_nested(keys text[]) RETURNS bigint LANGUAGE sql STABLE AS
+ 'SELECT (SELECT count(*) FROM ke_v3_nas_dependent(keys)) + (SELECT count(*) FROM ke_v3_nas_reasons(keys))'`} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hits, calls int64
+	if err := tx.QueryRow(ctx, `SELECT pg_temp.kev3_nested($1), pg_stat_get_xact_function_calls('ke_v3_bounded'::regproc)`,
+		[]string{"managed/m/1", "managed/m/2"}).Scan(&hits, &calls); err != nil || hits != 4 || calls != 2 {
+		t.Fatalf("nested bounded calls: %d hits, ke_v3_bounded ran %d times, want 4 and 2 (%v)", hits, calls, err)
 	}
 }
