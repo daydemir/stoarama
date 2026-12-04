@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/api"
 )
@@ -43,19 +46,76 @@ func TestNASKEExactScopeKeepRequiresBothExactReasons(t *testing.T) {
 	}
 }
 
-func TestNASKEExactScopeReportBindsKSnapshot(t *testing.T) {
-	report := api.NASKEExactScopeReport{EligibleDays: 1, EligibleClips: 2, EligibleBytes: 300}
-	one, err := nasKEExactScopeReportSHA(report, []byte("pinned K"))
+func TestNASKEExactScopePreviewBindsExactReviewedFile(t *testing.T) {
+	report := api.NASKEExactScopeReport{}
+	for i := 0; i < nasKEExactScopeDays; i++ {
+		clips := int64(1)
+		bytes := int64(1)
+		if i == 0 {
+			clips = nasKEExactScopeClips - nasKEExactScopeDays + 1
+			bytes = nasKEExactScopeBytes - nasKEExactScopeDays + 1
+			report.EligibleDays, report.EligibleClips, report.EligibleBytes = 1, clips, bytes
+		}
+		d := api.NASKEExactScopeDay{StreamID: 78, Dir: fmt.Sprintf("fixture/%d", i), Date: "2026-10-10", Clips: clips, Bytes: bytes}
+		if i != 0 {
+			d.Refusal = "held"
+		}
+		report.Days = append(report.Days, d)
+	}
+	keep := []byte("pinned K")
+	p := nasKEExactScopePreview{Phase: nasKEExactScopePreviewPhase, RosterSHA: nasKEExactScopeSHA,
+		KeepSHA: nasKESurvivorSHA(keep), CoverSHA: nasKEExactScopeSHA, CoverKeys: nasKEExactScopeKeys,
+		CohortSHA: nasKEExactScopeCohortSHA, LiveProof: nasKEExactScopeProofSHA,
+		Authority:  nasKEExactScopeAuthority{Schema: "0320_nas_ke_raw_survivor.sql", SurvivorSHA: nasKEExactScopeSurvivorSHA, EndpointSHA: nasKEExactScopeSHA},
+		ObservedAt: time.Now(), Report: report}
+	raw, err := json.Marshal(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	two, err := nasKEExactScopeReportSHA(report, []byte("changed K"))
-	if err != nil || one == two {
-		t.Fatalf("dry-run digest did not bind K snapshot: %v", err)
+	digest := nasKESurvivorSHA(raw)
+	if _, err := readNASKEExactScopePreview(raw, digest, keep); err != nil {
+		t.Fatal(err)
 	}
-	report.EligibleClips++
-	three, err := nasKEExactScopeReportSHA(report, []byte("pinned K"))
-	if err != nil || one == three {
-		t.Fatalf("dry-run digest did not bind report: %v", err)
+	if _, err := readNASKEExactScopePreview(raw, digest, []byte("changed K")); err == nil {
+		t.Fatal("changed K accepted")
+	}
+	if _, err := readNASKEExactScopePreview(append(raw, '\n'), digest, keep); err == nil {
+		t.Fatal("changed proof bytes accepted")
+	}
+	p.Report.EligibleBytes++
+	changed, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readNASKEExactScopePreview(changed, nasKESurvivorSHA(changed), keep); err == nil {
+		t.Fatal("invalid accounting accepted")
+	}
+	p.Report.EligibleBytes--
+	p.Phase = "KE_SOURCE_SCOPE_LOADED"
+	changed, err = json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readNASKEExactScopePreview(changed, nasKESurvivorSHA(changed), keep); err == nil {
+		t.Fatal("non-preview accepted")
+	}
+}
+
+func TestNASKEExactScopeCoverDigestBindsEveryIdentity(t *testing.T) {
+	one := nasKESurvivorRow{Key: "joined/a", Size: 100, SHA256: nasKEExactScopeSHA, ETag: "abcdef"}
+	prior, err := nasKEExactScopeCoverSHA([]nasKESurvivorRow{one})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []nasKESurvivorRow{
+		{Key: "joined/b", Size: one.Size, SHA256: one.SHA256, ETag: one.ETag},
+		{Key: one.Key, Size: one.Size + 1, SHA256: one.SHA256, ETag: one.ETag},
+		{Key: one.Key, Size: one.Size, SHA256: nasKEExactScopeCohortSHA, ETag: one.ETag},
+		{Key: one.Key, Size: one.Size, SHA256: one.SHA256, ETag: "different"},
+	} {
+		digest, err := nasKEExactScopeCoverSHA([]nasKESurvivorRow{changed})
+		if err != nil || digest == prior {
+			t.Fatalf("cover digest failed to bind identity: %v", err)
+		}
 	}
 }
