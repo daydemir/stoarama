@@ -672,3 +672,29 @@ and the real client, with a 1.1 s policy query inside the plan lock per item.
 Separate tests cover legacy capability refusal, concurrent leases, first-permit
 replay refusal, 503-before-issuance, lost committed permit responses and replay
 identity binding. No production action was performed.
+
+### Exact 2026-12-03 KE delivery-source scope
+
+Migration 0319 makes no deletion authority by itself. Only the owner's exact
+54,729-clip, 78-day reviewed catalogue roster (digest in the migration) may
+be inserted, once. The 0189 delivery source hold remains immutable and still
+protects the R2/per-file/swap paths. The non-swap KE day predicate waives only
+that hold, and only while the exact catalogue identity, current outside-window
+and Best-14 gates, every attributable delivery contributor and the newest
+registered KE survivor load agrees with the exact reviewed cover identities. The same statement choosing the permit's
+HEAD targets rechecks this proof. An extra unscoped or resized NAS-present clip holds the
+day. For these scoped KE clips alone, the preparer and runner use the same
+KE contributor proof as the server instead of the non-KE GSS prefilter. Existing direct holds, other lane gates, permits and receipts stay.
+
+At a reconciled natural runner boundary, with no deploy/migration or permit
+in flight and the reviewed complete survivor load committed, pin a K snapshot
+built after that load. Run `stoaramactl nas-ke-source-scope load` with the
+exact `--roster`, `--expected-sha256`, `--keep-keys`, and
+`--expected-keep-sha256` and `--dry-run`. It proves all 6,779 keys in K
+(`ke_stitched,k_roster`) and live R2, evaluates the real server check for each
+day without writing a receipt, reports the pilot balance and held days, and
+rolls back. Verify the scope table is empty. Only after the separate owner
+review may `--apply --expected-dry-run-sha256 <reported digest>` repeat it
+and commit; a changed report or K digest refuses. Committing scope is the authority change:
+the normal runner can then admit/enable plans. There is no direct-delete
+command or change to R2 deletion authority.

@@ -442,9 +442,16 @@ def day_stream_rows(w, psql, swap_only=False, no_swaps=False):
     near = ("c.clip_start_at<(SELECT end_at FROM " + window + ")+interval '3 days'"
             " AND c.clip_end_at>(SELECT start_at FROM " + window + ")-interval '3 days'")
     swap_held = 'CASE WHEN ' + near + ' THEN nas_cleanup_day_swap_clip_held(c.id,' + ke + ') ELSE true END'
+    prefix = ''
     held = 'true' if swap_only else 'nas_cleanup_day_clip_held_base(c.id,' + ke + ')'
+    if not swap_only and w['keep_everything']:
+        prefix = """WITH held_ids AS MATERIALIZED (SELECT clip_id FROM nas_cleanup_day_ke_clips_held(ARRAY(
+          SELECT c.id FROM recording_clips c JOIN recordings r ON r.id=c.recording_id
+          WHERE r.account_id=47 AND r.stream_id=""" + str(sid) + """ AND c.display_path<>''))) """
+        held = """(c.id IN (SELECT clip_id FROM held_ids) OR (f.size_bytes IS NOT NULL AND f.size_bytes<>c.size_bytes
+          AND EXISTS(SELECT 1 FROM nas_cleanup_ke_source_scope s WHERE s.clip_id=c.id)))"""
     gss = 'false' if swap_only else 'EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))'
-    facts = query("""SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
+    facts = query(prefix + """SELECT json_build_object('clips',(SELECT coalesce(json_agg(json_build_array(c.display_path,c.clip_start_at,c.clip_end_at,
   """ + held + """,coalesce(f.size_bytes,-1),c.id,
   (SELECT x.client_updated_at FROM nas_inventory_files x WHERE x.connection_id=13 AND x.clip_id=c.id AND x.relative_path=c.display_path),
   """ + gss + """,""" + swap_held + """)),'[]')
@@ -471,6 +478,8 @@ def day_stream_rows(w, psql, swap_only=False, no_swaps=False):
   WHERE u.stream_id=""" + str(sid) + """ AND u.state IN ('pending','permitted','deleted')),
  'held_dirs',(SELECT coalesce(json_agg(DISTINCT regexp_replace(h.relative_path,'/[^/]*$','')),'[]')
   FROM delivery_keep_holds h WHERE h.relative_path<>''),
+ 'ke_source_scope',(SELECT coalesce(json_agg(s.clip_id),'[]') FROM nas_cleanup_ke_source_scope s
+   WHERE s.stream_id=""" + str(sid) + """),
  'keep_gss_loaded',EXISTS(SELECT 1 FROM nas_cleanup_gss_roster_loads),
  'ke_survivors_loaded',EXISTS(SELECT 1 FROM nas_cleanup_ke_survivor_loads),
  'best14_loaded',nas_cleanup_best14_loaded(""" + str(sid) + """),
@@ -639,6 +648,9 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None, swap_only=False):
     # held the same way against the survivor proof.
     gss_held = None if gss_held is None else set(gss_held)
     ke_held = None if ke_held is None else set(ke_held)
+    # The non-KE GSS prefilter never applies to the exact scoped KE clips:
+    # their base and survivor predicates prove every known contributor.
+    scoped = set(facts.get('ke_source_scope') or ()) if ke else set()
     groups, refused = defaultdict(list), set()
     covered = set(facts.get('swap_covered') or ())
     for path, a, b, held, size, cid, seen, gss_live, swap_held in facts['clips']:
@@ -652,7 +664,7 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None, swap_only=False):
         # A live or rollback GSS source is held by the base predicate's own
         # exclusion, so it is held here only while the server's live R2 proof
         # still names it. No proof at all holds every such source.
-        if gss_live and (gss_held is None or cid in gss_held):
+        if cid not in scoped and gss_live and (gss_held is None or cid in gss_held):
             held = True
         # Only a Keep Everything unit needs a survivor: a non-KE day outside keep
         # 20 and Best-14 leaves without one (owner, 2026-11-27).
@@ -677,6 +689,7 @@ def day_units(w, folders, facts, gss_held=None, ke_held=None, swap_only=False):
     eligible = [((directory, date), clips) for (directory, date), clips in sorted(groups.items(), key=lambda g: (g[0][1], g[0][0]))
                 if not (directory in refused or directory in held_dirs or (directory, date.isoformat()) in claimed
                         or not any(c[3] >= 0 for c in clips) or not day_outside(zone, start, end, date) or not day_outside_best14(date, best14)
+                        or (any(c[4] in scoped for c in clips) and any(c[3] >= 0 and c[4] not in scoped for c in clips))
                         or any(held or not (b > a) or (a < end and b > start) for a, b, held, *_ in clips))]
     # Collated delivery days (non-KE: no copy needed; KE: the server proves the
     # exact live R2 object per output). Only outputs the NAS acknowledged at
@@ -840,7 +853,8 @@ def day_main(a, policy):
         facts = day_stream_rows(policy[sid], a.psql, a.swap_only, a.no_swaps)
         # A live or rollback GSS source is held by SQL; the server's own live R2 HEAD proof is the only
         # authority that releases it, so the preparer asks before it plans. A pre-filter failure holds.
-        gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7] and not c[3]])
+        scoped = set(facts.get('ke_source_scope') or ()) if ke else set()
+        gss_held = day_gss_held(a.api, [c[5] for c in facts.get('clips') or () if len(c) > 7 and c[7] and not c[3] and c[5] not in scoped])
         # A Keep Everything clip's survivor is the stitched output its lineage
         # names; the server alone proves it live, so the preparer asks read-only
         # too. No proof at all holds every clip.

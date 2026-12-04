@@ -89,9 +89,9 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	if len(clips) == 0 {
 		return nil, nil
 	}
-	rows, err := q.Query(ctx, `SELECT c.clip,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256
- FROM unnest($1::bigint[]) c(clip) CROSS JOIN LATERAL nas_cleanup_ke_survivor_cover(c.clip) s
- ORDER BY c.clip,s.object_key`, clips)
+	rows, err := q.Query(ctx, `SELECT clip_id,output_id,object_key,size_bytes,etag,sha256
+ FROM nas_cleanup_ke_survivor_covers($1::bigint[])
+ ORDER BY clip_id,object_key`, clips)
 	if err != nil {
 		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 	}

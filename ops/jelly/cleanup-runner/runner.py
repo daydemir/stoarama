@@ -1979,12 +1979,12 @@ class Runner:
         units = """WITH u AS (SELECT x->>'dir' dir,(x->>'d')::date d,(x->>'sid')::bigint sid,x->>'tz' tz,
             (x->>'ws')::timestamptz ws,(x->>'we')::timestamptz we,x->'names' names,(x->>'ke')::boolean ke,(x->>'swap')::boolean swap
           FROM jsonb_array_elements(convert_from(decode('""" + encoded + """','base64'),'UTF8')::jsonb) x),
-          c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap FROM u
+          c AS (SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap,u.ke FROM u
             JOIN recordings r ON r.account_id=47 AND r.stream_id=u.sid JOIN recording_clips c ON c.recording_id=r.id
             WHERE NOT u.swap AND c.clip_start_at>=u.d::timestamp AT TIME ZONE u.tz AND c.clip_start_at<(u.d+1)::timestamp AT TIME ZONE u.tz
               AND left(c.display_path,length(u.dir)+1)=u.dir||'/' AND strpos(substr(c.display_path,length(u.dir)+2),'/')=0
             UNION ALL
-            SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap FROM u
+            SELECT u.dir,u.d,c.id,(c.clip_start_at<u.we AND c.clip_end_at>u.ws) inside,u.swap,u.ke FROM u
             CROSS JOIN LATERAL jsonb_array_elements(u.names) n
             JOIN recording_clips c ON c.display_path=u.dir||'/'||(n->>'name')
             JOIN recordings r ON r.id=c.recording_id AND r.account_id=47 AND r.stream_id=u.sid
@@ -1994,6 +1994,8 @@ class Runner:
         # mismatch, one whose catalogued and present NAS inventory sha256 differ; hashless, none with both.
         catalog = self.query(units + """,
           cov AS (SELECT DISTINCT v.clip_id FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap)) v),
+          ke_held AS MATERIALIZED (SELECT clip_id FROM nas_cleanup_day_ke_clips_held(ARRAY(SELECT DISTINCT c.id FROM c WHERE c.ke AND NOT c.swap))),
+          ke_covered AS MATERIALIZED (SELECT DISTINCT clip_id FROM nas_cleanup_ke_survivor_covers(ARRAY(SELECT DISTINCT c.id FROM c))),
           o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
               (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
                 OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
@@ -2009,8 +2011,21 @@ class Runner:
             FROM n LEFT JOIN k ON k.dir=n.dir AND k.d=n.d AND k.name=n.name GROUP BY n.dir,n.d,n.name)
           SELECT coalesce(json_agg(json_build_object('relative_dir',u.dir,'local_date',u.d::text,
             'held',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND CASE WHEN c.swap
-              THEN nas_cleanup_day_swap_clip_held(c.id,u.ke) ELSE nas_cleanup_day_clip_held_base(c.id,u.ke) END)
-              +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.held),
+              THEN nas_cleanup_day_swap_clip_held(c.id,u.ke)
+              WHEN u.ke THEN c.id IN (SELECT clip_id FROM ke_held)
+              ELSE nas_cleanup_day_clip_held_base(c.id,false) END)
+              +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.held)
+              +CASE WHEN u.ke AND NOT u.swap AND NOT nas_cleanup_ke_source_scope_day_ok(
+                ARRAY(SELECT c.id FROM c WHERE c.dir=u.dir AND c.d=u.d),
+                ARRAY(SELECT c.id FROM c JOIN nas_inventory_files f ON f.clip_id=c.id AND f.connection_id=13
+                  JOIN recording_clips rc ON rc.id=c.id
+                  WHERE c.dir=u.dir AND c.d=u.d AND f.state='present' AND f.relative_path=rc.display_path
+                    AND NOT nas_cleanup_day_receipted_absent(13,rc.display_path,f.size_bytes,f.verified_at)))
+                THEN 1 ELSE 0 END
+              +(SELECT count(*) FROM c JOIN nas_cleanup_ke_source_scope s ON s.clip_id=c.id
+                JOIN nas_inventory_files f ON f.clip_id=c.id AND f.connection_id=13 AND f.relative_path=s.relative_path
+                WHERE u.ke AND NOT u.swap AND c.dir=u.dir AND c.d=u.d AND f.state='present' AND f.size_bytes<>s.size_bytes
+                  AND NOT nas_cleanup_day_receipted_absent(13,s.relative_path,f.size_bytes,f.verified_at)),
             'overlap',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d AND c.inside)
               +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.inside),
             'dir_held',nas_cleanup_day_dir_held(u.dir,u.ke),
@@ -2021,7 +2036,7 @@ class Runner:
             'mismatch',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND s.mismatch),
             'hashless',(SELECT count(*) FROM s WHERE s.dir=u.dir AND s.d=u.d AND NOT s.hashed),
             'ke_covered',(SELECT count(*) FROM c WHERE c.dir=u.dir AND c.d=u.d
-              AND EXISTS(SELECT 1 FROM nas_cleanup_ke_survivor_cover(c.id))),
+              AND c.id IN (SELECT clip_id FROM ke_covered)),
             'best14',nas_cleanup_best14_day(u.sid,u.d),
             'gss',(SELECT count(*) FROM c JOIN nas_cleanup_gss_source_holds h ON h.clip_id=c.id
               WHERE c.dir=u.dir AND c.d=u.d))),'[]') FROM u""", 'day catalog query')
@@ -2030,7 +2045,8 @@ class Runner:
         # server's admission, enable and permit checks stay the authority.
         live = self.query(units + """
           SELECT coalesce(json_agg(json_build_array(c.dir,c.d::text,c.id)),'[]') FROM c
-          WHERE NOT c.swap AND EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))""", 'day GSS source query') or []
+          WHERE NOT c.swap AND NOT (c.ke AND EXISTS(SELECT 1 FROM nas_cleanup_ke_source_scope s WHERE s.clip_id=c.id))
+          AND EXISTS(SELECT 1 FROM nas_cleanup_day_gss_live(c.id))""", 'day GSS source query') or []
         gss_held = self.day_gss_held([clip for _dir, _day, clip in live])
         gss_by_day = defaultdict(set)
         for directory, day, clip in live:

@@ -2151,6 +2151,21 @@ class DayVerifyTests(unittest.TestCase):
             self.assertTrue(j.day_inventories(plan))
         write.assert_not_called()
 
+    def test_exact_ke_scope_prefilter_keeps_the_authority_checks(self):
+        j = self.job
+        plan, _ = day_fixture(self.d(2026, 10, 10), folder=SEOUL)
+        sql = []
+        with patch.object(j, 'query', side_effect=lambda q, step='': sql.append(q) or []), \
+                patch.object(j, 'ke_name_copies', return_value='n AS (SELECT 1),k AS (SELECT 1),s AS (SELECT 1)'):
+            j.day_catalog(plan)
+        self.assertIn('nas_cleanup_day_ke_clips_held(ARRAY(SELECT DISTINCT c.id FROM c WHERE c.ke AND NOT c.swap))', sql[0])
+        self.assertIn('nas_cleanup_day_clip_held_base(c.id,false)', sql[0])
+        self.assertIn('u.ke AND NOT u.swap AND NOT nas_cleanup_ke_source_scope_day_ok(', sql[0])
+        self.assertIn('f.size_bytes<>s.size_bytes', sql[0])
+        self.assertIn('NOT (c.ke AND EXISTS(SELECT 1 FROM nas_cleanup_ke_source_scope s WHERE s.clip_id=c.id))', sql[1])
+        self.assertIn('nas_cleanup_day_gss_live(c.id)', sql[1])
+        self.assertIn("f.state='present'", sql[2])
+
     def test_gss_source_hold_and_delivery_holds_stop(self):
         for change in ({'held': 1}, {'overlap': 1}, {'dir_held': True}, {'gss': 1}):
             plan, catalog = day_fixture(self.d(2026, 10, 8), folder=TOKYO)
