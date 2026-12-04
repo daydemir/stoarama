@@ -13,9 +13,10 @@
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
 //	r2prune retire --basis outside-keep --list L --expected-sha256 E ...   (retire.go)
-//	r2prune retire --basis v3-custody --gate G --run-id R --walker-sha256 W ... (ke_v3.go)
-//	r2prune ke-v3-record --gate G --ke-manifest M --ke-manifest-sha256 S --walker-sha256 W \
-//	               --copied-done D... --copier-ledger L... [--apply]   (ke_v3.go)
+//	r2prune retire --basis v3-custody --gate G --run-id R --walker-sha256 W --copier-root C ... (ke_v3_wire.go)
+//	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S \
+//	               --fresh-listing F --copier-root C --keep K... --served V --out O [--apply]   (ke_v3_record.go)
+//	r2prune ke-v3-reconcile --out O [--apply]   (HEAD only; records exact-404 attempted keys absent)
 //
 // The plan inputs come from the read-only queries in sql/ (identities per
 // stream, closure per 20-day window, protect sets) plus the controller's
@@ -105,7 +106,7 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
-const usage = "usage: r2prune list|plan|delete|retire|ke-v3-record [flags]"
+const usage = "usage: r2prune list|plan|delete|retire|ke-v3-record|ke-v3-reconcile [flags]"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -124,6 +125,8 @@ func main() {
 		err = runRetire(ctx, os.Args[2:])
 	case "ke-v3-record":
 		err = runKEV3Record(ctx, os.Args[2:])
+	case "ke-v3-reconcile":
+		err = runKEV3Reconcile(ctx, os.Args[2:])
 	default:
 		err = errors.New(usage)
 	}

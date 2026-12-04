@@ -80,3 +80,24 @@ verify('multipart etag', 'a/b/x.mp4\t3\t' + 'a' * 32 + '-2\n', line(), False, ra
 for bad in ('/abs', 'a/./b', 'a//b', 'a/../b', 'a/\x01', 'a/\u2028b', 'a/\x85b'):
     verify('unsafe ' + repr(bad), bad + '\t1\t' + 'a' * 32 + '\n', line(), False, raises='unsafe key')
 walker_tests()
+
+def finalize_tests():
+    """The copier's Durham finalizer: a complete part becomes the file, an existing file is never replaced."""
+    import v3copy
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, 'a').mkdir()
+        Path(d, 'a/new.mp4.v3part').write_bytes(b'abc')
+        Path(d, 'a/sealed.mp4').write_bytes(b'old'); Path(d, 'a/sealed.mp4.v3part').write_bytes(b'new')
+        Path(d, 'a/short.mp4.v3part').write_bytes(b'ab')
+        Path(d, 'a/link.mp4.v3part').symlink_to(Path(d, 'a/sealed.mp4'))
+        rows = [('a/new.mp4', 3), ('a/sealed.mp4', 3), ('a/short.mp4', 3), ('a/gone.mp4', 3), ('a/link.mp4', 3)]
+        out = subprocess.run([sys.executable, '-c', v3copy.FINALIZE], cwd=d, check=True, capture_output=True,
+                             input=b''.join(('%s\t%d' % r).encode() + b'\0' for r in rows)).stdout
+        assert json.loads(out) == {'linked': 1, 'existed': 1, 'wrong_size': 2, 'missing': 1}, out
+        assert Path(d, 'a/new.mp4').read_bytes() == b'abc' and Path(d, 'a/sealed.mp4').read_bytes() == b'old'
+        assert not Path(d, 'a/short.mp4').exists() and not Path(d, 'a/link.mp4').exists()
+        assert sorted(p.name for p in Path(d, 'a').iterdir()) == ['new.mp4', 'sealed.mp4'], 'parts left behind'
+        assert v3copy.bad_key('a/x.mp4.v3part') == 'part_suffix'
+    print('ok finalize')
+
+finalize_tests()

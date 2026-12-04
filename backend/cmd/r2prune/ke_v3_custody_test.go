@@ -85,6 +85,9 @@ func keV3Schema(t *testing.T) (context.Context, *pgx.ConnConfig, func(string, ..
 	clip(80, "managed/k/nonke.mp4", "2026-10-01T14:00:00Z", "S8/October/01/n.mp4")
 	clip(90, "managed/k/nowin.mp4", "2026-10-01T14:00:00Z", "S9/October/01/w.mp4")
 	clip(70, "managed/k/nas.mp4", "2026-10-03T14:00:00Z", "S7/October/03/nas.mp4")
+	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/flat.mp4',10,'2026-10-05T14:00:00Z',
+ '2026-10-05T14:00:00Z','2026-10-05T14:00:00Z','S7/October/05/flat.mp4')`) // an empty interval proves no day
 	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state)
  VALUES (1,1,7,'S7/October/03','2026-10-03',1,10,'retired')`)
 	return ctx, cfg.ConnConfig, exec
@@ -109,7 +112,11 @@ func keV3Record(ctx context.Context, conn *pgx.Conn, members []keV3Member, mutat
 	if mutate != nil {
 		mutate(&rec)
 	}
-	return recordKEV3Receipt(ctx, conn, rec)
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return recordKEV3Receipt(ctx, tx, rec) })
+}
+
+func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, total int64, seal string) error {
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return insertKEV3Receipt(ctx, tx, rec, keys, total, seal) })
 }
 
 func TestKEV3CustodyPostgres(t *testing.T) {
@@ -141,6 +148,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		{keV3Member{"managed/k/none.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "no_identity"},
 		{keV3Member{"managed/k/b.mp4", 10, etag, 7, "2026-10-01", "2026-10-01"}, "identity_changed"},
 		{keV3Member{"managed/k/b.mp4", 10, etag, 8, "2026-10-02", "2026-10-02"}, "identity_changed"},
+		{keV3Member{"managed/k/flat.mp4", 10, etag, 7, "2026-10-05", "2026-10-05"}, "bad_interval"},
 	} {
 		wantErr(c.m.key, keV3Record(ctx, conn, []keV3Member{c.m}, nil), c.want)
 	}
@@ -152,11 +160,26 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	base := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
 		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
 		ReceiptSHA: strings.Repeat("5", 64), VerifiedAt: time.Now(), Members: one}
-	wantErr("count", insertKEV3Receipt(ctx, conn, base, 2, 10, keV3MembersSHA(one)), "sealed")
-	wantErr("bytes", insertKEV3Receipt(ctx, conn, base, 1, 11, keV3MembersSHA(one)), "sealed")
+	wantErr("count", keV3Insert(ctx, conn, base, 2, 10, keV3MembersSHA(one)), "seals their receipt")
+	wantErr("bytes", keV3Insert(ctx, conn, base, 1, 11, keV3MembersSHA(one)), "seals their receipt")
 	other := []keV3Custody{one[0]}
 	other[0].ETag = strings.Repeat("b", 32)
-	wantErr("hash", insertKEV3Receipt(ctx, conn, base, 1, 10, keV3MembersSHA(other)), "sealed")
+	wantErr("hash", keV3Insert(ctx, conn, base, 1, 10, keV3MembersSHA(other)), "seals their receipt")
+	empty := base
+	empty.Members = nil
+	wantErr("no members", keV3Insert(ctx, conn, empty, 1, 10, keV3MembersSHA(one)), "sealed count")
+	// Checking the seal early cannot open the receipt to a second statement in the same transaction.
+	wantErr("extended", pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := recordKEV3Receipt(ctx, tx, base); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SET CONSTRAINTS ke_v3_receipt_seal IMMEDIATE"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
+ SELECT id,'managed/k/b.mp4',10,$1,'managed/k/b.mp4'::bytea,7,'2026-10-02','2026-10-02' FROM ke_v3_receipts`, etag)
+		return err
+	}), "seals their receipt")
 	if err := keV3Record(ctx, conn, []keV3Member{a, eve}, nil); err != nil {
 		t.Fatal("eligible keys (one a timezone boundary) refused:", err)
 	}
@@ -167,7 +190,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	// A member cannot join a sealed receipt later.
 	_, err = conn.Exec(ctx, `INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
  VALUES ($1,'managed/k/b.mp4',10,$2,'managed/k/b.mp4'::bytea,7,'2026-10-02','2026-10-02')`, receipt, etag)
-	wantErr("late member", err, "recorded with their receipt")
+	wantErr("late member", err, "seals their receipt")
 	for _, q := range []string{"UPDATE ke_v3_custody SET size_bytes=11", "DELETE FROM ke_v3_custody", "TRUNCATE ke_v3_custody CASCADE",
 		"UPDATE ke_v3_receipts SET keys=3", "DELETE FROM ke_v3_receipts"} {
 		_, err := conn.Exec(ctx, q)
@@ -182,7 +205,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(context.Background())
-		_, err = tx.Exec(ctx, "SELECT ke_v3_retire_admit($1,$2,$3)", key, r, g)
+		_, err = tx.Exec(ctx, "SELECT ke_v3_retire_admit($1,$2,$3)", []string{key}, r, g)
 		return err
 	}
 	wantErr("no attempt", admit(a.key, run, gate), "no attempt")
@@ -251,6 +274,11 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
 	tx.Rollback(context.Background())
 	wantErr("second NAS", err, "only NAS connection 13")
+	exec(`DELETE FROM connections`)
+	tx, _ = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
+	tx.Rollback(context.Background())
+	wantErr("no NAS connection", err, "must exist")
 	tx, _ = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	_, err = tx.Exec(ctx, "SELECT ke_v3_wire_locks($1)", []string{a.key})
 	tx.Rollback(context.Background())

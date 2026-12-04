@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	"encoding/xml"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
@@ -91,28 +91,9 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	t.Setenv("R2_ACCESS_KEY_ID", "k")
 	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
 	t.Setenv("R2_BUCKET", "stoarama")
-	t.Setenv("PGHOST", cfg.Host)
-	t.Setenv("PGPORT", strconv.Itoa(int(cfg.Port)))
-	t.Setenv("PGDATABASE", cfg.Database)
-	t.Setenv("PGUSER", cfg.User)
-	t.Setenv("PGPASSWORD", cfg.Password)
-	t.Setenv("PGSSLMODE", "disable")
-	t.Setenv("PGOPTIONS", "-c search_path="+cfg.RuntimeParams["search_path"])
+	keV3PGEnv(t, cfg)
 	endpoint := r2.EndpointSHA256(srv.URL)
-
-	// The #797 fence, drained, for this endpoint, and the closed reviewed repair scope.
-	for _, table := range []string{"repair_recovery_scope", "repair_recovery_closed", "r2_retirement_writer_fences"} {
-		exec("ALTER TABLE " + table + " DISABLE TRIGGER ALL")
-	}
-	sha := strings.Repeat("a", 64)
-	exec(`INSERT INTO repair_recovery_scope(clip_id,bucket,endpoint_sha256,original_key,original_size,original_sha256,
- repaired_key,repaired_size,repaired_sha256,kind)
- SELECT i,'stoarama',$1,'raw/'||i,1,$2,'repaired/raw/'||i,1,$2,'historical_restore' FROM generate_series(1,$3::int) i`,
-		endpoint, sha, repairScopeCount)
-	exec("INSERT INTO repair_recovery_closed DEFAULT VALUES")
-	exec(`INSERT INTO r2_retirement_writer_fences(bucket,endpoint_sha256,activated_at,drain_not_before)
- VALUES('stoarama',$1,now()-interval '9 days',now()-interval '2 days')`, endpoint)
-
+	keV3Fence(exec, endpoint)
 	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
  clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/c.mp4',10,'2026-10-04T14:00:00Z',
  '2026-10-04T14:00:00Z','2026-10-04T14:01:00Z','S7/October/04/c.mp4')`)
@@ -126,7 +107,10 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background())
-	if err := keV3Record(ctx, conn, members, func(r *keV3Receipt) { r.EndpointSHA = endpoint }); err != nil {
+	recorded, recordedAt := strings.Repeat("5", 64), time.Now().Add(-time.Hour)
+	if err := keV3Record(ctx, conn, members, func(r *keV3Receipt) {
+		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt = endpoint, recorded, recordedAt
+	}); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]keV3Custody{}
@@ -142,25 +126,28 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	live.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
-	gate, list := strings.Repeat("6", 64), strings.Repeat("7", 64)
+	fresh := keV3Gate{ReceiptSHA: strings.Repeat("6", 64), VerifiedAt: time.Now()}
+	list := strings.Repeat("7", 64)
+	runWith := func(gate keV3Gate, id string, keys ...string) ([]string, map[string]string, error) {
+		return keV3Store{store: live, want: want, gate: gate, maxAge: keV3GateMaxAge, run: id, list: list}.DeleteObjects(ctx, keys)
+	}
 	run := func(id string, keys ...string) ([]string, map[string]string, error) {
-		return keV3Store{store: live, want: want, run: id, list: list, gate: gate}.DeleteObjects(ctx, keys)
+		return runWith(fresh, id, keys...)
 	}
-	attempts := func(key string) (n int) {
+	count := func(q, key string) (n int) {
 		t.Helper()
-		if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts a JOIN ke_v3_custody c ON c.id=a.custody_id
- WHERE c.object_key=$1`, key).Scan(&n); err != nil {
+		if err := conn.QueryRow(ctx, q, key).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
-	absent := func(key string) (n int) {
-		t.Helper()
-		if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id=x.attempt_id
- JOIN ke_v3_custody c ON c.id=a.custody_id WHERE c.object_key=$1`, key).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
+	attempts := func(key string) int {
+		return count(`SELECT count(*) FROM ke_v3_retire_attempts a JOIN ke_v3_custody c ON c.id=a.custody_id
+ WHERE c.object_key=$1`, key)
+	}
+	absent := func(key string) int {
+		return count(`SELECT count(*) FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id=x.attempt_id
+ JOIN ke_v3_custody c ON c.id=a.custody_id WHERE c.object_key=$1`, key)
 	}
 	wantErr := func(name string, err error, want string) {
 		t.Helper()
@@ -183,21 +170,30 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
 		t.Fatal(err)
 	}
-	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
-		t.Fatal("a refused admission wrote an attempt or sent a DELETE")
-	}
 
-	// The live HEAD under the locks: a rewritten object, or one carrying a version id, is never sent. The attempt
-	// stays, so the key is held for good, and a second run refuses it before any attempt.
+	// The gate must be within its age, and newer than the receipt that recorded the custody.
+	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: time.Now().Add(-25 * time.Hour)}, "run-stale", "managed/k/c.mp4")
+	wantErr("stale gate", err, "is not within")
+	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: time.Now().Add(time.Hour)}, "run-future", "managed/k/c.mp4")
+	wantErr("future gate", err, "is not within")
+	_, _, err = runWith(keV3Gate{ReceiptSHA: recorded, VerifiedAt: time.Now()}, "run-reused", "managed/k/c.mp4")
+	wantErr("record gate reused", err, "gate_not_newer_than_custody")
+	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: recordedAt.Add(-time.Minute)}, "run-older", "managed/k/c.mp4")
+	wantErr("gate older than custody", err, "gate_not_newer_than_custody")
+
+	// The exact HEAD comes before the attempt: a rewritten object, or one carrying a version id, burns no key.
 	_, _, err = run("run-0001", "managed/k/a.mp4")
 	wantErr("etag", err, "not its V3 custody object")
 	_, _, err = run("run-0001b", "managed/k/b.mp4")
 	wantErr("version", err, "not its V3 custody object")
-	if fake.deletes != 0 || attempts("managed/k/a.mp4") != 1 || absent("managed/k/a.mp4") != 0 {
-		t.Fatal("a mismatched HEAD sent a DELETE or lost its attempt")
+	for _, k := range []string{"managed/k/a.mp4", "managed/k/b.mp4", "managed/k/c.mp4"} {
+		if attempts(k) != 0 {
+			t.Fatalf("a refused admission wrote an attempt for %s", k)
+		}
 	}
-	_, _, err = run("run-0002", "managed/k/a.mp4")
-	wantErr("retry", err, "attempted_before")
+	if fake.deletes != 0 {
+		t.Fatal("a refused admission sent a DELETE")
+	}
 
 	// The happy path: the attempt is committed before the wire, and only the exact 404 readback records absence.
 	fake.onDelete = func(keys []string) {
@@ -210,6 +206,9 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	if err != nil || len(deleted) != 1 || len(failed) != 0 || absent("managed/k/eve.mp4") != 1 {
 		t.Fatalf("exact custody key not retired: %v %v %v", deleted, failed, err)
 	}
+	fake.objects["managed/k/eve.mp4"] = keV3FakeObject{size: 10, etag: etag} // even if it came back, never twice
+	_, _, err = run("run-0005", "managed/k/eve.mp4")
+	wantErr("retry", err, "attempted_before")
 
 	// A readback that is not an exact 404 leaves the key held and reported, never absent.
 	fake.onDelete = func(keys []string) { fake.status["managed/k/c.mp4"] = http.StatusInternalServerError }
@@ -218,8 +217,8 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatalf("non-404 readback was not held: %v %v %v", deleted, failed, err)
 	}
 	unresolved, err := keV3Unresolved(ctx, conn)
-	if err != nil || fmt.Sprint(unresolved) != "[managed/k/a.mp4 managed/k/b.mp4 managed/k/c.mp4]" {
-		t.Fatalf("unresolved attempts %v %v", unresolved, err)
+	if err != nil || len(unresolved) != 1 || !strings.HasPrefix(unresolved[0], "managed/k/c.mp4\trun-0004\t") {
+		t.Fatalf("unresolved attempts %q %v", unresolved, err)
 	}
 	if fake.deletes != 2 {
 		t.Fatalf("want exactly two DELETEs, got %d", fake.deletes)

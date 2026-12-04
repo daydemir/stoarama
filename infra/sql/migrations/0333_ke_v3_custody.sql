@@ -12,7 +12,8 @@
 -- `retire --basis v3-custody` runs inside its wire transaction:
 --  * ke_v3_receipts / ke_v3_custody: a sealed v3verify --md5 receipt (V3 MD5 = the single-part R2 ETag) and its
 --    exact members, each with the catalog identity it was recorded under;
---  * ke_v3_refusal: why a key may not leave now, re-evaluated live (identity, KE window, live keep-20, NAS);
+--  * ke_v3_refusals: why each key of a batch may not leave now, re-evaluated live (identity, KE window, live
+--    keep-20, NAS), set-based so a batch costs one pass over each NAS table;
 --  * ke_v3_retire_attempts / ke_v3_retire_absent: at most one send per key ever, and its exact-404 readback.
 -- No row here deletes anything; r2prune remains the only DELETE path.
 SET LOCAL lock_timeout = '5s';
@@ -81,7 +82,7 @@ BEGIN
 END $$;
 
 -- The seal: a receipt's members are exactly the verified set. v3verify writes the same lines
--- (key, size, etag, NFD path hex), sorted bytewise. Checked once per receipt at commit.
+-- (key, size, etag, NFD path hex), sorted bytewise.
 CREATE FUNCTION ke_v3_receipt_sealed(r bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT coalesce((SELECT x.keys = count(c.id) AND x.bytes = coalesce(sum(c.size_bytes), 0)
    AND x.members_sha256 = encode(sha256(convert_to(coalesce(string_agg(c.object_key || E'\t' || c.size_bytes || E'\t' ||
@@ -89,6 +90,7 @@ CREATE FUNCTION ke_v3_receipt_sealed(r bigint) RETURNS boolean LANGUAGE sql STAB
   FROM ke_v3_receipts x LEFT JOIN ke_v3_custody c ON c.receipt_id = x.id WHERE x.id = r
   GROUP BY x.id, x.keys, x.bytes, x.members_sha256), false)
 $$;
+-- A receipt with no members fails at commit.
 CREATE FUNCTION ke_v3_check_seal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NOT ke_v3_receipt_sealed(NEW.id) THEN
@@ -100,96 +102,112 @@ CREATE CONSTRAINT TRIGGER ke_v3_receipt_seal AFTER INSERT ON ke_v3_receipts
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ke_v3_check_seal();
 ALTER TABLE ke_v3_receipts ENABLE ALWAYS TRIGGER ke_v3_receipt_seal;
 
--- Every catalog row naming the key, with its stream and local days in the stream's keep-20 window timezone
--- (the same three sources the offline classifier reads). A row with no stream or no window yields NULL days.
-CREATE FUNCTION ke_v3_key_days(k text) RETURNS TABLE (stream_id bigint, first_day date, last_day date, keep_everything boolean)
+-- Every catalog row naming each key, with its stream and local days in the stream's keep-20 window timezone (the
+-- same three sources the offline classifier reads). Days are NULL when the stream has no window row or the row's
+-- interval is missing or not increasing; keep_everything is NULL when there is no window row.
+CREATE FUNCTION ke_v3_key_days(keys text[]) RETURNS TABLE (k text, stream_id bigint, first_day date, last_day date, keep_everything boolean)
 LANGUAGE sql STABLE AS $$
- SELECT i.s, (i.a AT TIME ZONE w.timezone)::date, (greatest(i.a, i.b - interval '1 microsecond') AT TIME ZONE w.timezone)::date,
+ SELECT i.k, i.s,
+  CASE WHEN i.a IS NOT NULL AND i.b > i.a THEN (i.a AT TIME ZONE w.timezone)::date END,
+  CASE WHEN i.a IS NOT NULL AND i.b > i.a THEN ((i.b - interval '1 microsecond') AT TIME ZONE w.timezone)::date END,
   w.keep_everything
  FROM (
-  SELECT r.stream_id, c.clip_start_at, c.clip_end_at FROM recording_clips c JOIN recordings r ON r.id = c.recording_id
-   WHERE c.bucket = 'stoarama' AND c.object_key = k
+  SELECT c.object_key, r.stream_id, c.clip_start_at, c.clip_end_at FROM recording_clips c JOIN recordings r ON r.id = c.recording_id
+   WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
   UNION ALL
-  SELECT r.stream_id, o.start_at, o.end_at FROM recording_collation_outputs o
+  SELECT o.object_key, r.stream_id, o.start_at, o.end_at FROM recording_collation_outputs o
    JOIN recording_collation_hours h ON h.id = o.collation_hour_id JOIN recordings r ON r.id = h.recording_id
-   WHERE o.object_key = k
+   WHERE o.object_key = ANY(keys)
   UNION ALL
-  SELECT r.stream_id, (sd.local_date::timestamp AT TIME ZONE w2.timezone), ((sd.local_date + 1)::timestamp AT TIME ZONE w2.timezone)
+  SELECT a.object_key, r.stream_id, (sd.local_date::timestamp AT TIME ZONE w2.timezone), ((sd.local_date + 1)::timestamp AT TIME ZONE w2.timezone)
    FROM recording_joined_artifacts a JOIN recording_joined_stream_days sd ON sd.id = a.stream_day_id
    JOIN recordings r ON r.id = sd.recording_id LEFT JOIN nas_media_keep20_effective_windows w2 ON w2.stream_id = r.stream_id
-   WHERE a.object_key = k
- ) i(s, a, b) LEFT JOIN nas_media_keep20_effective_windows w ON w.stream_id = i.s
+   WHERE a.object_key = ANY(keys)
+ ) i(k, s, a, b) LEFT JOIN nas_media_keep20_effective_windows w ON w.stream_id = i.s
 $$;
 
--- Anything on the NAS that names the key, in any state, load or date: a conservative superset of every route by
--- which a NAS deletion could rely on this R2 object. An unknown dependency is a dependency.
-CREATE FUNCTION ke_v3_nas_dependent(k text) RETURNS boolean LANGUAGE sql STABLE AS $$
- SELECT EXISTS(SELECT 1 FROM storage_survivor_reservations s WHERE s.store = 'r2' AND s.bucket = 'stoarama' AND s.location = k)
-  OR EXISTS(SELECT 1 FROM nas_cleanup_ke_survivors x WHERE x.object_key = k)
-  OR EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts x WHERE x.object_key = k)
-  OR EXISTS(SELECT 1 FROM nas_cleanup_items i LEFT JOIN nas_cleanup_plans p ON p.id = i.plan_id
-   WHERE coalesce(i.item, p.manifest -> (i.ordinal - 1)) ->> 'object_key' = k)
-  OR EXISTS(SELECT 1 FROM recording_collation_outputs o JOIN nas_cleanup_day_units u
-   ON u.relative_dir = 'joined/' || regexp_replace(o.nas_relative_path, '/[^/]*$', '') WHERE o.object_key = k)
-  OR EXISTS(SELECT 1 FROM recording_clips c JOIN recordings r ON r.id = c.recording_id JOIN nas_cleanup_day_units u
+-- The keys anything on the NAS names, in any state, load or date: a conservative superset of every route by which
+-- a NAS deletion could rely on the R2 object. An unknown dependency is a dependency. Set-based: one pass per batch.
+CREATE FUNCTION ke_v3_nas_dependent(keys text[]) RETURNS TABLE (k text) LANGUAGE sql STABLE AS $$
+ SELECT s.location FROM storage_survivor_reservations s WHERE s.store = 'r2' AND s.bucket = 'stoarama' AND s.location = ANY(keys)
+ UNION SELECT x.object_key FROM nas_cleanup_ke_survivors x WHERE x.object_key = ANY(keys)
+ UNION SELECT x.object_key FROM nas_cleanup_ke_receipts x WHERE x.object_key = ANY(keys)
+ UNION SELECT x.object_key FROM nas_cleanup_day_gss_receipts x WHERE x.object_key = ANY(keys)
+ UNION SELECT x.object_key FROM nas_r2_served_copy_sources x WHERE x.bucket = 'stoarama' AND x.object_key = ANY(keys)
+ UNION SELECT coalesce(i.item, p.manifest -> (i.ordinal - 1)) ->> 'object_key' FROM nas_cleanup_items i
+   LEFT JOIN nas_cleanup_plans p ON p.id = i.plan_id WHERE coalesce(i.item, p.manifest -> (i.ordinal - 1)) ->> 'object_key' = ANY(keys)
+ UNION SELECT o.object_key FROM recording_collation_outputs o JOIN nas_cleanup_day_units u
+   ON u.relative_dir = 'joined/' || regexp_replace(o.nas_relative_path, '/[^/]*$', '') WHERE o.object_key = ANY(keys)
+ UNION SELECT c.object_key FROM recording_clips c JOIN recordings r ON r.id = c.recording_id JOIN nas_cleanup_day_units u
    ON u.stream_id = r.stream_id AND u.relative_dir = regexp_replace(c.display_path, '/[^/]*$', '')
-   WHERE c.bucket = 'stoarama' AND c.object_key = k)
+   WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
+ UNION SELECT c.object_key FROM recording_clips c WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
+   AND (EXISTS(SELECT 1 FROM nas_cleanup_ke_source_scope x WHERE x.clip_id = c.id)
+    OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds x WHERE x.clip_id = c.id))
 $$;
 
--- Why the key may not leave R2 now, or NULL. Identity must be known, unchanged since record, wholly on KE streams
--- with a window row, and outside every live keep-20 window (0290's days are already padded; no second pad).
-CREATE FUNCTION ke_v3_refusal(k text, s bigint, f date, l date) RETURNS text LANGUAGE sql STABLE AS $$
- WITH d AS MATERIALIZED (SELECT * FROM ke_v3_key_days(k))
- SELECT CASE
-  WHEN r2_owner_keep_held('stoarama', k) THEN 'owner_keep'
-  WHEN ke_v3_nas_dependent(k) THEN 'nas_dependent'
-  WHEN NOT EXISTS(SELECT 1 FROM d) THEN 'no_identity'
-  WHEN EXISTS(SELECT 1 FROM d WHERE d.stream_id IS NULL OR d.first_day IS NULL) THEN 'no_window_row'
-  WHEN EXISTS(SELECT 1 FROM d WHERE NOT d.keep_everything) THEN 'not_keep_everything'
-  WHEN EXISTS(SELECT 1 FROM d WHERE d.stream_id <> s)
-   OR (SELECT min(d.first_day) FROM d) <> f OR (SELECT max(d.last_day) FROM d) <> l THEN 'identity_changed'
+-- Why each key may not leave R2 now, given the identity (stream, first and last local day) it was recorded under; a
+-- key with no row may leave. Identity must be known, unchanged, wholly on keep-everything streams with a window row
+-- and a valid interval, and outside every live keep-20 window (0290's days are already padded; no second pad).
+CREATE FUNCTION ke_v3_refusals(keys text[], streams bigint[], firsts date[], lasts date[]) RETURNS TABLE (k text, why text)
+LANGUAGE sql STABLE AS $$
+ WITH m AS MATERIALIZED (SELECT * FROM unnest(keys, streams, firsts, lasts) u(k, s, f, l)),
+ d AS MATERIALIZED (SELECT * FROM ke_v3_key_days(keys)),
+ n AS MATERIALIZED (SELECT * FROM ke_v3_nas_dependent(keys))
+ SELECT m.k, CASE
+  WHEN r2_owner_keep_held('stoarama', m.k) THEN 'owner_keep'
+  WHEN EXISTS(SELECT 1 FROM n WHERE n.k = m.k) THEN 'nas_dependent'
+  WHEN NOT EXISTS(SELECT 1 FROM d WHERE d.k = m.k) THEN 'no_identity'
+  WHEN EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND (d.stream_id IS NULL OR d.keep_everything IS NULL)) THEN 'no_window_row'
+  WHEN EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND (d.first_day IS NULL OR d.last_day IS NULL)) THEN 'bad_interval'
+  WHEN EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND d.keep_everything IS NOT TRUE) THEN 'not_keep_everything'
+  WHEN m.s IS NULL OR m.f IS NULL OR m.l IS NULL OR EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND d.stream_id <> m.s)
+   OR (SELECT min(d.first_day) FROM d WHERE d.k = m.k) <> m.f OR (SELECT max(d.last_day) FROM d WHERE d.k = m.k) <> m.l
+   THEN 'identity_changed'
   WHEN EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w
-   WHERE w.stream_id = s AND f <= w.last_keep_day AND l >= w.first_keep_day) THEN 'live_keep20_window'
+   WHERE w.stream_id = m.s AND m.f <= w.last_keep_day AND m.l >= w.first_keep_day) THEN 'live_keep20_window'
   END
+ FROM m
 $$;
 
--- The custody record refuses a key that may not leave now, so the sealed set is only ever eligible keys. The wire
--- re-checks everything live under its locks; this is not a substitute for that.
+-- Members are inserted in one statement with their receipt. After that statement every receipt it touched must be
+-- sealed exactly, so no later statement, in this transaction or any other, can add a member; and no member may be a
+-- key that cannot leave now. The wire re-checks everything live under its locks; this is not a substitute for that.
 CREATE FUNCTION ke_v3_custody_admit() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE why text;
+DECLARE bad record;
 BEGIN
- -- Members join only the receipt inserted by this same transaction, whose seal is checked once at commit: a
- -- member added to an existing receipt later is refused here.
- IF NOT EXISTS(SELECT 1 FROM ke_v3_receipts x WHERE x.id = NEW.receipt_id
-   AND x.xmin::text = (txid_current() % 4294967296)::text) THEN
-  RAISE EXCEPTION 'V3 custody members must be recorded with their receipt';
+ IF EXISTS(SELECT 1 FROM (SELECT DISTINCT receipt_id FROM n) r WHERE NOT ke_v3_receipt_sealed(r.receipt_id)) THEN
+  RAISE EXCEPTION 'V3 custody members must be recorded in one statement that seals their receipt';
  END IF;
- why := ke_v3_refusal(NEW.object_key, NEW.stream_id, NEW.first_day, NEW.last_day);
- IF why IS NOT NULL THEN
-  RAISE EXCEPTION 'KE key % may not enter V3 custody: %', NEW.object_key, why;
+ SELECT * INTO bad FROM ke_v3_refusals((SELECT array_agg(object_key ORDER BY object_key) FROM n), (SELECT array_agg(stream_id ORDER BY object_key) FROM n),
+   (SELECT array_agg(first_day ORDER BY object_key) FROM n), (SELECT array_agg(last_day ORDER BY object_key) FROM n)) x
+  WHERE x.why IS NOT NULL LIMIT 1;
+ IF FOUND THEN
+  RAISE EXCEPTION 'KE key % may not enter V3 custody: %', bad.k, bad.why;
  END IF;
- RETURN NEW;
+ RETURN NULL;
 END $$;
-CREATE TRIGGER ke_v3_custody_admit BEFORE INSERT ON ke_v3_custody FOR EACH ROW EXECUTE FUNCTION ke_v3_custody_admit();
+CREATE TRIGGER ke_v3_custody_admit AFTER INSERT ON ke_v3_custody REFERENCING NEW TABLE AS n
+ FOR EACH STATEMENT EXECUTE FUNCTION ke_v3_custody_admit();
 ALTER TABLE ke_v3_custody ENABLE ALWAYS TRIGGER ke_v3_custody_admit;
 
-
--- The NAS and loader serialization the wire holds through DELETE, after #797's own locks, all try-locks so the wire
--- never waits: GSS 1280, best-14 1281, KE survivor importer 1282 (shared), the one NAS connection's day lane, then
--- every key's exact lock exclusively in ascending hash order. More than the one NAS connection refuses.
+-- The NAS and loader serialization the wire holds through DELETE, after #797's own locks, all try-locks taken in this
+-- order so the wire never waits: GSS 1280, best-14 1281, KE survivor importer 1282 (shared), the one NAS connection's
+-- day lane, then every key's exact lock exclusively in ascending order. NAS connection 13 must be the one nas_pull.
 CREATE FUNCTION ke_v3_wire_locks(keys text[]) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
 DECLARE h bigint;
 BEGIN
  IF current_setting('transaction_isolation') <> 'read committed' THEN
   RAISE EXCEPTION 'KE V3 wire admission requires READ COMMITTED' USING ERRCODE = '55000';
  END IF;
- IF EXISTS(SELECT 1 FROM connections WHERE kind = 'nas_pull' AND id <> 13) THEN
-  RAISE EXCEPTION 'KE V3 wire admission knows only NAS connection 13';
+ IF NOT EXISTS(SELECT 1 FROM connections WHERE id = 13 AND kind = 'nas_pull')
+   OR EXISTS(SELECT 1 FROM connections WHERE kind = 'nas_pull' AND id <> 13) THEN
+  RAISE EXCEPTION 'KE V3 wire admission knows only NAS connection 13, and it must exist';
  END IF;
- IF NOT (pg_try_advisory_xact_lock_shared(7343226011280) AND pg_try_advisory_xact_lock_shared(7343226011281)
-   AND pg_try_advisory_xact_lock_shared(7343226011282) AND pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), 13)) THEN
-  RETURN false;
- END IF;
+ IF NOT pg_try_advisory_xact_lock_shared(7343226011280) THEN RETURN false; END IF;
+ IF NOT pg_try_advisory_xact_lock_shared(7343226011281) THEN RETURN false; END IF;
+ IF NOT pg_try_advisory_xact_lock_shared(7343226011282) THEN RETURN false; END IF;
+ IF NOT pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'), 13) THEN RETURN false; END IF;
  FOR h IN SELECT DISTINCT nas_stitch_r2_hold_lock('stoarama', k) FROM unnest(keys) k ORDER BY 1 LOOP
   IF NOT pg_try_advisory_xact_lock(h) THEN
    RETURN false;
@@ -198,25 +216,30 @@ BEGIN
  RETURN true;
 END $$;
 
--- Every committed custody row is sealed: its receipt's seal is checked at commit, members join only their own
--- receipt's transaction, and all three tables are append-only, so no later check repeats the seal.
--- The wire's per-key admission: custody, exactly this run's one attempt bound to this gate receipt, and no
--- live refusal. Raises on anything else.
-CREATE FUNCTION ke_v3_retire_admit(k text, run text, gate text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
-DECLARE c ke_v3_custody; why text;
+-- Every committed custody row is sealed (above), and all four tables are append-only, so no later check repeats the
+-- seal. The wire's admission after its attempt: custody, exactly this run's one attempt bound to this gate receipt,
+-- not already retired, and no live refusal. Raises on the first key that fails.
+CREATE FUNCTION ke_v3_retire_admit(keys text[], run text, gate text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+DECLARE bad record;
 BEGIN
- SELECT * INTO c FROM ke_v3_custody WHERE object_key = k;
- IF NOT FOUND THEN
-  RAISE EXCEPTION 'KE key % has no V3 custody', k;
+ SELECT u.k, CASE WHEN c.id IS NULL THEN 'has no V3 custody'
+   WHEN NOT EXISTS(SELECT 1 FROM ke_v3_retire_attempts a WHERE a.custody_id = c.id AND a.run_id = run AND a.gate_receipt_sha256 = gate)
+    THEN 'has no attempt by this run and gate receipt'
+   WHEN EXISTS(SELECT 1 FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id = x.attempt_id WHERE a.custody_id = c.id)
+    THEN 'is already retired' END why INTO bad
+  FROM unnest(keys) u(k) LEFT JOIN ke_v3_custody c ON c.object_key = u.k
+  WHERE c.id IS NULL OR NOT EXISTS(SELECT 1 FROM ke_v3_retire_attempts a WHERE a.custody_id = c.id AND a.run_id = run AND a.gate_receipt_sha256 = gate)
+   OR EXISTS(SELECT 1 FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id = x.attempt_id WHERE a.custody_id = c.id)
+  LIMIT 1;
+ IF FOUND THEN
+  RAISE EXCEPTION 'KE key % %', bad.k, bad.why;
  END IF;
- IF NOT EXISTS(SELECT 1 FROM ke_v3_retire_attempts a WHERE a.custody_id = c.id AND a.run_id = run AND a.gate_receipt_sha256 = gate) THEN
-  RAISE EXCEPTION 'KE key % has no attempt by this run and gate receipt', k;
- END IF;
- IF EXISTS(SELECT 1 FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id = x.attempt_id WHERE a.custody_id = c.id) THEN
-  RAISE EXCEPTION 'KE key % is already retired', k;
- END IF;
- why := ke_v3_refusal(k, c.stream_id, c.first_day, c.last_day);
- IF why IS NOT NULL THEN
-  RAISE EXCEPTION 'KE key % refused at the wire: %', k, why;
+ SELECT x.* INTO bad FROM ke_v3_refusals(keys,
+   ARRAY(SELECT c.stream_id FROM unnest(keys) WITH ORDINALITY u(k, o) JOIN ke_v3_custody c ON c.object_key = u.k ORDER BY u.o),
+   ARRAY(SELECT c.first_day FROM unnest(keys) WITH ORDINALITY u(k, o) JOIN ke_v3_custody c ON c.object_key = u.k ORDER BY u.o),
+   ARRAY(SELECT c.last_day FROM unnest(keys) WITH ORDINALITY u(k, o) JOIN ke_v3_custody c ON c.object_key = u.k ORDER BY u.o)) x
+  WHERE x.why IS NOT NULL LIMIT 1;
+ IF FOUND THEN
+  RAISE EXCEPTION 'KE key % refused at the wire: %', bad.k, bad.why;
  END IF;
 END $$;

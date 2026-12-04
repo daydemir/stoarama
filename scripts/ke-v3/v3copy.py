@@ -1,29 +1,64 @@
 """Copy an exact R2 key list onto Durham's V3, keeping the R2 key layout as the path.
 
-usage: v3copy.py MANIFEST.tsv (key<TAB>size, sorted) DONE.tsv --v3-uuid UUID --exclude CUSTODY.txt --ledger DIR
+usage: v3copy.py MANIFEST.tsv (key<TAB>size, in copy order) DONE.tsv --v3-uuid UUID --exclude CUSTODY.txt --ledger DIR
                   [--streams N] [--chunk-gb G]
+       v3copy.py ... --adopt     (same inputs: write the plan of an older copier run whose chunks are already in DIR)
+       v3copy.py --close DIR     (after a killed run: no copier process here or on Durham, then mark DIR closed)
 
---exclude names keys that are never copied, whatever DONE says: the keys already in V3 custody (one per line). A
-rerun must not rewrite them, because curl --remove-on-error would delete a sealed member on a failed re-download.
---ledger DIR records each chunk's exact members (chunk-N.tsv) before it starts and, in chunks.jsonl, its curl exit
-and times once it ends. A key may be recorded into custody only from a chunk that exited 0, or after the whole
-copier has exited.
+Writes never touch a file that is already on V3. curl writes <key>.v3part; after the chunk, a finalizer on Durham hard
+links each part to <key> only when the part is a regular file of exactly the manifest size and <key> does not exist
+(link(2) never replaces), then removes the part. A failed or repeated download, a retired R2 object or a stale
+--exclude can therefore never change or delete a file v3verify has proven.
+
+--ledger DIR is the copier's record, written before the first GET: plan/chunk-N.tsv (every chunk's exact members,
+queued ones included) and plan.json (inputs' SHA-256s and every chunk's member hash). chunks.jsonl gets one line per
+chunk when it ends (curl exit, finalizer counts), and closed.json when the run ends. r2prune ke-v3-record and retire
+read every ledger: a key in a planned chunk with no line, in a ledger not yet closed, is still being copied.
+
+--exclude names keys never copied: the keys already in V3 custody. DONE.tsv (a V3 listing, path<TAB>size) skips keys
+already present at their size, so a rerun resumes.
 
 No credential leaves this machine: each object gets a GET-only SigV4 presigned URL (stdlib, the read-only key in
 ~/.credentials/stoarama-r2-readonly.env, 30 min expiry) and the URL list is piped over SSH (Rolly -> Durham) into
-`curl --parallel -K -` on Durham, which writes /Volumes/V3/stoarama/<key> (cwd-relative, guarded by marker + volume UUID). URLs live only in pipes. Keys already listed in
-DONE.tsv at the same size (from a V3 listing) are skipped, so a rerun resumes. Partial files are removed on error
-(--remove-on-error); the authoritative check is `v3verify.py --md5` afterwards."""
+`curl --parallel -K -` on Durham, inside /Volumes/V3/stoarama, guarded by the copy marker and the volume UUID. URLs live
+only in pipes. The authoritative check is `v3verify.py --md5` afterwards."""
 import collections, concurrent.futures, datetime, hashlib, hmac, json, os, shlex, subprocess, sys, threading, unicodedata, urllib.parse
 from pathlib import Path
 
 V3_UUID = sys.argv[sys.argv.index('--v3-uuid') + 1] if '--v3-uuid' in sys.argv else None
 # Every chunk runs inside the V3 copy root, only when the marker sits at V3's root and V3 is still the volume with this
 # UUID: an unmounted V3 cannot redirect writes to the internal disk or another volume. Outputs are relative paths.
-REMOTE = ("cd /Volumes/V3/stoarama && [ -f /Volumes/V3/.v3-copy-marker ] && "
-          "[ \"$(diskutil info /Volumes/V3 | awk '/Volume UUID/{print $3}')\" = %s ] && "
-          "curl --parallel --parallel-max 32 --create-dirs --fail --remove-on-error -sS "
-          "--retry 4 --retry-all-errors --connect-timeout 20 -K -")
+GUARD = ("cd /Volumes/V3/stoarama && [ -f /Volumes/V3/.v3-copy-marker ] && [ ! -L /Volumes/V3/.v3-copy-marker ] && "
+         "[ \"$(diskutil info /Volumes/V3 | awk '/Volume UUID/{print $3}')\" = %s ] && ")
+REMOTE = GUARD + ("curl --parallel --parallel-max 32 --create-dirs --fail --remove-on-error -sS "
+                  "--retry 4 --retry-all-errors --connect-timeout 20 -K -")
+PART = '.v3part'
+# Runs on Durham inside the guarded cwd. stdin: NUL-separated "key<TAB>size" (NFC keys; HFS+ accepts either form).
+# link(2) refuses an existing target, so a proven file is never replaced; the part is removed either way.
+FINALIZE = r"""
+import json, os, stat, sys
+n = {'linked': 0, 'existed': 0, 'wrong_size': 0, 'missing': 0}
+for rec in sys.stdin.buffer.read().split(b'\0'):
+    if not rec:
+        continue
+    key, size = rec.decode().rsplit('\t', 1)
+    part = key + '.v3part'
+    try:
+        st = os.lstat(part)
+    except FileNotFoundError:
+        n['missing'] += 1
+        continue
+    if stat.S_ISREG(st.st_mode) and st.st_size == int(size):
+        try:
+            os.link(part, key, follow_symlinks=False)
+            n['linked'] += 1
+        except FileExistsError:
+            n['existed'] += 1
+    else:
+        n['wrong_size'] += 1
+    os.unlink(part)
+print(json.dumps(n))
+"""
 SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'rolly@rollys-mac-mini',
        'ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'deniz@durham-mac-mini']
 EXPIRES = 1800
@@ -58,6 +93,8 @@ def qs(s):
 
 def bad_key(k):
     """Why a key cannot map safely to a V3 path, or None."""
+    if k.endswith(PART):
+        return 'part_suffix'
     if k.startswith('/') or k.endswith('/'):
         return 'absolute_or_folder_marker'
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\x85\u2028\u2029' for ch in k):
@@ -92,31 +129,39 @@ def preflight(keys):
 
 FAILED = []
 
+def members_of(chunk):
+    return ''.join('%s\t%d\n' % kn for kn in chunk).encode()
+
 def run_chunk(i, chunk, log, ledger):
-    members = ''.join('%s\t%d\n' % kn for kn in chunk).encode()
-    (ledger / ('chunk-%05d.tsv' % i)).write_bytes(members)
     now = datetime.datetime.now(datetime.timezone.utc)
-    cfg = ''.join('url = %s\noutput = %s\n' % (qs(presign(k, now)), qs(k)) for k, _ in chunk)
+    cfg = ''.join('url = %s\noutput = %s\n' % (qs(presign(k, now)), qs(k + PART)) for k, _ in chunk)
     p = subprocess.run(SSH + [shlex.quote(REMOTE % shlex.quote(V3_UUID))], input=cfg.encode(), capture_output=True)
-    if p.returncode:
+    fin = subprocess.run(SSH + [shlex.quote(GUARD % shlex.quote(V3_UUID) + 'python3 -c ' + shlex.quote(FINALIZE))],
+                         input=b''.join(('%s\t%d' % kn).encode() + b'\0' for kn in chunk), capture_output=True)
+    counts = json.loads(fin.stdout) if fin.returncode == 0 else {'finalize_exit': fin.returncode}
+    if p.returncode or fin.returncode:
         FAILED.append(len(chunk))
     with log:
         with (ledger / 'chunks.jsonl').open('a') as f:
             f.write(json.dumps({'chunk': i, 'keys': len(chunk), 'bytes': sum(n for _, n in chunk),
-                                'members_sha256': hashlib.sha256(members).hexdigest(), 'exit': p.returncode,
-                                'started': now.isoformat(), 'finished': datetime.datetime.now(datetime.timezone.utc).isoformat()}) + '\n')
-        sys.stdout.write('%s chunk %d keys %.2f GB exit %d %s\n' % (datetime.datetime.now().isoformat(timespec='seconds'),
-              len(chunk), sum(n for _, n in chunk) / 1e9, p.returncode, p.stderr.decode()[-300:].replace('\n', ' | ')))
+                                'members_sha256': hashlib.sha256(members_of(chunk)).hexdigest(), 'exit': p.returncode,
+                                'finalize': counts, 'started': now.isoformat(),
+                                'finished': datetime.datetime.now(datetime.timezone.utc).isoformat()}) + '\n')
+        sys.stdout.write('%s chunk %d keys %.2f GB exit %d %s %s\n' % (datetime.datetime.now().isoformat(timespec='seconds'),
+              len(chunk), sum(n for _, n in chunk) / 1e9, p.returncode, counts, p.stderr.decode()[-300:].replace('\n', ' | ')))
         sys.stdout.flush()
 
-def main():
-    manifest, done = Path(sys.argv[1]), Path(sys.argv[2])
-    streams = int(sys.argv[sys.argv.index('--streams') + 1]) if '--streams' in sys.argv else 3
-    chunk_gb = float(sys.argv[sys.argv.index('--chunk-gb') + 1]) if '--chunk-gb' in sys.argv else 8
-    if not V3_UUID or '--exclude' not in sys.argv or '--ledger' not in sys.argv:
-        raise SystemExit('--v3-uuid, --exclude and --ledger are required')
-    exclude = {unicodedata.normalize('NFC', l.rstrip('\n')) for l in Path(sys.argv[sys.argv.index('--exclude') + 1]).open() if l.strip()}
-    ledger = Path(sys.argv[sys.argv.index('--ledger') + 1]); ledger.mkdir(parents=True, exist_ok=False)
+def sha_file(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+def write_atomic(path, data):
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+def plan(manifest, done, exclude_path, chunk_gb):
+    """The exact chunks a run copies, in order: deterministic from its three inputs."""
+    exclude = {unicodedata.normalize('NFC', l.rstrip('\n')) for l in Path(exclude_path).open() if l.strip()}
     have = {}
     if done.exists():  # a V3 listing (path<TAB>size); HFS+ stores NFD, so compare NFC
         for l in done.open():
@@ -135,10 +180,58 @@ def main():
         if size >= chunk_gb * 1e9 or len(cur) >= 4000:
             chunks.append(cur); cur, size = [], 0
     if cur: chunks.append(cur)
-    chunks = big + chunks
+    return big + chunks
+
+def write_plan(ledger, chunks, inputs, adopted):
+    """plan/chunk-N.tsv for every chunk, then plan.json naming each one's hash: the run's whole membership."""
+    (ledger / 'plan').mkdir()
+    for i, chunk in enumerate(chunks):
+        (ledger / 'plan' / ('chunk-%05d.tsv' % i)).write_bytes(members_of(chunk))
+    write_atomic(ledger / 'plan.json', json.dumps({
+        'no_clobber': not adopted, 'adopted': adopted, 'pid': None if adopted else os.getpid(),
+        'copier_sha256': sha_file(__file__), 'planned_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        **inputs, 'members_sha256': [hashlib.sha256(members_of(c)).hexdigest() for c in chunks]}, indent=1).encode())
+
+def close(ledger, reason):
+    write_atomic(ledger / 'closed.json', json.dumps({'reason': reason,
+        'closed_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}).encode())
+
+def close_killed(ledger):
+    """Mark a stopped run closed only when no copier process is left, here or on Durham (counts only, no command lines)."""
+    here = [p for p in subprocess.run(['pgrep', '-f', 'v3cop[y].py'], capture_output=True, text=True).stdout.split()
+            if int(p) != os.getpid()]
+    there = subprocess.run(SSH + [shlex.quote("pgrep -f -- '--remove-on-erro[r]' | wc -l")], capture_output=True, text=True)
+    if here or there.returncode or there.stdout.strip() != '0':
+        raise SystemExit('copier processes remain: here %d, Durham %r' % (len(here), there.stdout.strip()))
+    close(ledger, 'stopped; no copier process here or on Durham')
+
+def main():
+    if '--close' in sys.argv:
+        return close_killed(Path(sys.argv[sys.argv.index('--close') + 1]))
+    manifest, done = Path(sys.argv[1]), Path(sys.argv[2])
+    streams = int(sys.argv[sys.argv.index('--streams') + 1]) if '--streams' in sys.argv else 3
+    chunk_gb = float(sys.argv[sys.argv.index('--chunk-gb') + 1]) if '--chunk-gb' in sys.argv else 8
+    if not V3_UUID or '--exclude' not in sys.argv or '--ledger' not in sys.argv:
+        raise SystemExit('--v3-uuid, --exclude and --ledger are required')
+    exclude_path = sys.argv[sys.argv.index('--exclude') + 1]
+    ledger = Path(sys.argv[sys.argv.index('--ledger') + 1])
+    adopt = '--adopt' in sys.argv
+    chunks = plan(manifest, done, exclude_path, chunk_gb)
+    inputs = {'manifest_sha256': sha_file(manifest), 'done_sha256': sha_file(done) if done.exists() else None,
+              'exclude_sha256': sha_file(exclude_path), 'chunk_gb': chunk_gb, 'chunks': len(chunks),
+              'keys': sum(map(len, chunks)), 'bytes': sum(n for c in chunks for _, n in c)}
+    if adopt:  # an older run wrote chunk-N.tsv as each chunk started: every one must be this plan's
+        for p in sorted(ledger.glob('chunk-*.tsv')):
+            i = int(p.stem.split('-')[1])
+            if i >= len(chunks) or p.read_bytes() != members_of(chunks[i]):
+                raise SystemExit('%s is not chunk %d of this plan' % (p, i))
+        return write_plan(ledger, chunks, inputs, True)
+    ledger.mkdir(parents=True, exist_ok=False)
+    write_plan(ledger, chunks, inputs, False)
     log = threading.Lock()
     with concurrent.futures.ThreadPoolExecutor(streams) as ex:
         list(ex.map(lambda ic: run_chunk(*ic, log, ledger), enumerate(chunks)))
+    close(ledger, 'exited')
     print('done chunks=%d failed_chunks=%d failed_keys=%d' % (len(chunks), len(FAILED), sum(FAILED)), flush=True)
 
 if __name__ == '__main__':
