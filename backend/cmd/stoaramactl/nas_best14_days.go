@@ -65,6 +65,10 @@ const nasBest14Usage = `usage:
       ledger. --from must be the generation the pin still serves (the
       compare-and-set), and --to the candidate the ledger describes. A ledger
       already recorded for --to is reused, so a retried cutover is safe.
+  stoaramactl nas-best14-days check --days TSV --expected-sha256 SHA
+      Read-only exact approved-date and catalog check before publication.
+  stoaramactl nas-best14-days freeze-preflight
+      Read-only reviewed 60-stream/840-day pre-migration authority proof.
   stoaramactl nas-best14-days status [--json]`
 
 // nasBest14Day is one ledger row: the GSS recording, its stream, and the local
@@ -156,6 +160,9 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" || *expected == "" {
 			log.Fatal(nasBest14Usage)
 		}
+		if err := checkNASBest14Days(ctx, cfg, *days, *expected); err != nil {
+			log.Fatal(err)
+		}
 		summary, err := loadNASBest14Days(ctx, cfg, *days, *expected, *generation)
 		if err != nil {
 			log.Fatal(err)
@@ -178,6 +185,9 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" || *expected == "" || *from == "" || *to == "" {
 			log.Fatal(nasBest14Usage)
 		}
+		if err := checkNASBest14Days(ctx, cfg, *days, *expected); err != nil {
+			log.Fatal(err)
+		}
 		summary, err := cutoverNASBest14Ledger(ctx, cfg, *days, *expected, *from, *to)
 		if err != nil {
 			log.Fatal(err)
@@ -189,6 +199,25 @@ func runNASBest14Days(ctx context.Context, cfg config.Config, args []string) {
 				summary["from"], summary["generation"], summary["days"], summary["streams"],
 				summary["load_id"], summary["authoritative_load"])
 		}
+	case "check":
+		fs := flag.NewFlagSet("nas-best14-days check", flag.ExitOnError)
+		days := fs.String("days", "", "reviewed candidate Best-14 ledger")
+		expected := fs.String("expected-sha256", "", "required reviewed ledger digest")
+		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *days == "" || *expected == "" {
+			log.Fatal(nasBest14Usage)
+		}
+		if err := checkNASBest14Days(ctx, cfg, *days, *expected); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Best-14 approved date set matches")
+	case "freeze-preflight":
+		if len(args) != 1 {
+			log.Fatal(nasBest14Usage)
+		}
+		if err := checkNASBest14FreezePrecondition(ctx, cfg); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Current Best-14 date set and original Keep-20 windows match the reviewed freeze")
 	case "status":
 		fs := flag.NewFlagSet("nas-best14-days status", flag.ExitOnError)
 		asJSON := fs.Bool("json", false, "emit JSON")
@@ -262,6 +291,84 @@ func readNASBest14Ledger(path, expected string) (nasBest14Ledger, error) {
 	return nasBest14Ledger{Digest: digest, Days: days}, nil
 }
 
+// validateNASBest14Catalog is shared by the read-only publication preflight
+// and the transaction that actually records the ledger.
+func validateNASBest14Catalog(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, days []nasBest14Day) error {
+	// Every row must name a catalogued recording of its own stream: a ledger for
+	// another account's recording, or a day of a recording that no longer
+	// exists, could otherwise refuse or release the wrong days.
+	var bad int64
+	if err := q.QueryRow(ctx, `WITH d(rec,stream,day) AS (
+  SELECT unnest($1::bigint[]),unnest($2::bigint[]),unnest($3::date[])
+ ), missing AS (
+  SELECT d.rec FROM d LEFT JOIN recordings r ON r.id=d.rec AND r.stream_id=d.stream AND r.account_id=47
+  WHERE r.id IS NULL
+ )
+ SELECT count(*) FROM missing`, nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.RecordingID }),
+		nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.StreamID }),
+		nasBest14Strings(days, func(d nasBest14Day) string { return d.LocalDate })).Scan(&bad); err != nil {
+		return errors.New("Best-14 ledger unavailable")
+	}
+	if bad > 0 {
+		return fmt.Errorf("Best-14 ledger names %d rows whose recording is not catalogued on that stream", bad)
+	}
+	return nil
+}
+
+func checkNASBest14Days(ctx context.Context, cfg config.Config, path, expected string) error {
+	ledger, err := readNASBest14Ledger(path, expected)
+	if err != nil {
+		return err
+	}
+	pool, err := r2RetireOpenPool(ctx, cfg, true)
+	if err != nil {
+		return errors.New("database unavailable")
+	}
+	defer pool.Close()
+	var match bool
+	days := ledger.Days
+	if err := pool.QueryRow(ctx, `SELECT nas_keep20_approved_dates_match($1,$2,$3::date[])`,
+		nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.RecordingID }),
+		nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.StreamID }),
+		nasBest14Strings(days, func(d nasBest14Day) string { return d.LocalDate })).Scan(&match); err != nil || !match {
+		return errors.New("Best-14 candidate does not match the frozen approved date set")
+	}
+	return validateNASBest14Catalog(ctx, pool, days)
+}
+
+// checkNASBest14FreezePrecondition runs against the pre-migration live view.
+// The migration independently checks the same reviewed triples and old bounds
+// under the Best-14 lock before changing the authority.
+func checkNASBest14FreezePrecondition(ctx context.Context, cfg config.Config) error {
+	pool, err := r2RetireOpenPool(ctx, cfg, true)
+	if err != nil {
+		return errors.New("database unavailable")
+	}
+	defer pool.Close()
+	var count, streams int64
+	var digest *string
+	var mismatch bool
+	err = pool.QueryRow(ctx, `WITH days AS (
+ SELECT stream_id,recording_id,local_date FROM nas_cleanup_best14_days
+ WHERE load_id=nas_cleanup_best14_current()
+ ), bounds AS (SELECT stream_id,min(local_date)-3 AS first_day,max(local_date)+3 AS last_day FROM days GROUP BY stream_id)
+ SELECT count(*),count(DISTINCT stream_id),
+ encode(sha256(convert_to(string_agg(concat_ws(E'\t',stream_id,recording_id,to_char(local_date,'YYYY-MM-DD')),E'\n'
+ ORDER BY stream_id,recording_id,local_date)||E'\n','UTF8')),'hex'),
+ EXISTS((SELECT stream_id,first_day,last_day FROM bounds
+  EXCEPT SELECT stream_id,first_keep_day,last_keep_day FROM nas_media_keep20_effective_windows)
+  UNION ALL (SELECT stream_id,first_keep_day,last_keep_day FROM nas_media_keep20_effective_windows
+  EXCEPT SELECT stream_id,first_day,last_day FROM bounds))
+ FROM days`).Scan(&count, &streams, &digest, &mismatch)
+	if err != nil || count != 840 || streams != 60 || digest == nil ||
+		*digest != "2b2e5c4f409e4ca385b540f4a44bbf2f96e018af8cde9722f44a931b7f6601c4" || mismatch {
+		return errors.New("current served ledger or original window differs from reviewed freeze")
+	}
+	return nil
+}
+
 // recordNASBest14Ledger writes one completed load for `generation` inside the
 // caller's transaction, after proving every row names a catalogued recording of
 // its own stream. It never commits: the caller owns the transaction, so the
@@ -272,23 +379,8 @@ func recordNASBest14Ledger(ctx context.Context, tx pgx.Tx, ledger nasBest14Ledge
 	if _, err := tx.Exec(ctx, `SELECT nas_cleanup_best14_lock(true)`); err != nil {
 		return 0, errors.New("Best-14 ledger lock unavailable")
 	}
-	// Every row must name a catalogued recording of its own stream: a ledger for
-	// another account's recording, or a day of a recording that no longer
-	// exists, could otherwise refuse or release the wrong days.
-	var bad int64
-	if err := tx.QueryRow(ctx, `WITH d(rec,stream,day) AS (
-  SELECT unnest($1::bigint[]),unnest($2::bigint[]),unnest($3::date[])
- ), missing AS (
-  SELECT d.rec FROM d LEFT JOIN recordings r ON r.id=d.rec AND r.stream_id=d.stream AND r.account_id=47
-  WHERE r.id IS NULL
- )
- SELECT count(*) FROM missing`, nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.RecordingID }),
-		nasBest14Int64s(days, func(d nasBest14Day) int64 { return d.StreamID }),
-		nasBest14Strings(days, func(d nasBest14Day) string { return d.LocalDate })).Scan(&bad); err != nil {
-		return 0, errors.New("Best-14 ledger unavailable")
-	}
-	if bad > 0 {
-		return 0, fmt.Errorf("Best-14 ledger names %d rows whose recording is not catalogued on that stream", bad)
+	if err := validateNASBest14Catalog(ctx, tx, days); err != nil {
+		return 0, err
 	}
 	streams := map[int64]bool{}
 	for _, day := range days {
@@ -419,6 +511,10 @@ func cutoverNASBest14Ledger(ctx context.Context, cfg config.Config, path, expect
 		return nil, errors.New("Best-14 ledger unavailable")
 	} else if recordedDigest != ledger.Digest {
 		return nil, errors.New("the existing generation ledger differs from the reviewed digest")
+	}
+	var ready bool
+	if err := tx.QueryRow(ctx, `SELECT nas_keep20_publication_ready($1)`, to).Scan(&ready); err != nil || !ready {
+		return nil, errors.New("candidate generation is not backed by an approved Best-14 ledger")
 	}
 	// The pin moves LAST inside the transaction. 0290's guard requires `to`'s
 	// load, which is now written; the UPDATE's own predicate keeps a competing

@@ -11,7 +11,7 @@ import (
 // not a configurable test digest. Prove it refuses the fixture, then seed only
 // the isolated test schema to exercise the exact runtime predicates.
 func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
-	f := dayKEReady(t)
+	f := dayKEReadyHistorical(t)
 	ctx := context.Background()
 	f.keClip(t, 11, "100000", 100, 100)
 	one := keOutput{id: 1, key: dayKEOutputKey(1), body: bytes.Repeat([]byte{7}, 900), cover: []int64{11}}

@@ -274,7 +274,7 @@ CREATE TABLE nas_cleanup_items(plan_id bigint, ordinal int, item jsonb, delete_e
 -- The keep window is the live ledger authority (0290), never the frozen pin:
 -- a stub of the effective view the production RECEIPTS statement reads.
 CREATE TABLE nas_media_keep20_effective_windows(stream_id bigint, timezone text, keep_everything boolean,
-  start_at_effective timestamptz, end_at_effective timestamptz);
+  start_at_effective timestamptz, end_at_effective timestamptz, original_start_at timestamptz, original_end_at timestamptz);
 CREATE TABLE recordings(id bigint PRIMARY KEY, stream_id bigint, account_id bigint);
 CREATE INDEX ON recordings(stream_id);
 CREATE TABLE recording_clips(id bigint PRIMARY KEY, recording_id bigint, bucket text, object_key text,
@@ -293,6 +293,8 @@ CREATE TABLE recording_collation_output_acks(output_id bigint, connection_id big
 
 INSERT INTO recordings SELECT i, 100 + i, CASE WHEN i = 6 THEN 48 ELSE 47 END FROM generate_series(1, 6) i;
 INSERT INTO nas_media_keep20_effective_windows SELECT 100 + i, 'UTC', i = 5,
+  timestamptz '2026-09-01' + i * interval '1 day',
+  timestamptz '2026-09-21' + i * interval '1 day',
   timestamptz '2026-09-01' + i * interval '1 day',
   timestamptz '2026-09-21' + i * interval '1 day' FROM generate_series(1, 6) i;
 -- 120 days of five-minute clips per recording: purged before the window, two in three
@@ -365,6 +367,12 @@ class Receipts(PostgresLane):
         keys = {line.split('\t')[0] for line in self.receipts()}
         for r, n in ((1, 2598), (1, 2607), (2, 2883), (2, 2889)):
             self.assertIn(f'managed/{r}/{n}', keys)
+
+    def test_expanded_keep_window_does_not_grant_new_r2_receipts(self):
+        before = self.receipts()
+        self.assertTrue(before)
+        self.sql("UPDATE nas_media_keep20_effective_windows SET start_at_effective=start_at_effective-interval '3 days', end_at_effective=end_at_effective+interval '3 days'")
+        self.assertEqual(self.receipts(), before)
 
     def test_live_clip_index_reads_only_kept_clips(self):
         before = self.receipts()

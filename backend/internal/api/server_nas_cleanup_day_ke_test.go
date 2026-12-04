@@ -45,15 +45,33 @@ SELECT ins.id,d.stream_id,d.recording_id,d.local_date
 FROM ins, prev, nas_cleanup_best14_days d WHERE d.load_id=prev.id`)
 }
 
-func dayBest14Seed(t *testing.T, exec func(string, ...any)) {
+// reseedFrozenBest14Fixture is test-only and must be called on a disposable
+// schema with no ledger. It keeps the ordinary fixture's synthetic geometry
+// while exercising every real migration guard, not a runtime bypass.
+func reseedFrozenBest14Fixture(t *testing.T, exec func(string, ...any), values string) {
 	t.Helper()
-	// The load is stamped with the generation the public pin serves (0290), so
-	// it is the authority; an unstamped load is history and defines no window.
+	exec(`DO $$ BEGIN IF EXISTS(SELECT FROM nas_cleanup_best14_loads) THEN
+ RAISE EXCEPTION 'fixture reseed requires an empty ledger'; END IF; END $$;
+ ALTER TABLE nas_keep20_approved_windows DISABLE TRIGGER nas_keep20_approved_windows_immutable;
+ DELETE FROM nas_keep20_approved_windows;
+ INSERT INTO nas_keep20_approved_windows(stream_id,recording_id,best_first,keep_first,keep_last) VALUES ` + values + `;
+ ALTER TABLE nas_keep20_approved_windows ENABLE ALWAYS TRIGGER nas_keep20_approved_windows_immutable;
+ DO $$ BEGIN IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='nas_keep20_approved_windows'::regclass
+ AND tgname='nas_keep20_approved_windows_immutable' AND tgenabled='A') THEN RAISE EXCEPTION 'fixture guard disabled'; END IF; END $$;`)
+}
+
+func dayBest14Seed(t *testing.T, exec func(string, ...any), freeze bool) {
+	t.Helper()
+	if freeze {
+		reseedFrozenBest14Fixture(t, exec, `(3,30,date '2026-09-19',date '2026-09-16',date '2026-10-05'),
+ (78,31,date '2026-08-27',date '2026-08-24',date '2026-09-12')`)
+	}
+	// Header and all rows arrive in the same transaction.
 	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- SELECT repeat('0',64),28,2,generation FROM gss_public_generation_pin`)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
- SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19' + n FROM generate_series(0,13) n`)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT repeat('0',64),28,2,generation FROM gss_public_generation_pin;
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19' + n FROM generate_series(0,13) n;
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,date '2026-08-27' + n FROM generate_series(0,13) n`)
 }
 
@@ -80,6 +98,15 @@ func dayKESeoul(day time.Time, hhmmss string) string {
 func dayKEReady(t *testing.T) *dayKEFixture {
 	t.Helper()
 	pool, exec, _ := dayFixture(t)
+	return dayKEReadyUsing(t, pool, exec)
+}
+func dayKEReadyHistorical(t *testing.T) *dayKEFixture {
+	t.Helper()
+	pool, exec, _ := dayFixtureHistorical(t)
+	return dayKEReadyUsing(t, pool, exec)
+}
+func dayKEReadyUsing(t *testing.T, pool *pgxpool.Pool, exec func(string, ...any)) *dayKEFixture {
+	t.Helper()
 	ctx := context.Background()
 	exec(`INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,capture_type,source_family,execution_class,capture_family,expected_fps)
  VALUES(78,'test','78','ke','ke','https://storage.example.test','off','Asia/Seoul','hls','video_manifest','video_live','continuous_video',30);
@@ -450,7 +477,7 @@ func TestNASCleanupDayKEInsideKeep20Stays(t *testing.T) {
 // the latest load does not name is refused; a day the ledger does not name,
 // outside keep 20, is admissible.
 func TestNASCleanupDayBest14LedgerIsAuthoritative(t *testing.T) {
-	f := dayKEReady(t)
+	f := dayKEReadyHistorical(t)
 	ctx := context.Background()
 	// A newer completed load moves stream 3's Best-14 days to 2026-09-25..10-08,
 	// three weeks off its pinned window [2026-09-16, 2026-10-06): 2026-10-08 is

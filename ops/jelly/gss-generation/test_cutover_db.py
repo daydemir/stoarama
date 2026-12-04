@@ -45,8 +45,8 @@ PSQL = next((p for p in ('psql', str(Path('/opt/homebrew/opt/postgresql@17/bin/p
              if shutil.which(p) or Path(p).is_file()), None)
 PARENT, CANDIDATE, OTHER, ATTEMPT = ('1' * 32, '2' * 32, '3' * 32, '4' * 32)
 SEED = '549402679c9d5f158cece1c4f77bad16'  # 0268's seed pin, what a fresh migrate serves
-RECORDINGS = (335, 419)
-WINDOWS = {335: ('2026-07-23', '2026-08-05'), 419: ('2026-09-01', '2026-09-14')}
+RECORDINGS = (17216, 17340)
+WINDOWS = {17216: ('2026-07-23', '2026-08-05'), 17340: ('2026-09-01', '2026-09-14')}
 
 
 def ledger_bytes(windows=WINDOWS):
@@ -138,6 +138,15 @@ class CutoverRouteTests(unittest.TestCase):
             ] + ["INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,"
                  "cron_timezone,status,stream_id,paused_at) VALUES(%d,47,1,'r%d','https://t.invalid','* * * * *',"
                  "'Europe/Amsterdam','paused',%d,now())" % (r, r, r) for r in RECORDINGS]))
+        # Disposable synthetic approval before its first ledger. The real
+        # migration seed/digests and immutable guards are exercised separately.
+        values = ','.join("(%d,%d,DATE '%s',DATE '%s'-3,DATE '%s'+16)" % (r,r,w[0],w[0],w[0])
+                          for r,w in WINDOWS.items())
+        self.sql(self.scoped, "BEGIN; ALTER TABLE nas_keep20_approved_windows DISABLE TRIGGER nas_keep20_approved_windows_immutable;"
+                 " DELETE FROM nas_keep20_approved_windows;"
+                 " INSERT INTO nas_keep20_approved_windows(stream_id,recording_id,best_first,keep_first,keep_last) VALUES " + values + ";"
+                 " ALTER TABLE nas_keep20_approved_windows ENABLE ALWAYS TRIGGER nas_keep20_approved_windows_immutable; COMMIT;")
+        self.assertEqual(self.sql(self.scoped, "SELECT tgenabled FROM pg_trigger WHERE tgrelid='nas_keep20_approved_windows'::regclass AND tgname='nas_keep20_approved_windows_immutable'").strip(), 'A')
         # The activation: the parent already serves its ledger, as a real
         # post-#705 database does once the reviewed cutover has run.
         self.days = tempfile.NamedTemporaryFile(suffix='.tsv', delete=False)
@@ -217,7 +226,7 @@ class CutoverRouteTests(unittest.TestCase):
             self.scoped, "SELECT id FROM nas_cleanup_best14_loads WHERE generation='%s'" % PARENT).strip())
 
     def test_a_different_ledger_under_a_known_digest_is_refused(self):
-        altered = ledger_bytes({335: ('2026-07-24', '2026-08-06'), 419: WINDOWS[419]})
+        altered = ledger_bytes({17216: ('2026-07-24', '2026-08-06'), 17340: WINDOWS[17340]})
         with tempfile.NamedTemporaryFile(suffix='.tsv', delete=False) as f:
             f.write(altered)
         self.addCleanup(os.unlink, f.name)

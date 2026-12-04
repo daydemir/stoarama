@@ -59,7 +59,7 @@ COPY (
    FROM issued i JOIN legacy_items m ON m.id = i.plan_id AND m.ordinal = i.ordinal
    WHERE i.item IS NULL
  ), windows AS NOT MATERIALIZED (
-   SELECT r.id AS recording_id, r.stream_id, w.start_at_effective AS start_at, w.end_at_effective AS end_at
+   SELECT r.id AS recording_id, r.stream_id, w.original_start_at AS start_at, w.original_end_at AS end_at
    FROM nas_media_keep20_effective_windows w
    JOIN recordings r ON r.stream_id = w.stream_id AND r.account_id = 47
    WHERE NOT w.keep_everything

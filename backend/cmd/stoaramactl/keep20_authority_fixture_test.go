@@ -20,6 +20,20 @@ import (
 // and stream 78 (Asia/Seoul) 2026-08-23..09-05 gives 08-20 local. The fixtures
 // place clips from the pinned start, so this keeps their geometry and their
 // expectations while the edges themselves come only from the ledger.
+func reseedFrozenCTLFixture(t *testing.T, pool *pgxpool.Pool, values string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `DO $$ BEGIN IF EXISTS(SELECT FROM nas_cleanup_best14_loads) THEN
+ RAISE EXCEPTION 'fixture reseed requires empty ledger'; END IF; END $$;
+ ALTER TABLE nas_keep20_approved_windows DISABLE TRIGGER nas_keep20_approved_windows_immutable;
+ DELETE FROM nas_keep20_approved_windows;
+ INSERT INTO nas_keep20_approved_windows(stream_id,recording_id,best_first,keep_first,keep_last) VALUES `+values+`;
+ ALTER TABLE nas_keep20_approved_windows ENABLE ALWAYS TRIGGER nas_keep20_approved_windows_immutable;
+ DO $$ BEGIN IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='nas_keep20_approved_windows'::regclass
+ AND tgname='nas_keep20_approved_windows_immutable' AND tgenabled='A') THEN RAISE EXCEPTION 'fixture guard disabled'; END IF; END $$;`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func installKeep20Authority(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
@@ -57,12 +71,19 @@ CREATE TABLE IF NOT EXISTS nas_delivery_retirement_windows(connection_id bigint,
  (3,'Asia/Tokyo',timestamptz '2026-09-15T15:00:00+00',timestamptz '2026-10-05T15:00:00+00',false),
  (78,'Asia/Seoul',timestamptz '2026-08-23T15:00:00+00',timestamptz '2026-09-12T15:00:00+00',true)`)
 	}
-	// One completed load for the generation the public pin serves, so the load is
-	// authority rather than history.
+	var frozen bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('nas_keep20_approved_windows') IS NOT NULL`).Scan(&frozen); err != nil {
+		t.Fatal(err)
+	}
+	if frozen {
+		reseedFrozenCTLFixture(t, pool, `(3,30,date '2026-09-15',date '2026-09-12',date '2026-10-01'),
+ (78,31,date '2026-08-23',date '2026-08-20',date '2026-09-08')`)
+	}
+	// Header and every ledger day share one transaction.
 	exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
- SELECT repeat('0',64),28,2,generation FROM gss_public_generation_pin`)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
- SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-15' + n FROM generate_series(0,13) n`)
-	exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT repeat('0',64),28,2,generation FROM gss_public_generation_pin;
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-15' + n FROM generate_series(0,13) n;
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
  SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),78,31,date '2026-08-23' + n FROM generate_series(0,13) n`)
 }

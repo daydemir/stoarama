@@ -362,7 +362,7 @@ class DayPlanTests(unittest.TestCase):
 
     def facts(self, *clips, claimed=(), held_dirs=(), gss=True, **extra):
         base = {'best14_loaded': True, 'ke_survivors_loaded': True,
-                'best14': [d.isoformat() for d in self.LEDGER], 'window': dict(self.WINDOW)}
+                'best14': [d.isoformat() for d in self.LEDGER], 'window': dict(self.WINDOW), 'newly_protected_days': []}
         return dict(clips=list(clips), claimed=[list(x) for x in claimed], held_dirs=list(held_dirs),
                     **{**base, **extra}, keep20_active=True, keep_gss_loaded=gss)
 
@@ -407,6 +407,12 @@ class DayPlanTests(unittest.TestCase):
         units = self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, present=False)]))
         self.assertEqual([(u['files'], u['bytes']) for u in units], [(1, 100)])
         self.assertEqual(self.units(self.policy[3], self.facts(collated=[out(d, 1), out(d, 2, held=True, present=False)])), [])
+
+    def test_added_padding_never_becomes_a_swap(self):
+        day = self.d(2026, 9, 20)
+        facts = self.facts(clip(day, 10, cid=1), swap_covered=[1],
+                           newly_protected_days=[day.isoformat()])
+        self.assertEqual(self.units(self.policy[3], facts), [])
 
     def test_a_keep20_day_is_a_swap_of_its_covered_clips(self):
         # Owner (Dec 1): keep-20 on the NAS should be stitched, "we dont need both".

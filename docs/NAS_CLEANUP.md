@@ -698,3 +698,29 @@ review may `--apply --expected-dry-run-sha256 <reported digest>` repeat it
 and commit; a changed report or K digest refuses. Committing scope is the authority change:
 the normal runner can then admit/enable plans. There is no direct-delete
 command or change to R2 deletion authority.
+
+### Reviewed immutable Best-14 and Keep-20 dates (0322)
+
+The reviewed Dec 4 set freezes all 60 Best-14 recording/stream sets (840
+dates) and retains all original 1,200 Keep-20 calendar dates. The only
+change is 48 adjacent usable padding dates added across 20 streams. No
+formerly protected day is removed. Historical streams absent from the served
+authority remain KEEP. A different date set requires separately reviewed
+forward migration and custody proof, not a routine ledger reload.
+
+Before deploying 0322, run `stoaramactl nas-best14-days freeze-preflight`
+against the currently served ledger and original 0290 windows at the reviewed
+natural writer-free boundary. Any mismatch or live issued NAS permit refuses
+the migration. After deployment the publisher must use the updated
+`nas-best14-days check --days TSV --expected-sha256 SHA` before changing
+either pointer. Same exact dates under another generation are supported;
+changed, incomplete or differently attributed dates are refused at the database
+even through an older client. Do not deploy the frozen publisher before its
+schema.
+
+Newly added padding and its new adjacent guard band do not grant NAS swap or
+legacy per-file deletion authority; the permanent database refusal also guards
+older binaries. R2 inventory-basis proof continues to use the original
+window bounds. Every existing incident, Best-14, delivery, KE, survivor,
+writer-fence and other deletion gate remains required; this migration does
+not activate any deletion lane.

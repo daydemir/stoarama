@@ -2015,6 +2015,7 @@ class Runner:
               WHEN u.ke THEN c.id IN (SELECT clip_id FROM ke_held)
               ELSE nas_cleanup_day_clip_held_base(c.id,false) END)
               +(SELECT count(*) FROM o WHERE o.dir=u.dir AND o.d=u.d AND o.held)
+              +CASE WHEN nas_keep20_newly_protected_day(u.sid,u.d) THEN 1 ELSE 0 END
               +CASE WHEN u.ke AND NOT u.swap AND NOT nas_cleanup_ke_source_scope_day_ok(
                 ARRAY(SELECT c.id FROM c WHERE c.dir=u.dir AND c.d=u.d),
                 ARRAY(SELECT c.id FROM c JOIN nas_inventory_files f ON f.clip_id=c.id AND f.connection_id=13

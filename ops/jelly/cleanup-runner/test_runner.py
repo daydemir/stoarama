@@ -2144,6 +2144,9 @@ class DayVerifyTests(unittest.TestCase):
         payload = json.loads(r.base64.b64decode(r.re.search(r"decode\('([^']+)'", sql[0])[1]))
         self.assertEqual([u['swap'] for u in payload], [True])
         self.assertIn('nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap))', sql[0])
+        self.assertIn('CASE WHEN nas_keep20_newly_protected_day(u.sid,u.d) THEN 1 ELSE 0 END', sql[0])
+        with self.assertRaisesRegex(r.Halt, 'held or in-window'):
+            self.verify(*self.swap_fixture(held=1))
         # Every catalog query reads the same clip set: a swap's named clips only.
         self.assertTrue(all("WHERE NOT u.swap AND c.clip_start_at" in q and "jsonb_array_elements(u.names) n" in q for q in sql))
         # A swap names its clips, so it never queues a directory-day inventory.

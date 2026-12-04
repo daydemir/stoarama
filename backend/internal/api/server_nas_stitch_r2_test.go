@@ -86,6 +86,7 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
  VALUES(30,47,1,'test','https://storage.example.test','* * * * *','Asia/Tokyo','paused',3,now());
 INSERT INTO nas_stitch_corpus(sha256,body) VALUES('5b2765ecb4f6483c8e48b5a6c958c7c0d8082764d4da57901626a22569c6346b',decode('00','hex'));`)
 	// The copy lease and cleanup checks must see the same served Best-14 ledger.
+	reseedFrozenBest14Fixture(t, exec, `(3,30,date '2026-09-19',date '2026-09-16',date '2026-10-05')`)
 	exec(`WITH loaded AS (
  INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
  SELECT repeat('1',64),14,1,generation FROM gss_public_generation_pin RETURNING id)

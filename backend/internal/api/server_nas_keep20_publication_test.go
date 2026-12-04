@@ -14,7 +14,7 @@ import (
 // the movement instead, in both directions, and the same transaction that loads
 // the ledger is the one that may move the pin.
 func TestNASKeep20PublicationCannotOutrunTheLedger(t *testing.T) {
-	f := dayKEReady(t)
+	f := dayKEReadyHistorical(t)
 	ctx := context.Background()
 	var current string
 	if err := f.pool.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&current); err != nil {
@@ -82,7 +82,7 @@ func TestNASKeep20PublicationCannotOutrunTheLedger(t *testing.T) {
 // other. A parent generation whose ledger is gone cannot be restored by moving
 // the pin alone - that would blank the lanes just as a forward gap does.
 func TestNASKeep20RollbackNeedsItsLedgerToo(t *testing.T) {
-	f := dayKEReady(t)
+	f := dayKEReadyHistorical(t)
 	ctx := context.Background()
 	// Fabricate a parent generation with no ledger and try to roll back to it.
 	parent := "fedcba9876543210fedcba9876543210"
