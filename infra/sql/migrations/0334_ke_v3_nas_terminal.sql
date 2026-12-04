@@ -113,3 +113,77 @@ LANGUAGE sql STABLE AS $$
  WITH r AS MATERIALIZED (SELECT * FROM ke_v3_reasons(keys, streams, firsts, lasts))
  SELECT m.k, (SELECT min(r.reason)::text FROM r WHERE r.k = m.k) FROM unnest(keys) m(k)
 $$;
+
+-- The nas_terminal evidence for every (key, day unit) pair 0333's unnarrowed dir joins find (NAS owner B1, fence
+-- owner F1): one row per pair, with the first cause it cannot be waived (NULL: it can) and, when it can, the
+-- evidence kind (exact_partition first, the NAS owner's first choice). Both kinds need a deleted, attempt-1,
+-- single-receipt unit of a retired plan with a valid token and no outstanding permit, on the key's exact stream and
+-- catalog days, and an unambiguous catalog identity whose size is the custody size; then
+--  * exact_partition: the receipt is exact (0314) and has exactly one non-sidecar removed entry with the key's
+--    basename and size;
+--  * legacy_names_terminal: reconciled authority only, never physical absence: a valid survivor receipt with no
+--    refusal and nothing remaining, media totals equal to the admitted totals, no dropped names, and a names list
+--    of exactly files entries summing to bytes, unique by name, with exactly one entry of the key's basename and size.
+-- evidence_sha256 binds every input of the unit (0241 lets a deleted unit's names, entries, token, dropped names and
+-- expiry change) and the key's identity, so a sealed waiver is valid only while nothing it relied on has moved.
+CREATE TYPE ke_v3_evidence_kind AS ENUM ('exact_partition', 'legacy_names_terminal');
+CREATE TYPE ke_v3_unit_cause AS ENUM ('ambiguous_identity', 'size_mismatch', 'wrong_stream', 'off_date',
+ 'plan_not_retired', 'permit_outstanding', 'not_deleted', 'not_attempt_one', 'not_one_receipt', 'bad_token',
+ 'receipt_not_deleted', 'no_terminal_proof');
+CREATE FUNCTION ke_v3_nas_terminal_evidence(keys text[], streams bigint[], firsts date[], lasts date[], sizes bigint[])
+ RETURNS TABLE (k text, unit_id bigint, kind ke_v3_evidence_kind, cause ke_v3_unit_cause, evidence_sha256 text)
+LANGUAGE sql STABLE AS $$
+ WITH m AS MATERIALIZED (SELECT * FROM unnest(keys, streams, firsts, lasts, sizes) x(k, s, f, l, n)),
+ d AS MATERIALIZED (SELECT x.k, count(*) c, min(x.stream_id) s, max(x.stream_id) s2, min(x.first_day) f, max(x.last_day) l
+  FROM ke_v3_key_days(keys) x GROUP BY x.k),
+ cat AS MATERIALIZED (SELECT x.k, count(*) c, min(x.base) base, max(x.base) base2, min(x.n) n, max(x.n) n2 FROM (
+  SELECT c.object_key, regexp_replace(c.display_path, '^.*/', ''), c.size_bytes FROM recording_clips c
+   WHERE c.bucket = 'stoarama' AND c.object_key = ANY(keys)
+  UNION ALL SELECT o.object_key, regexp_replace(o.nas_relative_path, '^.*/', ''), o.size_bytes FROM recording_collation_outputs o
+   WHERE o.object_key = ANY(keys)) x(k, base, n) GROUP BY x.k),
+ ku AS MATERIALIZED (SELECT DISTINCT r.k, r.source_id unit_id FROM ke_v3_nas_reasons(keys) r WHERE r.reason = 'day_unit'),
+ u AS MATERIALIZED (
+  SELECT u.*, p.mode,
+   encode(sha256(convert_to(jsonb_build_array(u.id, u.plan_id, p.mode, u.state, u.attempt, u.permit_token_sha256,
+    u.permit_expires_at, u.files, u.bytes, u.dropped_names, u.stream_id, u.relative_dir, u.local_date, u.refusal,
+    u.receipts, u.names, u.permit_entries)::text, 'UTF8')), 'hex') unit_sha,
+   coalesce(u.permit_entries IS NOT NULL AND nas_cleanup_day_exact_receipt_valid(u.permit_entries, u.receipts -> 0, u.names IS NOT NULL), false) exact_unit,
+   coalesce(storage_survivor_day_receipt_valid(u.receipts -> 0) AND u.receipts -> 0 ->> 'refusal' = ''
+    AND (u.receipts -> 0 ->> 'remaining_files')::bigint = 0 AND (u.receipts -> 0 ->> 'media_files')::bigint = u.files
+    AND (u.receipts -> 0 ->> 'media_bytes')::bigint = u.bytes AND u.dropped_names = 0 AND jsonb_typeof(u.names) = 'array'
+    AND jsonb_array_length(u.names) = u.files
+    AND (SELECT sum((e ->> 'size_bytes')::numeric) = u.bytes AND count(DISTINCT e ->> 'name') = count(*)
+     FROM jsonb_array_elements(u.names) e), false) legacy_unit
+  FROM nas_cleanup_day_units u JOIN nas_cleanup_day_plans p ON p.id = u.plan_id WHERE u.id IN (SELECT ku.unit_id FROM ku)),
+ pair AS MATERIALIZED (
+  SELECT ku.k, u.*, m.s ks, m.f kf, m.l kl, m.n kn, cat.base,
+   (d.c IS DISTINCT FROM 1 OR cat.c IS DISTINCT FROM 1 OR m.s IS NULL OR m.f IS NULL OR m.l IS NULL
+    OR d.s IS DISTINCT FROM m.s OR d.s2 IS DISTINCT FROM m.s OR d.f IS DISTINCT FROM m.f OR d.l IS DISTINCT FROM m.l) ambiguous,
+   cat.n IS DISTINCT FROM m.n OR cat.n2 IS DISTINCT FROM m.n size_mismatch,
+   coalesce(u.exact_unit AND (SELECT count(*) = 1 FROM jsonb_array_elements(u.receipts -> 0 -> 'removed') e
+    WHERE e ->> 'name' = cat.base AND (e ->> 'size_bytes')::bigint = m.n AND e ->> 'sidecar' = 'false'), false) exact_ok,
+   coalesce(u.legacy_unit AND (SELECT count(*) = 1 FROM jsonb_array_elements(u.names) e
+    WHERE e ->> 'name' = cat.base AND (e ->> 'size_bytes')::bigint = m.n), false) legacy_ok
+  FROM ku JOIN m ON m.k = ku.k JOIN u ON u.id = ku.unit_id LEFT JOIN d ON d.k = ku.k LEFT JOIN cat ON cat.k = ku.k),
+ judged AS (
+  SELECT p.*, CASE
+   WHEN p.ambiguous THEN 'ambiguous_identity'
+   WHEN p.size_mismatch THEN 'size_mismatch'
+   WHEN p.stream_id IS DISTINCT FROM p.ks THEN 'wrong_stream'
+   WHEN (p.local_date BETWEEN p.kf AND p.kl) IS NOT TRUE THEN 'off_date'
+   WHEN p.mode IS DISTINCT FROM 'retired' THEN 'plan_not_retired'
+   WHEN p.permit_expires_at IS NOT NULL OR p.state = 'permitted' THEN 'permit_outstanding'
+   WHEN p.state IS DISTINCT FROM 'deleted' THEN 'not_deleted'
+   WHEN p.attempt IS DISTINCT FROM 1 THEN 'not_attempt_one'
+   WHEN jsonb_array_length(p.receipts) IS DISTINCT FROM 1 OR p.receipts -> 0 ->> 'attempt' IS DISTINCT FROM '1' THEN 'not_one_receipt'
+   WHEN p.permit_token_sha256 IS NULL OR p.permit_token_sha256 !~ '^[a-f0-9]{64}$' THEN 'bad_token'
+   WHEN p.receipts -> 0 ->> 'outcome' IS DISTINCT FROM 'deleted' THEN 'receipt_not_deleted'
+   WHEN NOT (p.exact_ok OR p.legacy_ok) THEN 'no_terminal_proof'
+  END::ke_v3_unit_cause cause FROM pair p)
+ SELECT j.k, j.id,
+  CASE WHEN j.cause IS NULL THEN CASE WHEN j.exact_ok THEN 'exact_partition' ELSE 'legacy_names_terminal' END::ke_v3_evidence_kind END,
+  j.cause,
+  encode(sha256(convert_to(jsonb_build_array(j.unit_sha, j.k, j.base, j.kn, j.ks, j.kf, j.kl,
+   CASE WHEN j.cause IS NULL THEN CASE WHEN j.exact_ok THEN 'exact_partition' ELSE 'legacy_names_terminal' END END)::text, 'UTF8')), 'hex')
+ FROM judged j
+$$;
