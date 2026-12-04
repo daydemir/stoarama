@@ -168,6 +168,14 @@ func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
 		}
 	}
+	// R10: a unit of another stream in the key's directory holds it on that day only.
+	for _, day := range []struct{ date, want string }{{"2026-10-01", "ambiguous_identity"}, {"2026-10-02", ""}} {
+		exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state) VALUES (1,95,8,$1,$2,1,10,'retired')`, clipDir, day.date)
+		if got := judge(clip, 7, 10, keV3BaseUnit(clipDir, "a.mp4")); got.cause != day.want {
+			t.Errorf("another stream's unit in the directory on %s: got %+v, want cause %q", day.date, got, day.want)
+		}
+		exec(`DELETE FROM nas_cleanup_day_units WHERE ordinal=95`)
+	}
 	// A key with a second catalog row, even an agreeing one (a joined artifact on the same stream and day), is ambiguous.
 	exec(`INSERT INTO recording_joined_stream_days(id,batch_record_id,batch_recording_id,account_id,connection_id,batch_id,recording_id,
  local_date,date_ordinal,recording_job_id,scheduled_start_at,scheduled_end_at,completed_at,source_clip_count,source_bytes,source_snapshot_sha256)

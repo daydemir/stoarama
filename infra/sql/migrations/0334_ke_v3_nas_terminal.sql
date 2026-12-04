@@ -150,7 +150,10 @@ LANGUAGE sql STABLE AS $$
  pair AS MATERIALIZED (
   SELECT ku.k, u.*, m.s ks, m.f kf, m.l kl, m.n kn, cat.base,
    (d.c IS DISTINCT FROM 1 OR cat.c IS DISTINCT FROM 1 OR m.s IS NULL OR m.f IS NULL OR m.l IS NULL
-    OR d.s IS DISTINCT FROM m.s OR d.s2 IS DISTINCT FROM m.s OR d.f IS DISTINCT FROM m.f OR d.l IS DISTINCT FROM m.l) ambiguous,
+    OR d.s IS DISTINCT FROM m.s OR d.s2 IS DISTINCT FROM m.s OR d.f IS DISTINCT FROM m.f OR d.l IS DISTINCT FROM m.l
+    -- R10: a unit of another stream in the same directory and day could have claimed the same name.
+    OR EXISTS (SELECT 1 FROM nas_cleanup_day_units o WHERE o.relative_dir = u.relative_dir AND o.local_date = u.local_date
+     AND o.stream_id IS DISTINCT FROM u.stream_id)) ambiguous,
    cat.n IS DISTINCT FROM m.n OR cat.n2 IS DISTINCT FROM m.n size_mismatch,
    coalesce(u.exact_unit AND (SELECT count(*) = 1 FROM jsonb_array_elements(u.receipts -> 0 -> 'removed') e
     WHERE e ->> 'name' = cat.base AND (e ->> 'size_bytes')::bigint = m.n AND e ->> 'sidecar' = 'false'), false) exact_ok,
