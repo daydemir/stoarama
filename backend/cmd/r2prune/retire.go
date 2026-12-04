@@ -1,0 +1,355 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// retire deletes one reviewed exact key list, with no survivor, under a single
+// owner rule named by --basis. It is the same deleter as delete: the same wire
+// (the live DB survivor/writer fence and the repair hold), the same refusal
+// inputs (K, the delivery roster, the DB protect sets) and the same per-batch
+// re-hash of every input.
+//
+//	r2prune retire --basis outside-keep --list L.tsv --expected-sha256 E \
+//	               --fresh-listing S --keep K... --refuse-keys R... --served V \
+//	               --roster-release X --db-protect P --allowed-prefix A... \
+//	               --ledger G [--limit N]
+//
+// Owner, Dec 4 2026, verbatim: "keep-20 (For all streams including old) and keep
+// everything are the only data that matters", and on deleting every R2 object
+// that is not KE, not keep-20 and not used by the live GSS generation or its one
+// rollback: "yes delete it". --list is that reviewed subtraction (key<TAB>size).
+//
+// Every refusal is checked before the first wire call and refuses the whole run:
+// a key in K, in --served (the live and rollback registries), on the roster and
+// not in --roster-release, held by a DB protect set or owner prefix, or outside
+// every --allowed-prefix means the reviewed list is wrong, not that one key
+// should be skipped. A key the fresh listing no longer shows at its listed size
+// is the only per-key skip.
+type retireBasis string
+
+// basisOutsideKeep is the owner's Dec 4 rule above. It is the only basis.
+const basisOutsideKeep retireBasis = "outside-keep"
+
+func parseRetireBasis(s string) (retireBasis, error) {
+	if retireBasis(s) == basisOutsideKeep {
+		return basisOutsideKeep, nil
+	}
+	return "", fmt.Errorf("--basis %q: the only basis is %q", s, basisOutsideKeep)
+}
+
+type retireRow struct {
+	Key  string
+	Size int64
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+// retireHeader is the ledger's first line: what was run, on exactly which bytes.
+type retireHeader struct {
+	Basis   retireBasis       `json:"basis"`
+	Started string            `json:"started"`
+	Inputs  map[string]string `json:"inputs"`
+	Keys    int               `json:"keys"`
+	Bytes   int64             `json:"bytes"`
+}
+
+func runRetire(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("retire", flag.ExitOnError)
+	basisFlag := fs.String("basis", "", "owner rule this list is retired under: outside-keep")
+	listPath := fs.String("list", "", "reviewed exact list, key<TAB>size")
+	expected := fs.String("expected-sha256", "", "reviewed SHA-256 of --list")
+	freshPath := fs.String("fresh-listing", "", "r2prune list snapshot taken right before this run")
+	servedPath := fs.String("served", "", "keys the live and rollback generations serve, one per line")
+	releasePath := fs.String("roster-release", "", "roster keys released under live + one rollback, one per line")
+	protectPath := fs.String("db-protect", "", "protect.sql export (DB holds, owner prefixes, repair scope)")
+	ledgerPath := fs.String("ledger", "", "new ledger JSONL path")
+	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
+	var keepPaths, refusePaths, allowed multiFlag
+	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
+	fs.Var(&refusePaths, "refuse-keys", "live delivery roster (repeatable); refused unless released")
+	fs.Var(&allowed, "allowed-prefix", "prefix this run may delete under (repeatable)")
+	fs.Parse(args)
+	basis, err := parseRetireBasis(*basisFlag)
+	if err != nil {
+		return err
+	}
+	if *listPath == "" || *expected == "" || *freshPath == "" || *servedPath == "" || *releasePath == "" ||
+		*protectPath == "" || *ledgerPath == "" || len(keepPaths) == 0 || len(refusePaths) == 0 || len(allowed) == 0 {
+		return errors.New("--list, --expected-sha256, --fresh-listing, --served, --roster-release, --db-protect, --ledger, --keep, --refuse-keys and --allowed-prefix are required")
+	}
+	if *limit < 0 {
+		return errors.New("--limit cannot be negative")
+	}
+	in := newInputSet()
+	pins := map[string]string{}
+	read := func(name, path string) (sourceFile, error) {
+		f, err := in.file(path)
+		if err == nil {
+			pins[name+":"+path] = f.sha
+		}
+		return f, err
+	}
+	list, err := read("list", *listPath)
+	if err != nil {
+		return err
+	}
+	if list.sha != *expected {
+		return fmt.Errorf("--list SHA-256 %s is not the reviewed %s", list.sha, *expected)
+	}
+	rows, err := parseRetireList(list)
+	if err != nil {
+		return err
+	}
+	refuse := map[string]string{}
+	for _, p := range keepPaths {
+		src, err := read("keep", p)
+		if err != nil {
+			return err
+		}
+		if err := src.eachLine(func(line string) error {
+			var row struct {
+				Key string `json:"key"`
+			}
+			if err := json.Unmarshal([]byte(line), &row); err != nil || row.Key == "" {
+				return fmt.Errorf("%s: bad K row", p)
+			}
+			refuse[row.Key] = "k_roster"
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	served, err := readKeySet(read, "served", *servedPath, true)
+	if err != nil {
+		return err
+	}
+	release, err := readKeySet(read, "roster_release", *releasePath, false)
+	if err != nil {
+		return err
+	}
+	roster := map[string]bool{}
+	for _, p := range refusePaths {
+		src, err := read("refuse", p)
+		if err != nil {
+			return err
+		}
+		if n, err := parseRefuse(src, roster); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("%s names no refuse keys: an empty roster refuses the run", p)
+		}
+	}
+	protect, err := read("db_protect", *protectPath)
+	if err != nil {
+		return err
+	}
+	r := &rules{Keys: map[string]keyRule{}}
+	if err := r.loadDBProtect(protect); err != nil {
+		return err
+	}
+	for k := range release {
+		if served[k] {
+			return fmt.Errorf("--roster-release names %q, which the live or rollback generation serves", k)
+		}
+	}
+	for _, row := range rows {
+		if why := retireRefusal(row.Key, allowed, refuse, served, roster, release, r); why != "" {
+			return fmt.Errorf("reviewed list key %q is protected (%s): the list is wrong, nothing is sent", row.Key, why)
+		}
+	}
+	fresh, err := read("fresh_listing", *freshPath)
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, row := range rows {
+		want[row.Key] = true
+	}
+	live := map[string]int64{}
+	if err := eachSnapshot(fresh.data, func(o object) error {
+		if want[o.Key] {
+			live[o.Key] = o.Size
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	st, err := newObjectStore(r.repairProof)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(*ledgerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	var bytes int64
+	for _, row := range rows {
+		bytes += row.Size
+	}
+	head, _ := json.Marshal(retireHeader{Basis: basis, Started: clock().UTC().Format("2006-01-02T15:04:05Z"),
+		Inputs: pins, Keys: len(rows), Bytes: bytes})
+	w.Write(append(head, '\n'))
+	if err := flushSync(w, f); err != nil {
+		return err
+	}
+	record := func(out []ledgerRow) error {
+		at := clock().UTC().Format("2006-01-02T15:04:05Z")
+		for _, row := range out {
+			row.At = at
+			b, _ := json.Marshal(row)
+			w.Write(append(b, '\n'))
+		}
+		return flushSync(w, f)
+	}
+	return retireRows(ctx, st, rows, live, pins, *limit, record)
+}
+
+// retireRefusal names why a key may not leave, or "" when no input holds it.
+func retireRefusal(key string, allowed []string, refuse map[string]string, served, roster, release map[string]bool, r *rules) string {
+	inPrefix := false
+	for _, p := range allowed {
+		inPrefix = inPrefix || strings.HasPrefix(key, p)
+	}
+	switch {
+	case !inPrefix:
+		return "outside_allowed_prefix"
+	case refuse[key] != "":
+		return refuse[key]
+	case served[key]:
+		return "served_live_or_rollback"
+	case roster[key] && !release[key]:
+		return "delivery_roster"
+	}
+	if k, ok := r.Keys[key]; ok {
+		return k.Reason
+	}
+	for _, p := range r.Prefixes {
+		if strings.HasPrefix(key, p.Prefix) {
+			return p.Reason
+		}
+	}
+	return ""
+}
+
+// retireRows sends the admitted rows in DeleteObjects batches. Before every
+// batch each pinned input is re-hashed from disk; any change stops the run. A
+// key the fresh listing does not show at its listed size is skipped. A wire
+// error records the batch as failed and stops: deleting is never retried.
+func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pins map[string]string,
+	limit int, record func([]ledgerRow) error) error {
+	var batch []retireRow
+	sent := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		for name, sha := range pins {
+			got, err := fileSHA256(name[strings.Index(name, ":")+1:])
+			if err != nil || got != sha {
+				return fmt.Errorf("%w: %s", errInputsChanged, name)
+			}
+		}
+		keys := make([]string, len(batch))
+		for i, row := range batch {
+			keys[i] = row.Key
+		}
+		deleted, failed, err := st.DeleteObjects(ctx, keys)
+		out := make([]ledgerRow, 0, len(batch))
+		if err != nil {
+			for _, row := range batch {
+				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: err.Error()})
+			}
+			if rerr := record(out); rerr != nil {
+				return rerr
+			}
+			return err
+		}
+		done := map[string]bool{}
+		for _, k := range deleted {
+			done[k] = true
+		}
+		for _, row := range batch {
+			switch {
+			case failed[row.Key] != "":
+				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: failed[row.Key]})
+			case done[row.Key]:
+				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeDeleted})
+			default:
+				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: "absent_from_wire_result"})
+			}
+		}
+		batch = batch[:0]
+		return record(out)
+	}
+	for _, row := range rows {
+		if limit > 0 && sent >= limit {
+			break
+		}
+		if size, ok := live[row.Key]; !ok || size != row.Size {
+			if err := record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedChanged,
+				Detail: "not_in_fresh_listing_at_listed_size"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		batch = append(batch, row)
+		sent++
+		if len(batch) == deleteBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
+}
+
+// parseRetireList reads key<TAB>size rows: positive sizes, no duplicates, no
+// padded keys.
+func parseRetireList(src sourceFile) ([]retireRow, error) {
+	var rows []retireRow
+	seen := map[string]bool{}
+	err := src.eachTSV(2, func(c []string) error {
+		n, err := strconv.ParseInt(c[1], 10, 64)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("list row %q: size must be positive", c[0])
+		}
+		if c[0] == "" || strings.TrimSpace(c[0]) != c[0] || seen[c[0]] {
+			return fmt.Errorf("list row %q: empty, padded or duplicate key", c[0])
+		}
+		seen[c[0]] = true
+		rows = append(rows, retireRow{c[0], n})
+		return nil
+	})
+	if err == nil && len(rows) == 0 {
+		err = errors.New("--list names no keys")
+	}
+	return rows, err
+}
+
+// readKeySet reads a one-key-per-line file; nonEmpty refuses an empty file.
+func readKeySet(read func(string, string) (sourceFile, error), name, path string, nonEmpty bool) (map[string]bool, error) {
+	src, err := read(name, path)
+	if err != nil {
+		return nil, err
+	}
+	set := map[string]bool{}
+	n, err := parseRelease(src, set)
+	if err == nil && nonEmpty && n == 0 {
+		err = fmt.Errorf("%s is empty: refusing the run", path)
+	}
+	return set, err
+}
