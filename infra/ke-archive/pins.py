@@ -1,8 +1,10 @@
 """The shipped code this pipeline runs unchanged, pinned by SHA-256.
 
-Every hash equals the tree that measured E5 (gss-delivery/false-join-e5-20261130)
-and built the staged 428/431/349 units. `load()` refuses to import anything when
-a byte differs, so a classifier or builder edit can never ride in silently.
+The decision, builder and veto hashes still match the measured/staged E5
+tree (gss-delivery/false-join-e5-20261130). The delivery-only best14 ledger
+import is separately reviewed for generation-3 supersession compatibility;
+its imported veto pairs are unchanged. `load()` refuses to import anything
+when a byte differs, so a classifier or builder edit cannot ride in silently.
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ V85R = ROOT / 'clients/nas-pull/v85r'
 FILES = {
     # continuity_join builder and every module and data file it reads at import.
     'backend/scripts/gss/continuity_join.py': 'cc757dc17f471e36ddd3b1bd52bfe6056b01f39664ee7651a49135a32a6c856d',
-    'backend/scripts/gss/best14_ledger.py': 'bfd8b0fb3fee11fcf7f03260a41e8ff5d6073a7da4be09faf7f7357c15076938',
+    'backend/scripts/gss/best14_ledger.py': 'f7b65e848db8466ea34ea24c2f8b8fd56f191ec1eff2b319b0427a350498752f',
     'backend/scripts/gss/build_generation.py': '700c34b3b4ba2e027f6a286ac69edefb745262afc9b3c903ed0cd034f77fbd4a',
     'backend/scripts/gss/delivery_naming.py': '8750207474d80a47195e313942969e296ed048268fd2f03c0d9730f022393b8c',
     'backend/scripts/gss/assembly-veto.tsv': 'f52c76f7940e936b93a27691625a6380900d4e34e3e50cb02d1f029f7483e7b0',
