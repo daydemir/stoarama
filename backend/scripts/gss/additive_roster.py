@@ -324,6 +324,8 @@ def validate_candidate(parent,candidate,base,newstore,r,old_days,new_days,old_gr
     for row in rows:
         dates[int(row['recording_id'])].append((row['local_date'],row['hours_08_19']))
     grade_extension(old_grades,new_grades,old_ids,additions,{rid:('',ds) for rid,ds in dates.items()})
+    _,grade_rows=tsv(new_grades)
+    grades={(int(r['recording_id']),r['local_date']):r['grade'] for r in grade_rows}
     old_files,new_files=parent['files'],candidate['files']
     expected={f['id']:dict(f,recording_id=a['recording_id']) for a in additions for f in a['files']}
     require(set(new_files)==set(old_files)|set(expected) and not set(old_files)&set(expected)
@@ -362,7 +364,8 @@ def validate_candidate(parent,candidate,base,newstore,r,old_days,new_days,old_gr
         s,c=bymd[rid],bycat[rid]
         require(s['stream_id']==c['stream_id']==sid and s['timezone']==a['metadata']['timezone']
                 and s['source_hours']==a['metadata']['source_hours'] and s['source_clips']==a['metadata']['source_clips']
-                and c['metadata']==a['catalog']['metadata'] and s['name']==a['metadata']['name'],
+                and c['metadata']==a['catalog']['metadata'] and s['name']==a['metadata']['name']
+                and c['name']==a['catalog']['name'],
                 'new metadata differs from reviewed source')
         ds=sorted(d for d,_ in dates[rid])
         man=newstore.load(f'/public/manifests/{rid}.json')
@@ -377,6 +380,8 @@ def validate_candidate(parent,candidate,base,newstore,r,old_days,new_days,old_gr
         sp=newstore.load(f'/public/streams/{rid}.json')
         require(sp==newstore.load(f'/public/streams/{rid}.json.gz') and [d['date'] for d in sp['days']]==ds
                 and sp['id']==rid,'new timeline differs')
+        require(all(d['grade']==grades[(rid,d['date'])] for d in sp['days'])
+                and s['grades']==''.join(grades[(rid,d)] for d in ds),'new timeline grades differ from reviewed ledger')
         require(not delivery_naming.check_paths(names,[(rid,o['local_date'],o['path']) for o in man['outputs']]),
                 'new delivery names differ')
     return new_ids,{a:sum(s['availability']==a for s in nm['streams']) for a in ('available','partial')}

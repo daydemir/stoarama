@@ -151,6 +151,30 @@ def bound_additive_request(build, registry_sha, additions_sha, ledger_sha, grade
                 parent_registry_sha256=request["parent_registry_sha256"],parent_ledger_sha256=request["parent_ledger_sha256"],
                 registry_sha256=registry_sha,additions_sha256=additions_sha,ledger_sha256=ledger_sha,grades_sha256=grades_sha)
 
+def catalog_identity_sql(additions):
+    # Hex encoding keeps reviewed Unicode names out of SQL syntax. Only the
+    # exact real recording/stream/plaza name and scheduling timezone qualify.
+    def sql_text(value):
+        return "convert_from(decode('%s','hex'),'UTF8')"%value.encode("utf-8").hex()
+    pairs=",".join("(%d,%d,%s,%s,%s)"%(a["recording_id"],a["stream_id"],
+        sql_text(a["metadata"]["timezone"]),sql_text(a["metadata"]["name"]),sql_text(a["catalog"]["name"]))
+        for a in additions)
+    return ("SELECT count(*)="+str(len(additions))+" FROM (VALUES "+pairs+
+        ") AS expected(recording_id,stream_id,tz,metadata_name,catalog_name)"
+        " JOIN recordings r ON r.id=expected.recording_id AND r.stream_id=expected.stream_id AND r.account_id=47"
+        " JOIN streams s ON s.id=r.stream_id"
+        " WHERE r.cron_timezone=expected.tz AND coalesce(nullif(s.local_timezone,''),expected.tz)=expected.tz"
+        " AND expected.metadata_name IN (r.name,s.name,r.naming_metadata_jsonb->>'plaza_name')"
+        " AND expected.catalog_name IN (r.name,s.name,r.naming_metadata_jsonb->>'plaza_name');")
+
+def check_cycle_claim(request, build, generation, parent, ledger_sha, additive):
+    require(Path(build).resolve(strict=True)==Path(request["build"]).resolve(strict=True)
+            and generation==request["generation"] and parent==request["parent"],
+            "publisher claim is not this cycle's build/generation/parent")
+    is_additive=request.get("kind")=="additive_roster"
+    require(additive==("1" if is_additive else "0") and ledger_sha==(
+        request["ledger_sha256"] if is_additive else LEDGER_SHA),"publisher claim ledger or kind differs")
+
 def check_additive(request):
     A=additive_module()
     build=Path(request["build"])
@@ -186,10 +210,8 @@ def check_additive(request):
             and summary["additive_request_sha256"]==request["additions_sha256"]
             and summary["ledger_sha256"]==request["ledger_sha256"] and summary["grades_sha256"]==request["grades_sha256"]
             and summary["regressed_slots"]==summary["regressed_stream_days"]==0,"candidate summary differs from verified assets")
-    pairs=",".join("(%d,%d)"%(a["recording_id"],a["stream_id"]) for a in adds["additions"])
-    require(sql_bool("SELECT count(*)="+str(len(ids))+" FROM (VALUES "+pairs+") AS expected(recording_id,stream_id)"
-                     " JOIN recordings r ON r.id=expected.recording_id AND r.stream_id=expected.stream_id AND r.account_id=47;"),
-            "candidate recordings do not own their reviewed streams")
+    require(sql_bool(catalog_identity_sql(adds["additions"])),
+            "candidate recording, stream, name or timezone differs from reviewed catalog")
     require(sql_bool(f"SELECT nas_keep20_publication_ready('{request['parent']}');"),"rollback generation is not ready")
     # PR D is a separate reviewed prerequisite, not an implicit grant from
     # a new roster, request file or existing 419 publication authorization.
@@ -285,7 +307,10 @@ def run():
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     sub=p.add_subparsers(dest="cmd",required=True)
-    sub.add_parser("preflight"); sub.add_parser("run"); sub.add_parser("preswap")
+    sub.add_parser("preflight"); sub.add_parser("run")
+    for name in ("prestage","preswap"):
+        claim=sub.add_parser(name)
+        claim.add_argument("build"); claim.add_argument("generation"); claim.add_argument("parent")
     queue=sub.add_parser("submit");queue.add_argument("build");queue.add_argument("reviewed_registry_sha256")
     for name in ("check-additive","submit-additive"):
         cmd=sub.add_parser(name);cmd.add_argument("build");cmd.add_argument("reviewed_registry_sha256")
@@ -300,9 +325,16 @@ if __name__=="__main__":
                 "utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
         state(result,"publication-preflight.json")
         print(json.dumps(result))
-    elif a.cmd=="preswap":
-        request=json.loads(Path(os.environ["STOARAMA_PUBLISH_CLAIM"]).read_bytes())
+    elif a.cmd in ("prestage","preswap"):
+        claim=Path(os.environ["STOARAMA_PUBLISH_CLAIM"]).resolve(strict=True)
+        request=json.loads(claim.read_bytes())
+        require(claim==(BASE/"state"/(request["generation"]+".claimed.json")).resolve(strict=True),"not the owned publisher claim")
+        check_cycle_claim(request,a.build,a.generation,a.parent,os.environ["GSS_LEDGER_SHA256"],
+                          os.environ.get("GSS_ADDITIVE_ROSTER","0"))
         n=check_candidate(request)
+        if a.cmd=="prestage":
+            print(f"{n} receipts match exact owned cycle before staging")
+            sys.exit(0)
         with tempfile.TemporaryDirectory() as tmp:
             staged=Path(tmp)/"staged.json.gz"
             uri=POINTER.rsplit("/public/current.json",1)[0]+"/public/generations/"+request["generation"]+".json"

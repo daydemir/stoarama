@@ -119,6 +119,23 @@ class Additive(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"transition-hold gate is not installed"):
             pub.check_candidate(r)
 
+    def test_catalog_name_timezone_and_cycle_binding(self):
+        r=self.request()
+        self.assertEqual(pub.check_candidate(r),1)
+        query=next(c.args[0] for c in self.sql.call_args_list if "expected.metadata_name" in c.args[0])
+        self.assertIn("r.cron_timezone=expected.tz",query)
+        self.assertIn(self.fx.req["additions"][0]["metadata"]["timezone"].encode().hex(),query)
+        self.sql.side_effect=lambda q:"expected.metadata_name" not in q
+        with self.assertRaisesRegex(ValueError,"name or timezone"):
+            pub.check_candidate(r)
+        pub.check_cycle_claim(r,str(self.build),r["generation"],r["parent"],r["ledger_sha256"],"1")
+        for args in ((str(self.build/"generation"),r["generation"],r["parent"],r["ledger_sha256"],"1"),
+                     (str(self.build),"0"*32,r["parent"],r["ledger_sha256"],"1"),
+                     (str(self.build),r["generation"],"0"*32,r["ledger_sha256"],"1"),
+                     (str(self.build),r["generation"],r["parent"],"0"*64,"1")):
+            with self.assertRaises(ValueError):
+                pub.check_cycle_claim(r,*args)
+
     def test_stale_parent_and_ledger(self):
         r=self.request()
         self.raw.return_value=b"changed"
