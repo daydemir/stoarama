@@ -35,6 +35,7 @@ const keV3GateMaxAge = 24 * time.Hour
 var (
 	keV3Hex64 = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	keV3ETag  = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	keV3Gen   = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	keV3RunID = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
 )
 

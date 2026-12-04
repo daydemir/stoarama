@@ -87,6 +87,7 @@ func runRetire(ctx context.Context, args []string) error {
 	walker := fs.String("walker-sha256", "", "v3-custody: reviewed SHA-256 of v3walk.py")
 	root := fs.String("copier-root", "", "v3-custody: directory holding every v3copy ledger (ledger-*)")
 	maxAge := fs.Duration("gate-max-age", 0, "v3-custody: the reviewed oldest gate this run accepts (at most "+keV3GateMaxAge.String()+")")
+	servedLive := fs.String("served-live", "", "v3-custody: the live generation --served was built from; every wire batch requires the public pin to still be it")
 	var keepPaths, refusePaths, allowed multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
 	fs.Var(&refusePaths, "refuse-keys", "live delivery roster (repeatable); refused unless released")
@@ -104,13 +105,16 @@ func runRetire(ctx context.Context, args []string) error {
 		return errors.New("--limit cannot be negative")
 	}
 	v3Flags := 0
-	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != "", *maxAge != 0} {
+	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != "", *maxAge != 0, *servedLive != ""} {
 		if set {
 			v3Flags++
 		}
 	}
-	if (basis == basisV3Custody && v3Flags != 5) || (basis != basisV3Custody && v3Flags != 0) {
-		return errors.New("--gate, --run-id, --walker-sha256, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
+	if (basis == basisV3Custody && v3Flags != 6) || (basis != basisV3Custody && v3Flags != 0) {
+		return errors.New("--gate, --run-id, --walker-sha256, --copier-root, --gate-max-age and --served-live are required with --basis v3-custody, and only with it")
+	}
+	if basis == basisV3Custody && !keV3Gen.MatchString(*servedLive) {
+		return errors.New("--served-live must be a 32-hex GSS generation id")
 	}
 	if err := keV3MaxAge(*maxAge); basis == basisV3Custody && err != nil {
 		return err
@@ -263,7 +267,7 @@ func runRetire(ctx context.Context, args []string) error {
 		for _, m := range gate.Members {
 			want[m.Key] = m
 		}
-		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha}
+		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, servedLive: *servedLive}
 		if err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil {
 			return err
 		}

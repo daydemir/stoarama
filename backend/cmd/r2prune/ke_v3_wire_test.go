@@ -139,8 +139,15 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	live.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
 	fresh := keV3Gate{ReceiptSHA: strings.Repeat("6", 64), VerifiedAt: time.Now()}
 	list := strings.Repeat("7", 64)
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	runPinned := func(gate keV3Gate, served, id string, keys ...string) ([]string, map[string]string, error) {
+		return keV3Store{store: live, want: want, gate: gate, maxAge: keV3GateMaxAge, run: id, list: list, servedLive: served}.DeleteObjects(ctx, keys)
+	}
 	runWith := func(gate keV3Gate, id string, keys ...string) ([]string, map[string]string, error) {
-		return keV3Store{store: live, want: want, gate: gate, maxAge: keV3GateMaxAge, run: id, list: list}.DeleteObjects(ctx, keys)
+		return runPinned(gate, pinned, id, keys...)
 	}
 	run := func(id string, keys ...string) ([]string, map[string]string, error) {
 		return runWith(fresh, id, keys...)
@@ -216,9 +223,25 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	wantErr("aged during HEAD", err, "is not within")
 	fake.onHead, clock = nil, time.Now
 	// A gate still fresh now but due to age out before the wire's clock runs out is refused before its attempt too.
-	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list}.
+	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list, servedLive: pinned}.
 		DeleteObjects(ctx, []string{"managed/k/c.mp4"})
 	wantErr("ages out on the wire", err, "refused before its attempt: gate verified")
+	// The served list is bound to the live generation it was built from: a pin that moved, or a pin row a writer
+	// holds, refuses before any attempt.
+	_, _, err = runPinned(fresh, strings.Repeat("f", 32), "run-0002d", "managed/k/c.mp4")
+	wantErr("pin moved", err, "not "+strings.Repeat("f", 32))
+	pinTx, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinTx.Exec(ctx, "SELECT 1 FROM gss_public_generation_pin WHERE singleton FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = run("run-0002e", "managed/k/c.mp4")
+	wantErr("pin busy", err, "pin is busy")
+	if err := pinTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
 		t.Fatal("a refusal after the HEADs wrote an attempt or sent a DELETE")
 	}

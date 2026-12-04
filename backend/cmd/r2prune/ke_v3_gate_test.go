@@ -378,7 +378,7 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	f.list = filepath.Join(gate, "manifest.tsv")
 	v3 := func(extra ...string) []string {
 		args := f.args(t, append([]string{"--gate", gate, "--run-id", "run-00001", "--walker-sha256", keV3TestWalker,
-			"--copier-root", root, "--gate-max-age", "24h"}, extra...)...)
+			"--copier-root", root, "--gate-max-age", "24h", "--served-live", e}, extra...)...)
 		args[1] = "v3-custody"
 		return args
 	}
@@ -393,6 +393,8 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 		"bad run id":         {v3("--run-id", "x"), "--run-id"},
 		"age over the cap":   {v3("--gate-max-age", "25h"), "--gate-max-age"},
 		"stale gate":         {v3("--gate-max-age", "1ns"), "is not within"},
+		"pin without basis":  {append(f.args(t), "--served-live", e), "only with it"},
+		"bad served-live":    {v3("--served-live", "live"), "--served-live must be"},
 		"live store only":    {v3(), "needs the live R2 store"},
 	} {
 		t.Run(name, func(t *testing.T) {
