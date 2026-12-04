@@ -106,14 +106,6 @@ CREATE FUNCTION ke_v3_reasons(keys text[], streams bigint[], firsts date[], last
  WHERE w.applies
 $$;
 
--- Why each key may not leave R2 now: its first reason in 0333's order (NULL: it may leave). Same signature, callers
--- and labels as 0333, except that a NAS refusal now names its branch instead of 'nas_dependent'.
-CREATE OR REPLACE FUNCTION ke_v3_refusals(keys text[], streams bigint[], firsts date[], lasts date[]) RETURNS TABLE (k text, why text)
-LANGUAGE sql STABLE AS $$
- WITH r AS MATERIALIZED (SELECT * FROM ke_v3_reasons(keys, streams, firsts, lasts))
- SELECT m.k, (SELECT min(r.reason)::text FROM r WHERE r.k = m.k) FROM unnest(keys) m(k)
-$$;
-
 -- The nas_terminal evidence for every (key, day unit) pair 0333's unnarrowed dir joins find (NAS owner B1, fence
 -- owner F1): one row per pair, with the first cause it cannot be waived (NULL: it can) and, when it can, the
 -- evidence kind (exact_partition first, the NAS owner's first choice). Both kinds need a deleted, attempt-1,
@@ -176,7 +168,7 @@ LANGUAGE sql STABLE AS $$
    WHEN p.state IS DISTINCT FROM 'deleted' THEN 'not_deleted'
    WHEN p.attempt IS DISTINCT FROM 1 THEN 'not_attempt_one'
    WHEN jsonb_array_length(p.receipts) IS DISTINCT FROM 1 OR p.receipts -> 0 ->> 'attempt' IS DISTINCT FROM '1' THEN 'not_one_receipt'
-   WHEN p.permit_token_sha256 IS NULL OR p.permit_token_sha256 !~ '^[a-f0-9]{64}$' THEN 'bad_token'
+   WHEN p.permit_token_sha256 IS NULL THEN 'bad_token' -- the column's CHECK already admits only a 64-hex token
    WHEN p.receipts -> 0 ->> 'outcome' IS DISTINCT FROM 'deleted' THEN 'receipt_not_deleted'
    WHEN NOT (p.exact_ok OR p.legacy_ok) THEN 'no_terminal_proof'
   END::ke_v3_unit_cause cause FROM pair p)
@@ -244,7 +236,8 @@ LANGUAGE sql STABLE AS $$
   ON e.k = w.k AND e.unit_id = w.source_id AND e.cause IS NULL AND e.kind = w.kind AND e.evidence_sha256 = w.evidence_sha256
 $$;
 
--- Why each key may not leave R2 now: its first unwaived reason in 0333's order (NULL: it may leave).
+-- Why each key may not leave R2 now: its first unwaived reason in 0333's order (NULL: it may leave). Same signature,
+-- callers and labels as 0333, except that a NAS refusal now names its branch instead of 'nas_dependent'.
 CREATE OR REPLACE FUNCTION ke_v3_refusals(keys text[], streams bigint[], firsts date[], lasts date[]) RETURNS TABLE (k text, why text)
 LANGUAGE sql STABLE AS $$
  WITH r AS MATERIALIZED (SELECT * FROM ke_v3_reasons(keys, streams, firsts, lasts)

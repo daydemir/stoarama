@@ -142,11 +142,44 @@ func TestKEV3NASTerminalEvidencePostgres(t *testing.T) {
 			u.entries, u.names = nil, append(u.names, map[string]any{"name": "zero.mp4", "size_bytes": 0})
 		}), want{cause: "no_terminal_proof"}},
 		{"no names list and no exact entries", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.entries, u.names = nil, nil }), want{cause: "no_terminal_proof"}},
+		{"exact entry of another size", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			files := []map[string]any{keV3Entry("a.mp4", 11), keV3Entry("other.mp4", 19)}
+			u.names, u.entries, u.receipts[0]["removed"] = nil, files, files
+		}), want{cause: "no_terminal_proof"}},
+		{"exact entry is a sidecar", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			side := keV3Entry("a.mp4", 10)
+			side["sidecar"] = true
+			files := []map[string]any{side, keV3Entry("other.mp4", 20)}
+			u.entries, u.receipts[0]["removed"] = files, files
+			u.receipts[0]["media_files"], u.receipts[0]["media_bytes"], u.receipts[0]["sidecar_files"], u.receipts[0]["sidecar_bytes"] = 1, 20, 1, 10
+		}), want{cause: "no_terminal_proof"}},
+		{"legacy media files differ", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			u.entries, u.receipts[0]["media_files"] = nil, 3
+		}), want{cause: "no_terminal_proof"}},
+		{"legacy media bytes differ", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			u.entries, u.receipts[0]["media_bytes"] = nil, 31
+		}), want{cause: "no_terminal_proof"}},
+		{"names sum to other bytes", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) {
+			u.entries, u.names = nil, []map[string]any{{"name": "a.mp4", "size_bytes": 10}, {"name": "other.mp4", "size_bytes": 21}}
+		}), want{cause: "no_terminal_proof"}},
+		{"receipt of attempt 2", clip, 7, 10, mut(keV3BaseUnit(clipDir, "a.mp4"), func(u *keV3Unit) { u.receipts[0]["attempt"] = 2 }), want{cause: "not_one_receipt"}},
 	} {
 		if got := judge(c.key, c.stream, c.size, c.unit); got != c.want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
 		}
 	}
+	// A key with a second catalog row, even an agreeing one (a joined artifact on the same stream and day), is ambiguous.
+	exec(`INSERT INTO recording_joined_stream_days(id,batch_record_id,batch_recording_id,account_id,connection_id,batch_id,recording_id,
+ local_date,date_ordinal,recording_job_id,scheduled_start_at,scheduled_end_at,completed_at,source_clip_count,source_bytes,source_snapshot_sha256)
+ VALUES (900,1,1,47,13,'kev3',70,'2026-10-01',1,1,'2026-10-01T04:00:00Z','2026-10-02T04:00:00Z','2026-10-02T04:00:00Z',0,0,repeat('a',64))`)
+	exec(`INSERT INTO recording_joined_artifacts(batch_record_id,account_id,connection_id,batch_id,scope_kind,scope_id,stream_day_id,
+ artifact_kind,relative_path,object_key,content_type,expected_size_bytes,expected_sha256,canonical_bytes,publication_state)
+ VALUES (1,47,13,'kev3','ledger','900',900,'allocation_ledger','l.json',$1,'application/json',2,encode(sha256('{}'::bytea),'hex'),'{}'::bytea,'sealed')`, clip)
+	if got := judge(clip, 7, 10, keV3BaseUnit(clipDir, "a.mp4")); got != (want{cause: "ambiguous_identity"}) {
+		t.Errorf("two catalog rows: got %+v", got)
+	}
+	exec(`DELETE FROM recording_joined_artifacts WHERE stream_day_id=900`)
+	exec(`DELETE FROM recording_joined_stream_days WHERE id=900`)
 	// Every pair carries an evidence hash that moves with any input of its unit.
 	var a, b string
 	exec(`INSERT INTO nas_cleanup_day_units(plan_id,ordinal,stream_id,relative_dir,local_date,files,bytes,state) VALUES (1,90,7,$1,'2026-10-01',1,10,'retired')`, clipDir)
