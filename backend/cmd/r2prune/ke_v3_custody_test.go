@@ -151,6 +151,8 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		{"plan source hold on its clip", `INSERT INTO nas_cleanup_source_holds(plan_id,clip_id)
  SELECT 1,id FROM recording_clips WHERE object_key='managed/n/5.mp4'`},
 		{"delivery source hold on its clip", `INSERT INTO delivery_nas_source_holds(clip_id) SELECT id FROM recording_clips WHERE object_key='managed/n/6.mp4'`},
+		{"verified copy item with a blocked reason", `INSERT INTO nas_r2_copy_items(connection_id,kind,source_id,manifest_sha256,policy_sha256,item,state,blocked_reason)
+ VALUES (13,'raw',2,'` + sha + `','` + sha + `','{"bucket":"stoarama","object_key":"managed/n/7.mp4"}','verified','checksum_mismatch')`},
 	} {
 		key := fmt.Sprintf("managed/n/%d.mp4", i)
 		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
