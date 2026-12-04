@@ -103,6 +103,119 @@ And the newest deploy is not necessarily the running one — it may be failed or
 still building — so filter for `status == "live"` rather than taking the first
 element.
 
+## Keep-20 fleet build canary
+
+The existing serial driver is unchanged. This controller is a one-exact-hour
+local build on Sunny, not another R2 writer or a generic remote reader.
+Require separate owner approval and a fresh preflight of the specific hour:
+frozen exact worklist and authoritative repair ledger, active scope, source
+catalog and custody, writer fence, deletion freezes, disk and slot ownership.
+No automatic retry of an hour. `fleet-build` and `fleet-publish` default to
+dry-run; `--lease-ordinals` is dry-run only until the actual gate/seam sample
+and permanent manifest representation are reviewed. Initial execution uses
+all-null lease indicators only.
+
+- Verify the existing Jelly-to-Sunny pinned SSH host key and non-forwarded
+  batch connection with the exact controller options. Sunny must have a free
+  long slot and the worker runs in its existing foreground `darma run --slot`
+  (not a remote wake/log capture). Its framed stdin/stdout remain private.
+  Both clocks must be
+  within five seconds. Do not add network listeners or copy credentials.
+- Use Jelly's exact FFmpeg 9.0.1_1 and an isolated
+  `/Users/sunny/stoarama-keep20-fleet/toolchain/ffmpeg-9.0.1_1` on Sunny.
+  Include all non-system loaded libraries and their required local aliases;
+  do not change Homebrew's installed or linked 9.0.2. Pin both executable
+  digests and the complete actual loaded-image closure
+  (`--toolchain-closure-sha256`): for ffmpeg then ffprobe, sorted resolved
+  basenames and byte SHA-256, each line `tool basename sha256` with a final
+  newline. The worker checks every non-system loaded image resolves inside
+  that isolated root and checks the digest on every launch, before any GET
+  grant. Compare one exact hour's Jelly and Sunny local build output bytes
+  or identical full media/seam proofs before authorizing publication.
+- Use a private mode-700 fleet lease directory on Jelly and fresh private
+  per-hour output/scratch root on Sunny. Pin controller/worker binary,
+  credential shim and worklist/ledger digests. Only the Jelly process reads
+  credentials; Sunny receives bounded exact GET links in memory over the
+  existing pinned SSH pipes. Grant audit records are class/clip/attempt/expiry
+  only. Keep `STOP-A` for cooperative admission stop; `FLEET-SEAL` stops
+  issuance immediately. Use no automatic restart. Keep failed receipts,
+  logs and exclusive lease markers. Reconcile a failed lease with the
+  owner (including no outstanding grant after expiry and no writer intent);
+  archive its marker with an exclusive name rather than deleting it.
+- After the build exits, the worker's disposable source scratch is cleaned
+  by the existing local processor. Retain the exact local publish tree and
+  metadata-only receipt until publication is reconciled.
+  At a natural serial boundary, require enough Jelly free space for the
+  complete staged outputs plus the 3 GB reserve. Use the same pinned SSH
+  peer/options to read the exact manifest at its canonical key from the
+  receipt's private remote root; verify its receipt-pinned SHA before using
+  it. Stage only the manifest and its declared content-addressed parts
+  under a new mode-700 Jelly staging root, exclusive file creation, no
+  symlinks, verify each complete byte count/SHA and preserve every local
+  receipt. No raw-source or credential files are transferred from Sunny.
+- `fleet-publish` revalidates all source identities and receipts, all part
+  hashes and continuity/seam proof. Apply only at the quiet boundary with
+  `STOP-A`, zero open writer intents and the separately approved exact
+  publication. It uses only the existing fenced create-only recovery path
+  and normal registration. On any ambiguity stop and reconcile, no auto
+  settle. Confirm database registration and exact NAS copy/ACK separately;
+  exclude already registered hours from the next exact serial filter
+  rather than rerunning them. Dispose only owned disposable scratch after
+  reconciliation; preserve proof records, original data, holds and fences.
+
+## Rotating Jelly's R2 credential
+
+Human-only incident/maintenance runbook. Fleet presigned GETs use the existing
+Jelly R2 key in process; no token administration, new credential or credential
+transfer is part of a normal run. A GET link is bound to one exact key and
+method for 120 seconds (hard maximum 180); it is replayable until expiry,
+not an individually revocable one-time token.
+
+1. Seal the minter immediately; stop new Jelly R2 writes at the cooperative
+   hour boundary and drain admitted intents. Notify the owner on any suspected
+   exposure. Preserve existing holds, deletion freezes and fence. Identify
+   actual consumers of the shared key without logging values: Jelly
+   `local/render.env`, Render `stoarama-api` (`srv-d6usqn94tr6s73d94cd0`),
+   `stoarama-recorder-control` (`srv-d8vcdspo3t8c73far4e0`) if it uses the
+   same key, `stoarama-nas-verified-purge` and actual other cron/DO/capture/NAS
+   users. Do not stop the live capture fleet for an ordinary overlap cutover.
+2. **Deniz** creates the replacement in Cloudflare R2 → Manage API tokens
+   with exactly the current bucket scope and permissions. Keep the old
+   token active through cutover; no token-admin power in automation.
+   See [R2 token permissions](https://developers.cloudflare.com/r2/api/tokens/).
+3. Coordinate no unrelated pushes/deploys. Suspend matching Render
+   auto-deploys and verify suspension before the first env PUT, as in the
+   [ZIP rollout](../workers/joined-folder-zip/README.md); save prior settings.
+   Update the two R2 key fields, one key per PUT, according to
+   [Render Operator Access](#render-operator-access), checking protected
+   keys after each PUT. No deploy between the pair, no whole-env replacement.
+   Update cron pairs between runs. Redeploy the previously live exact commit
+   (restart does not reload env), with no pending migration; prove service
+   health and recording continuity. Update other inventoried users with
+   their approved cutover. On partial update or failed health, keep both
+   tokens valid and auto-deploy suspended: restore the old pair one key
+   at a time and redeploy the old live commit (or independently reviewed
+   Render deploy rollback). Verify stored env pair and running deploy, old
+   auth and service health before release. Restore prior auto-deploy settings
+   only after verified same-commit deployment or verified rollback and
+   owner release. Stop for the owner on ambiguity.
+4. At Jelly's drained boundary, update the mode-600
+   `~/.credentials/stoarama-r2.env` record (parent mode 700; create only
+   during an approved rotation if absent), matching host-specific 1Password
+   item via the existing `darma creds push`/approved vault and `darma doctor`.
+   The consumed Jelly mirror is `~/Build/stoarama/local/render.env`; update
+   only the exact R2 key pair, preserving other fields and permissions.
+   Restart only intended users; minter stays sealed. Prove each actual
+   consumer uses replacement auth with a read-only exact HEAD/GET full
+   size/SHA canary, health, recording continuity and drained writer intents.
+   No raw secrets or URL in args/output, no write/delete probes.
+5. Only after all proofs does **Deniz** revoke the exact old token in the
+   dashboard; verify old auth refused and replacement still passes. Escalate
+   emergency revocation timing to the owner rather than silently interrupt
+   production or revoke on an ambiguous cutover. Link-only replay is bounded
+   by the 180s expiry; actual signing-secret compromise is not. The owner
+   must explicitly release the minter after incident reconciliation.
+
 ## DigitalOcean Spend Guard
 
 The DO token lives on Render as `DO_API_TOKEN`: on `stoarama-recorder-control` (pool autoscaler + scale-up spend guard), `stoarama-recording-health` (hourly spend alerts), and `stoarama-recording-health-summary` (digest section). `stoarama-api` has no DO token. Locally it is `DIGITALOCEAN_TOKEN` in `local/do-capture.env`.

@@ -95,6 +95,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	awsCfg, err := awsconfig.LoadDefaultConfig(
 		ctx,
 		awsconfig.WithRegion(cfg.Region),
+		awsconfig.WithClientLogMode(0), // never log signed requests or credentials
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, "")),
 		awsconfig.WithHTTPClient(httpClient),
 	)
