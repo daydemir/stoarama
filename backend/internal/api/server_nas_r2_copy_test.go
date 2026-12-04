@@ -31,6 +31,10 @@ func copyTestFixture(t *testing.T) (*cleanupFixture, NASR2CopyItem) {
 			t.Fatal(err)
 		}
 	}
+	// The minimal legacy fixture still runs the current fast lease query.
+	if _, err := f.pool.Exec(f.ctx, `ALTER TABLE nas_r2_copy_items ADD COLUMN partial_recovery boolean NOT NULL DEFAULT false`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.pool.Exec(f.ctx, `CREATE TABLE nas_inventory_files(connection_id bigint,clip_id bigint,relative_path text,sha256 text,size_bytes bigint,state text,verified_at timestamptz,server_received_at timestamptz,sidecar_relative_path text,sidecar_size_bytes bigint,sidecar_sha256 text)`); err != nil {
 		t.Fatal(err)
 	}

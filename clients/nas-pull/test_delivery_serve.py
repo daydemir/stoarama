@@ -89,6 +89,16 @@ class MapTests(DeliveryServeTestCase):
         self.assertEqual(report, {"served": 4, "present": 1, "missing": 3, "unmapped": 1,
                                   "present_bytes": len(self.body), "missing_bytes": 3 * len(self.body) + 1})
 
+    def test_exact_check_outcomes_and_candidate_index(self):
+        generation, files, report, results = pull.delivery_map_checked(self.clips, self.map_body(
+            self.entry(),
+            self.entry(path="a/b/c/missing.mp4", nas_paths=["joined/absent.mp4"]),
+            self.entry(path="a/b/c/unmapped.mp4", nas_paths=[]),
+            self.entry(path="a/b/c/resized.mp4", size_bytes=len(self.body) + 1)))
+        self.assertEqual(results, [1, pull.DeliveryCheckOutcome.MISSING.value,
+                                  pull.DeliveryCheckOutcome.UNMAPPED.value, pull.DeliveryCheckOutcome.WRONG_SIZE.value])
+        self.assertEqual(report["present"], 1)
+
     def test_symlink_is_not_present(self):
         (self.clips / "joined/link.mp4").symlink_to(self.clips / self.nas)
         _, files, _ = pull.delivery_map(self.clips, self.map_body(self.entry(nas_paths=["joined/link.mp4"])))
@@ -429,6 +439,36 @@ class LoopTests(DeliveryServeTestCase):
         with mock.patch.object(pull, "DeliveryServer", side_effect=AssertionError("served in check mode")):
             logs = self.run_loop({"mode": "check"})
         self.assertEqual(logs, [("INFO", "delivery-serve mode=check generation=%s served=1 present=1 missing=0 unmapped=0 present_bytes=%d missing_bytes=0" % ("c" * 32, len(self.body)))])
+
+    def test_check_posts_exact_map_report_and_retries_without_rescan(self):
+        body = self.map_body(self.entry())
+        body.update(map_sha256="a" * 64, observed_at="2026-12-04T08:00:00Z")
+        calls = []
+        def request(cfg, method, path, **kwargs):
+            if method == "GET":
+                return {"mode": "check"}
+            calls.append(kwargs["body"])
+            if len(calls) == 1:
+                raise OSError("offline")
+            return {"ok": True}
+        with mock.patch.object(pull, "CLIENT_VERSION", pull.SERVE_CHECK_CLIENT_VERSION), \
+             mock.patch.object(pull, "request_json", side_effect=request), \
+             mock.patch.object(pull, "fetch_delivery_map", return_value=body) as fetch:
+            # Run loop with the helper's patches bypassing its request_json mock.
+            stop = threading.Event()
+            polls = []
+            def wait(_):
+                polls.append(1)
+                if len(polls) == 2:
+                    stop.set()
+                return stop.is_set()
+            stop.wait = wait
+            pull.delivery_serve_loop(self.cfg, stop)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0]["results"], [1])
+        self.assertEqual(calls[0]["map_sha256"], "a" * 64)
 
     def test_serve_runs_and_stops_the_tunnel_writing_nothing(self):
         memory, started = {}, []

@@ -78,6 +78,7 @@ func daySwapFixture(t *testing.T) (*pgxpool.Pool, func(string, ...any), nasClean
 		clip(int64(i+1), swapDay, hhmmss, int64(100*(i+1)), at.Add(time.Duration(i)*time.Minute), at.Add(time.Duration(i+1)*time.Minute))
 	}
 	covered := daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	daySwapPhysicalCheck(t, exec, 30, swapDay, covered, 150)
 	unacked := daySwapOutput(t, ctx, pool, 8, 250, false, 3)
 	d := dayDate(swapDay)
 	unit := dayNamed(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), LocalDate: swapDay, StreamID: 3},
@@ -631,7 +632,8 @@ func TestNASCleanupDaySwapResumedHaltLeavesLaterUnitPermittable(t *testing.T) {
 	for i, hhmmss := range []string{"100000", "100100"} {
 		clip(int64(i+1), swapDay, hhmmss, int64(100*(i+1)), at.Add(time.Duration(i)*time.Minute), at.Add(time.Duration(i+1)*time.Minute))
 	}
-	daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	covered := daySwapOutput(t, ctx, pool, 7, 150, true, 1, 2)
+	daySwapPhysicalCheck(t, exec, 30, swapDay, covered, 150)
 	d := dayDate(swapDay)
 	swap := dayNamed(nasCleanupDayUnit{RelativeDir: dayPlazaDir(dayFixtureFolder, d), LocalDate: swapDay, StreamID: 3},
 		dayMedia(d, "100000", 100), dayMedia(d, "100100", 200))

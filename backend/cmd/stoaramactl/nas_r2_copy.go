@@ -428,7 +428,7 @@ func queueNASR2Copy(ctx context.Context, pool nasCopyDB, h nasCopyHeader, manife
 	return group.Wait()
 }
 
-const nasR2CopyUsage = "nas-r2-copy plan|queue|queue-served|status|activate-keep20|defer-stitched-raw|reopen-deferred-raw"
+const nasR2CopyUsage = "nas-r2-copy plan|queue|queue-served|status|activate-keep20|defer-stitched-raw|reopen-deferred-raw|recover-served-partials"
 
 func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	if len(args) == 0 {
@@ -441,6 +441,7 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 	jsonOutput := fs.Bool("json", false, "machine-readable status")
 	apply := fs.Bool("apply", false, "queue validated copy work; default read-only")
 	maintenanceReason := fs.String("maintenance-reason", "", "activate-keep20 only: release the matching maintenance fence during activation")
+	checkResult := fs.String("check-result-sha256", "", "recover-served-partials only: exact current physical check result SHA256")
 	keepHoursFile := fs.String("keep-hours", "", "defer-stitched-raw only: TSV stream_id, local_date, delivery_hour of daytime hours whose raw keeps copying")
 	_ = fs.Parse(args[1:])
 	if fs.NArg() != 0 {
@@ -467,6 +468,12 @@ func runNASR2Copy(ctx context.Context, cfg config.Config, args []string) {
 		log.Fatal("copy database unavailable")
 	}
 	defer pool.Close()
+	if args[0] == "recover-served-partials" {
+		if err := recoverNASR2ServedPartials(ctx, pool, *input, *sha, *checkResult, *apply); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if args[0] == "activate-keep20" {
 		if !*apply || !r2RetireLowerHex64(*sha) {
 			log.Fatal("activate-keep20 requires --apply and the reviewed policy --sha256")

@@ -39,8 +39,9 @@ const (
 
 type nasR2FastCopyTask struct {
 	nasR2CopyTask
-	URL     string      `json:"url,omitempty"`
-	Headers http.Header `json:"headers,omitempty"`
+	PartialRecovery bool        `json:"partial_recovery,omitempty"`
+	URL             string      `json:"url,omitempty"`
+	Headers         http.Header `json:"headers,omitempty"`
 }
 
 type nasR2FastCopyCandidate struct {
@@ -87,11 +88,14 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	}
 	version, _ := nasRequestWorkVersion(r, nasConnectionCopy)
 	eligible := nasR2FastCopyEligible
+	if version != nasServeCheckClientVersion {
+		eligible += " AND NOT q.partial_recovery"
+	}
 	sourceJoin := "LEFT JOIN recording_clips c ON c.id=q.source_id"
 	etagSQL := "coalesce(c.etag,'')"
 	versionSQL := "''::text"
 	rawOrder := ` ORDER BY (q.work_mode=control.last_mode),CASE WHEN q.work_mode='verify_existing' THEN q.updated_at END,q.id LIMIT $3`
-	query := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,` + etagSQL + `,` + versionSQL + `
+	query := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,q.partial_recovery,` + etagSQL + `,` + versionSQL + `
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin + ` WHERE ` + eligible + rawOrder
 	kinds := nasR2DeliveryLeaseKinds(version)
 	if len(kinds) > 0 {
@@ -112,12 +116,12 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		// that keeps failing would otherwise lead and stall every batch (Dec 2:
 		// four served items, two to seven attempts each, held each batch 5-9
 		// min). A top-N sort of the kind's rows: 8 ms served, 94 ms for 23k joined.
-		cols := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,` + etagSQL + `,` + versionSQL + `
+		cols := `SELECT q.id,q.item,q.policy_sha256,q.work_mode,q.partial_recovery,` + etagSQL + `,` + versionSQL + `
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control ` + sourceJoin
 		query = ""
 		for _, kind := range kinds {
 			query += `(` + cols + ` WHERE q.connection_id=$1 AND q.kind='` + string(kind) + `' AND q.work_mode='copy' AND q.state IN ('pending','leased')
- AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` ORDER BY q.attempts,q.id LIMIT $3) UNION ALL `
+ AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` AND (NOT q.partial_recovery OR ` + strconv.FormatBool(version == nasServeCheckClientVersion) + `) ORDER BY q.attempts,q.id LIMIT $3) UNION ALL `
 		}
 		query += `(` + cols + ` WHERE ` + nasR2FastCopyEligible + rawOrder + `) LIMIT $3`
 	}
@@ -129,7 +133,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	}
 	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (nasR2FastCopyCandidate, error) {
 		var c nasR2FastCopyCandidate
-		err := row.Scan(&c.ID, &c.data, &c.PolicySHA256, &c.WorkMode, &c.catalogETag, &c.catalogVersion)
+		err := row.Scan(&c.ID, &c.data, &c.PolicySHA256, &c.WorkMode, &c.PartialRecovery, &c.catalogETag, &c.catalogVersion)
 		if err == nil {
 			err = json.Unmarshal(c.data, &c.Item)
 		}
@@ -236,8 +240,8 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		var etag, catalogVersion string
 		err = tx.QueryRow(ctx, `SELECT `+etagSQL+`,`+versionSQL+`
  FROM nas_r2_copy_items q CROSS JOIN r2_keep28_refresh_control control `+sourceJoin+`
- WHERE `+eligible+` AND q.id=$3 AND q.item=$4::jsonb AND q.policy_sha256=$5 AND q.work_mode=$6 FOR UPDATE OF q SKIP LOCKED`,
-			cid, verify, c.ID, c.data, c.PolicySHA256, c.WorkMode).Scan(&etag, &catalogVersion)
+ WHERE `+eligible+` AND q.id=$3 AND q.item=$4::jsonb AND q.policy_sha256=$5 AND q.work_mode=$6 AND q.partial_recovery=$7 FOR UPDATE OF q SKIP LOCKED`,
+			cid, verify, c.ID, c.data, c.PolicySHA256, c.WorkMode, c.PartialRecovery).Scan(&etag, &catalogVersion)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (strings.Trim(etag, `"`) != c.catalogETag || catalogVersion != c.catalogVersion)) {
 			continue
 		}
