@@ -28,6 +28,8 @@ func testNASR2DeliveryFastCopy(t *testing.T, version string) {
  CREATE TABLE recording_joined_hours(id bigint PRIMARY KEY, recording_id bigint, state text, scheduled_start_at timestamptz, scheduled_end_at timestamptz);
  CREATE TABLE recording_joined_sources(id bigint PRIMARY KEY,clip_id bigint);
  CREATE TABLE recording_joined_media_sources(artifact_id bigint,source_id bigint,ordinal int);
+ CREATE TABLE ke_v3_custody(id bigint PRIMARY KEY,object_key text UNIQUE);
+ CREATE TABLE ke_v3_retire_attempts(custody_id bigint PRIMARY KEY);
  ALTER TABLE connections ADD COLUMN nas_storage_client_version text DEFAULT '' CHECK(nas_storage_client_version IN (''));
  CREATE TABLE nas_cleanup_gss_roster_loads(id bigint PRIMARY KEY, live_generation text NOT NULL, rollback_generation text NOT NULL DEFAULT '');
  CREATE TABLE nas_cleanup_gss_source_outputs(generation text, object_key text, clip_id bigint, size_bytes bigint, etag text NOT NULL DEFAULT '', PRIMARY KEY(generation,object_key,clip_id));
