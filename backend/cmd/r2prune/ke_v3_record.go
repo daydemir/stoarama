@@ -23,6 +23,9 @@ const keV3RecordMax = 1000
 // keV3RecordLockedTest, set only by tests, runs inside the record's locked transaction before its evidence re-check.
 var keV3RecordLockedTest func(context.Context, pgx.Tx) error
 
+// keV3RecordInsertedTest, set only by tests, runs right after the record statement, before its committed readback.
+var keV3RecordInsertedTest func(context.Context, pgx.Tx) error
+
 // keV3Querier is a connection or a transaction.
 type keV3Querier interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
@@ -424,6 +427,11 @@ func runKEV3Record(ctx context.Context, args []string) error {
 				StatVerifiedAt: gate.StatVerifiedAt, Members: eligible, Classes: classes}); err != nil {
 				return err
 			}
+			if keV3RecordInsertedTest != nil {
+				if err := keV3RecordInsertedTest(ctx, tx); err != nil {
+					return err
+				}
+			}
 			if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM ke_v3_survivor_transfers t JOIN ke_v3_receipts x ON x.id = t.receipt_id
   WHERE x.members_sha256 = $1),
  (SELECT count(*) FROM ke_v3_cover_transfers t JOIN ke_v3_custody c ON c.id = t.custody_id JOIN ke_v3_receipts x ON x.id = c.receipt_id
@@ -441,6 +449,11 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			}
 			if sealed != int64(strings.Count(waived, "\n")) {
 				return fmt.Errorf("KE V3 receipt sealed %d waivers, the report has %d: nothing is recorded", sealed, strings.Count(waived, "\n"))
+			}
+			// The statement judged the candidates once more; what it committed must be the reviewed waived.tsv byte
+			// for byte, not only its count (review5-codex 3).
+			if committed, err := keV3CommittedWaivers(ctx, tx, keV3MembersSHA(eligible)); err != nil || committed != waived {
+				return errors.Join(err, errors.New("KE V3 receipt's committed waivers are not the reviewed waived.tsv: nothing is recorded"))
 			}
 			rows, err := tx.Query(ctx, `SELECT object_key FROM ke_v3_custody ORDER BY object_key COLLATE "C"`)
 			if err != nil {
@@ -521,6 +534,27 @@ func keV3TransferPlan(ctx context.Context, q keV3Querier, eligible []keV3Custody
   FROM nas_cleanup_ke_survivors s WHERE s.object_key = ANY($9)
  UNION ALL SELECT x.object_key||E'\tke_cover_transfer\treceipt\t'||x.id FROM nas_cleanup_ke_receipts x
   WHERE x.object_key = ANY($9) AND ke_v3_stitched(x)`, append(keV3ClassArgs(eligible), endpoint, moving, covered)...)
+}
+
+// keV3CommittedWaivers is waived.tsv read back from the waivers a receipt committed, in keV3Evidence's line format
+// and order.
+func keV3CommittedWaivers(ctx context.Context, q keV3Querier, members string) (string, error) {
+	rows, err := q.Query(ctx, `SELECT c.object_key, c.size_bytes, w.class::text, w.reason::text, w.source_id, coalesce(w.attempt, 0),
+ coalesce(w.kind::text, ''), w.evidence_sha256 FROM ke_v3_waivers w JOIN ke_v3_custody c ON c.id = w.custody_id
+ JOIN ke_v3_receipts x ON x.id = c.receipt_id WHERE x.members_sha256 = $1
+ ORDER BY c.object_key COLLATE "C", w.reason, w.source_id, w.class`, members)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	var key, class, reason, kind, evidence string
+	var size, source int64
+	var attempt int
+	_, err = pgx.ForEachRow(rows, []any{&key, &size, &class, &reason, &source, &attempt, &kind, &evidence}, func() error {
+		fmt.Fprintf(&b, "%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\n", key, size, class, reason, source, attempt, kind, evidence)
+		return nil
+	})
+	return b.String(), err
 }
 
 func keV3CommittedTransfers(ctx context.Context, q keV3Querier, members string) (string, error) {

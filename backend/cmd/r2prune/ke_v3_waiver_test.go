@@ -393,6 +393,23 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("moved evidence recorded %d (%v)", n, err)
 	}
+	// The statement re-judges the candidates: a waiver it commits with other evidence than the reviewed waived.tsv, at
+	// the same keys, classes and count, refuses before commit (review5-codex 3).
+	keV3RecordInsertedTest = func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `ALTER TABLE ke_v3_waivers DISABLE TRIGGER ke_v3_waivers_rows;
+ UPDATE ke_v3_waivers SET evidence_sha256 = repeat('0', 64) WHERE id = (SELECT max(id) FROM ke_v3_waivers);
+ ALTER TABLE ke_v3_waivers ENABLE ALWAYS TRIGGER ke_v3_waivers_rows`)
+		return err
+	}
+	err = runKEV3Record(ctx, args("swapped", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256",
+		sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence))
+	keV3RecordInsertedTest = nil
+	if err == nil || !strings.Contains(err.Error(), "committed waivers are not the reviewed waived.tsv") {
+		t.Fatalf("other committed evidence: %v", err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("other committed evidence recorded %d (%v)", n, err)
+	}
 	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence)); err != nil {
 		t.Fatal(err)
 	}

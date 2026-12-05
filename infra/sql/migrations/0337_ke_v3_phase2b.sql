@@ -234,6 +234,14 @@ CREATE FUNCTION ke_v3_path_identity(k text) RETURNS TABLE (local_day date, strea
  SELECT pd.local_day, r.stream_id FROM pd, recordings r WHERE pd.local_day IS NOT NULL AND r.account_id = pd.acct AND r.folder_name = pd.folder
 $$;
 
+-- ke_v3_path_identity reads recordings' account, folder and stream, so every change that can add, move or remove a
+-- managed path mapping versions the R2 protection epoch (0212 already covers account_id and stream_id): a recording
+-- created or removed, or its folder renamed. Every R2 wire holds that row FOR SHARE NOWAIT through its send
+-- (wire_protection.go), and the bump takes it FOR UPDATE NOWAIT, so such a change refuses while a wire is between its
+-- final judgment and its send, and the next admission sees it (review5-codex 1).
+CREATE TRIGGER r2_inverse_ke_recording_path_epoch BEFORE INSERT OR UPDATE OF folder_name OR DELETE ON recordings
+ FOR EACH STATEMENT EXECUTE FUNCTION advance_r2_inverse_ke_epoch();
+
 -- Every reason, not the first (0334's, with owner_keep split into its three sources exactly as r2_owner_keep_held
 -- (0317) unions them, and the delivery page_link hold that protect.sql exports), plus owner_keep_stream: a key whose
 -- recorded stream, any catalog tuple, any collated source clip, its own managed path (a key with no catalog row), or
@@ -907,7 +915,7 @@ CREATE FUNCTION ke_v3_no_live_window(key text, recorded bigint) RETURNS text LAN
     WHERE c.bucket = 'stoarama' AND c.object_key = $1 AND r.stream_id IS NULL
    UNION ALL SELECT 1 FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id = o.collation_hour_id
     LEFT JOIN recordings r ON r.id = h.recording_id WHERE o.object_key = $1 AND r.stream_id IS NULL
-   UNION ALL SELECT 1 FROM recording_joined_artifacts a JOIN recording_joined_stream_days sd ON sd.id = a.stream_day_id
+   UNION ALL SELECT 1 FROM recording_joined_artifacts a LEFT JOIN recording_joined_stream_days sd ON sd.id = a.stream_day_id
     LEFT JOIN recordings r ON r.id = sd.recording_id WHERE a.object_key = $1 AND r.stream_id IS NULL
    UNION ALL SELECT 1 FROM src WHERE src.id IS NULL OR src.stream_id IS NULL
    UNION ALL SELECT 1 FROM ke_v3_path_identity($1) pi WHERE pi.stream_id IS NULL

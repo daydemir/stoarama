@@ -202,6 +202,13 @@ func TestKEV3NoLiveWindowBranchesPostgres(t *testing.T) {
  encode(sha256('{}'::bytea),'hex'),'{}'::bytea,'sealed')`)
 			return on9("managed/b/j.mp4")
 		}(), ptr(9), false},
+		{"batch-level joined artifact (no stream day), clip on 9", func() string {
+			p.exec(`INSERT INTO recording_joined_artifacts(batch_record_id,account_id,connection_id,batch_id,scope_kind,scope_id,
+ artifact_kind,relative_path,object_key,content_type,expected_size_bytes,expected_sha256,canonical_bytes,publication_state)
+ VALUES (1,47,13,'kev3','batch_index','kev3','batch_index','bi.json','managed/b/bi.mp4','application/json',2,
+ encode(sha256('{}'::bytea),'hex'),'{}'::bytea,'sealed')`)
+			return on9("managed/b/bi.mp4")
+		}(), ptr(9), false},
 		{"no catalog row", "managed/b/none.mp4", ptr(9), false},
 	} {
 		var leaves bool

@@ -685,3 +685,41 @@ func TestKEV3Phase2bWireSkipsPostgres(t *testing.T) {
 		t.Fatalf("generic live hold skips %v %v", sets, keys)
 	}
 }
+
+// TestKEV3PathMappingSerializesWithTheWirePostgres (review5-codex 1): a recording created, removed or renamed changes
+// what a managed path resolves to (owner_keep_stream, no_live_window). While a wire holds the R2 protection epoch row
+// FOR SHARE, as wire_protection.go does from final judgment through the send, each such change refuses; after it, the
+// change commits and versions the epoch. A column the resolver doesn't read leaves the epoch alone.
+func TestKEV3PathMappingSerializesWithTheWirePostgres(t *testing.T) {
+	p := newKEV3P2(t)
+	epoch := func() int64 { return p.id(`SELECT epoch FROM r2_inverse_ke_epoch`) }
+	wire, err := pgx.ConnectConfig(p.ctx, p.cfg)
+	okKEV3(t, "wire connection", err)
+	defer wire.Close(context.Background())
+	tx, err := wire.Begin(p.ctx)
+	okKEV3(t, "wire begin", err)
+	_, err = tx.Exec(p.ctx, `SELECT 1 FROM r2_inverse_ke_epoch FOR SHARE NOWAIT`)
+	okKEV3(t, "wire epoch", err)
+	const rename = `UPDATE recordings SET folder_name = 'moved-folder' WHERE id = 70`
+	for name, q := range map[string]string{
+		"rename": rename,
+		"create": `INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr,folder_name)
+ VALUES (171,1,1,'r171','u',7,'* * * * *','new-folder')`,
+		"remove": `DELETE FROM recordings WHERE id = 171`,
+	} {
+		_, err := p.conn.Exec(p.ctx, q)
+		wantKEV3Err(t, name+" during a wire", err, "could not obtain lock")
+	}
+	okKEV3(t, "wire end", tx.Rollback(p.ctx))
+	before := epoch()
+	_, err = p.conn.Exec(p.ctx, rename) // a real session: p.exec runs as replica, where 0212's epoch triggers don't fire
+	okKEV3(t, "rename after the wire", err)
+	if after := epoch(); after != before+1 {
+		t.Fatalf("a folder rename left the epoch at %d (was %d)", after, before)
+	}
+	_, err = p.conn.Exec(p.ctx, `UPDATE recordings SET name = 'renamed' WHERE id = 70`)
+	okKEV3(t, "display-name edit", err)
+	if after := epoch(); after != before+1 {
+		t.Fatalf("a display-name edit moved the epoch to %d", after)
+	}
+}
