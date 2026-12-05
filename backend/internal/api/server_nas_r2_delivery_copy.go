@@ -55,6 +55,10 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
  AND newer.local_date=h.local_date AND newer.delivery_hour=h.delivery_hour AND newer.generation>h.generation)
  AND nas_delivery_allowed(13,'collated',o.id)`
 	case NASR2CopyJoined:
+		// Keep Everything is excluded from the ordinary joined feed (0245/0291),
+		// not from exact R2-to-NAS custody. Only the active fenced copy lane
+		// may admit sealed KE media in the live Best-14 ±3 window. The immutable
+		// stream flag chooses the branch even when its live ledger is absent.
 		sourceSQL = `SELECT h.recording_id,r.stream_id,a.object_key,'joined/'||a.batch_id||'/'||a.relative_path,
  a.expected_size_bytes,a.expected_sha256,h.scheduled_start_at,h.scheduled_end_at,coalesce(nullif(s.local_timezone,''),r.cron_timezone,''),
  ARRAY(SELECT js.clip_id FROM recording_joined_media_sources ms JOIN recording_joined_sources js ON js.id=ms.source_id
@@ -63,7 +67,14 @@ func loadNASR2DeliveryCopySource(ctx context.Context, tx pgx.Tx, i NASR2CopyItem
  JOIN recordings r ON r.id=h.recording_id LEFT JOIN streams s ON s.id=r.stream_id
  WHERE a.id=$1 AND a.account_id=47 AND a.connection_id=13 AND r.account_id=47 AND r.delivery='nas_pull'
  AND a.artifact_kind='media' AND h.state='sealed' AND a.published_at IS NOT NULL AND coalesce(a.etag,'')<>''
- AND a.version_id IS NOT NULL AND nas_delivery_allowed(13,'joined',a.id)`
+ AND a.version_id IS NOT NULL
+ AND CASE WHEN EXISTS(SELECT 1 FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id AND w.keep_everything)
+  THEN EXISTS(SELECT 1 FROM nas_delivery_retirement_fences WHERE connection_id=13)
+   AND EXISTS(SELECT 1 FROM nas_media_keep20_epoch WHERE connection_id=13)
+   AND nas_media_keep20_pinned_span(r.stream_id,coalesce(nullif(s.local_timezone,''),r.cron_timezone,''),
+    h.scheduled_start_at,h.scheduled_end_at)=1
+   AND NOT EXISTS(SELECT 1 FROM ke_v3_custody k JOIN ke_v3_retire_attempts t ON t.custody_id=k.id WHERE k.object_key=a.object_key)
+  ELSE nas_delivery_allowed(13,'joined',a.id) END`
 	case NASR2CopyServed:
 		sourceSQL = nasR2ServedCopySourceSQL
 	default:
