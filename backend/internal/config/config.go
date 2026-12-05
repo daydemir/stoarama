@@ -51,6 +51,7 @@ type Config struct {
 	NASCleanupDayKEEnabled           bool
 	NASR2CopyEnabled                 bool
 	NASR2FastCopyBatchSize           int
+	NASR2FastCopyGuardSince          time.Time
 	NASStitchProofTaskID             int
 	NASStitchProofActivationID       string
 	NASStitchEnabled                 bool
@@ -432,6 +433,14 @@ func Load() (Config, error) {
 	// non-KE switch above neither enables nor disables it.
 	if cfg.NASCleanupDayKEEnabled, err = strictBoolEnv("NAS_CLEANUP_DAY_KE_ENABLED"); err != nil {
 		return Config{}, err
+	}
+	// An explicitly reviewed DB-time baseline arms the continuous NAS copy
+	// guard. It preserves old blocked rows without treating them as new failures.
+	if raw := os.Getenv("NAS_R2_FAST_COPY_GUARD_SINCE"); raw != "" {
+		cfg.NASR2FastCopyGuardSince, err = time.Parse(time.RFC3339Nano, raw)
+		if err != nil || cfg.NASR2FastCopyGuardSince.IsZero() || cfg.NASR2FastCopyGuardSince.After(time.Now()) {
+			return Config{}, fmt.Errorf("invalid NAS_R2_FAST_COPY_GUARD_SINCE")
+		}
 	}
 	return cfg, nil
 }
