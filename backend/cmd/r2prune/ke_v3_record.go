@@ -247,6 +247,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	root := fs.String("copier-root", "", "directory holding every v3copy ledger (ledger-*)")
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
+	expect := fs.String("expect-eligible-sha256", "", "with --apply: SHA-256 of the reviewed dry run's eligible.tsv; the apply records exactly that set or nothing")
 	supersedeName := fs.String("supersede", "", "waiver classes to apply, comma-separated: "+strings.Join(keV3ClassNames[:], ", ")+" (default: none)")
 	maxAge := fs.Duration("gate-max-age", 0, "the reviewed oldest gate this record accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths multiFlag
@@ -255,6 +256,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if *gateDir == "" || *statDir == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
 		*outDir == "" || len(keepPaths) == 0 {
 		return errors.New("--gate, --stat-gate, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
+	}
+	if *apply != (*expect != "") {
+		return errors.New("--apply and --expect-eligible-sha256 come together: an apply records exactly a reviewed dry run's eligible.tsv")
 	}
 	classes, err := parseKEV3Classes(*supersedeName)
 	if err != nil {
@@ -347,6 +351,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		if why[m.Key] == "" {
 			eligible = append(eligible, m)
 		}
+	}
+	if got := sha256Hex([]byte(keV3EligibleTSV(eligible))); *apply && got != *expect {
+		return fmt.Errorf("eligible set %s is not the reviewed %s: nothing is recorded", got, *expect)
 	}
 	custody := []string(nil)
 	var sealed, transfers, covers, identities int64
@@ -445,7 +452,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var refused, elig strings.Builder
+	var refused strings.Builder
 	reasons := map[string]int{}
 	waivedKeys, waivedBytes := map[string]int{}, map[string]int64{}
 	var bytes int64
@@ -455,14 +462,13 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			fmt.Fprintf(&refused, "%s\t%d\t%s\n", m.Key, m.Size, r)
 			continue
 		}
-		fmt.Fprintf(&elig, "%s\t%d\t%s\n", m.Key, m.Size, m.ETag)
 		bytes += m.Size
 		for _, class := range waivedBy[m.Key] {
 			waivedKeys[class]++
 			waivedBytes[class] += m.Size
 		}
 	}
-	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": elig.String(),
+	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": keV3EligibleTSV(eligible),
 		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held, "rehash.tsv": keV3Rehash(gate.Rehash)}
 	if custody != nil {
 		files["custody-exclude.txt"] = keV3Lines(custody)
@@ -603,4 +609,14 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("unresolved %d, exact 404 %d, recorded %v\n", len(unresolved), found, *apply && found > 0)
 	return os.WriteFile(filepath.Join(*outDir, "reconcile.tsv"), []byte(report.String()), 0o444)
+}
+
+// keV3EligibleTSV is eligible.tsv: key, size and ETag of each eligible member, in gate order. --apply records only when
+// its SHA-256 is the reviewed --expect-eligible-sha256, so a key refused at apply time refuses the whole record.
+func keV3EligibleTSV(eligible []keV3Custody) string {
+	var b strings.Builder
+	for _, m := range eligible {
+		fmt.Fprintf(&b, "%s\t%d\t%s\n", m.Key, m.Size, m.ETag)
+	}
+	return b.String()
 }

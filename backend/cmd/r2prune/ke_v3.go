@@ -286,3 +286,8 @@ func keV3WriteUnresolved(ctx context.Context, path string) error {
 	}
 	return os.WriteFile(path, []byte(keV3AttemptLines(attempts)), 0o444)
 }
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}

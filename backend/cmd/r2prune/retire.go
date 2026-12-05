@@ -169,8 +169,8 @@ func runRetire(ctx context.Context, args []string) error {
 		if err := os.WriteFile(*ledgerPath+".rehash.tsv", []byte(keV3Rehash(rehash)), 0o644); err != nil {
 			return err
 		}
-		if len(rows) == 0 {
-			return errors.New("every --list key dropped to the re-hash list: nothing to retire")
+		if len(rehash) > 0 {
+			return fmt.Errorf("%d --list keys dropped to the re-hash list: a v3-custody run retires its whole list or nothing", len(rehash))
 		}
 		busy, err := keV3Copying(*root)
 		if err != nil {
@@ -262,6 +262,15 @@ func runRetire(ctx context.Context, args []string) error {
 		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, reg: reg}
 		if err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil {
 			return err
+		}
+	}
+	// A v3-custody run retires its whole reviewed list or nothing: a key the pinned generation serves, or one the
+	// fresh listing does not show at its size, refuses the run before any send instead of being skipped.
+	if basis == basisV3Custody {
+		for _, row := range rows {
+			if size, ok := live[row.Key]; pinned[row.Key] != "" || !ok || size != row.Size {
+				return fmt.Errorf("reviewed list key %q is pinned or not in the fresh listing at its size: a v3-custody run retires its whole list or nothing", row.Key)
+			}
 		}
 	}
 	f, err := os.OpenFile(*ledgerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)

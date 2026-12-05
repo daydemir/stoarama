@@ -378,7 +378,7 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 		_, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET permit_token_sha256=repeat('8',64) WHERE ordinal=12`)
 		return err
 	}
-	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply"))
+	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv")))))
 	keV3RecordLockedTest = nil
 	if err == nil || !strings.Contains(err.Error(), "waiver evidence moved under the record locks") {
 		t.Fatalf("moved evidence: %v", err)
@@ -386,7 +386,7 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("moved evidence recorded %d (%v)", n, err)
 	}
-	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply")); err != nil {
+	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))))); err != nil {
 		t.Fatal(err)
 	}
 	var sealed struct {

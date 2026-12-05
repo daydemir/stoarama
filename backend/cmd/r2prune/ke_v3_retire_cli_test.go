@@ -43,7 +43,7 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 	fake.objects["managed/k/eve.mp4"] = keV3FakeObject{size: 10, etag: e}
 	d := t.TempDir()
 	in, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`)
-	if err := runKEV3Record(ctx, args("rec", "--apply")); err != nil {
+	if err := runKEV3Record(ctx, args("rec", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/eve.mp4\t10\t"+e+"\n")))); err != nil {
 		t.Fatal(err)
 	}
 	stat2 := filepath.Join(d, "stat2")
@@ -61,11 +61,28 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 	newObjectStore = func(_ repairScopeProof) (objectStore, error) { return live, nil }
 	t.Cleanup(func() { newObjectStore = prev })
 
-	err = runRetire(ctx, []string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
-		"--fresh-listing", in.freshPath, "--keep", in.kPath, "--db-protect", protect, "--allowed-prefix", "managed/",
-		"--ledger", ledger, "--gate", in.gate, "--stat-gate", stat2, "--run-id", "run-cli-00001", "--copier-root", in.root,
-		"--gate-max-age", "24h"})
-	if err != nil {
+	retire := func(fresh, stat, ledger string) error {
+		return runRetire(ctx, []string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
+			"--fresh-listing", fresh, "--keep", in.kPath, "--db-protect", protect, "--allowed-prefix", "managed/",
+			"--ledger", ledger, "--gate", in.gate, "--stat-gate", stat, "--run-id", "run-cli-00001", "--copier-root", in.root,
+			"--gate-max-age", "24h"})
+	}
+	// The whole reviewed list or nothing: a key missing from the fresh listing, or one the stat refresh drops to
+	// re-hash, refuses the run before any attempt or send.
+	other := writeRetireFile(t, filepath.Join(d, "other.tsv"), "managed/k/zz.mp4\t10\t"+e+"\t1\n")
+	if err := retire(other, stat2, filepath.Join(d, "l1.jsonl")); err == nil || !strings.Contains(err.Error(), "whole list or nothing") {
+		t.Fatalf("a key outside the fresh listing: %v", err)
+	}
+	drop := filepath.Join(d, "stat-drop")
+	writeKEV3Receipt(t, drop, nil, keV3TestWalk(nil, false), false, time.Now().Add(time.Second), nil)
+	if err := retire(in.freshPath, drop, filepath.Join(d, "l2.jsonl")); err == nil || !strings.Contains(err.Error(), "dropped to the re-hash list") {
+		t.Fatalf("a key dropped to re-hash: %v", err)
+	}
+	var attempts int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts`).Scan(&attempts); err != nil || attempts != 0 || fake.deletes != 0 {
+		t.Fatalf("a refused run attempted %d / sent %d (%v)", attempts, fake.deletes, err)
+	}
+	if err := retire(in.freshPath, stat2, ledger); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
 	if fake.deletes != 1 {
