@@ -185,3 +185,69 @@ ledger's digest and window binding, a missing/substituted/other-build ledger
 writing nothing, the cutover receipt, and rollback with and without a parent
 load. No production credentials, remote commands, storage or database are
 accessed.
+
+### Exact additive roster (draft; not an activation approval)
+
+Keep the existing publisher as the only caller. An additive build is a separate
+explicit request type, not a relaxation of the 419 rollout. It preserves every
+parent file entry, every old per-recording asset descriptor, metadata/catalog,
+readiness/growth record and the exact parent Best14 date/grade/coverage rows.
+No parent stream is rebuilt. New source metadata, QA, output evidence and,
+when applicable, the per-stream join-gate evidence must be reviewed first.
+
+The offline builder accepts the additional flags on its existing `--ledger`
+mode:
+
+- `--add-recordings REQUEST.json --adds-sha256 SHA`: version 1 envelope with
+  exact `parent_generation`, `parent_registry_sha256`,
+  `parent_ledger_sha256`, `parent_hours_sha256`, `parent_streams_sha256`,
+  `parent_grades_sha256` and `additions` (1–20 exact new recording/stream
+  pairs). Each addition binds `qa_sha256`, `output_proof_sha256`,
+  `join_mode` (`split_only` or `clock_gated`), optional
+  `join_gate_sha256` (required for clock-gated), reviewed source
+  `metadata` (id, stream_id, name, timezone, source_hours, source_clips,
+  and any other measured metadata), `catalog` (id, stream_id, name,
+  folder or null, geographic naming metadata) and exact verified
+  `files` (id, key, size_bytes, sha256, etag, path). The source-hour and
+  source-clip counts are reviewed actual accounting, not values copied from
+  another camera. Unknown historical accounting is explicitly disclosed.
+- `--parent-ledger`, `--parent-grades` and `--parent-coverage`: the
+  immutable served input copies, matching the request digests.
+  `--best14` and `--grades` carry the old rows unchanged plus each added
+  recording's exact 14 local dates, including disclosed gap days.
+- `--add-evidence DIR`: exact reviewed QA/output/optional join evidence
+  bytes named `SHA256.json`. The builder binds the evidence and verifies
+  the new file set against the existing actual collation ledger and live
+  listing. A digest alone is not a quality or join decision. Initial
+  admissions use registered proven collation outputs; parent-bound
+  clock-prestitch proofs are not reinterpreted for an unpublished camera.
+- The existing `--out BUILD/generation --ledger-out BUILD/ledger` or
+  `--dry-run` path writes the exact parent/additive ledgers and artifact
+  manifests. Mirror the verified parent assets under `BUILD/in/assets`.
+  `additive_roster.py seed-sql --add-recordings REQUEST.json --adds-sha256 SHA`
+  prints the exact read-only catalog join for source metadata review; it
+  does not connect to the database.
+
+The sole Sunny `publish-job.py check-additive BUILD REGISTRY_SHA ADDS_SHA
+LEDGER_SHA GRADES_SHA` is read-only. It rechecks exact live parent/pin/ledger,
+parent local record digests and old coverage rows, all additions' catalog
+ownership, all candidate assets/identity, and the exact transition-hold and
+custody gate. This draft **cannot activate an additive roster** until the
+separately reviewed PR D installs and proves the live
+`nas_gss_additive_transition_ready(text,text,text,text)` guard (parent,
+candidate, reviewed additions digest, candidate ledger digest). That guard
+must cover the actual pin writer as well as the publisher, require transition
+holds on all historical sources and permanent sample/keeper protections,
+verified finished Best14 copies and NAS pad custody, and refuse a direct pin
+cutover without them. An absent guard is a hard refusal, not a bypass.
+
+Only after separate execution GO, exact cost review and the guard proving
+ready may the same publisher accept `submit-additive` with those digests.
+The existing claim, cycle lock, staged registry readback and conditional
+swap/rollback run unchanged in ownership, with a distinct candidate ledger;
+the parent ledger/grades remain untouched until post-swap proof. No new
+queue, pointer writer, hold release or raw-delete permission. Rebase against
+any newer publisher/authority migration before merge. Offline fixture tests
+cover 60+1 and 60+20, DST, gaps, viewer/download and exact parent retention,
+stale and tampered inputs; the disposable database test exercises the
+existing additive cutover/rollback primitive only, not PR D authority.
