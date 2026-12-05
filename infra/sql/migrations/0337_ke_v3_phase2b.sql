@@ -219,10 +219,25 @@ CREATE FUNCTION ke_v3_owner_keep_streams() RETURNS bigint[] LANGUAGE sql STABLE 
  FROM r2_owner_keep_prefixes p WHERE p.bucket = 'stoarama' AND p.prefix ~ '^raw/stream/[1-9][0-9]*/$'
 $$;
 
+-- The local day and streams a managed plaza path names (managed/acct-<A>/<folder>/<Month>/<DD>-<Weekday>/
+-- <name>_<YYYY>_<Month>_...): one row per recording of account A with that folder, when the day is a real date. No
+-- row: the path names no resolvable stream. Shared by ke_v3_path_hold and owner_keep_stream.
+CREATE FUNCTION ke_v3_path_identity(k text) RETURNS TABLE (local_day date, stream_id bigint) LANGUAGE sql STABLE AS $$
+ WITH p AS (SELECT regexp_match($1, '^managed/acct-([0-9]{1,18})/([^/]+)/([A-Z][a-z]+)/([0-9]{2})-[A-Z][a-z]+/[^/]*_([0-9]{4})_\3_[^/]*$') m),
+ d AS (SELECT p.m, (p.m)[1]::bigint acct, (p.m)[2] folder, mo.n mon, (p.m)[4]::int dd, (p.m)[5]::int yy FROM p
+   LEFT JOIN LATERAL (SELECT array_position(ARRAY['January','February','March','April','May','June','July','August',
+    'September','October','November','December'], (p.m)[3]) n) mo ON true),
+ pd AS (SELECT d.*, CASE WHEN d.mon IS NULL OR d.yy < 1 OR d.dd NOT BETWEEN 1 AND 31 THEN NULL
+   ELSE CASE WHEN extract(month FROM make_date(d.yy, d.mon, 1) + (d.dd - 1)) = d.mon THEN make_date(d.yy, d.mon, 1) + (d.dd - 1) END END local_day FROM d)
+ SELECT pd.local_day, r.stream_id FROM pd, recordings r WHERE pd.local_day IS NOT NULL AND r.account_id = pd.acct AND r.folder_name = pd.folder
+$$;
+
 -- Every reason, not the first (0334's, with owner_keep split into its three sources exactly as r2_owner_keep_held
--- (0317) unions them, and the delivery page_link hold that protect.sql exports), plus owner_keep_stream: a key any of
--- whose catalog tuples, recorded stream, or collated output's source clips is on a thesis keep stream. Only a class's
--- own reasons are ever waived; recovery_active, repair_scope and owner_keep_stream never are.
+-- (0317) unions them, and the delivery page_link hold that protect.sql exports), plus owner_keep_stream: a key whose
+-- recorded stream, any catalog tuple, any collated source clip, its own managed path (a key with no catalog row), or
+-- its delivery page's recording is on a thesis keep stream (stoaramactl's stream rules: r2_nonraw.go, r2_inverse.go,
+-- r2_delivery_exempt.go). Only a class's own reasons are ever waived; recovery_active, repair_scope and
+-- owner_keep_stream never are.
 CREATE OR REPLACE FUNCTION ke_v3_reasons(keys text[], streams bigint[], firsts date[], lasts date[])
  RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint) LANGUAGE sql STABLE AS $$
  WITH m AS MATERIALIZED (SELECT * FROM unnest(keys, streams, firsts, lasts) u(k, s, f, l)),
@@ -236,7 +251,10 @@ CREATE OR REPLACE FUNCTION ke_v3_reasons(keys text[], streams bigint[], firsts d
   ('owner_keep_prefix', EXISTS(SELECT 1 FROM r2_owner_keep_prefixes p WHERE p.bucket = 'stoarama' AND starts_with(m.k, p.prefix))),
   ('owner_keep_stream', m.s IN (SELECT s FROM ts) OR EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND d.stream_id IN (SELECT s FROM ts))
    OR EXISTS(SELECT 1 FROM recording_collation_outputs o JOIN recording_clips c ON c.id = ANY(o.source_clip_ids)
-    JOIN recordings r ON r.id = c.recording_id WHERE o.object_key = m.k AND r.stream_id IN (SELECT s FROM ts))),
+    JOIN recordings r ON r.id = c.recording_id WHERE o.object_key = m.k AND r.stream_id IN (SELECT s FROM ts))
+   OR EXISTS(SELECT 1 FROM ke_v3_path_identity(m.k) pi WHERE pi.stream_id IN (SELECT s FROM ts))
+   OR EXISTS(SELECT 1 FROM delivery_keep_holds h JOIN recordings r ON r.id = h.recording_id
+    WHERE h.bucket = 'stoarama' AND h.object_key = m.k AND r.stream_id IN (SELECT s FROM ts))),
   ('page_link', EXISTS(SELECT 1 FROM delivery_keep_holds h WHERE h.bucket = 'stoarama' AND h.object_key = m.k)),
   ('no_identity', NOT EXISTS(SELECT 1 FROM d WHERE d.k = m.k)),
   ('no_window_row', EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND (d.stream_id IS NULL OR d.keep_everything IS NULL))),
@@ -586,24 +604,17 @@ CREATE FUNCTION ke_v3_catalog_counts(k text) RETURNS bigint[] LANGUAGE sql STABL
 $$;
 
 -- Does a key's own path hold it (a no-catalog key has no source to check the live window on)? A content-addressed
--- joined object (joined/<batch>/objects/<sha256>.<ext>) names no stream or day: no. A managed plaza path
--- (managed/acct-<A>/<folder>/<Month>/<DD>-<Weekday>/<name>_<YYYY>_<Month>_...) parses to the streams of account A's
--- recordings with that folder and that local day: it holds unless at least one stream resolves and every one has a
--- keep-everything window row whose live keep-20 window misses that day. Any other path is unresolved and holds.
+-- joined object (joined/<batch>/objects/<sha256>.<ext>) names no stream or day: no. A managed plaza path holds unless
+-- it resolves (ke_v3_path_identity) to at least one stream and every one has a keep-everything window row whose live
+-- keep-20 window misses that day. Any other path is unresolved and holds.
 CREATE FUNCTION ke_v3_path_hold(k text) RETURNS boolean LANGUAGE sql STABLE AS $$
- WITH p AS (SELECT regexp_match($1, '^managed/acct-([0-9]{1,18})/([^/]+)/([A-Z][a-z]+)/([0-9]{2})-[A-Z][a-z]+/[^/]*_([0-9]{4})_\3_[^/]*$') m),
- d AS (SELECT p.m, (p.m)[1]::bigint acct, (p.m)[2] folder, mo.n mon, (p.m)[4]::int dd, (p.m)[5]::int yy FROM p
-   LEFT JOIN LATERAL (SELECT array_position(ARRAY['January','February','March','April','May','June','July','August',
-    'September','October','November','December'], (p.m)[3]) n) mo ON true),
- pd AS (SELECT d.*, CASE WHEN d.mon IS NULL OR d.yy < 1 OR d.dd NOT BETWEEN 1 AND 31 THEN NULL
-   ELSE CASE WHEN extract(month FROM make_date(d.yy, d.mon, 1) + (d.dd - 1)) = d.mon THEN make_date(d.yy, d.mon, 1) + (d.dd - 1) END END local_day FROM d),
- s AS (SELECT r.stream_id FROM pd, recordings r WHERE pd.local_day IS NOT NULL AND r.account_id = pd.acct AND r.folder_name = pd.folder)
+ WITH s AS MATERIALIZED (SELECT * FROM ke_v3_path_identity($1))
  SELECT CASE
   WHEN $1 ~ '^joined/[^/]+/objects/[0-9a-f]{64}\.[a-z0-9]+$' THEN false
-  WHEN (SELECT local_day FROM pd) IS NULL OR NOT EXISTS(SELECT 1 FROM s) THEN true
+  WHEN NOT EXISTS(SELECT 1 FROM s) THEN true
   ELSE EXISTS(SELECT 1 FROM s WHERE s.stream_id IS NULL OR NOT EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w
     WHERE w.stream_id = s.stream_id AND w.keep_everything IS TRUE
-     AND NOT coalesce((SELECT local_day FROM pd) BETWEEN w.first_keep_day AND w.last_keep_day, false)))
+     AND NOT coalesce(s.local_day BETWEEN w.first_keep_day AND w.last_keep_day, false)))
  END
 $$;
 

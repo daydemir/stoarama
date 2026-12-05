@@ -318,9 +318,10 @@ func TestKEV3Phase2bClassesPostgres(t *testing.T) {
 }
 
 // TestKEV3OwnerKeepStreamPostgres: Deniz's thesis keep streams (raw/stream/<id>/ owner-keep prefixes, seeded by 0220)
-// protect their footage wherever it lives. A managed/ clip of stream 78 and a collated output on another stream with a
-// stream-78 source clip both refuse as owner_keep_stream under every waiver class; the same output without that source
-// does not carry the reason.
+// protect their footage wherever it lives. Under every waiver class, owner_keep_stream refuses a managed/ clip of
+// stream 78, a collated output on another stream with a stream-78 source clip, and a no-catalog managed path naming a
+// stream-78 folder (which no_catalog_identity would otherwise waive). It fires from a catalog tuple alone, from a
+// delivery page on a stream-78 recording, and live after record; a key with none of these never carries it.
 func TestKEV3OwnerKeepStreamPostgres(t *testing.T) {
 	p := newKEV3P2(t)
 	keV3FreezePin(p.exec)
@@ -349,6 +350,39 @@ func TestKEV3OwnerKeepStreamPostgres(t *testing.T) {
  ARRAY['2026-10-06','2026-10-06']::date[], ARRAY['2026-10-06','2026-10-06']::date[]) WHERE reason::text='owner_keep_stream'`, clean, plain.key).Scan(&n))
 	if !strings.Contains(","+streams+",", ",78,") || n != 0 {
 		t.Fatalf("owner keep streams %q; owner_keep_stream on non-thesis keys %d", streams, n)
+	}
+	has := func(label string, m keV3Member) bool {
+		t.Helper()
+		var got bool
+		okKEV3(t, label, p.conn.QueryRow(p.ctx, `SELECT EXISTS(SELECT 1 FROM ke_v3_reasons(ARRAY[$1], ARRAY[$2]::bigint[], ARRAY[$3]::date[],
+ ARRAY[$4]::date[]) WHERE reason::text='owner_keep_stream')`, m.key, m.stream, m.from, m.to).Scan(&got))
+		return got
+	}
+	// The catalog tuple alone: the member claims stream 7, the clip's recording is on 78.
+	if !has("tuple", keV3Member{thesis.key, 10, thesis.etag, 7, "2026-10-06", "2026-10-06"}) {
+		t.Fatal("a stream-78 catalog tuple did not carry owner_keep_stream")
+	}
+	// M1: a no-catalog managed path naming a stream-78 folder, outside 78's live keep-20 window (so ke_v3_path_hold is
+	// false and no_catalog_identity would waive no_identity).
+	p.exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr,folder_name)
+ VALUES (781,1,1,'r781','u',78,'* * * * *','thesisfolder')`)
+	ghost := keV3Member{"managed/acct-1/thesisfolder/October/06-Tuesday/t_2026_October_W1_Tuesday_hour_14.mp4", 10, strings.Repeat("a", 32), 0, "", ""}
+	var hold bool
+	okKEV3(t, "path hold", p.conn.QueryRow(p.ctx, `SELECT ke_v3_path_hold($1)`, ghost.key).Scan(&hold))
+	if hold {
+		t.Fatal("fixture: the thesis path is a path hold, so it does not test owner_keep_stream")
+	}
+	wantKEV3Err(t, "thesis path, no catalog row", p.record([]keV3Member{ghost}, all...), "may not enter V3 custody: owner_keep_stream")
+	// M2 and live: a recorded plain key gains a delivery page on a stream-78 recording and refuses at the wire.
+	live := p.clip("managed/k/ks-live.mp4", 6)
+	okKEV3(t, "record plain", p.record([]keV3Member{live}))
+	if has("page before", live) || p.refusal(live.key) != "" {
+		t.Fatal("plain key carries owner_keep_stream before its page")
+	}
+	p.exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind) VALUES ('stoarama',$1,$2,10,780,'timeline')`,
+		live.key, strings.Repeat("a", 32))
+	if !has("page", live) || p.refusal(live.key) == "" {
+		t.Fatal("a stream-78 delivery page did not hold the recorded key")
 	}
 }
 
