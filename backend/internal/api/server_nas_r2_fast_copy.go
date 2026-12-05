@@ -77,11 +77,12 @@ func nasR2FastCopyMismatchClear(ctx context.Context, q interface {
 	var mismatch bool
 	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT FROM nas_r2_copy_items
  WHERE connection_id=$1 AND state='blocked' AND updated_at >= $2
- AND blocked_reason IN ('r2_identity','checksum_mismatch','final_conflict','partial_conflict','path_conflict','sidecar_conflict'))`, cid, since).Scan(&mismatch); err != nil {
+ AND blocked_reason <> ALL($3::text[]))`, cid, since, []string{string(NASR2CopySourceChanged), string(NASR2CopyVerifyMissing)}).Scan(&mismatch); err != nil {
 		util.WriteError(w, 503, "continuous copy mismatch check unavailable")
 		return false
 	}
 	if mismatch {
+		log.Printf("nas fast copy: connection %d: continuous copy mismatch hold", cid)
 		util.WriteError(w, 409, "continuous copy mismatch hold")
 		return false
 	}
@@ -94,6 +95,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	guarded := !guardSince.IsZero()
 	remaining := freeBytes - nasR2FastCopyGuardFloor - nasR2FastCopyGuardReserve
 	if guarded && remaining <= 0 {
+		log.Printf("nas fast copy: connection %d: continuous copy space hold free_bytes=%d available_after_floor_and_reserve=%d", cid, freeBytes, remaining)
 		util.WriteError(w, 409, "continuous copy free-space floor")
 		return
 	}
@@ -309,6 +311,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 				if err := tx.Commit(ctx); err != nil {
 					util.WriteError(w, 503, "continuous copy mismatch commit failed")
 				} else {
+					log.Printf("nas fast copy: connection %d: continuous copy R2 identity hold item=%d", cid, c.ID)
 					util.WriteError(w, 409, "continuous copy mismatch hold")
 				}
 				return
@@ -344,6 +347,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if len(tasks) == 0 && spaceHeld {
+		log.Printf("nas fast copy: connection %d: continuous copy space hold free_bytes=%d available_after_floor_and_reserve=%d", cid, freeBytes, remaining)
 		util.WriteError(w, 409, "continuous copy free-space floor")
 		return
 	}

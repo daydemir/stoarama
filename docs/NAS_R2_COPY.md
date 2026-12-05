@@ -826,3 +826,29 @@ it. Resume, expiry and publication operate only on the new owned name; resetting
 An exact final already present is verified in place on receipt replay,
 without examining the unowned old name. Subsequent conflicts stay terminal.
 No old files are reclaimed by this feature.
+
+## Continuous live keep-20 copy admission (2026-12-05)
+
+The first exact joined-media tranche is reviewed and verified before
+continuous enrollment. The separately reviewed continuous mode arms only
+with the strict RFC3339 DB-time `NAS_R2_FAST_COPY_GUARD_SINCE` baseline taken
+before that first apply. Capture the immutable blocked row identities, reasons
+and times, reconcile them at activation, and keep all historical blocked
+items held. A later policy/baseline change is a new reviewed waiver, never
+an automatic reset. Without the env setting the previous lease behavior is
+unchanged; do not enroll the continuous cohort until the armed deployment
+and exact environment value are verified.
+
+The fast grant subtracts full nominal bytes of the whole granted batch from
+the client's fresh available bytes above a **2 TB** floor plus **100 GB**
+reserve. A legacy client cannot lease while armed. A new durable identity or
+content conflict stops the next grant, including exact HEAD mismatch before
+a task is returned. A changed source policy or a missing read-only refresh is
+an item hold, not a content mismatch; it gives no custody evidence and is
+not automatically reopened. Already-issued create-only work may drain, and
+the original result floor allows its receipts to commit. A block not yet
+delivered to the server remains a local latch; monitor local mismatch and
+receipt logs and stop enrollment on any new conflict. The admission budget
+bounds this lane's own nominal bytes, not unbounded external NAS writes.
+Keep competing enrollment frozen and account for every active queue
+obligation before each bounded import.

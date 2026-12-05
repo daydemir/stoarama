@@ -21,6 +21,7 @@ import (
 type fastCopyLeaseReply struct {
 	Tasks   []nasR2FastCopyTask `json:"tasks"`
 	Expires time.Time           `json:"lease_expires_at"`
+	Floor   int64               `json:"floor_bytes"`
 }
 
 func useFastCopyFixture(t *testing.T, f *cleanupFixture) {
@@ -437,7 +438,7 @@ func TestNASR2ContinuousCopyNominalGrantFloor(t *testing.T) {
 			return fastCopyLeaseReply{}
 		}
 		var batch fastCopyLeaseReply
-		if err := json.Unmarshal(out.Body.Bytes(), &batch); err != nil || out.Code != 200 || len(batch.Tasks) != want {
+		if err := json.Unmarshal(out.Body.Bytes(), &batch); err != nil || out.Code != 200 || len(batch.Tasks) != want || batch.Floor != nasR2FastCopyGuardFloor {
 			t.Fatalf("floor grant free=%d want=%d: %d %s err=%v", free, want, out.Code, out.Body, err)
 		}
 		return batch
@@ -458,15 +459,18 @@ func TestNASR2ContinuousCopyMismatchStopsNextGrantNotResult(t *testing.T) {
 	f, item := guardedFastCopyFixture(t)
 	// Historical conflicts are preserved, not cleared or reused. The live
 	// baseline is an explicit reviewed timestamp, not the deploy time.
-	if _, err := f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='partial_conflict',updated_at=$1 WHERE source_id=904`, f.s.cfg.NASR2FastCopyGuardSince.Add(-time.Second)); err != nil {
+	if _, err := f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='partial_conflict',updated_at=$1 WHERE source_id=903`, f.s.cfg.NASR2FastCopyGuardSince.Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='source_changed',updated_at=clock_timestamp() WHERE source_id=905`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='verify_missing',updated_at=clock_timestamp() WHERE source_id=904`); err != nil {
+		t.Fatal(err)
+	}
 	out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: nasR2FastCopyGuardFloor + nasR2FastCopyGuardReserve + 1e9})
 	var batch fastCopyLeaseReply
-	if err := json.Unmarshal(out.Body.Bytes(), &batch); err != nil || out.Code != 200 || len(batch.Tasks) != 3 {
+	if err := json.Unmarshal(out.Body.Bytes(), &batch); err != nil || out.Code != 200 || len(batch.Tasks) != 2 {
 		t.Fatalf("baseline grant %d %s: %v", out.Code, out.Body, err)
 	}
 	first, second := batch.Tasks[0], batch.Tasks[1]
@@ -504,5 +508,37 @@ func TestNASR2ContinuousCopyHeadMismatchPersistsWithoutGrant(t *testing.T) {
 	var attempts, blocked int
 	if err := f.pool.QueryRow(f.ctx, `SELECT coalesce(sum(attempts),0),count(*) FILTER(WHERE state='blocked' AND blocked_reason='r2_identity') FROM nas_r2_copy_items`).Scan(&attempts, &blocked); err != nil || attempts != 0 || blocked != 1 {
 		t.Fatalf("attempts=%d blocked=%d err=%v", attempts, blocked, err)
+	}
+}
+
+func TestNASR2ContinuousCopyRechecksMismatchAfterHEAD(t *testing.T) {
+	f, _ := guardedFastCopyFixture(t)
+	free := nasR2FastCopyGuardFloor + nasR2FastCopyGuardReserve + 1e9
+	out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: free})
+	var batch fastCopyLeaseReply
+	if err := json.Unmarshal(out.Body.Bytes(), &batch); err != nil || out.Code != 200 || len(batch.Tasks) != 5 {
+		t.Fatalf("initial grant %d %s", out.Code, out.Body)
+	}
+	started, release := blockCopyHEAD(f)
+	defer release()
+	ch := make(chan *httptest.ResponseRecorder, 1)
+	go func() { ch <- copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: free}) }()
+	waitCopyHEAD(t, started)
+	task := batch.Tasks[0]
+	if out := copyCall(f, "block", task.ID, nasR2CopyControl{Token: task.Token, Reason: NASR2CopyChecksumMismatch}); out.Code != 200 {
+		t.Fatalf("block %d %s", out.Code, out.Body)
+	}
+	release()
+	select {
+	case out := <-ch:
+		if out.Code != 409 || !strings.Contains(out.Body.String(), "continuous copy mismatch hold") {
+			t.Fatalf("racing lease %d %s", out.Code, out.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("racing lease did not return")
+	}
+	var attempts int
+	if err := f.pool.QueryRow(f.ctx, `SELECT sum(attempts) FROM nas_r2_copy_items`).Scan(&attempts); err != nil || attempts != 5 {
+		t.Fatalf("new grant attempts=%d err=%v", attempts, err)
 	}
 }
