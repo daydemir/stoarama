@@ -103,7 +103,7 @@ func (p *keV3P2) waivers(key string) string {
 	p.t.Helper()
 	var got *string
 	if err := p.conn.QueryRow(p.ctx, `SELECT string_agg(w.class || ' ' || w.reason || ' ' || w.source_id || ' ' || left(w.ruling_sha256, 8),
- ',' ORDER BY w.class::text, w.reason::text) FROM ke_v3_waivers w JOIN ke_v3_custody c ON c.id=w.custody_id WHERE c.object_key=$1`, key).Scan(&got); err != nil {
+ ',' ORDER BY w.class::text COLLATE "C", w.reason::text COLLATE "C") FROM ke_v3_waivers w JOIN ke_v3_custody c ON c.id=w.custody_id WHERE c.object_key=$1`, key).Scan(&got); err != nil {
 		p.t.Fatal(err)
 	}
 	if got == nil {
