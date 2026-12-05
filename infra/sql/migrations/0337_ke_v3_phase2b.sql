@@ -14,6 +14,9 @@
 --    and retire and record need the actual unique frozen row, so they refuse too;
 --  * owner_keep split into owner_keep_prefix, recovery_active and repair_scope (the last two never waived), the
 --    delivery page_link hold as a reason, and ke_receipt's real receipt id;
+--  * owner_keep_stream, never waived: Deniz's thesis keep streams (the raw/stream/<id>/ owner-keep prefixes) protect
+--    their footage wherever it lives, as stoaramactl's ownerKeepStreamIDs already does for every other R2 path. A
+--    prefix never sees a managed/ clip or a joined/ output of those streams;
 --  * four 2b waiver classes (not_live_served, owner_keep_prefix, v3_transfer, twin_ke_receipt), each re-judged live
 --    by its own predicate, written only in the statement that records custody;
 --  * ke_v3_survivor_transfers: a permanent R2 reservation's custody moves to V3 custody (the reservation itself is
@@ -33,6 +36,7 @@ ALTER TYPE ke_v3_reason ADD VALUE 'recovery_active' BEFORE 'owner_keep';
 ALTER TYPE ke_v3_reason ADD VALUE 'repair_scope' BEFORE 'owner_keep';
 ALTER TYPE ke_v3_reason RENAME VALUE 'owner_keep' TO 'owner_keep_prefix';
 ALTER TYPE ke_v3_reason ADD VALUE 'page_link' AFTER 'gss_source_output';
+ALTER TYPE ke_v3_reason ADD VALUE 'owner_keep_stream' AFTER 'repair_scope';
 ALTER TYPE ke_v3_waiver_class ADD VALUE 'not_live_served';
 ALTER TYPE ke_v3_waiver_class ADD VALUE 'owner_keep_prefix';
 ALTER TYPE ke_v3_waiver_class ADD VALUE 'v3_transfer';
@@ -209,19 +213,30 @@ LANGUAGE sql STABLE AS $$
  ) x(k, why, src)
 $$;
 
+-- The streams Deniz's thesis keep names: each raw/stream/<id>/ owner-keep prefix (stoaramactl's ownerKeepStreamRE).
+CREATE FUNCTION ke_v3_owner_keep_streams() RETURNS bigint[] LANGUAGE sql STABLE AS $$
+ SELECT coalesce(array_agg(DISTINCT substring(p.prefix FROM '^raw/stream/([1-9][0-9]*)/$')::bigint), '{}')
+ FROM r2_owner_keep_prefixes p WHERE p.bucket = 'stoarama' AND p.prefix ~ '^raw/stream/[1-9][0-9]*/$'
+$$;
+
 -- Every reason, not the first (0334's, with owner_keep split into its three sources exactly as r2_owner_keep_held
--- (0317) unions them, and the delivery page_link hold that protect.sql exports). Only a class's own reasons are ever
--- waived; recovery_active and repair_scope never are.
+-- (0317) unions them, and the delivery page_link hold that protect.sql exports), plus owner_keep_stream: a key any of
+-- whose catalog tuples, recorded stream, or collated output's source clips is on a thesis keep stream. Only a class's
+-- own reasons are ever waived; recovery_active, repair_scope and owner_keep_stream never are.
 CREATE OR REPLACE FUNCTION ke_v3_reasons(keys text[], streams bigint[], firsts date[], lasts date[])
  RETURNS TABLE (k text, reason ke_v3_reason, source_id bigint) LANGUAGE sql STABLE AS $$
  WITH m AS MATERIALIZED (SELECT * FROM unnest(keys, streams, firsts, lasts) u(k, s, f, l)),
- d AS MATERIALIZED (SELECT * FROM ke_v3_key_days(keys))
+ d AS MATERIALIZED (SELECT * FROM ke_v3_key_days(keys)),
+ ts AS MATERIALIZED (SELECT unnest(ke_v3_owner_keep_streams()) s)
  SELECT * FROM ke_v3_nas_reasons(keys)
  UNION ALL
  SELECT m.k, w.reason::ke_v3_reason, 0::bigint FROM m CROSS JOIN LATERAL (VALUES
   ('recovery_active'::text, collation_v2_recovery_held(m.k)),
   ('repair_scope', EXISTS(SELECT 1 FROM repair_recovery_scope s WHERE s.bucket = 'stoarama' AND s.repaired_key = m.k)),
   ('owner_keep_prefix', EXISTS(SELECT 1 FROM r2_owner_keep_prefixes p WHERE p.bucket = 'stoarama' AND starts_with(m.k, p.prefix))),
+  ('owner_keep_stream', m.s IN (SELECT s FROM ts) OR EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND d.stream_id IN (SELECT s FROM ts))
+   OR EXISTS(SELECT 1 FROM recording_collation_outputs o JOIN recording_clips c ON c.id = ANY(o.source_clip_ids)
+    JOIN recordings r ON r.id = c.recording_id WHERE o.object_key = m.k AND r.stream_id IN (SELECT s FROM ts))),
   ('page_link', EXISTS(SELECT 1 FROM delivery_keep_holds h WHERE h.bucket = 'stoarama' AND h.object_key = m.k)),
   ('no_identity', NOT EXISTS(SELECT 1 FROM d WHERE d.k = m.k)),
   ('no_window_row', EXISTS(SELECT 1 FROM d WHERE d.k = m.k AND (d.stream_id IS NULL OR d.keep_everything IS NULL))),

@@ -317,6 +317,41 @@ func TestKEV3Phase2bClassesPostgres(t *testing.T) {
 	})
 }
 
+// TestKEV3OwnerKeepStreamPostgres: Deniz's thesis keep streams (raw/stream/<id>/ owner-keep prefixes, seeded by 0220)
+// protect their footage wherever it lives. A managed/ clip of stream 78 and a collated output on another stream with a
+// stream-78 source clip both refuse as owner_keep_stream under every waiver class; the same output without that source
+// does not carry the reason.
+func TestKEV3OwnerKeepStreamPostgres(t *testing.T) {
+	p := newKEV3P2(t)
+	keV3FreezePin(p.exec)
+	var streams string
+	okKEV3(t, "streams", p.conn.QueryRow(p.ctx, `SELECT array_to_string(ke_v3_owner_keep_streams(),',')`).Scan(&streams))
+	p.exec(`INSERT INTO nas_media_keep20_effective_windows VALUES (78,'America/New_York',true,'2026-11-10','2026-11-30')`)
+	p.exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr) VALUES (780,1,1,'r780','u',78,'* * * * *')`)
+	day := time.Date(2026, 10, 6, 14, 0, 0, 0, time.UTC)
+	p.exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (780,1,'e','stoarama','managed/acct-1/recordings/1/78/thesis.mp4',10,$1,$1,$1::timestamptz+interval '1 minute','S78/October/06/thesis.mp4')`, day)
+	thesis := keV3Member{"managed/acct-1/recordings/1/78/thesis.mp4", 10, strings.Repeat("a", 32), 78, "2026-10-06", "2026-10-06"}
+	all := make([]keV3Class, keV3ClassCount)
+	for c := range all {
+		all[c] = keV3Class(c)
+	}
+	wantKEV3Err(t, "thesis raw", p.record([]keV3Member{thesis}, all...), "may not enter V3 custody: owner_keep_stream")
+	plain := p.clip("managed/k/ks-plain.mp4", 6)
+	mixed := "joined/kev3ks/objects/" + strings.Repeat("d1", 32) + ".mp4"
+	p.output(mixed, 611, 70, "2026-10-06", plain.key, thesis.key)
+	out := keV3Member{mixed, 10, strings.Repeat("a", 32), 7, "2026-10-06", "2026-10-06"}
+	wantKEV3Err(t, "output with a thesis source", p.record([]keV3Member{out}, all...), "may not enter V3 custody: owner_keep_stream")
+	clean := "joined/kev3ks/objects/" + strings.Repeat("d2", 32) + ".mp4"
+	p.output(clean, 612, 70, "2026-10-06", plain.key)
+	var n int
+	okKEV3(t, "reasons", p.conn.QueryRow(p.ctx, `SELECT count(*) FROM ke_v3_reasons(ARRAY[$1,$2], ARRAY[7,7]::bigint[],
+ ARRAY['2026-10-06','2026-10-06']::date[], ARRAY['2026-10-06','2026-10-06']::date[]) WHERE reason::text='owner_keep_stream'`, clean, plain.key).Scan(&n))
+	if !strings.Contains(","+streams+",", ",78,") || n != 0 {
+		t.Fatalf("owner keep streams %q; owner_keep_stream on non-thesis keys %d", streams, n)
+	}
+}
+
 // TestKEV3Phase2bFreezePostgres: retire and record need the actual unique freeze row, frozen and complete, at the
 // current.json ETag the run read and naming the pinned generation. Each forced state refuses the record's and the
 // wire's lock (keV3Frozen), retire's start-of-run judge, an attempt insert, and lapses every pin-bound waiver.
