@@ -104,17 +104,20 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	}
 	var key, why string
 	err := tx.QueryRow(ctx, `WITH u AS (SELECT * FROM unnest($1::text[], $2::bigint[], $3::text[]) WITH ORDINALITY u(k, s, e, o)),
- c AS (SELECT u.*, c.id, c.size_bytes, c.etag, c.stream_id, c.first_day, c.last_day, x.endpoint_sha256, x.verified_at,
-   x.receipt_sha256 FROM u LEFT JOIN ke_v3_custody c ON c.object_key = u.k LEFT JOIN ke_v3_receipts x ON x.id = c.receipt_id),
+ c AS (SELECT u.*, c.id, c.size_bytes, c.etag, c.stream_id, c.first_day, c.last_day, x.endpoint_sha256, x.receipt_sha256,
+   x.stat_receipt_sha256, x.stat_verified_at FROM u LEFT JOIN ke_v3_custody c ON c.object_key = u.k LEFT JOIN ke_v3_receipts x ON x.id = c.receipt_id),
  r AS (SELECT * FROM ke_v3_refusals($1::text[], ARRAY(SELECT stream_id FROM c ORDER BY o),
    ARRAY(SELECT first_day FROM c ORDER BY o), ARRAY(SELECT last_day FROM c ORDER BY o)))
  SELECT k, why FROM (SELECT c.k, CASE WHEN c.id IS NULL THEN 'no_custody'
   WHEN c.size_bytes <> c.s OR c.etag <> c.e THEN 'custody_differs_from_gate'
   WHEN c.endpoint_sha256 <> $4 THEN 'custody_on_another_endpoint'
-  WHEN c.receipt_sha256 = $5 OR c.verified_at >= $6 THEN 'gate_not_newer_than_custody'
+  WHEN c.receipt_sha256 <> $5 THEN 'gate_not_custody_receipt'
+  WHEN c.stat_verified_at IS NULL THEN 'custody_has_no_stat_baseline'
+  WHEN c.stat_receipt_sha256 = $6 OR c.stat_verified_at >= $7 THEN 'gate_not_newer_than_custody'
   WHEN EXISTS(SELECT 1 FROM ke_v3_retire_attempts a WHERE a.custody_id = c.id) THEN 'attempted_before'
   ELSE (SELECT r.why FROM r WHERE r.k = c.k) END FROM c) v(k, why)
- WHERE why IS NOT NULL LIMIT 1`, keys, sizes, etags, s.endpointSHA, s.gate.ReceiptSHA, s.gate.VerifiedAt).Scan(&key, &why)
+ WHERE why IS NOT NULL LIMIT 1`, keys, sizes, etags, s.endpointSHA, s.gate.ReceiptSHA, s.gate.StatReceiptSHA,
+		s.gate.StatVerifiedAt).Scan(&key, &why)
 	if err == nil {
 		return fmt.Errorf("KE key %s refused before its attempt: %s", key, why)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
@@ -150,11 +153,11 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	if _, err := mark.Exec(ctx, "SET lock_timeout = '5s'"); err != nil {
 		return err
 	}
-	if err := keV3Attempts(ctx, mark, keys, s.run, s.list, s.gate.ReceiptSHA); err != nil {
+	if err := keV3Attempts(ctx, mark, keys, s.run, s.list, s.gate.ReceiptSHA, s.gate.StatReceiptSHA); err != nil {
 		return fmt.Errorf("KE V3 attempt: %w", err)
 	}
 	*marked = true
-	if _, err := tx.Exec(ctx, "SELECT ke_v3_retire_admit($1, $2, $3)", keys, s.run, s.gate.ReceiptSHA); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT ke_v3_retire_admit($1, $2, $3, $4)", keys, s.run, s.gate.ReceiptSHA, s.gate.StatReceiptSHA); err != nil {
 		return fmt.Errorf("KE V3 wire admission: %w", err)
 	}
 	return nil

@@ -290,7 +290,7 @@ func TestKEV3Phase2bClassesPostgres(t *testing.T) {
 	t.Run("history and NAS cover", func(t *testing.T) {
 		m := p.clip("managed/k/hist.mp4", 19)
 		okKEV3(t, "record", p.record([]keV3Member{m}))
-		okKEV3(t, "attempt", keV3Attempts(p.ctx, p.conn, []string{m.key}, "run-hist-1", strings.Repeat("7", 64), strings.Repeat("6", 64)))
+		okKEV3(t, "attempt", keV3TestAttempts(p.ctx, p.conn, []string{m.key}, "run-hist-1"))
 		p.exec("ALTER TABLE storage_survivor_reservations ENABLE TRIGGER storage_survivor_reservation_guard")
 		defer p.exec("ALTER TABLE storage_survivor_reservations DISABLE TRIGGER storage_survivor_reservation_guard")
 		_, err := p.conn.Exec(p.ctx, `INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,
@@ -337,7 +337,7 @@ func TestKEV3Phase2bFreezePostgres(t *testing.T) {
 		return pgx.BeginTxFunc(p.ctx, p.conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error { return keV3Frozen(p.ctx, tx, reg) })
 	}
 	attempt := func(p *keV3P2) error {
-		return keV3Attempts(p.ctx, p.conn, []string{"managed/k/a.mp4"}, "run-freeze-1", strings.Repeat("7", 64), strings.Repeat("6", 64))
+		return keV3TestAttempts(p.ctx, p.conn, []string{"managed/k/a.mp4"}, "run-freeze-1")
 	}
 	refuses := func(t *testing.T, p *keV3P2, reg keV3Registry, why string) {
 		t.Helper()
@@ -500,7 +500,7 @@ func TestKEV3Phase2bKRulesPostgres(t *testing.T) {
 		t.Fatalf("no attempt yet: %q %v", key, err)
 	}
 	okKEV3(t, "wire before attempt", inWire())
-	okKEV3(t, "attempt", keV3Attempts(p.ctx, p.conn, []string{cover.key}, "run-kdel-1", strings.Repeat("7", 64), strings.Repeat("6", 64)))
+	okKEV3(t, "attempt", keV3TestAttempts(p.ctx, p.conn, []string{cover.key}, "run-kdel-1"))
 	if key, err := keV3RetiredRef(p.ctx, refs); err != nil || key != cover.key {
 		t.Fatalf("retired cover not named: %q %v", key, err)
 	}

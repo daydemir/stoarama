@@ -113,10 +113,27 @@ func keV3RecordIn(ctx context.Context, tx pgx.Tx, members []keV3Member, mutate f
 	return recordKEV3Receipt(ctx, tx, keV3Rec(members, mutate))
 }
 
+// keV3RecordStat is the stat receipt every test custody is recorded under; keV3TestStat is a later one.
+const (
+	keV3RecordStat = "9999999999999999999999999999999999999999999999999999999999999999"
+	keV3TestStat   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)
+
+// keV3TestAttempts attempts keys bound to the first key's custody MD5 receipt and keV3TestStat.
+func keV3TestAttempts(ctx context.Context, conn *pgx.Conn, keys []string, run string) error {
+	var gate string
+	if err := conn.QueryRow(ctx, `SELECT coalesce(max(x.receipt_sha256), repeat('6', 64)) FROM ke_v3_custody c
+ JOIN ke_v3_receipts x ON x.id = c.receipt_id WHERE c.object_key = $1`, keys[0]).Scan(&gate); err != nil {
+		return err
+	}
+	return keV3Attempts(ctx, conn, keys, run, strings.Repeat("7", 64), gate, keV3TestStat)
+}
+
 func keV3Rec(members []keV3Member, mutate func(*keV3Receipt)) keV3Receipt {
 	rec := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
 		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
-		ReceiptSHA: fmt.Sprintf("%064x", time.Now().UnixNano()), VerifiedAt: time.Now()}
+		ReceiptSHA: fmt.Sprintf("%064x", time.Now().UnixNano()), VerifiedAt: time.Now().Add(-time.Hour),
+		StatReceiptSHA: keV3RecordStat, StatWalkSHA: strings.Repeat("8", 64), StatVerifiedAt: time.Now().Add(-30 * time.Minute)}
 	for _, m := range members {
 		rec.Members = append(rec.Members, keV3Custody{Key: m.key, Size: m.size, ETag: m.etag, NFD: []byte(m.key),
 			Stream: m.stream, FirstDay: m.from, LastDay: m.to})
@@ -314,7 +331,8 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	one := []keV3Custody{{Key: a.key, Size: 10, ETag: etag, NFD: []byte(a.key), Stream: 7, FirstDay: a.from, LastDay: a.to}}
 	base := keV3Receipt{EndpointSHA: strings.Repeat("e", 64), KEManifestSHA: strings.Repeat("1", 64),
 		ManifestSHA: strings.Repeat("2", 64), WalkSHA: strings.Repeat("3", 64), WalkerSHA: strings.Repeat("4", 64),
-		ReceiptSHA: strings.Repeat("5", 64), VerifiedAt: time.Now(), Members: one}
+		ReceiptSHA: strings.Repeat("5", 64), VerifiedAt: time.Now().Add(-time.Hour), StatReceiptSHA: keV3RecordStat,
+		StatWalkSHA: strings.Repeat("8", 64), StatVerifiedAt: time.Now(), Members: one}
 	wantErr("count", keV3Insert(ctx, conn, base, 2, 10, keV3MembersSHA(one)), "seals their receipt")
 	wantErr("bytes", keV3Insert(ctx, conn, base, 1, 11, keV3MembersSHA(one)), "seals their receipt")
 	other := []keV3Custody{one[0]}
@@ -323,6 +341,21 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	empty := base
 	empty.Members = nil
 	wantErr("no members", keV3Insert(ctx, conn, empty, 1, 10, keV3MembersSHA(one)), "sealed count")
+	// §V3 freshness: a receipt seals a stat refresh no older than its MD5 walk and within 24 h of the record.
+	for name, mut := range map[string]func(*keV3Receipt){
+		"stat older than the MD5 walk": func(r *keV3Receipt) { r.StatVerifiedAt = r.VerifiedAt.Add(-time.Second) },
+		"stat older than 24 hours": func(r *keV3Receipt) {
+			r.VerifiedAt, r.StatVerifiedAt = time.Now().Add(-26*time.Hour), time.Now().Add(-25*time.Hour)
+		},
+		"stat in the future": func(r *keV3Receipt) { r.StatVerifiedAt = time.Now().Add(time.Hour) },
+	} {
+		rec := base
+		mut(&rec)
+		wantErr(name, keV3Insert(ctx, conn, rec, 1, 10, keV3MembersSHA(one)), "needs a stat receipt")
+	}
+	same := base
+	same.StatReceiptSHA = base.ReceiptSHA
+	wantErr("stat receipt is the MD5 receipt", keV3Insert(ctx, conn, same, 1, 10, keV3MembersSHA(one)), "ke_v3_receipts_stat_sha")
 	// Checking the seal early cannot open the receipt to a second statement in the same transaction.
 	wantErr("extended", pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		if err := recordKEV3Receipt(ctx, tx, base); err != nil {
@@ -353,23 +386,35 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	}
 
 	// The wire: an attempt by this run and gate is required, one per key ever, and every refusal is re-read live.
-	run, gate, list := "run-0001", strings.Repeat("6", 64), strings.Repeat("7", 64)
+	run, list := "run-0001", strings.Repeat("7", 64)
+	var gate string
+	if err := conn.QueryRow(ctx, "SELECT receipt_sha256 FROM ke_v3_receipts").Scan(&gate); err != nil {
+		t.Fatal(err)
+	}
 	admit := func(key, r, g string) error {
 		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(context.Background())
-		_, err = tx.Exec(ctx, "SELECT ke_v3_retire_admit($1,$2,$3)", []string{key}, r, g)
+		_, err = tx.Exec(ctx, "SELECT ke_v3_retire_admit($1,$2,$3,$4)", []string{key}, r, g, keV3TestStat)
 		return err
 	}
 	wantErr("no attempt", admit(a.key, run, gate), "no attempt")
-	wantErr("unfrozen attempt", keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate), "need the publication freeze")
+	wantErr("unfrozen attempt", keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate, keV3TestStat), "need the publication freeze")
 	keV3FreezePin(exec)
-	if err := keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate); err != nil {
+	// J5: an attempt binds exactly its custody's MD5 receipt and a stat receipt other than custody's.
+	wantErr("other MD5 receipt", keV3Attempts(ctx, conn, []string{a.key}, run, list, strings.Repeat("6", 64), keV3TestStat), "bind its custody")
+	wantErr("custody's stat receipt", keV3Attempts(ctx, conn, []string{a.key}, run, list, gate, keV3RecordStat), "bind its custody")
+	wantErr("no stat receipt", pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO ke_v3_retire_attempts(custody_id,run_id,list_sha256,gate_receipt_sha256)
+ SELECT id,$1,$2,$3 FROM ke_v3_custody WHERE object_key=$4`, run, list, gate, a.key)
+		return err
+	}), "bind its custody")
+	if err := keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate, keV3TestStat); err != nil {
 		t.Fatal(err)
 	}
-	wantErr("second attempt", keV3Attempts(ctx, conn, []string{a.key}, "run-0002", list, gate), "unique")
+	wantErr("second attempt", keV3Attempts(ctx, conn, []string{a.key}, "run-0002", list, gate, keV3TestStat), "unique")
 	wantErr("other run", admit(a.key, "run-0002", gate), "no attempt")
 	wantErr("other gate", admit(a.key, run, strings.Repeat("8", 64)), "no attempt")
 	if err := admit(a.key, run, gate); err != nil {

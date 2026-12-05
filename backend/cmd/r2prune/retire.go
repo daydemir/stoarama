@@ -89,9 +89,9 @@ func runRetire(ctx context.Context, args []string) error {
 	protectPath := fs.String("db-protect", "", "protect.sql export (DB holds, owner prefixes, repair scope)")
 	ledgerPath := fs.String("ledger", "", "new ledger JSONL path")
 	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
-	gateDir := fs.String("gate", "", "v3-custody: fresh v3verify --md5 receipt directory whose manifest.tsv is --list")
+	gateDir := fs.String("gate", "", "v3-custody: the custody's v3verify --md5 receipt directory; --list is a subset of its manifest.tsv")
+	statDir := fs.String("stat-gate", "", "v3-custody: fresh v3verify stat receipt directory, newer than the custody's")
 	runID := fs.String("run-id", "", "v3-custody: this run's attempt id")
-	walker := fs.String("walker-sha256", "", "v3-custody: reviewed SHA-256 of v3walk.py")
 	root := fs.String("copier-root", "", "v3-custody: directory holding every v3copy ledger (ledger-*)")
 	maxAge := fs.Duration("gate-max-age", 0, "v3-custody: the reviewed oldest gate this run accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths, refusePaths, allowed multiFlag
@@ -118,13 +118,13 @@ func runRetire(ctx context.Context, args []string) error {
 		return errors.New("--limit cannot be negative")
 	}
 	v3Flags := 0
-	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != "", *maxAge != 0} {
+	for _, set := range []bool{*gateDir != "", *statDir != "", *runID != "", *root != "", *maxAge != 0} {
 		if set {
 			v3Flags++
 		}
 	}
 	if (basis == basisV3Custody && v3Flags != 5) || (basis != basisV3Custody && v3Flags != 0) {
-		return errors.New("--gate, --run-id, --walker-sha256, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
+		return errors.New("--gate, --stat-gate, --run-id, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
 	}
 	if err := keV3MaxAge(*maxAge); basis == basisV3Custody && err != nil {
 		return err
@@ -149,16 +149,26 @@ func runRetire(ctx context.Context, args []string) error {
 		return fmt.Errorf("--list SHA-256 %s is not the reviewed %s", list.sha, *expected)
 	}
 	var gate keV3Gate
-	var rows []retireRow
+	rows, err := parseRetireList(list)
+	if err != nil {
+		return err
+	}
 	if basis == basisV3Custody {
-		if gate, err = readKEV3Gate(read, *gateDir, *walker); err != nil {
+		if gate, err = readKEV3Gate(read, *gateDir, *statDir); err != nil {
 			return err
-		}
-		if list.sha != gate.ManifestSHA {
-			return errors.New("--list is not the gate's manifest.tsv")
 		}
 		if err := keV3Fresh(gate, *maxAge); err != nil {
 			return err
+		}
+		var rehash []keV3Drop
+		if rows, rehash, err = keV3GateRows(gate, rows); err != nil {
+			return err
+		}
+		if err := os.WriteFile(*ledgerPath+".rehash.tsv", []byte(keV3Rehash(rehash)), 0o644); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return errors.New("every --list key dropped to the re-hash list: nothing to retire")
 		}
 		busy, err := keV3Copying(*root)
 		if err != nil {
@@ -167,11 +177,6 @@ func runRetire(ctx context.Context, args []string) error {
 		if err := keV3NotCopying(gate.Members, busy); err != nil {
 			return err
 		}
-		for _, m := range gate.Members {
-			rows = append(rows, retireRow{m.Key, m.Size})
-		}
-	} else if rows, err = parseRetireList(list); err != nil {
-		return err
 	}
 	protect, err := read("db_protect", *protectPath)
 	if err != nil {
@@ -291,6 +296,31 @@ func runRetire(ctx context.Context, args []string) error {
 		err = errors.Join(err, keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"))
 	}
 	return err
+}
+
+// keV3GateRows keeps the --list rows the gate passes and returns the ones it dropped, for the re-hash list. A row
+// that is not a gate manifest member at its size refuses the run: the list is wrong.
+func keV3GateRows(g keV3Gate, rows []retireRow) ([]retireRow, []keV3Drop, error) {
+	size, drop := map[string]int64{}, map[string]keV3Drop{}
+	for _, m := range g.Members {
+		size[m.Key] = m.Size
+	}
+	for _, d := range g.Rehash {
+		size[d.Key], drop[d.Key] = d.Size, d
+	}
+	var kept []retireRow
+	var dropped []keV3Drop
+	for _, r := range rows {
+		if n, ok := size[r.Key]; !ok || n != r.Size {
+			return nil, nil, fmt.Errorf("--list key %q is not in the gate manifest at its size", r.Key)
+		}
+		if d, ok := drop[r.Key]; ok {
+			dropped = append(dropped, d)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	return kept, dropped, nil
 }
 
 // retireOutsideKeep is --basis outside-keep's whole-run refusal: a key in K, in

@@ -13,8 +13,8 @@
 //	r2prune delete --manifest M --summary S --fresh-listing L --ledger G \
 //	               --expected-sha256 E --expected-summary-sha256 Y ...
 //	r2prune retire --basis outside-keep --list L --expected-sha256 E ...   (retire.go)
-//	r2prune retire --basis v3-custody --gate G --run-id R --walker-sha256 W --copier-root C ... (ke_v3_wire.go)
-//	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S \
+//	r2prune retire --basis v3-custody --gate G --stat-gate T --run-id R --copier-root C ... (ke_v3_wire.go)
+//	r2prune ke-v3-record --gate G --stat-gate T --ke-manifest M --ke-manifest-sha256 S \
 //	               --fresh-listing F --copier-root C --keep K... --served V --out O [--apply]   (ke_v3_record.go)
 //	r2prune ke-v3-reconcile --out O [--apply]   (HEAD only; records exact-404 attempted keys absent)
 //

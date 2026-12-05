@@ -226,11 +226,12 @@ func keV3Evidence(ctx context.Context, q keV3Querier, members []keV3Custody, why
 // refused.tsv, eligible.tsv (key, size, ETag: the next retire gate's manifest), waived.tsv and held.tsv (each day
 // unit's nas_terminal evidence), unresolved.tsv and summary.json, and on --apply custody-exclude.txt (every custody
 // key, for the next copier run). --supersede class[,class...] (0334/0337: nas_terminal, not_live_served,
-// owner_keep_prefix, v3_transfer, twin_ke_receipt) sets aside each reason a class's live predicate waives and writes
-// every waiver, and each v3_transfer member's custody transfer, in the record's one statement; the database re-judges
-// and seals them.
+// owner_keep_prefix, v3_transfer, twin_ke_receipt, retired_plan_ref, ke_cover_transfer, no_catalog_identity,
+// multi_stream_identity) sets aside each reason a class's live predicate waives and writes every waiver, each
+// v3_transfer member's custody transfer, each ke_cover_transfer member's cover transfers and each
+// multi_stream_identity member's source tuples, in the record's one statement; the database re-judges and seals them.
 //
-//	r2prune ke-v3-record --gate G --walker-sha256 W --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
+//	r2prune ke-v3-record --gate G --stat-gate T --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
 //	                     --copier-root C --keep K... --gate-max-age D --out O [--supersede C[,C...]] [--apply]
 //
 // The served set is the pinned generation's registry (keV3ReadRegistry). --apply requires, under the locks, the
@@ -238,8 +239,8 @@ func keV3Evidence(ctx context.Context, q keV3Querier, members []keV3Custody, why
 // unchanged.
 func runKEV3Record(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ke-v3-record", flag.ExitOnError)
-	gateDir := fs.String("gate", "", "v3verify --md5 receipt directory")
-	walker := fs.String("walker-sha256", "", "reviewed SHA-256 of v3walk.py")
+	gateDir := fs.String("gate", "", "v3verify --md5 receipt directory (walker v3, any age)")
+	statDir := fs.String("stat-gate", "", "v3verify stat receipt directory over the same keys (walker v3, within --gate-max-age)")
 	kePath := fs.String("ke-manifest", "", "the KE copy manifest, key<TAB>size")
 	keSHA := fs.String("ke-manifest-sha256", "", "reviewed SHA-256 of --ke-manifest")
 	freshPath := fs.String("fresh-listing", "", "r2prune list snapshot taken after the copy")
@@ -251,9 +252,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	var keepPaths multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); a key is refused unless a rule supersedes each of its rows")
 	fs.Parse(args)
-	if *gateDir == "" || *walker == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
+	if *gateDir == "" || *statDir == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
 		*outDir == "" || len(keepPaths) == 0 {
-		return errors.New("--gate, --walker-sha256, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
+		return errors.New("--gate, --stat-gate, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
 	}
 	classes, err := parseKEV3Classes(*supersedeName)
 	if err != nil {
@@ -264,7 +265,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err := keV3MaxAge(*maxAge); err != nil {
 		return err
 	}
-	gate, err := readKEV3Gate(read, *gateDir, *walker)
+	gate, err := readKEV3Gate(read, *gateDir, *statDir)
 	if err != nil {
 		return err
 	}
@@ -342,13 +343,19 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		return err
 	}
 	var eligible []keV3Custody
+	rehash := append([]keV3Drop(nil), gate.Rehash...)
 	for _, m := range gate.Members {
 		if why[m.Key] == "" {
 			eligible = append(eligible, m)
 		}
+		// 2c-B (v3.8.3): a live keep-20 key leaves only on a stat-v3 read proving V3's SHA256; without one it stays in
+		// R2 (refused above) and is read again by walker v4.
+		if why[m.Key] == keV3LiveKeep20 && m.SHA256 == "" {
+			rehash = append(rehash, keV3Drop{m.Key, m.Size, "live_keep20_no_v3_sha256"})
+		}
 	}
 	custody := []string(nil)
-	var sealed, transfers int64
+	var sealed, transfers, covers, identities int64
 	var sealedSHA string
 	if *apply && len(eligible) > 0 {
 		err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -401,11 +408,16 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			}
 			if err := recordKEV3Receipt(ctx, tx, keV3Receipt{EndpointSHA: endpointSHA, KEManifestSHA: ke.sha,
 				ManifestSHA: gate.ManifestSHA, WalkSHA: gate.WalkSHA, WalkerSHA: gate.WalkerSHA, ReceiptSHA: gate.ReceiptSHA,
-				VerifiedAt: gate.VerifiedAt, Members: eligible, Classes: classes}); err != nil {
+				VerifiedAt: gate.VerifiedAt, StatReceiptSHA: gate.StatReceiptSHA, StatWalkSHA: gate.StatWalkSHA,
+				StatVerifiedAt: gate.StatVerifiedAt, Members: eligible, Classes: classes}); err != nil {
 				return err
 			}
-			if err := tx.QueryRow(ctx, `SELECT count(*) FROM ke_v3_survivor_transfers t JOIN ke_v3_receipts x ON x.id = t.receipt_id
- WHERE x.members_sha256 = $1`, keV3MembersSHA(eligible)).Scan(&transfers); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM ke_v3_survivor_transfers t JOIN ke_v3_receipts x ON x.id = t.receipt_id
+  WHERE x.members_sha256 = $1),
+ (SELECT count(*) FROM ke_v3_cover_transfers t JOIN ke_v3_custody c ON c.id = t.custody_id JOIN ke_v3_receipts x ON x.id = c.receipt_id
+  WHERE x.members_sha256 = $1),
+ (SELECT count(*) FROM ke_v3_custody_identities i JOIN ke_v3_custody c ON c.id = i.custody_id JOIN ke_v3_receipts x ON x.id = c.receipt_id
+  WHERE x.members_sha256 = $1)`, keV3MembersSHA(eligible)).Scan(&transfers, &covers, &identities); err != nil {
 				return err
 			}
 			moving := 0
@@ -457,7 +469,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 	}
 	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": elig.String(),
-		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held}
+		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held, "rehash.tsv": keV3Rehash(rehash)}
 	if custody != nil {
 		files["custody-exclude.txt"] = keV3Lines(custody)
 	}
@@ -467,12 +479,15 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 	}
 	summary := map[string]any{"gate_receipt_sha256": gate.ReceiptSHA, "manifest_sha256": gate.ManifestSHA,
-		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "ke_manifest_sha256": ke.sha,
+		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "stat_receipt_sha256": gate.StatReceiptSHA,
+		"stat_walk_sha256": gate.StatWalkSHA, "stat_verified_at": gate.StatVerifiedAt.Format(time.RFC3339),
+		"gate_walk_format": gate.Format, "rehash_keys": len(rehash), "ke_manifest_sha256": ke.sha,
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
 		"refused": reasons, "supersede": classes.String(), "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
 		"unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
 		"sealed_waivers": sealed, "sealed_waivers_sha256": sealedSHA, "custody_transfers": transfers,
+		"cover_transfers": covers, "sealed_identity_tuples": identities,
 		"registry_live": reg.Live, "registry_current_etag": reg.ETag, "registry_keys": len(reg.Keys)}
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
@@ -489,6 +504,18 @@ func keV3Unchanged(in *inputSet) error {
 		}
 	}
 	return nil
+}
+
+// keV3LiveKeep20 is ke_v3_refusals' reason for a key inside its stream's live keep-20 window (0333).
+const keV3LiveKeep20 = "live_keep20_window"
+
+// keV3Rehash is rehash.tsv: each gate member dropped from the wave (key, size, why), for the next walker v3 MD5 walk.
+func keV3Rehash(drops []keV3Drop) string {
+	var b strings.Builder
+	for _, d := range drops {
+		fmt.Fprintf(&b, "%s\t%d\t%s\n", d.Key, d.Size, d.Why)
+	}
+	return b.String()
 }
 
 func keV3Lines(lines []string) string {

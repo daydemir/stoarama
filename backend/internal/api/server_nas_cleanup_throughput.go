@@ -1062,6 +1062,7 @@ func (s *Server) cleanupPrefetchRecovery(ctx context.Context, cid int64, clientV
   AND h.location=m.item->>'object_key' AND h.source_kind=m.item->>'kind' AND h.source_id=(m.item->>'source_id')::bigint
   AND h.size_bytes=(m.item->>'size_bytes')::bigint AND h.sha256=m.item->>'sha256' AND h.manifest_sha256=p.plan_sha256
   AND NOT EXISTS(SELECT 1 FROM ke_v3_survivor_transfers t WHERE t.predecessor_id=h.id)
+  AND NOT ke_v3_key_left_r2(h.location)
  WHERE i.id=ANY($1) AND p.connection_id=$2 AND
  coalesce(m.item->>'permit_reason','')<>$3 AND
  (i.state='leased' AND p.mode IN ('dry_run','enabled') OR

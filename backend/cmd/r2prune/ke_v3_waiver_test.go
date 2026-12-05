@@ -130,7 +130,7 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 		t.Fatalf("restored unit: refusal %q", why)
 	}
 	// A key attempt (and the FK locks it takes on custody) leaves the waiver waiving.
-	ok("attempt", keV3Attempts(ctx, conn, []string{a.key}, "run-waived", strings.Repeat("7", 64), strings.Repeat("6", 64)))
+	ok("attempt", keV3TestAttempts(ctx, conn, []string{a.key}, "run-waived"))
 	if why := refusal(a.key); why != "" {
 		t.Fatalf("after attempt: refusal %q", why)
 	}
@@ -141,7 +141,7 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 		t.Fatalf("re-enrolled day: refusal %q", why)
 	}
 	late := `INSERT INTO ke_v3_waivers(custody_id,class,reason,source_id,attempt,kind,evidence_sha256,ruling_sha256)
- SELECT c.id,'nas_terminal','day_unit',e.unit_id,1,e.kind,e.evidence_sha256,ke_v3_class_ruling('nas_terminal') FROM ke_v3_custody c,
+ SELECT c.id,'nas_terminal','day_unit',e.unit_id,1,e.kind,e.evidence_sha256,ke_v3_class_ruling('nas_terminal', e.kind) FROM ke_v3_custody c,
  ke_v3_nas_terminal_evidence(ARRAY[c.object_key],ARRAY[c.stream_id],ARRAY[c.first_day],ARRAY[c.last_day],ARRAY[c.size_bytes]) e
  WHERE c.object_key=$1 AND e.unit_id=$2 AND e.cause IS NULL`
 	_, err = conn.Exec(ctx, late, a.key, unit(13))
