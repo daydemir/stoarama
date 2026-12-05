@@ -497,11 +497,11 @@ func TestKEV3RecordPostgres(t *testing.T) {
 		t.Fatalf("an unchanged stat refresh dropped keys: %q", got)
 	}
 	// An apply records exactly a reviewed dry run's eligible.tsv or nothing.
-	reviewed := []string{"--apply", "--expect-eligible-sha256", sha256Hex([]byte(mustRead(t, filepath.Join(d, "dry", "eligible.tsv"))))}
+	reviewed := []string{"--apply", "--expect-eligible-sha256", sha256Hex([]byte(mustRead(t, filepath.Join(d, "dry", "eligible.tsv")))), "--expect-evidence-sha256", sha256Hex(nil)}
 	if err := runKEV3Record(ctx, args("noexpect", "--apply")); err == nil || !strings.Contains(err.Error(), "come together") {
 		t.Fatalf("apply without the reviewed set: %v", err)
 	}
-	if err := runKEV3Record(ctx, args("subset", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/eve.mp4\t10\t"+e+"\n")))); err == nil ||
+	if err := runKEV3Record(ctx, args("subset", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/eve.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil))); err == nil ||
 		!strings.Contains(err.Error(), "is not the reviewed") || custody() != 0 {
 		t.Fatalf("apply of another set: %v (custody %d)", err, custody())
 	}
@@ -525,7 +525,7 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	// A later gate over a custody key reports it in custody.
 	gate2 := writeKEV3Gate(t, filepath.Join(d, "gate2"), rows[:1], "", nil)
-	if err := runKEV3Record(ctx, append(args("again", "--apply", "--expect-eligible-sha256", sha256Hex(nil)), keV3GateArgs(gate2)...)); err != nil ||
+	if err := runKEV3Record(ctx, append(args("again", "--apply", "--expect-eligible-sha256", sha256Hex(nil), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate2)...)); err != nil ||
 		mustRead(t, filepath.Join(d, "again", "refused.tsv")) != "managed/k/a.mp4\t10\tin_custody\n" {
 		t.Fatalf("custody key not reported: %v", err)
 	}
@@ -545,7 +545,7 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runKEV3Record(ctx, append(args("locked", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n"))), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
+	if err := runKEV3Record(ctx, append(args("locked", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
 		t.Fatalf("record crossed a held day lane: %v", err)
 	}
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
@@ -553,12 +553,12 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	// A registry whose current generation is not the frozen tuple refuses the apply.
 	reg.current(strings.Repeat("5", 32))
-	if err := runKEV3Record(ctx, append(args("pinmoved", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n"))), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "the freeze names generation") {
+	if err := runKEV3Record(ctx, append(args("pinmoved", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "the freeze names generation") {
 		t.Fatalf("record under a registry the freeze does not name: %v", err)
 	}
 	reg.current(pinned)
 	exec("DELETE FROM r2_retirement_writer_fences")
-	if err := runKEV3Record(ctx, append(args("unfenced", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n"))), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
+	if err := runKEV3Record(ctx, append(args("unfenced", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("record without the drained fence: %v", err)
 	}
 	if n := custody(); n != 2 {

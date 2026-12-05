@@ -248,6 +248,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
 	expect := fs.String("expect-eligible-sha256", "", "with --apply: SHA-256 of the reviewed dry run's eligible.tsv; the apply records exactly that set or nothing")
+	expectEvidence := fs.String("expect-evidence-sha256", "", "with --apply: SHA-256 of the reviewed dry run's waived.tsv followed by its transfers.tsv; the apply seals exactly that evidence or nothing")
 	supersedeName := fs.String("supersede", "", "waiver classes to apply, comma-separated: "+strings.Join(keV3ClassNames[:], ", ")+" (default: none)")
 	maxAge := fs.Duration("gate-max-age", 0, "the reviewed oldest gate this record accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths multiFlag
@@ -257,8 +258,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		*outDir == "" || len(keepPaths) == 0 {
 		return errors.New("--gate, --stat-gate, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
 	}
-	if *apply != (*expect != "") {
-		return errors.New("--apply and --expect-eligible-sha256 come together: an apply records exactly a reviewed dry run's eligible.tsv")
+	if *apply != (*expect != "") || *apply != (*expectEvidence != "") {
+		return errors.New("--apply, --expect-eligible-sha256 and --expect-evidence-sha256 come together: an apply records exactly a reviewed dry run's eligible.tsv, waived.tsv and transfers.tsv")
 	}
 	classes, err := parseKEV3Classes(*supersedeName)
 	if err != nil {
@@ -355,6 +356,13 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if got := sha256Hex([]byte(keV3EligibleTSV(eligible))); *apply && got != *expect {
 		return fmt.Errorf("eligible set %s is not the reviewed %s: nothing is recorded", got, *expect)
 	}
+	plan, err := keV3TransferPlan(ctx, conn, eligible, waivedBy, endpointSHA)
+	if err != nil {
+		return err
+	}
+	if got := sha256Hex([]byte(waived + plan)); *apply && got != *expectEvidence {
+		return fmt.Errorf("waiver and transfer evidence %s is not the reviewed %s: nothing is recorded", got, *expectEvidence)
+	}
 	custody := []string(nil)
 	var sealed, transfers, covers, identities int64
 	var sealedSHA string
@@ -407,6 +415,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			if locked != waived {
 				return errors.New("KE V3 waiver evidence moved under the record locks: nothing is recorded, run it again")
 			}
+			if again, err := keV3TransferPlan(ctx, tx, eligible, waivedBy, endpointSHA); err != nil || again != plan {
+				return errors.Join(err, errors.New("KE V3 transfer plan moved under the record locks: nothing is recorded, run it again"))
+			}
 			if err := recordKEV3Receipt(ctx, tx, keV3Receipt{EndpointSHA: endpointSHA, KEManifestSHA: ke.sha,
 				ManifestSHA: gate.ManifestSHA, WalkSHA: gate.WalkSHA, WalkerSHA: gate.WalkerSHA, ReceiptSHA: gate.ReceiptSHA,
 				VerifiedAt: gate.VerifiedAt, StatReceiptSHA: gate.StatReceiptSHA, StatWalkSHA: gate.StatWalkSHA,
@@ -421,14 +432,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
   WHERE x.members_sha256 = $1)`, keV3MembersSHA(eligible)).Scan(&transfers, &covers, &identities); err != nil {
 				return err
 			}
-			moving := 0
-			for _, cs := range waivedBy {
-				if slices.Contains(cs, keV3Transfer.String()) {
-					moving++
-				}
-			}
-			if transfers != int64(moving) {
-				return fmt.Errorf("KE V3 receipt recorded %d custody transfers, the report has %d: nothing is recorded", transfers, moving)
+			if committed, err := keV3CommittedTransfers(ctx, tx, keV3MembersSHA(eligible)); err != nil || committed != plan {
+				return errors.Join(err, errors.New("KE V3 receipt's committed transfers are not the reviewed transfers.tsv: nothing is recorded"))
 			}
 			if err := tx.QueryRow(ctx, `SELECT waivers, waivers_sha256 FROM ke_v3_receipts WHERE members_sha256 = $1`,
 				keV3MembersSHA(eligible)).Scan(&sealed, &sealedSHA); err != nil {
@@ -469,7 +474,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 	}
 	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": keV3EligibleTSV(eligible),
-		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held, "rehash.tsv": keV3Rehash(gate.Rehash)}
+		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "transfers.tsv": plan, "held.tsv": held, "rehash.tsv": keV3Rehash(gate.Rehash)}
 	if custody != nil {
 		files["custody-exclude.txt"] = keV3Lines(custody)
 	}
@@ -484,7 +489,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"rehash_keys": len(gate.Rehash), "ke_manifest_sha256": ke.sha,
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
-		"refused": reasons, "supersede": classes.String(), "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
+		"refused": reasons, "supersede": classes.String(), "evidence_sha256": sha256Hex([]byte(waived + plan)), "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
 		"unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
 		"sealed_waivers": sealed, "sealed_waivers_sha256": sealedSHA, "custody_transfers": transfers,
 		"cover_transfers": covers, "sealed_identity_tuples": identities,
@@ -492,6 +497,52 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
 	return os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444)
+}
+
+// keV3TransferPlan is transfers.tsv: every row the record statement would write into ke_v3_survivor_transfers (each
+// v3_transfer member's predecessor reservation) and ke_v3_cover_transfers (each ke_cover_transfer member's NAS
+// survivor rows and stitched receipts), one line per row, byte-sorted. keV3CommittedTransfers reads the same lines
+// back from what a receipt committed.
+func keV3TransferPlan(ctx context.Context, q keV3Querier, eligible []keV3Custody, waivedBy map[string][]string, endpoint string) (string, error) {
+	var moving, covered []string
+	for _, m := range eligible {
+		if slices.Contains(waivedBy[m.Key], keV3Transfer.String()) {
+			moving = append(moving, m.Key)
+		}
+		if slices.Contains(waivedBy[m.Key], keV3KECoverTransfer.String()) {
+			covered = append(covered, m.Key)
+		}
+	}
+	return keV3TransferLines(ctx, q, `WITH m AS (SELECT * FROM unnest($1::text[],$2::bigint[],$3::text[],$4::text[],$5::bigint[],$6::text[])
+  u(k,s,f,l,sz,e))
+ SELECT m.k||E'\tv3_transfer\t'||coalesce(ke_v3_predecessor(m.k,m.sz,m.e,$7,m.s,m.f::date,m.l::date)::text,'none')
+  FROM m WHERE m.k = ANY($8)
+ UNION ALL SELECT s.object_key||E'\tke_cover_transfer\tsurvivor\t'||s.load_id||','||s.output_id||','||s.clip_id
+  FROM nas_cleanup_ke_survivors s WHERE s.object_key = ANY($9)
+ UNION ALL SELECT x.object_key||E'\tke_cover_transfer\treceipt\t'||x.id FROM nas_cleanup_ke_receipts x
+  WHERE x.object_key = ANY($9) AND ke_v3_stitched(x)`, append(keV3ClassArgs(eligible), endpoint, moving, covered)...)
+}
+
+func keV3CommittedTransfers(ctx context.Context, q keV3Querier, members string) (string, error) {
+	return keV3TransferLines(ctx, q, `SELECT c.object_key||E'\tv3_transfer\t'||t.predecessor_id FROM ke_v3_survivor_transfers t
+  JOIN ke_v3_custody c ON c.id = t.custody_id JOIN ke_v3_receipts x ON x.id = t.receipt_id WHERE x.members_sha256 = $1
+ UNION ALL SELECT c.object_key||CASE WHEN t.receipt_id IS NULL
+  THEN E'\tke_cover_transfer\tsurvivor\t'||t.survivor_load_id||','||t.survivor_output_id||','||t.survivor_clip_id ELSE E'\tke_cover_transfer\treceipt\t'||t.receipt_id END
+  FROM ke_v3_cover_transfers t JOIN ke_v3_custody c ON c.id = t.custody_id JOIN ke_v3_receipts x ON x.id = c.receipt_id
+  WHERE x.members_sha256 = $1`, members)
+}
+
+func keV3TransferLines(ctx context.Context, q keV3Querier, sql string, args ...any) (string, error) {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return "", err
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	slices.Sort(lines)
+	return keV3Lines(lines), nil
 }
 
 // keV3Unchanged re-reads every input file a record read and refuses if any no longer hashes to what was judged.

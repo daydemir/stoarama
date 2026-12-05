@@ -373,12 +373,19 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 		t.Fatalf("dry run recorded %d (%v)", n, err)
 	}
 	keV3Freeze(t, exec, reg, pinned)
+	evidence := sha256Hex([]byte(report("dry", "waived.tsv") + report("dry", "transfers.tsv")))
+	// Evidence that moved after the reviewed dry run, with the same keys, classes and counts, refuses before any write.
+	err = runKEV3Record(ctx, args("stale", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256",
+		sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", sha256Hex([]byte(report("dry", "waived.tsv")+"x"))))
+	if err == nil || !strings.Contains(err.Error(), "is not the reviewed "+sha256Hex([]byte(report("dry", "waived.tsv")+"x"))) {
+		t.Fatalf("stale evidence: %v", err)
+	}
 	// Evidence that moves under the record locks, while every key stays eligible, refuses the whole record.
 	keV3RecordLockedTest = func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET permit_token_sha256=repeat('8',64) WHERE ordinal=12`)
 		return err
 	}
-	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv")))))
+	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence))
 	keV3RecordLockedTest = nil
 	if err == nil || !strings.Contains(err.Error(), "waiver evidence moved under the record locks") {
 		t.Fatalf("moved evidence: %v", err)
@@ -386,7 +393,7 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("moved evidence recorded %d (%v)", n, err)
 	}
-	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))))); err != nil {
+	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence)); err != nil {
 		t.Fatal(err)
 	}
 	var sealed struct {

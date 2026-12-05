@@ -106,6 +106,17 @@ func TestKEV3NoLiveWindowPostgres(t *testing.T) {
  VALUES (93,1,1,'r93','u',9,'* * * * *','nlwmapped')`)
 	mapped := onRecording(90, fmt.Sprintf(pathKey, "nlwmapped"))
 	okKEV3(t, "mapped managed path", p.record([]keV3Member{mapped}, keV3NoLiveWindow))
+	// A managed account the resolver can't parse (19 digits, a valid bigint past its 1–18) is still a managed path to
+	// resolve (review Codex round 4): it holds at record and at the live predicate, though folder nlwmapped exists.
+	for _, acct := range []string{"1000000000000000000", "x"} {
+		wide := onRecording(90, "managed/acct-"+acct+"/nlwmapped/October/06-Tuesday/t_2026_October_W1_Tuesday_hour_14.mp4")
+		wantKEV3Err(t, "account "+acct, p.record([]keV3Member{wide}, keV3NoLiveWindow), "may not enter V3 custody")
+		var live *string
+		okKEV3(t, "live "+acct, p.conn.QueryRow(p.ctx, `SELECT ke_v3_no_live_window($1, 9)`, wide.key).Scan(&live))
+		if live != nil {
+			t.Fatalf("account %s: the live predicate waives an unresolved managed path", acct)
+		}
+	}
 	p.exec(`UPDATE recordings SET folder_name = 'nlwelsewhere' WHERE id = 93`)
 	if why := p.refusal(mapped.key); why == "" {
 		t.Fatal("the key's managed path lost its last recording and the no-window key may still leave")

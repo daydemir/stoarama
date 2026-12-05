@@ -43,7 +43,7 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 	fake.objects["managed/k/eve.mp4"] = keV3FakeObject{size: 10, etag: e}
 	d := t.TempDir()
 	in, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`)
-	if err := runKEV3Record(ctx, args("rec", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/eve.mp4\t10\t"+e+"\n")))); err != nil {
+	if err := runKEV3Record(ctx, args("rec", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/eve.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil))); err != nil {
 		t.Fatal(err)
 	}
 	stat2 := filepath.Join(d, "stat2")

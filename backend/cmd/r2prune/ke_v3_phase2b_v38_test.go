@@ -181,7 +181,13 @@ func TestKEV3Phase2bV38CoverTransferPostgres(t *testing.T) {
 		t.Fatalf("before the transfer the clip has %d covers", covered)
 	}
 	wantKEV3Err(t, "no class", p.record([]keV3Member{m}), "may not enter V3 custody: ke_survivor")
+	plan := p.transferPlan(m, keV3KECoverTransfer)
 	okKEV3(t, "class", p.record([]keV3Member{m}, keV3KECoverTransfer))
+	// One key, two predecessors: the sealed plan names each survivor row and stitched receipt, and is what committed.
+	if strings.Count(plan, "\n") != 2 || !strings.Contains(plan, key+"\tke_cover_transfer\tsurvivor\t") ||
+		!strings.Contains(plan, key+"\tke_cover_transfer\treceipt\t") || p.committedTransfers(key) != plan {
+		t.Fatalf("plan %q, committed %q", plan, p.committedTransfers(key))
+	}
 	if got, want := p.waivers(key), "ke_cover_transfer ke_receipt 0 "+keV3RulingV38+",ke_cover_transfer ke_survivor 0 "+keV3RulingV38; got != want || p.refusal(key) != "" {
 		t.Fatalf("waivers %q, want %q; refusal %q", got, want, p.refusal(key))
 	}

@@ -81,6 +81,30 @@ func (p *keV3P2) keReceipt(key, kind string, res int64) int64 {
  SELECT 'admission',c.id,'present',$1,$2,nullif($3,0),10,repeat('a',32) FROM recording_clips c WHERE c.object_key=$1 RETURNING id`, key, kind, res)
 }
 
+// transferPlan is keV3TransferPlan for m alone, waived by classes.
+func (p *keV3P2) transferPlan(m keV3Member, classes ...keV3Class) string {
+	p.t.Helper()
+	by := map[string][]string{}
+	for _, c := range classes {
+		by[m.key] = append(by[m.key], c.String())
+	}
+	plan, err := keV3TransferPlan(p.ctx, p.conn, []keV3Custody{{Key: m.key, Size: m.size, ETag: m.etag, Stream: m.stream,
+		FirstDay: m.from, LastDay: m.to}}, by, keV3Endpoint)
+	okKEV3(p.t, "transfer plan", err)
+	return plan
+}
+
+// committedTransfers is keV3CommittedTransfers for the receipt holding key.
+func (p *keV3P2) committedTransfers(key string) string {
+	p.t.Helper()
+	var members string
+	okKEV3(p.t, "receipt", p.conn.QueryRow(p.ctx, `SELECT x.members_sha256 FROM ke_v3_receipts x JOIN ke_v3_custody c ON c.receipt_id=x.id
+ WHERE c.object_key=$1`, key).Scan(&members))
+	got, err := keV3CommittedTransfers(p.ctx, p.conn, members)
+	okKEV3(p.t, "committed transfers", err)
+	return got
+}
+
 func (p *keV3P2) record(members []keV3Member, classes ...keV3Class) error {
 	return keV3Record(p.ctx, p.conn, members, func(r *keV3Receipt) { r.Classes = classes })
 }
@@ -195,7 +219,22 @@ func TestKEV3Phase2bClassesPostgres(t *testing.T) {
 		m := p.clip("managed/k/raw-survivor.mp4", 9)
 		res := p.reservation(m.key, "stoarama", keV3Endpoint, m.key)
 		wantKEV3Err(t, "no class", p.record([]keV3Member{m}), "may not enter V3 custody: survivor_reservation")
+		// transfers.tsv names the predecessor: one replaced after review keeps key, size, ETag and count, and still
+		// changes the plan an apply must match.
+		reviewed := p.transferPlan(m, keV3Transfer)
+		if reviewed != m.key+"\tv3_transfer\t"+strconv.FormatInt(res, 10)+"\n" {
+			t.Fatalf("plan %q", reviewed)
+		}
+		p.exec(`DELETE FROM storage_survivor_reservations WHERE id=$1`, res) // the fixture runs with its guard off
+		res = p.reservation(m.key, "stoarama", keV3Endpoint, m.key)
+		plan := p.transferPlan(m, keV3Transfer)
+		if plan == reviewed || plan != m.key+"\tv3_transfer\t"+strconv.FormatInt(res, 10)+"\n" {
+			t.Fatalf("a replaced predecessor left the plan %q (reviewed %q)", plan, reviewed)
+		}
 		okKEV3(t, "class", p.record([]keV3Member{m}, keV3Transfer))
+		if got := p.committedTransfers(m.key); got != plan {
+			t.Fatalf("committed transfers %q, plan %q", got, plan)
+		}
 		if got := p.waivers(m.key); got != "v3_transfer survivor_reservation 0 88e288c9" || p.refusal(m.key) != "" {
 			t.Fatalf("waivers %q refusal %q", got, p.refusal(m.key))
 		}
