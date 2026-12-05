@@ -119,3 +119,86 @@ func TestKEV3NoLiveWindowPostgres(t *testing.T) {
 		t.Fatal("the served load changed and the no-window key may still leave")
 	}
 }
+
+// TestKEV3NoLiveWindowBranchesPostgres (review Claude round 3): every stream source the predicate reads, one case each,
+// so dropping any branch of ke_v3_no_live_window fails a case. Stream 7 has a window and is not in the load; stream 8
+// has a window; stream 9 has none and is not in the load; recording 191 has no stream.
+func TestKEV3NoLiveWindowBranchesPostgres(t *testing.T) {
+	p := newKEV3P2(t)
+	keV3FreezePin(p.exec)
+	load := p.id(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('b',64),1,1,generation FROM gss_public_generation_pin WHERE singleton RETURNING id`)
+	p.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date) VALUES ($1,8,80,'2026-11-20')`, load)
+	p.exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr,folder_name) VALUES
+ (191,1,1,'r191','u',NULL,'* * * * *','nullfolder'),(171,1,1,'r171','u',7,'* * * * *','winfolder'),
+ (199,1,1,'r199','u',9,'* * * * *','ninefolder')`)
+	clip := func(rec int, key string) int64 {
+		p.exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES ($1,1,'e','stoarama',$2,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z','S/October/06/'||md5($2))`, rec, key)
+		return p.id(`SELECT id FROM recording_clips WHERE object_key = $1`, key)
+	}
+	hour := 0
+	collated := func(rec int, key string, source int64) {
+		hour++
+		batch := fmt.Sprintf("nlwb%d", hour)
+		p.exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,
+ manifest_object_key,manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES($1,$2,$3,2,$4,'2026-10-06',10,'collated',$5,repeat('a',64),'{}',1,1,0,0,0)`, 950+hour,
+			fmt.Sprintf("%s__recording-%d__date-2026-10-06__hour-10__generation-2", batch, rec), batch, rec,
+			"joined/"+batch+"/manifest.json")
+		p.exec(`INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,
+ end_at,source_clip_ids,r2_verified_at) VALUES ($1,1,1,$2,'S/October/06/nlwb/'||md5($2),10,repeat('c',64),'2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z',ARRAY[$3::bigint],now())`, 950+hour, key, source)
+	}
+	path := func(folder, rest string) string { return "managed/acct-1/" + folder + "/" + rest }
+	const oct6 = "October/06-Tuesday/t_2026_October_W1_Tuesday_hour_14.mp4"
+	on9 := func(key string) string { clip(90, key); return key }
+	hexKey := func(c string) string { return "joined/nlwb/objects/" + strings.Repeat(c, 64) + ".mp4" }
+	for _, c := range []struct {
+		name     string
+		key      string
+		recorded *int64
+		leaves   bool
+	}{
+		{"control: clip on 9, recorded 9", on9("managed/b/control.mp4"), ptr(9), true},
+		{"clip on a stream-less recording", func() string { clip(191, "managed/b/a.mp4"); return "managed/b/a.mp4" }(), ptr(9), false},
+		{"collation hour on a stream-less recording", func() string {
+			collated(191, hexKey("b"), clip(90, "managed/b/b-src.mp4"))
+			return hexKey("b")
+		}(), ptr(9), false},
+		{"collated source on windowed stream 7", func() string {
+			collated(90, hexKey("c"), clip(70, "managed/b/c-src.mp4"))
+			return hexKey("c")
+		}(), ptr(9), false},
+		{"managed path to a stream-less recording", on9(path("nullfolder", oct6)), ptr(9), false},
+		{"managed path to windowed stream 7", on9(path("winfolder", oct6)), ptr(9), false},
+		{"managed path to stream 9", on9(path("ninefolder", oct6)), ptr(9), true},
+		{"managed path to a folder with no recording", on9(path("nofolder", oct6)), ptr(9), false},
+		{"managed path with an impossible date", on9(path("ninefolder", "February/30-Monday/t_2026_February_W5_Monday_hour_14.mp4")), ptr(9), false},
+		{"recorded stream 7 (window), clip on 9", on9("managed/b/f.mp4"), ptr(7), false},
+		{"clip on windowed stream 7", func() string { clip(70, "managed/b/g.mp4"); return "managed/b/g.mp4" }(), ptr(9), false},
+		{"clip on stream 8 (window, in load)", func() string { clip(80, "managed/b/n.mp4"); return "managed/b/n.mp4" }(), ptr(9), false},
+		{"recorded NULL, clip on 9", on9("managed/b/h.mp4"), nil, true},
+		{"joined artifact on a stream-less recording", func() string {
+			p.exec(`INSERT INTO recording_joined_stream_days(id,batch_record_id,batch_recording_id,account_id,connection_id,batch_id,
+ recording_id,local_date,date_ordinal,recording_job_id,scheduled_start_at,scheduled_end_at,completed_at,source_clip_count,source_bytes,
+ source_snapshot_sha256) VALUES (960,1,1,47,13,'kev3',191,'2026-10-06',1,1,'2026-10-06T04:00:00Z','2026-10-07T04:00:00Z',
+ '2026-10-07T04:00:00Z',0,0,repeat('a',64))`)
+			p.exec(`INSERT INTO recording_joined_artifacts(batch_record_id,account_id,connection_id,batch_id,scope_kind,scope_id,stream_day_id,
+ artifact_kind,relative_path,object_key,content_type,expected_size_bytes,expected_sha256,canonical_bytes,publication_state)
+ VALUES (1,47,13,'kev3','ledger','960',960,'allocation_ledger','l.json','managed/b/j.mp4','application/json',2,
+ encode(sha256('{}'::bytea),'hex'),'{}'::bytea,'sealed')`)
+			return on9("managed/b/j.mp4")
+		}(), ptr(9), false},
+		{"no catalog row", "managed/b/none.mp4", ptr(9), false},
+	} {
+		var leaves bool
+		okKEV3(t, c.name, p.conn.QueryRow(p.ctx, `SELECT ke_v3_no_live_window($1, $2) IS NOT NULL`, c.key, c.recorded).Scan(&leaves))
+		if leaves != c.leaves {
+			t.Errorf("%s: leaves %v, want %v", c.name, leaves, c.leaves)
+		}
+	}
+}
+
+func ptr(n int64) *int64 { return &n }
