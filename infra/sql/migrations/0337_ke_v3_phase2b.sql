@@ -893,8 +893,9 @@ $$;
 -- whose every stream (catalog, recorded, managed path, collated source) has no keep-20 window row and is absent from
 -- the frozen pin's Best-14 load, which must be the served load; NULL otherwise. A stream in the pinned generation
 -- without a window row is an anomaly and holds. Every catalog row, collated source clip and path recording must
--- resolve to a stream (u): an unknown stream is not a stream without a window, so one unknown among known streams
--- holds too, and so does a key with no resolved stream. The recorded stream may be NULL (a dateless row). The
+-- resolve to a stream (u), and so must a managed/acct-<A>/ key's path (ke_v3_path_identity): one that names no
+-- recording of A, or no real date, is an unknown stream, not a stream without a window. One unknown among known streams holds too, and so does a key with
+-- no resolved stream. The recorded stream may be NULL (a dateless row). The
 -- evidence binds the key, the frozen generation, the load and the stream set.
 CREATE FUNCTION ke_v3_no_live_window(key text, recorded bigint) RETURNS text LANGUAGE sql STABLE AS $$
  WITH g AS (SELECT ke_v3_frozen_pin() g),
@@ -909,7 +910,8 @@ CREATE FUNCTION ke_v3_no_live_window(key text, recorded bigint) RETURNS text LAN
    UNION ALL SELECT 1 FROM recording_joined_artifacts a JOIN recording_joined_stream_days sd ON sd.id = a.stream_day_id
     LEFT JOIN recordings r ON r.id = sd.recording_id WHERE a.object_key = $1 AND r.stream_id IS NULL
    UNION ALL SELECT 1 FROM src WHERE src.id IS NULL OR src.stream_id IS NULL
-   UNION ALL SELECT 1 FROM ke_v3_path_identity($1) pi WHERE pi.stream_id IS NULL),
+   UNION ALL SELECT 1 FROM ke_v3_path_identity($1) pi WHERE pi.stream_id IS NULL
+   UNION ALL SELECT 1 WHERE $1 ~ '^managed/acct-[0-9]{1,18}/' AND NOT EXISTS(SELECT 1 FROM ke_v3_path_identity($1))),
  st AS (SELECT DISTINCT s FROM (SELECT d.stream_id s FROM d UNION ALL SELECT $2
    UNION ALL SELECT pi.stream_id FROM ke_v3_path_identity($1) pi UNION ALL SELECT src.stream_id FROM src) x WHERE s IS NOT NULL)
  SELECT ke_v3_class_sha(jsonb_build_array('no_live_window', $1, g.g, l.id, ARRAY(SELECT s FROM st ORDER BY s)))

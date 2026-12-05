@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -94,6 +95,20 @@ func TestKEV3NoLiveWindowPostgres(t *testing.T) {
 	}
 	if why := p.refusal(known.key); why != "" {
 		t.Fatalf("an unrelated recording lost its stream and the known key holds: %s", why)
+	}
+	// A managed path must resolve too (review Codex round 3): a key whose catalog stream 9 qualifies but whose path names
+	// an account folder with no recording holds at record; a recorded key whose folder loses its last recording lapses
+	// at the wire though its catalog stream is unchanged.
+	const pathKey = "managed/acct-1/%s/October/06-Tuesday/t_2026_October_W1_Tuesday_hour_14.mp4"
+	unmapped := onRecording(90, fmt.Sprintf(pathKey, "nlwunmapped"))
+	wantKEV3Err(t, "unmapped managed path", p.record([]keV3Member{unmapped}, keV3NoLiveWindow), "may not enter V3 custody")
+	p.exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr,folder_name)
+ VALUES (93,1,1,'r93','u',9,'* * * * *','nlwmapped')`)
+	mapped := onRecording(90, fmt.Sprintf(pathKey, "nlwmapped"))
+	okKEV3(t, "mapped managed path", p.record([]keV3Member{mapped}, keV3NoLiveWindow))
+	p.exec(`UPDATE recordings SET folder_name = 'nlwelsewhere' WHERE id = 93`)
+	if why := p.refusal(mapped.key); why == "" {
+		t.Fatal("the key's managed path lost its last recording and the no-window key may still leave")
 	}
 	// The anomaly: stream 9 is in the pinned generation's load but has no window row. A new key holds, and the
 	// recorded key's waiver lapses at the wire because the served load it sealed changed.
