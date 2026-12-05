@@ -1024,3 +1024,23 @@ func TestNASCleanupPerFileMasterStaysHardOff(t *testing.T) {
 		t.Fatal("per-file master and day lane are not independent")
 	}
 }
+
+func TestNASR2FastCopyGuardBaseline(t *testing.T) {
+	t.Setenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256", "")
+	cfg, err := Load()
+	if err != nil || cfg.NASR2FastCopyGuardBaseline != "" {
+		t.Fatalf("dormant guard err=%v", err)
+	}
+	baseline := strings.Repeat("a", 64)
+	t.Setenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256", baseline)
+	cfg, err = Load()
+	if err != nil || cfg.NASR2FastCopyGuardBaseline != baseline {
+		t.Fatalf("guard digest not loaded: %v", err)
+	}
+	for _, raw := range []string{"true", strings.Repeat("a", 63), strings.Repeat("A", 64), strings.Repeat("g", 64)} {
+		t.Setenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256", raw)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256") {
+			t.Fatalf("invalid guard setting accepted %q: %v", raw, err)
+		}
+	}
+}

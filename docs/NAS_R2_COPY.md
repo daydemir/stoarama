@@ -826,3 +826,64 @@ it. Resume, expiry and publication operate only on the new owned name; resetting
 An exact final already present is verified in place on receipt replay,
 without examining the unowned old name. Subsequent conflicts stay terminal.
 No old files are reclaimed by this feature.
+
+## Continuous live keep-20 copy admission (2026-12-05)
+
+The first exact joined-media tranche is reviewed and verified before
+continuous enrollment. The separately reviewed continuous mode arms only
+with `NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256`, the lowercase SHA256 of the
+exact pre-first content-blocked row set. Canonical bytes are one UTF-8 line
+per row, ascending id: decimal id, tab, typed blocked_reason, tab, decimal
+UTC epoch microseconds of updated_at, newline. Exclude only source_changed
+and verify_missing; the empty set is SHA256 of zero bytes. Reconcile the full
+immutable blocked-row evidence at activation; the digest must match before
+and inside each grant. A late-committed block with an earlier timestamp also
+changes it. Keep all historical blocked items held; a later policy/baseline
+change is a new reviewed waiver, never an automatic reset. Without the env
+setting the previous lease behavior is unchanged; do not enroll until the
+armed deployment and exact environment value are verified.
+
+The fast grant subtracts full nominal bytes of the whole granted batch from
+the client's fresh available bytes above a **2 TB** floor plus **100 GB**
+reserve. A legacy client cannot lease while armed. A new durable identity or
+content conflict stops the next grant, including exact HEAD mismatch before
+a task is returned. A changed source policy or a missing read-only refresh is
+an item hold, not a content mismatch; it gives no custody evidence and is
+not automatically reopened. Already-issued create-only work may drain, and
+the original result floor allows its receipts to commit. A block not yet
+delivered to the server remains a local latch; monitor local mismatch and
+receipt logs and stop enrollment on any new conflict. The admission budget
+bounds this lane's own nominal bytes, not unbounded external NAS writes.
+Keep competing enrollment frozen and account for every active queue
+obligation before each bounded import.
+
+### Evidence placement and disk headroom
+
+Run the continuous cohort controller on the storage-capable records host
+(Sunny for the Dec 5 campaign), with the durable proof directory under
+`~/Build/stoarama/records/finish-plan-20261117/`. Jelly remains the
+credentialed executor: stage only the current bounded manifest in its
+session scratch, stream the exact dry-run/apply/readback to the records
+host and verify the byte digest there. Record the immutable single-send
+intent at the durable home before apply. On ambiguity retain and reconcile
+the staging evidence; never resend or clear it to make room. After the
+durable result and exact readback are sealed, remove only redundant
+disposable staging files. Never copy credentials to the records host.
+
+Do not append a full roster or cumulative reservation history to Jelly for
+every copy/verification tranche. Persist positive per-file receipts and the
+compact manifest/receipt digest index at the durable home. Already-active
+day-plan evidence stays at its pinned paths until every dependent gate has
+consumed the verified terminal record. Only then move completed, inactive
+proof groups to the existing declared `~/stoarama-cold/items` root with
+reviewed no-handle/no-reference checks and old/new path mapping; use
+`darma archive put` and its native verified readback before local eviction.
+The archive index/restore pointer is not live custody authority.
+
+The Dec 5 measured cleanup evidence is 0.565 GB per TB planned (0.715 GB
+per TB actually removed including partial plans); retain this as a planning
+estimate, not a fixed upper bound. Check Jelly storage before any bulk work
+and keep an operating margin for the normal backup/cache growth and other
+owners. The 5 GB hard controller floor is unchanged; a near-floor alert
+requires owner-aware archival or workload relocation, never repeated
+manual deletion of protected session/project/source data.
