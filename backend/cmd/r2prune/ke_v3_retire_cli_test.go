@@ -61,11 +61,11 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 	newObjectStore = func(_ repairScopeProof) (objectStore, error) { return live, nil }
 	t.Cleanup(func() { newObjectStore = prev })
 
-	retire := func(fresh, stat, ledger string) error {
-		return runRetire(ctx, []string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
+	retire := func(fresh, stat, ledger string, extra ...string) error {
+		return runRetire(ctx, append([]string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
 			"--fresh-listing", fresh, "--keep", in.kPath, "--db-protect", protect, "--allowed-prefix", "managed/",
 			"--ledger", ledger, "--gate", in.gate, "--stat-gate", stat, "--run-id", "run-cli-00001", "--copier-root", in.root,
-			"--gate-max-age", "24h"})
+			"--gate-max-age", "24h"}, extra...))
 	}
 	// The whole reviewed list or nothing: a key missing from the fresh listing, or one the stat refresh drops to
 	// re-hash, refuses the run before any attempt or send.
@@ -77,6 +77,9 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 	writeKEV3Receipt(t, drop, nil, keV3TestWalk(nil, false), false, time.Now().Add(time.Second), nil)
 	if err := retire(in.freshPath, drop, filepath.Join(d, "l2.jsonl")); err == nil || !strings.Contains(err.Error(), "dropped to the re-hash list") {
 		t.Fatalf("a key dropped to re-hash: %v", err)
+	}
+	if err := retire(in.freshPath, stat2, filepath.Join(d, "l0.jsonl"), "--limit", "1"); err == nil || !strings.Contains(err.Error(), "--limit is refused") {
+		t.Fatalf("--limit under v3-custody: %v", err)
 	}
 	var attempts int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts`).Scan(&attempts); err != nil || attempts != 0 || fake.deletes != 0 {

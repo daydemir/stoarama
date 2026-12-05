@@ -39,14 +39,17 @@ import (
 //
 // --basis v3-custody (phase2b-design-v3.7) drops --served, --refuse-keys and
 // --roster-release: the one served set is the pinned generation's registry,
-// read under the publication freeze, and a key it names is skipped per key.
+// read under the publication freeze. It retires its whole reviewed list or
+// nothing: a key that is pinned, re-hashed, or not in the fresh listing at its
+// size refuses the run, and --limit is refused. A batch with any failed member
+// ends the run.
 // Its K rows refuse unless their source's rule supersedes them (keV3KHeld), and
 // its DB holds pass over exactly the (set, key) pairs a live class releases.
 type retireBasis string
 
 // basisOutsideKeep is the owner's Dec 4 rule above. basisV3Custody retires keep-everything objects that Durham's V3
 // holds byte-exactly (lead ruling, Dec 4: "Copy everything to V3 regardless of phase; phases only gate deletes"):
-// --list is a fresh v3verify --md5 gate's manifest.tsv, and every batch goes through keV3Store's wire.
+// --list is a subset of the custody's v3verify --md5 gate manifest, and every batch goes through keV3Store's wire.
 const (
 	basisOutsideKeep retireBasis = "outside-keep"
 	basisV3Custody   retireBasis = "v3-custody"
@@ -117,6 +120,9 @@ func runRetire(ctx context.Context, args []string) error {
 	}
 	if *limit < 0 {
 		return errors.New("--limit cannot be negative")
+	}
+	if basis == basisV3Custody && *limit != 0 {
+		return errors.New("--limit is refused for --basis v3-custody: it retires its whole reviewed list or nothing")
 	}
 	v3Flags := 0
 	for _, set := range []bool{*gateDir != "", *statDir != "", *runID != "", *root != "", *maxAge != 0} {
@@ -462,8 +468,9 @@ func retireRefusal(key string, allowed []string, refuse map[string]string, serve
 // retireRows sends the admitted rows in DeleteObjects batches. Before every
 // batch each pinned input is re-hashed from disk; any change stops the run. A
 // key the fresh listing does not show at its listed size, or one pinned names (the
-// pinned generation serves it), is skipped. A wire
-// error records the batch as failed and stops: deleting is never retried.
+// pinned generation serves it), is skipped (outside-keep only: v3-custody refuses
+// such a list before this). A batch with a wire error or any failed member is
+// recorded and ends the run: no further batch is sent and deleting is never retried.
 func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pinned, pins map[string]string,
 	limit, batchSize int, record func([]ledgerRow) error) error {
 	var batch []retireRow
