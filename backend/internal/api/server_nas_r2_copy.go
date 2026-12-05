@@ -408,7 +408,7 @@ func (s *Server) handleNASR2CopyLease(w http.ResponseWriter, r *http.Request) {
 		s.handleNASR2FastCopyLease(w, r, cid, req.VerifyExisting, req.FreeBytes)
 		return
 	}
-	if !s.cfg.NASR2FastCopyGuardSince.IsZero() {
+	if s.cfg.NASR2FastCopyGuardBaseline != "" {
 		util.WriteError(w, 409, "continuous copy fast client required")
 		return
 	}

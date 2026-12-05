@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -419,8 +421,8 @@ func guardedFastCopyFixture(t *testing.T) (*cleanupFixture, NASR2CopyItem) {
 	queueCopySources(t, f, item)
 	useFastCopyFixture(t, f)
 	applyMigrations(t, f, "0338_nas_r2_fast_copy_guard.sql")
-	since := time.Now().Add(-time.Minute)
-	f.s.cfg.NASR2FastCopyGuardSince = since
+	digest := sha256.Sum256(nil)
+	f.s.cfg.NASR2FastCopyGuardBaseline = hex.EncodeToString(digest[:])
 	f.s.cfg.NASR2FastCopyBatchSize = 5
 	return f, item
 }
@@ -457,11 +459,14 @@ func TestNASR2ContinuousCopyNominalGrantFloor(t *testing.T) {
 
 func TestNASR2ContinuousCopyMismatchStopsNextGrantNotResult(t *testing.T) {
 	f, item := guardedFastCopyFixture(t)
-	// Historical conflicts are preserved, not cleared or reused. The live
-	// baseline is an explicit reviewed timestamp, not the deploy time.
-	if _, err := f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='partial_conflict',updated_at=$1 WHERE source_id=903`, f.s.cfg.NASR2FastCopyGuardSince.Add(-time.Second)); err != nil {
+	// Historical conflicts are preserved, not cleared or reused.
+	baselineAt := time.Date(2026, 1, 1, 0, 0, 1, 123456000, time.UTC)
+	var oldID int64
+	if err := f.pool.QueryRow(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='partial_conflict',updated_at=$1 WHERE source_id=903 RETURNING id`, baselineAt).Scan(&oldID); err != nil {
 		t.Fatal(err)
 	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%d\tpartial_conflict\t%d\n", oldID, baselineAt.UnixMicro())))
+	f.s.cfg.NASR2FastCopyGuardBaseline = hex.EncodeToString(digest[:])
 	if _, err := f.pool.Exec(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='source_changed',updated_at=clock_timestamp() WHERE source_id=905`); err != nil {
 		t.Fatal(err)
 	}
@@ -540,5 +545,43 @@ func TestNASR2ContinuousCopyRechecksMismatchAfterHEAD(t *testing.T) {
 	var attempts int
 	if err := f.pool.QueryRow(f.ctx, `SELECT sum(attempts) FROM nas_r2_copy_items`).Scan(&attempts); err != nil || attempts != 5 {
 		t.Fatalf("new grant attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestNASR2ContinuousCopyExactHistoricalBlockDigest(t *testing.T) {
+	for _, mutation := range []struct {
+		name string
+		sql  string
+	}{
+		{"late committed backdated block", `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='checksum_mismatch',updated_at='2025-01-01T00:00:00Z' WHERE source_id=904`},
+		{"changed old reason", `UPDATE nas_r2_copy_items SET blocked_reason='path_conflict' WHERE source_id=903`},
+		{"changed old timestamp", `UPDATE nas_r2_copy_items SET updated_at=updated_at+interval '1 microsecond' WHERE source_id=903`},
+		{"missing baseline identity", `UPDATE nas_r2_copy_items SET state='pending',blocked_reason='' WHERE source_id=903`},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			f, _ := guardedFastCopyFixture(t)
+			at := time.Date(2026, 1, 1, 0, 0, 1, 123456000, time.UTC)
+			var oldID int64
+			if err := f.pool.QueryRow(f.ctx, `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='partial_conflict',updated_at=$1 WHERE source_id=903 RETURNING id`, at).Scan(&oldID); err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256([]byte(fmt.Sprintf("%d\tpartial_conflict\t%d\n", oldID, at.UnixMicro())))
+			f.s.cfg.NASR2FastCopyGuardBaseline = hex.EncodeToString(digest[:])
+			got, err := nasR2FastCopyBlockedDigest(f.ctx, f.pool, 13)
+			if err != nil || got != f.s.cfg.NASR2FastCopyGuardBaseline {
+				t.Fatalf("exact baseline digest %s err=%v", got, err)
+			}
+			if _, err := f.pool.Exec(f.ctx, mutation.sql); err != nil {
+				t.Fatal(err)
+			}
+			out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: nasR2FastCopyGuardFloor + nasR2FastCopyGuardReserve + 1e9})
+			if out.Code != 409 || !strings.Contains(out.Body.String(), "continuous copy mismatch hold") {
+				t.Fatalf("historical digest drift granted: %d %s", out.Code, out.Body)
+			}
+			var attempts int
+			if err := f.pool.QueryRow(f.ctx, `SELECT sum(attempts) FROM nas_r2_copy_items`).Scan(&attempts); err != nil || attempts != 0 {
+				t.Fatalf("unexpected lease attempts %d err=%v", attempts, err)
+			}
+		})
 	}
 }

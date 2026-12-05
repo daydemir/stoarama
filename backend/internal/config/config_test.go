@@ -1025,21 +1025,21 @@ func TestNASCleanupPerFileMasterStaysHardOff(t *testing.T) {
 	}
 }
 
-func TestNASR2FastCopyGuardSince(t *testing.T) {
-	t.Setenv("NAS_R2_FAST_COPY_GUARD_SINCE", "")
+func TestNASR2FastCopyGuardBaseline(t *testing.T) {
+	t.Setenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256", "")
 	cfg, err := Load()
-	if err != nil || !cfg.NASR2FastCopyGuardSince.IsZero() {
+	if err != nil || cfg.NASR2FastCopyGuardBaseline != "" {
 		t.Fatalf("dormant guard err=%v", err)
 	}
-	baseline := time.Date(2026, 1, 1, 0, 0, 1, 123456000, time.UTC)
-	t.Setenv("NAS_R2_FAST_COPY_GUARD_SINCE", baseline.Format(time.RFC3339Nano))
+	baseline := strings.Repeat("a", 64)
+	t.Setenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256", baseline)
 	cfg, err = Load()
-	if err != nil || !cfg.NASR2FastCopyGuardSince.Equal(baseline) {
-		t.Fatalf("guard time not loaded: %v", err)
+	if err != nil || cfg.NASR2FastCopyGuardBaseline != baseline {
+		t.Fatalf("guard digest not loaded: %v", err)
 	}
-	for _, raw := range []string{"true", "2026-01-01", "0001-01-01T00:00:00Z", time.Now().Add(time.Hour).Format(time.RFC3339Nano)} {
-		t.Setenv("NAS_R2_FAST_COPY_GUARD_SINCE", raw)
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "NAS_R2_FAST_COPY_GUARD_SINCE") {
+	for _, raw := range []string{"true", strings.Repeat("a", 63), strings.Repeat("A", 64), strings.Repeat("g", 64)} {
+		t.Setenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256", raw)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256") {
 			t.Fatalf("invalid guard setting accepted %q: %v", raw, err)
 		}
 	}

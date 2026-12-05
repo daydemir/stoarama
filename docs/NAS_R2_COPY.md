@@ -831,13 +831,17 @@ No old files are reclaimed by this feature.
 
 The first exact joined-media tranche is reviewed and verified before
 continuous enrollment. The separately reviewed continuous mode arms only
-with the strict RFC3339 DB-time `NAS_R2_FAST_COPY_GUARD_SINCE` baseline taken
-before that first apply. Capture the immutable blocked row identities, reasons
-and times, reconcile them at activation, and keep all historical blocked
-items held. A later policy/baseline change is a new reviewed waiver, never
-an automatic reset. Without the env setting the previous lease behavior is
-unchanged; do not enroll the continuous cohort until the armed deployment
-and exact environment value are verified.
+with `NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256`, the lowercase SHA256 of the
+exact pre-first content-blocked row set. Canonical bytes are one UTF-8 line
+per row, ascending id: decimal id, tab, typed blocked_reason, tab, decimal
+UTC epoch microseconds of updated_at, newline. Exclude only source_changed
+and verify_missing; the empty set is SHA256 of zero bytes. Reconcile the full
+immutable blocked-row evidence at activation; the digest must match before
+and inside each grant. A late-committed block with an earlier timestamp also
+changes it. Keep all historical blocked items held; a later policy/baseline
+change is a new reviewed waiver, never an automatic reset. Without the env
+setting the previous lease behavior is unchanged; do not enroll until the
+armed deployment and exact environment value are verified.
 
 The fast grant subtracts full nominal bytes of the whole granted batch from
 the client's fresh available bytes above a **2 TB** floor plus **100 GB**
