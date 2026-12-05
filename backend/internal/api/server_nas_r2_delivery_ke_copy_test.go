@@ -131,6 +131,27 @@ func TestNASR2KEJoinedCopyOnly(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) { check(t, ke, c.sql, false) })
 	}
+	// The lease caller caches the authority map for the batch. Prove the
+	// SQL's independent live span still refuses if that map is now stale.
+	t.Run("stale authority map", func(t *testing.T) {
+		tx, err := f.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err = tx.Exec(ctx, `INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('2',64),14,1,generation FROM gss_public_generation_pin;
+ INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date)
+ SELECT (SELECT max(id) FROM nas_cleanup_best14_loads),3,30,date '2026-09-19'+n FROM generate_series(0,13) n`); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateNASR2CopyItemWithWindows(ke, windows); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadNASR2CopySourceInWindows(ctx, tx, ke, windows); !errors.Is(err, errNASR2CopySourceIdentity) {
+			t.Fatalf("stale window admitted: %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		name       string
 		start, end time.Time
