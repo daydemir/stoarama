@@ -26,6 +26,9 @@ const (
 	nasR2FastCopyBatchSize  = 32
 	nasR2FastCopyHeadBudget = 500 * time.Millisecond
 	nasR2FastCopyMaxWorkers = 32
+	// The continuous lane keeps an additional margin for other NAS writes.
+	nasR2FastCopyGuardFloor   int64 = 2_000_000_000_000
+	nasR2FastCopyGuardReserve int64 = 100_000_000_000
 	// A grant or result batch stops taking items once less than this remains
 	// of the request's control budget, and commits what it has: commit and
 	// response must still fit. Items not taken stay pending or leased for the
@@ -66,10 +69,54 @@ var nasR2FastCopyEligible = `q.connection_id=$1 AND q.kind='raw' AND (q.item->>'
 const nasR2FastCopyRelease = `UPDATE nas_r2_copy_items SET state=CASE WHEN work_mode='copy' THEN 'pending' ELSE 'refresh_pending' END,
  lease_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE `
 
-func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request, cid int64, verify bool) {
+// The digest uses typed reason strings and exact UTC epoch microseconds,
+// ordered by id. Unlike a timestamp cutoff it refuses a late-committed
+// block with an older timestamp, and any change to an approved old block.
+func nasR2FastCopyBlockedDigest(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, cid int64) (string, error) {
+	var digest string
+	err := q.QueryRow(ctx, `SELECT encode(sha256(convert_to(coalesce(string_agg(
+ id::text || E'\t' || blocked_reason || E'\t' || ((extract(epoch FROM updated_at)*1000000)::bigint)::text || E'\n',
+ '' ORDER BY id),''),'UTF8')),'hex')
+ FROM nas_r2_copy_items WHERE connection_id=$1 AND state='blocked'
+ AND blocked_reason <> ALL($2::text[])`, cid, []string{string(NASR2CopySourceChanged), string(NASR2CopyVerifyMissing)}).Scan(&digest)
+	return digest, err
+}
+
+// Check before HEAD work and again in the grant transaction after
+// superseding old tokens to close the race.
+func nasR2FastCopyMismatchClear(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, w http.ResponseWriter, cid int64, baseline string) bool {
+	actual, err := nasR2FastCopyBlockedDigest(ctx, q, cid)
+	if err != nil {
+		util.WriteError(w, 503, "continuous copy mismatch check unavailable")
+		return false
+	}
+	if actual != baseline {
+		log.Printf("nas fast copy: connection %d: continuous copy mismatch hold", cid)
+		util.WriteError(w, 409, "continuous copy mismatch hold")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request, cid int64, verify bool, freeBytes int64) {
 	ctx := r.Context()
+	guardBaseline := s.cfg.NASR2FastCopyGuardBaseline
+	guarded := guardBaseline != ""
+	remaining := freeBytes - nasR2FastCopyGuardFloor - nasR2FastCopyGuardReserve
+	if guarded && remaining <= 0 {
+		log.Printf("nas fast copy: connection %d: continuous copy space hold free_bytes=%d available_after_floor_and_reserve=%d", cid, freeBytes, remaining)
+		util.WriteError(w, 409, "continuous copy free-space floor")
+		return
+	}
 	if err := nasR2CopyReady(ctx, s.pool); err != nil {
 		nasR2CopyReadyError(w, err)
+		return
+	}
+	if guarded && !nasR2FastCopyMismatchClear(ctx, s.pool, w, cid, guardBaseline) {
 		return
 	}
 	limit := s.cfg.NASR2FastCopyBatchSize
@@ -229,7 +276,27 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		util.WriteError(w, 503, "copy lease supersede failed")
 		return
 	}
+	if guarded {
+		// Supersede has locked the old fast lease rows. Any persisted block
+		// that won that race is now visible in this READ COMMITTED snapshot.
+		if !nasR2FastCopyMismatchClear(ctx, tx, w, cid, guardBaseline) {
+			return
+		}
+		// An exact HEAD mismatch discovered in this request must be persisted
+		// before issuing any other new lease. Stable partition retains normal
+		// priority among all other candidates.
+		slices.SortStableFunc(candidates, func(a, b nasR2FastCopyCandidate) int {
+			if (a.reason == NASR2CopyR2Identity) == (b.reason == NASR2CopyR2Identity) {
+				return 0
+			}
+			if a.reason == NASR2CopyR2Identity {
+				return -1
+			}
+			return 1
+		})
+	}
 	tasks := make([]nasR2FastCopyTask, 0, len(candidates))
+	spaceHeld := false
 	for _, c := range candidates {
 		if len(tasks) >= limit || nasR2FastCopyBudgetSpent(ctx) {
 			break
@@ -253,7 +320,21 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		}
 		if err == nil && c.reason != "" {
 			err = blockNASR2Copy(ctx, tx, c.ID, c.reason)
+			if guarded && c.reason == NASR2CopyR2Identity && err == nil {
+				if err := tx.Commit(ctx); err != nil {
+					util.WriteError(w, 503, "continuous copy mismatch commit failed")
+				} else {
+					log.Printf("nas fast copy: connection %d: continuous copy R2 identity hold item=%d", cid, c.ID)
+					util.WriteError(w, 409, "continuous copy mismatch hold")
+				}
+				return
+			}
 		} else if err == nil {
+			if guarded && c.Item.SizeBytes > remaining {
+				spaceHeld = true
+				break
+			}
+			remaining -= c.Item.SizeBytes
 			state := "leased"
 			if c.WorkMode == NASR2VerifyExisting {
 				state = "refresh_leased"
@@ -278,12 +359,21 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		util.WriteError(w, 503, "copy batch commit failed")
 		return
 	}
+	if len(tasks) == 0 && spaceHeld {
+		log.Printf("nas fast copy: connection %d: continuous copy space hold free_bytes=%d available_after_floor_and_reserve=%d", cid, freeBytes, remaining)
+		util.WriteError(w, 409, "continuous copy free-space floor")
+		return
+	}
 	if len(tasks) == 0 && capabilityErr != nil {
 		log.Printf("nas fast copy lease: connection %d: no task granted of %d candidates: %v", cid, len(candidates), capabilityErr)
 		util.WriteError(w, 503, "copy R2 capability unavailable; retryable")
 		return
 	}
-	util.WriteJSON(w, 200, map[string]any{"tasks": tasks, "lease_expires_at": expires, "floor_bytes": NASR2CopyFloor, "workers": workers})
+	floor := NASR2CopyFloor
+	if guarded {
+		floor = nasR2FastCopyGuardFloor
+	}
+	util.WriteJSON(w, 200, map[string]any{"tasks": tasks, "lease_expires_at": expires, "floor_bytes": floor, "workers": workers})
 }
 
 type nasR2FastCopyResult struct {

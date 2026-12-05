@@ -51,6 +51,7 @@ type Config struct {
 	NASCleanupDayKEEnabled           bool
 	NASR2CopyEnabled                 bool
 	NASR2FastCopyBatchSize           int
+	NASR2FastCopyGuardBaseline       string
 	NASStitchProofTaskID             int
 	NASStitchProofActivationID       string
 	NASStitchEnabled                 bool
@@ -432,6 +433,15 @@ func Load() (Config, error) {
 	// non-KE switch above neither enables nor disables it.
 	if cfg.NASCleanupDayKEEnabled, err = strictBoolEnv("NAS_CLEANUP_DAY_KE_ENABLED"); err != nil {
 		return Config{}, err
+	}
+	// The reviewed exact blocked-row digest preserves historical conflicts,
+	// including transactions whose old timestamp precedes their late commit.
+	if raw := os.Getenv("NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256"); raw != "" {
+		decoded, err := hex.DecodeString(raw)
+		if err != nil || len(decoded) != sha256.Size || raw != strings.ToLower(raw) {
+			return Config{}, fmt.Errorf("invalid NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256")
+		}
+		cfg.NASR2FastCopyGuardBaseline = raw
 	}
 	return cfg, nil
 }

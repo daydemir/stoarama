@@ -405,7 +405,11 @@ func (s *Server) handleNASR2CopyLease(w http.ResponseWriter, r *http.Request) {
 	}
 	version, _ := nasRequestWorkVersion(r, nasConnectionCopy)
 	if nasR2FastCopyLine(version) {
-		s.handleNASR2FastCopyLease(w, r, cid, req.VerifyExisting)
+		s.handleNASR2FastCopyLease(w, r, cid, req.VerifyExisting, req.FreeBytes)
+		return
+	}
+	if s.cfg.NASR2FastCopyGuardBaseline != "" {
+		util.WriteError(w, 409, "continuous copy fast client required")
 		return
 	}
 	stitch := s.nasR2StitchCopyEnabled(version)
