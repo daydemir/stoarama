@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -24,6 +25,9 @@ import (
 // binding and stay gated by their own rows.
 func (c *Client) ForCollationRecovery(hourID string) *Client {
 	bound := *c
+	if isGen3Hour(hourID) {
+		bound = *c.strictRepairClient()
+	}
 	bound.collationRecoveryHourID = hourID
 	return &bound
 }
@@ -37,6 +41,9 @@ func (c *Client) ForCollationRecovery(hourID string) *Client {
 // read-back or completion failure after one, leaves the intent open for
 // SettleCollationRecoveryIntents.
 func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput, size int64, sha string) (ObjectHead, bool, error) {
+	if isGen3Hour(c.collationRecoveryHourID) {
+		return c.putGen3Recovery(ctx, in, size, sha)
+	}
 	key := aws.ToString(in.Key)
 	if c.writerDB == nil {
 		return ObjectHead{}, false, errors.New("collation recovery writes require database admission")
@@ -147,7 +154,7 @@ func (c *Client) SettleCollationRecoveryIntents(ctx context.Context, apply bool)
 		return out, errors.New("settling collation recovery intents requires the writer database")
 	}
 	rows, err := c.writerDB.Query(ctx, `SELECT object_key,size_bytes,sha256 FROM r2_retirement_writer_operations
-		WHERE completed_at IS NULL AND collation_recovery_hour_id IS NOT NULL AND bucket=$1 ORDER BY 1,2,3`, c.bucket)
+		WHERE completed_at IS NULL AND collation_recovery_hour_id IS NOT NULL AND collation_recovery_hour_id NOT LIKE '%__generation-3' AND bucket=$1 ORDER BY 1,2,3`, c.bucket)
 	if err != nil {
 		return out, err
 	}
@@ -217,4 +224,9 @@ func (c *Client) recoveryKeyState(ctx context.Context, key string, idents []reco
 		}
 	}
 	return "foreign", nil
+}
+
+func isGen3Hour(hourID string) bool { return strings.HasSuffix(hourID, "__generation-3") }
+func (c *Client) IsCollationRecoveryFor(hourID string) bool {
+	return c.collationRecoveryHourID == hourID && c.repairRecoveryScopeID == 0
 }

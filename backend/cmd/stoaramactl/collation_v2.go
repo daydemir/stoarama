@@ -46,7 +46,12 @@ const collationV2Usage = `usage:
   stoaramactl collation-v2 fleet-publish --worklist FILE --worklist-sha256 SHA --repair-ledger FILE --repair-ledger-sha256 SHA --receipt FILE --receipt-sha256 SHA --local-dir DIR [--apply]
   stoaramactl collation-v2 register --worklist FILE|r2:KEY|r2prefix:PREFIX [--dry-run]
   stoaramactl collation-v2 settle-recovery [--apply]
-  stoaramactl collation-v2 put-worklist --worklist FILE --key r2-key`
+  stoaramactl collation-v2 put-worklist --worklist FILE --key r2-key
+  stoaramactl collation-v2 gen3-plan --roster FILE --repair-ledger FILE --out FILE [--predecessor-hour-id EXACT]
+  stoaramactl collation-v2 gen3-approve --worklist FILE --local-dir DIR --roster FILE --repair-ledger FILE [--apply --approval-sha256 SHA]
+  stoaramactl collation-v2 gen3-publish --worklist FILE --local-dir DIR --apply
+  stoaramactl collation-v2 gen3-register --worklist FILE [--apply]
+  stoaramactl collation-v2 gen3-settle --intent-id N --apply`
 
 // NightlyBatchID names the rolling generation-2 batch for closed local days.
 const NightlyBatchID = "nightly-collation-v2"
@@ -67,6 +72,8 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		if err := fleetPublish(ctx, cfg, args[1:]); err != nil {
 			log.Fatal(err)
 		}
+	case "gen3-plan", "gen3-approve", "gen3-publish", "gen3-register", "gen3-settle":
+		runCollationGen3(ctx, cfg, args[0], args[1:])
 	case "plan":
 		scope := fs.String("scope", "", "backfill|nightly|days")
 		dayList := fs.String("day-list", "", "days: file of recording_id,YYYY-MM-DD[,delivery_hour] lines")
@@ -160,6 +167,15 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 		work, err := loadWorklist(ctx, store, *worklist)
 		if err != nil {
 			log.Fatal(err)
+		}
+		for _, w := range work {
+			g, err := collation.GenerationOf(w.HourID)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if g == collation.Gen3 && *publishDir == "" && (w.Restore == nil || !*recoveryScope || *hourWorkers != 1) {
+				log.Fatal("gen3 requires --publish-dir for local builds or serial --recovery-scope for exact restores")
+			}
 		}
 		tools := collation.ToolsFromEnv()
 		version, err := tools.Version(ctx)
@@ -636,7 +652,14 @@ func planCollation(ctx context.Context, pool *pgxpool.Pool, opts collationPlanOp
 				case opts.recoveryBatch != "":
 					batchID = opts.recoveryBatch
 				}
-				hourID, err := collation.HourIDFor(batchID, recordingID, d.localDate, h)
+				generation := collation.Gen2
+				if isRegistered {
+					generation, err = collation.GenerationOf(reg.hourID)
+					if err != nil {
+						return plan, err
+					}
+				}
+				hourID, err := collation.HourIDForGeneration(batchID, recordingID, d.localDate, h, generation)
 				if err != nil {
 					return plan, err
 				}
@@ -674,7 +697,7 @@ func planCollation(ctx context.Context, pool *pgxpool.Pool, opts collationPlanOp
 				} else if w.Clips, err = repairedSources(w.Clips, opts.repairs); err != nil {
 					return plan, fmt.Errorf("%s: %w", hourID, err)
 				}
-				if gen1ID, ok := gen1[collationGen1Key{d.batchID, d.localDate, h}]; ok {
+				if gen1ID, ok := gen1[collationGen1Key{d.batchID, d.localDate, h}]; ok && generation == collation.Gen2 {
 					w.SupersedesHourRecordID = gen1ID.id
 					w.SupersedesHourID = gen1ID.hourID
 				}
@@ -684,6 +707,13 @@ func planCollation(ctx context.Context, pool *pgxpool.Pool, opts collationPlanOp
 				}
 				if isRegistered {
 					w.Restore = &reg.restore
+					if generation == collation.Gen3 {
+						w.Supersession = reg.supersession
+						if w.Supersession == nil {
+							return plan, errors.New("gen3 exact predecessor proof absent")
+						}
+					}
+
 				}
 				plan.work = append(plan.work, w)
 			}
@@ -693,10 +723,11 @@ func planCollation(ctx context.Context, pool *pgxpool.Pool, opts collationPlanOp
 }
 
 type collationRegisteredHour struct {
-	batchID string
-	hourID  string
-	clips   []collation.Clip
-	restore collation.RestoreHour
+	batchID      string
+	hourID       string
+	clips        []collation.Clip
+	restore      collation.RestoreHour
+	supersession *collation.Supersession
 }
 
 // repairStatus is a Jelly repair ledger status (ops/jelly/repair/repair.py).
@@ -826,6 +857,9 @@ func restoreClips(registered, catalog []collation.Clip, repairs map[int64]clipRe
 		if want.Bucket != c.Bucket || want.ObjectKey != c.ObjectKey || want.SizeBytes != c.SizeBytes || want.SHA256 != c.SHA256 {
 			return nil, fmt.Errorf("registered clip %d differs from the required catalog/repair-ledger source; supersession required", c.ClipID)
 		}
+		if c.RepairedFrom != nil && (c.RepairedFrom.ObjectKey != now.ObjectKey || c.RepairedFrom.SizeBytes != now.SizeBytes || c.RepairedFrom.SHA256 != now.SHA256) {
+			return nil, fmt.Errorf("registered clip %d original provenance differs", c.ClipID)
+		}
 		c.Purged = want.Purged
 		out[i] = c
 	}
@@ -835,9 +869,11 @@ func restoreClips(registered, catalog []collation.Clip, repairs map[int64]clipRe
 // loadRegisteredHours maps each registered generation-2 hour of one local day
 // to its batch, identity and outputs in part order.
 func loadRegisteredHours(ctx context.Context, pool *pgxpool.Pool, recordingID int64, localDate string) (map[int]collationRegisteredHour, error) {
-	rows, err := pool.Query(ctx, `SELECT h.delivery_hour, h.batch_id, h.hour_id, h.manifest->>'media_tool', h.manifest->'clips', o.object_key, o.size_bytes, o.sha256
+	rows, err := pool.Query(ctx, `SELECT h.delivery_hour, h.batch_id, h.hour_id, h.manifest->>'media_tool', h.manifest->'clips', h.manifest->'supersession',h.supersedes_collation_hour_id,o.object_key, o.size_bytes, o.sha256
 		FROM recording_collation_hours h LEFT JOIN recording_collation_outputs o ON o.collation_hour_id=h.id
-		WHERE h.recording_id=$1 AND h.local_date=$2::date AND h.generation=$3 ORDER BY h.delivery_hour, o.part`, recordingID, localDate, collation.Generation)
+		WHERE h.recording_id=$1 AND h.local_date=$2::date AND h.generation IN(2,3)
+ AND NOT EXISTS(SELECT 1 FROM recording_collation_hours later WHERE later.supersedes_collation_hour_id=h.id)
+ ORDER BY h.delivery_hour, o.part`, recordingID, localDate)
 	if err != nil {
 		return nil, err
 	}
@@ -849,13 +885,22 @@ func loadRegisteredHours(ctx context.Context, pool *pgxpool.Pool, recordingID in
 		var key *string
 		var size *int64
 		var sha *string
-		var clipsRaw []byte
-		if err := rows.Scan(&hour, &r.batchID, &r.hourID, &r.restore.MediaTool, &clipsRaw, &key, &size, &sha); err != nil {
+		var clipsRaw, supersessionRaw []byte
+		var predecessor *int64
+		if err := rows.Scan(&hour, &r.batchID, &r.hourID, &r.restore.MediaTool, &clipsRaw, &supersessionRaw, &predecessor, &key, &size, &sha); err != nil {
 			return nil, err
 		}
 		if prev, seen := out[hour]; seen {
+			if prev.hourID != r.hourID {
+				return nil, fmt.Errorf("multiple effective generations for local hour %d", hour)
+			}
 			r = prev
 		} else {
+			if predecessor != nil {
+				if err := json.Unmarshal(supersessionRaw, &r.supersession); err != nil || r.supersession == nil || r.supersession.PredecessorID != *predecessor {
+					return nil, fmt.Errorf("invalid gen3 predecessor proof")
+				}
+			}
 			var disp []collation.ClipDisposition
 			if err := json.Unmarshal(clipsRaw, &disp); err != nil {
 				return nil, fmt.Errorf("%s manifest clips: %w", r.hourID, err)
@@ -975,6 +1020,9 @@ func registerCollation(ctx context.Context, pool *pgxpool.Pool, store collation.
 		if exists {
 			s.Already++
 			continue
+		}
+		if strings.HasSuffix(w.HourID, "__generation-3") {
+			return s, errors.New("use gen3-register for approved generation-3 hours")
 		}
 		body, found, err := fetchCollationManifest(ctx, key, store.Client.Get, store.Exists)
 		if err != nil {

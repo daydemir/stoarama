@@ -113,9 +113,15 @@ survivor or deletion eligibility.
 ## Pins
 
 `pins.py` holds the SHA-256 of every shipped file that runs: continuity_join
-and its imports, the V85r runner, the vetoes and the policy tree. These are
-exactly the hashes that measured E5 (`false-join-e5-20261130`) and built the
-staged 349/428/431 units. `e5win` (source `e5win.go`, built in the v85r
+and its imports, the V85r runner, the vetoes and the policy tree. The
+decision, builder, veto and policy hashes retain the original E5 measurement
+(`false-join-e5-20261130`) and staged 349/428/431 identities. The delivery-only
+`best14_ledger.py` import was independently reviewed for generation-3
+supersession compatibility: SHA-256 `bfd8b0fb3fee11fcf7f03260a41e8ff5d6073a7da4be09faf7f7357c15076938`
+became `f7b65e848db8466ea34ea24c2f8b8fd56f191ec1eff2b319b0427a350498752f`.
+The actual imported veto pairs, source enum, asset reader, and E5 deciding and
+building code are unchanged. This is not a new measurement or a widened bound.
+`e5win` (source `e5win.go`, built in the v85r
 producer module at `52b630da`) is pinned by the instrument registry with the
 other tools: a different byte is refused as `unregistered_instrument` at unit
 start, which halts the run.

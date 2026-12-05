@@ -136,6 +136,35 @@ func (f *nonrawFixture) fixture(query string, args ...any) {
 	}
 }
 
+// mutateFixtureDeliveryHold deliberately changes synthetic hold evidence in an
+// isolated joinedPurgeTestPool schema, between assertions of other guards.
+// 0321 enforces permanent hold identity even in replica mode. Disable just
+// that trigger for this fixture statement and restore it before committing.
+func mutateFixtureDeliveryHold(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		panic(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SET LOCAL session_replication_role=replica;
+ALTER TABLE delivery_keep_holds DISABLE TRIGGER delivery_hold_identity`); err != nil {
+		panic(err)
+	}
+	if _, err = tx.Exec(ctx, query, args...); err != nil {
+		panic(fmt.Sprintf("fixture hold %q: %v", query, err))
+	}
+	if _, err = tx.Exec(ctx, `ALTER TABLE delivery_keep_holds ENABLE ALWAYS TRIGGER delivery_hold_identity`); err != nil {
+		panic(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		panic(err)
+	}
+}
+
+func (f *nonrawFixture) mutateHold(query string, args ...any) {
+	mutateFixtureDeliveryHold(f.ctx, f.pool, query, args...)
+}
+
 func (f *nonrawFixture) exec(query string, args ...any) {
 	if _, err := f.pool.Exec(f.ctx, query, args...); err != nil {
 		panic(fmt.Sprintf("fixture %q: %v", query, err))
@@ -771,7 +800,7 @@ func TestR2RawReviewedDeliveryStaysHeld(t *testing.T) {
 	key := "managed/acct-47/delivery/000.mp4"
 	f := newRawDeliveryFixture(t, "raw_delivery_held", key)
 	// Delivery through a source hold, not an exact page link.
-	f.seed(`DELETE FROM delivery_keep_holds WHERE object_key=$1`, key)
+	mutateFixtureDeliveryHold(f.ctx, f.pool, `DELETE FROM delivery_keep_holds WHERE object_key=$1`, key)
 	f.seed(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(9100000)`)
 	a := f.applier(t, true)
 	defer a.ledger.close()

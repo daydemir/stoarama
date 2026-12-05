@@ -55,6 +55,23 @@ func TestDeliveryKeepRegistryClosureAndDisagreement(t *testing.T) {
 		t.Fatal("registry disagreement allowed deletion authority")
 	}
 }
+func TestReadPinnedDeliveryKeepRejectsWrongGeneration(t *testing.T) {
+	reg := globalDeliveryTestRegistry()
+	reg.PublicDelivery = true
+	reg.SelectionScope = "available"
+	reg.Generation = strings.Repeat("b", 32)
+	reg.Assets = map[string]globalDeliveryObject{"/public/metadata.json": reg.Assets["/fixture.txt"]}
+	raw, _ := json.Marshal(reg)
+	store := &deliveryRegistryStore{current: []byte("unreadable current"), pinned: raw}
+	got, err := ReadPinnedDeliveryKeep(context.Background(), store, reg.Generation)
+	if err != nil || got.PublicGeneration != reg.Generation || len(got.Objects) != 3 {
+		t.Fatal(got, err)
+	}
+	if _, err := ReadPinnedDeliveryKeep(context.Background(), store, strings.Repeat("c", 32)); err == nil {
+		t.Fatal("wrong rollback registry accepted")
+	}
+}
+
 func TestDeliveryKeepExactSeedAndNASDependencies(t *testing.T) {
 	pool := cleanupTestPool(t)
 	ctx := context.Background()

@@ -31,7 +31,8 @@ type HourWork struct {
 	// Restore is set only for an hour that is already registered: the run must
 	// rebuild exactly these registered outputs and republish only them. It never
 	// writes a manifest or a row for such an hour.
-	Restore *RestoreHour `json:"restore,omitempty"`
+	Restore      *RestoreHour  `json:"restore,omitempty"`
+	Supersession *Supersession `json:"supersession,omitempty"`
 }
 
 // RestoreHour is a registered hour's outputs, in part order, and the media
@@ -47,17 +48,55 @@ type RestoreOutput struct {
 	SHA256    string `json:"sha256"`
 }
 
+// Supersession is the exact generation-2 predecessor and repair snapshot
+// frozen in a generation-3 worklist and its prepublication manifest.
+type Supersession struct {
+	PredecessorID             int64  `json:"predecessor_id"`
+	PredecessorManifestSHA256 string `json:"predecessor_manifest_sha256"`
+	RepairLedgerSHA256        string `json:"repair_ledger_sha256"`
+}
+
+type HourGeneration int
+
+const (
+	Gen2        HourGeneration = 2
+	Gen3        HourGeneration = 3
+	Gen3BatchID                = "recovery-keep20-gen3-20261203"
+)
+
+var manifestSHA = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+func GenerationOf(hourID string) (HourGeneration, error) {
+	switch {
+	case strings.HasSuffix(hourID, "__generation-2"):
+		return Gen2, nil
+	case strings.HasSuffix(hourID, "__generation-3"):
+		return Gen3, nil
+	default:
+		return 0, fmt.Errorf("unsupported hour generation")
+	}
+}
+func (s *Supersession) valid() bool {
+	return s != nil && s.PredecessorID > 0 && manifestSHA.MatchString(s.PredecessorManifestSHA256) && manifestSHA.MatchString(s.RepairLedgerSHA256)
+}
+
 var safeBatch = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 // HourIDFor matches the generation-1 canonical hour identity, with generation 2.
 func HourIDFor(batchID string, recordingID int64, localDate string, deliveryHour int) (string, error) {
+	return HourIDForGeneration(batchID, recordingID, localDate, deliveryHour, Gen2)
+}
+func HourIDForGeneration(batchID string, recordingID int64, localDate string, deliveryHour int, generation HourGeneration) (string, error) {
+	if generation != Gen2 && (generation != Gen3 || batchID != Gen3BatchID) {
+		return "", fmt.Errorf("unsupported generation or batch")
+	}
 	if !safeBatch.MatchString(batchID) || recordingID <= 0 || deliveryHour < 1 || deliveryHour > 12 {
 		return "", fmt.Errorf("invalid hour identity")
 	}
 	if _, err := time.Parse("2006-01-02", localDate); err != nil {
 		return "", fmt.Errorf("invalid local date")
 	}
-	return fmt.Sprintf("%s__recording-%d__date-%s__hour-%02d__generation-%d", batchID, recordingID, localDate, deliveryHour, Generation), nil
+	return fmt.Sprintf("%s__recording-%d__date-%s__hour-%02d__generation-%d", batchID, recordingID, localDate, deliveryHour, generation), nil
 }
 
 // ManifestKey is today's joined coverage layout.
@@ -78,10 +117,22 @@ func ObjectKey(batchID, sha string) string {
 // Recordings without plaza naming (stoarama_v1) use
 // <folder>/<recording>/joined/<date>/<recording>_<date>_hour_<HH>[_part_NN]_<range>.mp4.
 func DeliveryPath(w HourWork, start, end time.Time, part, parts int) (string, error) {
+	g, err := GenerationOf(w.HourID)
+	// Historical unit callers construct naming-only work without an hour ID.
+	if w.HourID == "" {
+		g = Gen2
+		err = nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if g == Gen3 && w.NamingProfile != string(recordingnaming.ProfilePlazaHourlyV1) {
+		return "", fmt.Errorf("gen3 requires plaza_hourly_v1")
+	}
 	switch w.NamingProfile {
 	case string(recordingnaming.ProfilePlazaHourlyV1):
 		return recordingnaming.BuildCollatedPath(recordingnaming.CollatedPolicy{FolderName: w.FolderName, Metadata: w.Metadata,
-			Timezone: w.Timezone, HourStart: w.ScheduledStart, ActualStart: start, ActualEnd: end, Part: part, Parts: parts})
+			Generation: int(g), Timezone: w.Timezone, HourStart: w.ScheduledStart, ActualStart: start, ActualEnd: end, Part: part, Parts: parts})
 	case string(recordingnaming.ProfileStoaramaV1):
 		loc, err := time.LoadLocation(w.Timezone)
 		if err != nil {
@@ -123,7 +174,7 @@ type Output struct {
 	EndUTC          time.Time    `json:"end_utc"`
 	SourceClipIDs   []int64      `json:"source_clip_ids"`
 	Verification    Verification `json:"verification"`
-	R2VerifiedAt    time.Time    `json:"r2_verified_at"`
+	R2VerifiedAt    time.Time    `json:"r2_verified_at,omitzero"`
 }
 
 const (
@@ -152,22 +203,45 @@ type HourManifest struct {
 	Seams            []SeamDecision    `json:"seams"`
 	Outputs          []Output          `json:"outputs"`
 	CreatedAt        time.Time         `json:"created_at"`
+	Supersession     *Supersession     `json:"supersession,omitempty"`
 }
 
 // Validate checks the manifest's internal accounting before it is published or
 // registered: every clip once, parts contiguous, every seam inside a part a
 // join and every seam between parts a split.
 func (m HourManifest) Validate() error {
-	if m.SchemaVersion != 1 || m.PolicyVersion != PolicyVersion || m.Generation != Generation {
+	g := HourGeneration(m.Generation)
+	if m.SchemaVersion != 1 || m.PolicyVersion != PolicyVersion || (g != Gen2 && g != Gen3) {
+
 		return fmt.Errorf("manifest version differs")
 	}
-	want, err := HourIDFor(m.BatchID, m.RecordingID, m.LocalDate, m.DeliveryHour)
+	if g == Gen3 {
+		if !m.Supersession.valid() || m.SupersedesHourID != "" || m.Status != StatusCollated {
+			return fmt.Errorf("invalid gen3 supersession")
+		}
+	} else if m.Supersession != nil {
+		return fmt.Errorf("gen2 carries gen3 supersession")
+	}
+	want, err := HourIDForGeneration(m.BatchID, m.RecordingID, m.LocalDate, m.DeliveryHour, g)
 	if err != nil || want != m.HourID {
 		return fmt.Errorf("manifest hour identity differs")
 	}
 	seen := map[int64]bool{}
 	partOf := map[int64]int{}
 	for _, c := range m.Clips {
+		if g == Gen3 {
+			if c.Disposition != "included" || c.Clip.KnownBroken || c.Clip.Purged || c.Clip.ClipID <= 0 || c.Clip.RecordingID != m.RecordingID || c.Clip.SizeBytes <= 0 || !manifestSHA.MatchString(c.Clip.SHA256) {
+				return fmt.Errorf("gen3 clip %d is not fully included", c.Clip.ClipID)
+			}
+			if strings.HasPrefix(c.Clip.ObjectKey, "repaired/") {
+				r := c.Clip.RepairedFrom
+				if r == nil || r.ObjectKey == "" || r.SizeBytes <= 0 || !manifestSHA.MatchString(r.SHA256) || c.Clip.ObjectKey != "repaired/"+r.ObjectKey {
+					return fmt.Errorf("gen3 clip %d lacks exact original provenance", c.Clip.ClipID)
+				}
+			} else if c.Clip.RepairedFrom != nil {
+				return fmt.Errorf("gen3 original has repaired provenance")
+			}
+		}
 		if seen[c.Clip.ClipID] {
 			return fmt.Errorf("clip %d accounted twice", c.Clip.ClipID)
 		}
@@ -187,11 +261,18 @@ func (m HourManifest) Validate() error {
 		}
 	}
 	covered := map[int64]bool{}
+	requiredJoins := map[[2]int64]bool{}
 	for i, o := range m.Outputs {
+		if g == Gen3 && (!o.R2VerifiedAt.IsZero() || o.ObjectKey != ObjectKey(m.BatchID, o.SHA256) || !strings.Contains(path.Base(o.NASRelativePath), "_gen3_")) {
+			return fmt.Errorf("gen3 part has invalid prepublication identity")
+		}
 		if o.Part != i+1 || o.Parts != len(m.Outputs) || len(o.SourceClipIDs) == 0 || len(o.SHA256) != 64 || o.SizeBytes <= 0 {
 			return fmt.Errorf("output %d invalid", i+1)
 		}
-		for _, id := range o.SourceClipIDs {
+		for j, id := range o.SourceClipIDs {
+			if g == Gen3 && j > 0 {
+				requiredJoins[[2]int64{o.SourceClipIDs[j-1], id}] = true
+			}
 			if partOf[id] != o.Part || covered[id] {
 				return fmt.Errorf("output %d source %d differs", o.Part, id)
 			}
@@ -210,9 +291,19 @@ func (m HourManifest) Validate() error {
 		if (pp == np && pp != 0) != (s.Decision == DecisionJoin) {
 			return fmt.Errorf("seam %d->%d decision differs from parts", s.PrevClipID, s.NextClipID)
 		}
+		if g == Gen3 && s.Decision == DecisionJoin {
+			key := [2]int64{s.PrevClipID, s.NextClipID}
+			if !requiredJoins[key] {
+				return fmt.Errorf("gen3 unexpected or duplicate join")
+			}
+			delete(requiredJoins, key)
+		}
 		if s.Decision == DecisionJoin && (s.Match == nil || s.Match.Verdict != MatchContinuous) {
 			return fmt.Errorf("seam %d->%d joined without continuity proof", s.PrevClipID, s.NextClipID)
 		}
+	}
+	if g == Gen3 && len(requiredJoins) != 0 {
+		return fmt.Errorf("gen3 output has an adjacency without continuity proof")
 	}
 	switch m.Status {
 	case StatusCollated:

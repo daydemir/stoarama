@@ -102,6 +102,28 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(f'generation={"ab" * 16} published=n page_available=1 windows_best14=1 streams_available=1/1 '
                       'days_complete=14/14 hours_complete=140/140 original=280 ', summary(hours))
 
+    def test_repairable_quarantine_is_captured_not_complete(self):
+        w=World()
+        slot=(RID,DAYS[0],11)
+        w.records[slot]=[dataclasses.replace(w.records[slot][0],status='quarantine_only',
+                                            source_clips=5,repair_affected=True)]
+        h=w.hour(w.select(),DAYS[0],11)
+        self.assertTrue(h.captured)
+        self.assertFalse(h.ok)
+
+    def test_supersession_preserves_assembly_validation_but_never_serves_old_input(self):
+        w=World()
+        slot=(RID,DAYS[0],1)
+        old=dataclasses.replace(w.records[slot][0],hour_id='old__generation-2',source_clips=3,included_clips=2)
+        w.records[slot]=[old]
+        new=w.add(w.next_row,DAYS[0],1,'recovery-gen3',parts=2)
+        w.records[slot][-1]=dataclasses.replace(new,hour_id='new__generation-3',
+                                              supersedes_id=old.row_id,source_clips=3,included_clips=3)
+        self.assertEqual(w.hour(w.select(),DAYS[0],1).record.row_id,new.row_id)
+        w.assembly(old,inputs=[1,2])
+        with self.assertRaisesRegex(L.LedgerError,'assembly still uses superseded output'):
+            w.select()
+
     def test_missing_key_and_unregistered_hour(self):
         w = World()
         first = w.records[(RID, DAYS[0], 1)][0]
@@ -443,10 +465,10 @@ class CliTests(unittest.TestCase):
                     for r in recs:
                         head = [rid, date, dh, r.row_id, r.hour_id, r.batch_id, r.status, r.registered_at, 5, 5]
                         if not r.parts:
-                            out.writerow(head + [''] * 9 + ['f'] * (2 + len(L.CLOSURE_COLUMNS)))
+                            out.writerow(head + [''] * 9 + ['f'] * (2 + len(L.CLOSURE_COLUMNS)) + ['', 'f'])
                         for q in r.parts:
                             out.writerow(head + [q.output_id, q.part, q.parts, q.key, q.nas_path, q.size_bytes, q.sha256,
-                                                 q.start_at, q.end_at, 'f', 'f'] + ['f'] * len(L.CLOSURE_COLUMNS))
+                                                 q.start_at, q.end_at, 'f', 'f'] + ['f'] * len(L.CLOSURE_COLUMNS) + ['', 'f'])
             with open(p('listing.txt'), 'w') as f:
                 f.writelines(f'{k}\t{n}\t"{e}"\n' for k, (n, e) in w.listing.items())
             with open(p('holds.tsv'), 'w') as f:
@@ -527,8 +549,9 @@ class LiveCheckTests(unittest.TestCase):
 
 DATABASE_URL = os.environ.get('STOARAMA_TEST_DATABASE_URL')
 CLOSURE_SCHEMA = """
+CREATE FUNCTION collation_gen3_target(h text,s text,n int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT h='q__generation-2' $$;
 CREATE TABLE recording_collation_hours(id bigint, hour_id text, batch_id text, status text, registered_at timestamptz,
-  recording_id bigint, local_date date, delivery_hour smallint, source_clip_count int, included_clip_count int);
+  recording_id bigint, local_date date, delivery_hour smallint, source_clip_count int, included_clip_count int,supersedes_collation_hour_id bigint);
 CREATE TABLE recording_collation_outputs(id bigint, collation_hour_id bigint, part int, parts int, object_key text,
   nas_relative_path text, size_bytes bigint, sha256 text, start_at timestamptz, end_at timestamptz, source_clip_ids bigint[]);
 CREATE TABLE nas_restore_requests(output_id bigint, target text, state text, completed_at timestamptz, verified_etag text,
@@ -570,6 +593,31 @@ class ExtractSqlTests(unittest.TestCase):
                                   5: ['retired_collated'], 6: ['retired_collated'], 7: ['reserved_collated'],
                                   8: ['reserved_raw_source'], 9: ['nonraw_intent_collated']})
 
+
+
+    def test_effective_supersession_preserves_historical_rows(self):
+        schema = 'gss_gen3_%d' % os.getpid()
+        new = """
+UPDATE recording_collation_hours SET hour_id='h__generation-2' WHERE id=1;
+INSERT INTO recording_collation_hours VALUES
+ (2,'q__generation-2','old','quarantine_only','2026-09-01',401,'2026-08-19',2,5,0,NULL),
+ (3,'g3-partial__generation-3','recovery-keep20-gen3-20261203','collated','2026-12-03',401,'2026-08-19',1,5,5,1),
+ (4,'g3-quarantine__generation-3','recovery-keep20-gen3-20261203','collated','2026-12-03',401,'2026-08-19',2,5,5,2);
+INSERT INTO recording_collation_outputs VALUES
+ (10,3,1,1,'joined/gen3/objects/a.mp4','p/gen3-a.mp4',100,repeat('a',64),'2026-08-19 06:00+00','2026-08-19 06:30+00',ARRAY[100]),
+ (11,4,1,1,'joined/gen3/objects/b.mp4','p/gen3-b.mp4',100,repeat('b',64),'2026-08-19 07:00+00','2026-08-19 07:30+00',ARRAY[110]);
+"""
+        sql = (f'CREATE SCHEMA {schema}; SET search_path={schema};' + CLOSURE_SCHEMA + new
+               + L.extract_sql({(RID,DAYS[0])}) + f'DROP SCHEMA {schema} CASCADE;')
+        r=subprocess.run(['psql', DATABASE_URL,'-XqA','-F','\t','-P','footer=off','-v','ON_ERROR_STOP=1','-f','-'],
+                         input=sql,capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d,'extract.tsv');path.write_text(r.stdout)
+            rs=L.read_extract(path)
+        self.assertEqual({x.row_id for xs in rs.values() for x in xs},{1,2,3,4})
+        self.assertEqual({x.row_id for xs in rs.values() for x in L.effective_records(xs)},{3,4})
+        self.assertTrue(any(x.repair_affected for xs in rs.values() for x in xs if x.row_id==2))
 
 
 class VetoTests(unittest.TestCase):

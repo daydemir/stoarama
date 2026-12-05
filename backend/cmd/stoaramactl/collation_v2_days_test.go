@@ -26,7 +26,7 @@ CREATE TABLE recording_joined_hours(id bigint PRIMARY KEY,recording_id bigint,ho
 CREATE TABLE recording_clips(id bigint PRIMARY KEY,recording_id bigint,recording_job_id bigint,capture_attempt_id uuid,capture_lease_token uuid,
  capture_sequence bigint,clip_start_at timestamptz,clip_end_at timestamptz,bucket text,object_key text,etag text,size_bytes bigint,sha256 text,purged_at timestamptz);
 CREATE TABLE recording_collation_hours(id bigint PRIMARY KEY,hour_id text UNIQUE,batch_id text,generation int,recording_id bigint,local_date date,
- delivery_hour int,status text,manifest jsonb);
+ delivery_hour int,status text,manifest jsonb,supersedes_collation_hour_id bigint);
 CREATE TABLE recording_collation_outputs(id bigint PRIMARY KEY,collation_hour_id bigint,part int,object_key text,size_bytes bigint,sha256 text);
 INSERT INTO recordings VALUES (5,'completed','UTC','stoarama_v1','f',NULL,'08:00','20:00',60),(6,'paused','UTC','stoarama_v1','f',NULL,'00:00','23:59',60);
 INSERT INTO recording_clips(id,recording_id,recording_job_id,clip_start_at,clip_end_at,bucket,object_key,etag,size_bytes,sha256,purged_at) VALUES

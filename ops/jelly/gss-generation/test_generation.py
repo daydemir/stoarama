@@ -903,5 +903,28 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
 
+class Gen3AssemblyDependencyTests(unittest.TestCase):
+    def test_exact_inputs_and_refusal(self):
+        sha='a'*64
+        growth=json.dumps({'repairs':[{'sha256':sha,'recording_id':31,'size_bytes':100,
+                                        'input_ids':[9,10],'input_parts':2}]}).encode()
+        reg={'files':{'sha256:'+sha:{'key':'joined/assembly.mp4','sha256':sha,'recording_id':31,'size_bytes':100}},
+             'assets':{'/public/growth.json':{'key':'growth','size_bytes':len(growth),
+                        'sha256':hashlib.sha256(growth).hexdigest(),'etag':'"etag"'}}}
+        with patch.object(gss,'get',return_value=(growth,'"etag"')):
+            self.assertEqual(gss.assembly_dependencies(reg),[(9,31),(10,31)])
+            with patch.object(gss,'pg',return_value='1'):
+                with self.assertRaises(RuntimeError):
+                    gss.require_assembly_dependencies(reg)
+            with patch.object(gss,'pg',side_effect=['','0']) as pg:
+                gss.require_assembly_dependencies(reg,add=True)
+                self.assertIn('BEGIN;',pg.call_args_list[0].args[0])
+                self.assertIn('supersedes_collation_hour_id',pg.call_args_list[0].args[0])
+                self.assertIn('COMMIT;',pg.call_args_list[0].args[0])
+        with patch.object(gss,'get',return_value=(growth+b'x','"etag"')):
+            with self.assertRaises(RuntimeError):
+                gss.assembly_dependencies(reg)
+
+
 if __name__ == '__main__':
     unittest.main()

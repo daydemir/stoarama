@@ -19,7 +19,8 @@ func TestDeliveryNASHandoffMatchesFullLiveRosterBeforeQueueing(t *testing.T) {
 	_, err := pool.Exec(ctx, `
 CREATE TABLE connections(id bigint PRIMARY KEY,account_id bigint,kind text);
 CREATE TABLE recordings(id bigint PRIMARY KEY,account_id bigint,stream_id bigint,delivery text);
-CREATE TABLE recording_collation_hours(id bigint PRIMARY KEY,recording_id bigint,generation int,status text);
+CREATE TABLE recording_collation_hours(id bigint PRIMARY KEY,recording_id bigint,generation int,status text,hour_id text,supersedes_collation_hour_id bigint);
+CREATE TABLE collation_gen3_approvals(hour_id text,predecessor_id bigint);
 CREATE TABLE recording_collation_outputs(id bigint PRIMARY KEY,collation_hour_id bigint,object_key text,nas_relative_path text,sha256 text,size_bytes bigint,start_at timestamptz,end_at timestamptz);
 CREATE TABLE delivery_keep_holds(bucket text,object_key text,kind text,etag text,size_bytes bigint,sha256 text);
 CREATE TABLE recording_collation_output_acks(output_id bigint,connection_id bigint,nas_relative_path text,size_bytes bigint,sha256 text);
