@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,13 +120,14 @@ type keV3WalkLine struct {
 }
 
 // parseKEV3WalkLine is one stat-v3 walk line (J8): exactly six elements, typed; the fifth exactly six JSON integers in
-// int64 range (never a float), or empty only on a line that is not ok; the sixth 64 lowercase hex on an ok line of an
-// MD5 receipt and the empty string on every other line. Anything else is malformed.
+// int64 range (never a float or null), or empty only on a line that is not ok; the sixth 64 lowercase hex on an ok line
+// of an MD5 receipt and the empty string on every other line. A JSON null anywhere is malformed (Unmarshal would
+// leave a zero), as is anything else.
 func parseKEV3WalkLine(line string, md5 bool) (keV3WalkLine, error) {
 	var w keV3WalkLine
 	var row, stat []json.RawMessage
 	bad := errors.New("walk line is not a stat-v3 [status, size, md5, key, stat, sha256] row")
-	if err := json.Unmarshal([]byte(line), &row); err != nil || len(row) != 6 || json.Unmarshal(row[0], &w.Status) != nil ||
+	if err := json.Unmarshal([]byte(line), &row); err != nil || len(row) != 6 || keV3AnyNull(row) || json.Unmarshal(row[0], &w.Status) != nil ||
 		json.Unmarshal(row[1], &w.Size) != nil || json.Unmarshal(row[2], &w.MD5) != nil || json.Unmarshal(row[3], &w.NFD) != nil ||
 		json.Unmarshal(row[4], &stat) != nil || stat == nil || json.Unmarshal(row[5], &w.SHA256) != nil ||
 		keV3SHA256Hex.MatchString(w.SHA256) != (md5 && w.Status == "ok") || (w.SHA256 != "" && !keV3SHA256Hex.MatchString(w.SHA256)) {
@@ -134,7 +136,7 @@ func parseKEV3WalkLine(line string, md5 bool) (keV3WalkLine, error) {
 	if len(stat) == 0 && w.Status != "ok" {
 		return w, nil
 	}
-	if len(stat) != len(keV3Stat{}) {
+	if len(stat) != len(keV3Stat{}) || keV3AnyNull(stat) {
 		return w, bad
 	}
 	w.Stat = new(keV3Stat)
@@ -144,6 +146,16 @@ func parseKEV3WalkLine(line string, md5 bool) (keV3WalkLine, error) {
 		}
 	}
 	return w, nil
+}
+
+// keV3AnyNull reports a JSON null among vs.
+func keV3AnyNull(vs []json.RawMessage) bool {
+	for _, v := range vs {
+		if string(bytes.TrimSpace(v)) == "null" {
+			return true
+		}
+	}
+	return false
 }
 
 // readKEV3Gate reads the MD5 receipt in dir and the stat receipt in statDir. The MD5 receipt passes with every key

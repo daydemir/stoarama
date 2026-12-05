@@ -374,4 +374,28 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	exec("ALTER TABLE ke_v3_receipts ENABLE ALWAYS TRIGGER ke_v3_receipts_rows")
 	_, _, err = runWith(second, "run-0009", "managed/k/w07.mp4")
 	wantErr("no stat baseline", err, "custody_has_no_stat_baseline")
+
+	// Review K7 (G12): the end-of-batch tripwire passes only while the freeze row, the pin and current.json are the
+	// tuple this run read; a generation, a freeze ETag or a publication that moved stops the run loudly.
+	trip := keV3Store{store: live, want: want, gate: fresh, maxAge: keV3GateMaxAge, run: "run-trip", list: list, reg: reg}
+	if err := trip.tripwire(ctx); err != nil {
+		t.Fatalf("tripwire on the unchanged tuple: %v", err)
+	}
+	for name, edit := range map[string]func(*keV3Registry){
+		"another generation": func(r *keV3Registry) { r.Live = strings.Repeat("f", 32) },
+		"another ETag":       func(r *keV3Registry) { r.ETag = strings.Repeat("e", 32) },
+	} {
+		moved := trip
+		edit(&moved.reg)
+		wantErr("tripwire: "+name, moved.tripwire(ctx), "KE V3 TRIPWIRE")
+	}
+	fake.reg.current(strings.Repeat("6", 32))
+	wantErr("tripwire: published", trip.tripwire(ctx), "KE V3 TRIPWIRE")
+	fake.reg.current(pinned)
+	if err := trip.tripwire(ctx); err != nil {
+		t.Fatalf("tripwire after current.json returned: %v", err)
+	}
+	exec(`ALTER TABLE publication_freeze DISABLE TRIGGER publication_freeze_rows`)
+	exec(`DELETE FROM publication_freeze`)
+	wantErr("tripwire: no freeze row", trip.tripwire(ctx), "KE V3 TRIPWIRE")
 }

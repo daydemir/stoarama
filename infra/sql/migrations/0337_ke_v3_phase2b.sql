@@ -145,6 +145,7 @@ END $$;
 -- A retire attempt exists only under the freeze (the wire holds both rows; this refuses a direct writer too).
 CREATE FUNCTION ke_v3_attempt_frozen() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+ PERFORM 1 FROM publication_freeze FOR SHARE;  -- an unfreeze racing this attempt waits, then sees it (review K9)
  IF ke_v3_frozen_pin() IS NULL THEN
   RAISE EXCEPTION 'KE V3 retire attempts need the publication freeze and the pin naming its generation' USING ERRCODE = '55000';
  END IF;
@@ -1275,9 +1276,18 @@ $$
 ;
 
 -- §V3 freshness (v3.8.2): a receipt is newer than any V3 mutation of its keys, not merely young. Each receipt seals
--- the stat receipt it was judged under with its members: walker v3's stat refresh, no older than the MD5 walk and
--- within 24 h of the record. Phase-1/2a receipts carry none, so their custody has no stat baseline and never retires
--- (re-hash and re-record it under walker v3).
+-- the stat receipt it was judged under with its members: walker v5's stat refresh, no older than the MD5 walk and
+-- within 24 h of the record. A pre-0337 receipt would carry none, and its custody could neither retire (no stat
+-- baseline) nor be re-recorded (object_key is unique), so it would stay on R2 with no clearing step. None exists
+-- (the run-20261205d PITR mirror has 0 custody and 0 receipt rows); this migration refuses to run if one does, and a
+-- real one needs a reviewed rebaseline path first (review K3).
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM ke_v3_custody) OR EXISTS(SELECT 1 FROM ke_v3_receipts) THEN
+  RAISE EXCEPTION 'KE V3 0337: pre-stat custody or receipts exist; they have no clearing step without a reviewed rebaseline'
+   USING ERRCODE = '55000';
+ END IF;
+END $$;
 ALTER TABLE ke_v3_receipts
  ADD COLUMN stat_receipt_sha256 text CONSTRAINT ke_v3_receipts_stat_sha CHECK (stat_receipt_sha256 ~ '^[a-f0-9]{64}$' AND stat_receipt_sha256 <> receipt_sha256),
  ADD COLUMN stat_walk_sha256 text CHECK (stat_walk_sha256 ~ '^[a-f0-9]{64}$'),

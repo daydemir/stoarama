@@ -284,6 +284,22 @@ func TestKEV3Phase2bV38CoverTransferPostgres(t *testing.T) {
  VALUES (2,1,7,'S7/October/09','2026-10-09',1,10,'pending')`)
 		wantKEV3Err(t, "active source day", p.record([]keV3Member{active}, keV3KECoverTransfer), "may not enter V3 custody: ke_survivor")
 	})
+	t.Run("failed HEAD after the transfer", func(t *testing.T) {
+		// Review K7/H9: the fence admits a negative stitched receipt after the transfer. It fails the cover set and has
+		// no transfer row, so the ke_cover_transfer waiver lapses and the key holds; it is never transferred.
+		if why := p.refusal(key); why != "" {
+			t.Fatalf("before the failed HEAD: refusal %q", why)
+		}
+		p.exec(`INSERT INTO nas_cleanup_ke_receipts(phase,output_id,object_key,clip_id,expected_size,expected_etag,head_status,head_size,head_etag,
+ verdict,evidence_kind) SELECT 'enable',output_id,object_key,clip_id,10,repeat('a',32),404,0,'','missing','stitched'
+ FROM nas_cleanup_ke_receipts WHERE object_key=$1 AND verdict='present'`, key)
+		if why := p.refusal(key); why == "" {
+			t.Fatal("a failed stitched HEAD after the transfer did not hold the key")
+		}
+		if n := p.count(`SELECT count(*) FROM ke_v3_cover_transfers t JOIN ke_v3_custody c ON c.id=t.custody_id WHERE c.object_key=$1`, key); n != 2 {
+			t.Fatalf("%d cover transfers after the failed HEAD, want the original 2", n)
+		}
+	})
 }
 
 // TestKEV3Phase2bV38NoCatalogIdentityPostgres: zero rows in all three catalog tables, no path hold, an explicit typed

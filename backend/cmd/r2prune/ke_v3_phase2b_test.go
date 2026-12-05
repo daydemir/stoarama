@@ -554,6 +554,23 @@ func TestKEV3Phase2bWireSkipsPostgres(t *testing.T) {
 	// The prefix skip still needs ke_v3_owner_keep_prefix_ok: a key a second owner prefix also holds stays.
 	p.exec(`INSERT INTO r2_owner_keep_prefixes(bucket,prefix,decision) VALUES ('stoarama','joined/','test: a wider owner keep')`)
 	wantKEV3Err(t, "two prefixes", fence([]string{prefix.key}, skip, true), "live owner keep (prefix, recovery, repair or writer)")
+	// Review K2: the wire's live judge releases page_link only for a not_live_served waiver OF page_link. A key whose
+	// only waiver is not_live_served of a delivery source hold, given a page link after record, stays held at the wire.
+	held := p.clip("managed/k/w-delivery-source.mp4", 9)
+	p.exec(`INSERT INTO delivery_nas_source_holds(clip_id) SELECT id FROM recording_clips WHERE object_key=$1`, held.key)
+	keV3FreezePin(p.exec)
+	okKEV3(t, "record under not_live_served", p.record([]keV3Member{held}, keV3NotLiveServed))
+	if got := p.waivers(held.key); got != "not_live_served clip_delivery_hold 0 88e288c9" {
+		t.Fatalf("delivery-source waivers %q", got)
+	}
+	p.pageLink(held.key)
+	live := func(key string) error {
+		return pgx.BeginTxFunc(p.ctx, p.conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			return r2PruneCheckWireFence(p.ctx, tx, "stoarama", keV3Endpoint, time.Now(), []string{key},
+				keV3LiveSkips([]string{key}, keV3FreezeHeld))
+		})
+	}
+	wantKEV3Err(t, "page link after a non-page_link waiver", live(held.key), "live page_link hold")
 	// liveHoldSkip: without skips, only the two non-hold export rows per key, as before 0337.
 	sets, keys := liveHoldSkip([]string{"x", "y"}, keV3Skip{})
 	if strings.Join(sets, ",") != "page_exempt,owner_keep_scope,page_exempt,owner_keep_scope" || strings.Join(keys, ",") != "x,x,y,y" {

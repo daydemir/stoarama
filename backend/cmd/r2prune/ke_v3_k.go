@@ -178,7 +178,8 @@ func keV3WireLocks(ctx context.Context, tx pgx.Tx, keys []string) error {
 }
 
 // keV3LiveSkips is the typed V3 wire's skip judge for recorded custody: under ke_v3_wire_locks and the frozen
-// publication tuple (frozen), each key's live waivers (ke_v3_live_waivers), never a recorded flag.
+// publication tuple (frozen), each key's live waivers (ke_v3_live_waivers), never a recorded flag, kept only where the
+// waived reason is the hold itself (keV3SkipFilter, as record and the retire judge).
 func keV3LiveSkips(keys []string, frozen func(context.Context, pgx.Tx) error) wireSkips {
 	return func(ctx context.Context, tx pgx.Tx) (keV3Skip, error) {
 		if err := keV3WireLocks(ctx, tx, keys); err != nil {
@@ -187,7 +188,7 @@ func keV3LiveSkips(keys []string, frozen func(context.Context, pgx.Tx) error) wi
 		if err := frozen(ctx, tx); err != nil {
 			return keV3Skip{}, err
 		}
-		rows, err := tx.Query(ctx, `SELECT DISTINCT k, class::text FROM ke_v3_live_waivers($1)`, keys)
+		rows, err := tx.Query(ctx, `SELECT DISTINCT k, class::text FROM ke_v3_live_waivers($1) WHERE `+keV3SkipFilter, keys)
 		if err != nil {
 			return keV3Skip{}, fmt.Errorf("KE V3 live waivers: %w", err)
 		}
