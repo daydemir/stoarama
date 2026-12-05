@@ -45,11 +45,13 @@ ALTER TYPE ke_v3_waiver_class ADD VALUE 'retired_plan_ref';
 ALTER TYPE ke_v3_waiver_class ADD VALUE 'ke_cover_transfer';
 ALTER TYPE ke_v3_waiver_class ADD VALUE 'no_catalog_identity';
 ALTER TYPE ke_v3_waiver_class ADD VALUE 'multi_stream_identity';
+ALTER TYPE ke_v3_waiver_class ADD VALUE 'no_live_window';
 ALTER TYPE ke_v3_evidence_kind ADD VALUE 'retired_receipt_chain';
 ALTER TYPE ke_v3_evidence_kind ADD VALUE 'retired_plan_set';
 ALTER TYPE ke_v3_evidence_kind ADD VALUE 'cover_transfer';
 ALTER TYPE ke_v3_evidence_kind ADD VALUE 'zero_catalog_rows';
 ALTER TYPE ke_v3_evidence_kind ADD VALUE 'sealed_identity_set';
+ALTER TYPE ke_v3_evidence_kind ADD VALUE 'no_live_window_streams';
 
 -- The publication freeze. The GSS publisher writes R2 outside every writer admission, so 2b freezes it: gss_gen.py
 -- freeze sets frozen with the current.json ETag and the pinned generation it proved; there is no unfreeze. A later
@@ -280,6 +282,7 @@ CREATE FUNCTION ke_v3_class_waives(c ke_v3_waiver_class, r ke_v3_reason) RETURNS
   WHEN 'ke_cover_transfer' THEN r::text IN ('ke_survivor', 'ke_receipt')
   WHEN 'no_catalog_identity' THEN r::text IN ('no_identity', 'identity_changed')
   WHEN 'multi_stream_identity' THEN r::text = 'identity_changed'
+  WHEN 'no_live_window' THEN r::text IN ('no_window_row', 'bad_interval', 'not_keep_everything', 'identity_changed')
   ELSE false END
 $$;
 -- J7: each row's ruling, per class. nas_terminal keeps 0334's; the four v3.7 classes seal Mooney's Dec 5 phase-2b
@@ -289,6 +292,7 @@ CREATE FUNCTION ke_v3_class_ruling(c ke_v3_waiver_class, kd ke_v3_evidence_kind)
    THEN '55a639a07ca9156e9b0f721d749d96eb758b34a31e9de696b109f74c31b8813a'
   WHEN c::text IN ('not_live_served', 'owner_keep_prefix', 'v3_transfer', 'twin_ke_receipt')
    THEN '88e288c9169d9866ae65a2017d5316f1ce42a118ddbab0d788220a134028b367'
+  WHEN c::text = 'no_live_window' THEN 'be24213be386a4122d993d53d65fba36237e507cc63f3b97e32577b2db5a67f7'
   ELSE 'b4b33a0a879d7e730425e9634f637e958d3affa56c573758a70df753e365d268' END
 $$;
 
@@ -313,6 +317,7 @@ LANGUAGE sql IMMUTABLE AS $$
   WHEN 'ke_cover_transfer' THEN src = 0 AND a = 0 AND kd::text = 'cover_transfer'
   WHEN 'no_catalog_identity' THEN src = 0 AND a = 0 AND kd::text = 'zero_catalog_rows'
   WHEN 'multi_stream_identity' THEN src = 0 AND a = 0 AND kd::text = 'sealed_identity_set'
+  WHEN 'no_live_window' THEN src = 0 AND a = 0 AND kd::text = 'no_live_window_streams'
   ELSE false END, false)
 $$;
 ALTER TABLE ke_v3_waivers
@@ -700,7 +705,8 @@ CREATE CONSTRAINT TRIGGER ke_v3_custody_identities_proof AFTER INSERT ON ke_v3_c
 ALTER TABLE ke_v3_custody_identities ENABLE ALWAYS TRIGGER ke_v3_custody_identities_proof;
 
 -- A custody row with no catalog identity (H3): stream and days NULL together, and only with a live
--- no_catalog_identity waiver, checked at commit for any writer.
+-- no_catalog_identity or no_live_window waiver (a key whose streams have no window has no days), checked at commit
+-- for any writer.
 ALTER TABLE ke_v3_custody
  ALTER COLUMN stream_id DROP NOT NULL,
  ALTER COLUMN first_day DROP NOT NULL,
@@ -708,8 +714,8 @@ ALTER TABLE ke_v3_custody
  ADD CONSTRAINT ke_v3_custody_identity_all_or_none CHECK ((stream_id IS NULL) = (first_day IS NULL) AND (first_day IS NULL) = (last_day IS NULL));
 CREATE FUNCTION ke_v3_custody_no_identity() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- IF NOT EXISTS(SELECT 1 FROM ke_v3_live_waivers(ARRAY[NEW.object_key]) w WHERE w.class::text = 'no_catalog_identity') THEN
-  RAISE EXCEPTION 'KE V3 custody of % has no catalog identity and no live no_catalog_identity waiver', NEW.object_key;
+ IF NOT EXISTS(SELECT 1 FROM ke_v3_live_waivers(ARRAY[NEW.object_key]) w WHERE w.class::text IN ('no_catalog_identity', 'no_live_window')) THEN
+  RAISE EXCEPTION 'KE V3 custody of % has no catalog identity and no live no_catalog_identity or no_live_window waiver', NEW.object_key;
  END IF;
  RETURN NULL;
 END $$;
@@ -883,6 +889,26 @@ LANGUAGE sql STABLE AS $$
   AND EXISTS(SELECT 1 FROM nas_cleanup_ke_receipts x WHERE x.id = $4 AND ke_v3_stitched(x)))
 $$;
 
+-- no_live_window (Mooney, Dec 5, RULING-mooney-20261205-no-live-window.md): the evidence of a key with catalog rows
+-- whose every stream (catalog, recorded, managed path, collated source) has no keep-20 window row and is absent from
+-- the frozen pin's Best-14 load, which must be the served load; NULL otherwise. A stream in the pinned generation
+-- without a window row is an anomaly and holds. The evidence binds the key, the frozen generation, the load and the
+-- stream set.
+CREATE FUNCTION ke_v3_no_live_window(key text, recorded bigint) RETURNS text LANGUAGE sql STABLE AS $$
+ WITH g AS (SELECT ke_v3_frozen_pin() g),
+ l AS (SELECT (SELECT b.id FROM nas_cleanup_best14_loads b, g WHERE b.generation = g.g ORDER BY b.id DESC LIMIT 1) id),
+ d AS (SELECT * FROM ke_v3_key_days(ARRAY[$1])),
+ st AS (SELECT DISTINCT s FROM (SELECT d.stream_id s FROM d UNION ALL SELECT $2
+   UNION ALL SELECT pi.stream_id FROM ke_v3_path_identity($1) pi
+   UNION ALL SELECT r.stream_id FROM recording_collation_outputs o JOIN recording_clips c ON c.id = ANY(o.source_clip_ids)
+    JOIN recordings r ON r.id = c.recording_id WHERE o.object_key = $1) x WHERE s IS NOT NULL)
+ SELECT ke_v3_class_sha(jsonb_build_array('no_live_window', $1, g.g, l.id, ARRAY(SELECT s FROM st ORDER BY s)))
+ FROM g, l WHERE g.g IS NOT NULL AND l.id IS NOT NULL AND l.id = nas_cleanup_best14_current()
+  AND EXISTS(SELECT 1 FROM d)
+  AND NOT EXISTS(SELECT 1 FROM st JOIN nas_media_keep20_effective_windows w ON w.stream_id = st.s)
+  AND NOT EXISTS(SELECT 1 FROM st JOIN nas_cleanup_best14_days b ON b.stream_id = st.s AND b.load_id = l.id)
+$$;
+
 -- Every waiver each class in classes would write for these members now (record time: a v3_transfer predecessor needs
 -- no transfer row yet, the record writes it), one row per waived (key, reason, source) with what it seals:
 --  * nas_terminal: each day unit whose evidence passes (0334);
@@ -897,6 +923,8 @@ $$;
 --    tables and no path hold;
 --  * multi_stream_identity: the identity_changed of a key whose catalog tuples name several streams and pass now (the
 --    record seals every tuple).
+--  * no_live_window: no_window_row, bad_interval, not_keep_everything and identity_changed of a key with catalog rows,
+--    while ke_v3_no_live_window: no stream of it has a window row or is in the frozen pin's Best-14 load.
 -- Every other reason stays.
 CREATE FUNCTION ke_v3_class_candidates(classes ke_v3_waiver_class[], keys text[], streams bigint[], firsts date[], lasts date[],
  sizes bigint[], etags text[], endpoint text)
@@ -954,6 +982,11 @@ CREATE FUNCTION ke_v3_class_candidates(classes ke_v3_waiver_class[], keys text[]
   FROM r JOIN m ON m.k = r.k CROSS JOIN LATERAL (SELECT ke_v3_catalog_tuples(m.k) t) t
   WHERE r.reason::text = 'identity_changed' AND m.s IS NOT NULL AND ke_v3_tuples_ok(t.t, m.n)
    AND EXISTS(SELECT 1 FROM cs WHERE cs.c = 'multi_stream_identity')
+ UNION ALL
+ SELECT r.k, 'no_live_window'::text::ke_v3_waiver_class, r.reason, 0, 0, 'no_live_window_streams'::text::ke_v3_evidence_kind, v.sha
+  FROM r JOIN m ON m.k = r.k CROSS JOIN LATERAL (SELECT ke_v3_no_live_window(m.k, m.s) sha) v
+  WHERE ke_v3_class_waives('no_live_window'::text::ke_v3_waiver_class, r.reason) AND v.sha IS NOT NULL
+   AND EXISTS(SELECT 1 FROM cs WHERE cs.c = 'no_live_window')
 $$;
 
 -- The live waivers of these custody keys: each waiver whose class predicate still yields exactly the evidence it
@@ -1001,6 +1034,7 @@ LANGUAGE sql STABLE AS $$
   WHEN 'multi_stream_identity' THEN w.s IS NOT NULL AND ke_v3_tuples_ok(ke_v3_sealed_tuples(w.custody), w.n)
    AND w.evidence_sha256 = ke_v3_class_sha(jsonb_build_array('multi_stream_identity', w.k, ke_v3_sealed_tuples(w.custody)))
    AND w.evidence_sha256 = ke_v3_class_sha(jsonb_build_array('multi_stream_identity', w.k, ke_v3_catalog_tuples(w.k)))
+  WHEN 'no_live_window' THEN w.evidence_sha256 = ke_v3_no_live_window(w.k, w.s)
   ELSE false END
 $$;
 

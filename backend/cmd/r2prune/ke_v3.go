@@ -76,11 +76,13 @@ const (
 	keV3KECoverTransfer                      // ke_survivor and stitched ke_receipt: the NAS cover's custody moves to V3 (v3.8)
 	keV3NoCatalogIdentity                    // no_identity and its identity_changed: zero catalog rows, no path hold (v3.8)
 	keV3MultiStreamIdentity                  // identity_changed of a multi-stream key, every source tuple sealed and checked live (v3.8)
+	keV3NoLiveWindow                         // the four window-row reasons of a key none of whose streams has a window or is in the frozen pin's Best-14 load
 	keV3ClassCount
 )
 
 var keV3ClassNames = [keV3ClassCount]string{"nas_terminal", "not_live_served", "owner_keep_prefix", "v3_transfer", "twin_ke_receipt",
-	"retired_plan_ref", "ke_cover_transfer", "no_catalog_identity", "multi_stream_identity"}
+	"retired_plan_ref", "ke_cover_transfer", "no_catalog_identity", "multi_stream_identity",
+	"no_live_window"}
 
 func (c keV3Class) String() string { return keV3ClassNames[c] }
 

@@ -1,0 +1,68 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+const keV3RulingNoLiveWindow = "be24213b"
+
+// TestKEV3NoLiveWindowPostgres (Mooney, Dec 5): a key whose streams have no keep-20 window leaves on an exact V3
+// receipt when none of them is in the frozen pin's Best-14 load; a stream in that load without a window row is an
+// anomaly and holds. The class waives exactly the four window-row reasons, never owner_keep_stream, and lapses at the
+// wire when the served load changes.
+func TestKEV3NoLiveWindowPostgres(t *testing.T) {
+	p := newKEV3P2(t)
+	for _, c := range []struct {
+		args string
+		want bool
+	}{
+		{"'no_live_window','no_window_row',0,0,'no_live_window_streams'", true},
+		{"'no_live_window','bad_interval',0,0,'no_live_window_streams'", true},
+		{"'no_live_window','not_keep_everything',0,0,'no_live_window_streams'", true},
+		{"'no_live_window','identity_changed',0,0,'no_live_window_streams'", true},
+		{"'no_live_window','owner_keep_stream',0,0,'no_live_window_streams'", false},
+		{"'no_live_window','live_keep20_window',0,0,'no_live_window_streams'", false},
+		{"'no_live_window','no_identity',0,0,'no_live_window_streams'", false},
+		{"'no_live_window','no_window_row',0,0,'zero_catalog_rows'", false},
+	} {
+		var got bool
+		okKEV3(t, c.args, p.conn.QueryRow(p.ctx, `SELECT ke_v3_waiver_shape(`+c.args+`)`).Scan(&got))
+		if got != c.want {
+			t.Errorf("shape(%s) = %v, want %v", c.args, got, c.want)
+		}
+	}
+	// Stream 9 (recording 90) has no keep-20 window row.
+	noWindow := func(key string) keV3Member {
+		p.exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES (90,1,'e','stoarama',$1,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z','S9/October/06/x.mp4')`, key)
+		return keV3Member{key, 10, strings.Repeat("a", 32), 0, "", ""}
+	}
+	load := func(streams ...int) {
+		id := p.id(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation)
+ SELECT repeat('b',64),$1,$1,generation FROM gss_public_generation_pin WHERE singleton RETURNING id`, len(streams))
+		for _, s := range streams {
+			p.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date) VALUES ($1,$2,$3,'2026-11-20')`, id, s, s*10)
+		}
+	}
+	leave := noWindow("managed/k/nowindow.mp4")
+	wantKEV3Err(t, "no class", p.record([]keV3Member{leave}), "may not enter V3 custody")
+	keV3FreezePin(p.exec)
+	wantKEV3Err(t, "no pinned load", p.record([]keV3Member{leave}, keV3NoLiveWindow), "may not enter V3 custody")
+	load(7)
+	okKEV3(t, "leaves", p.record([]keV3Member{leave}, keV3NoLiveWindow))
+	want := "no_live_window bad_interval 0 " + keV3RulingNoLiveWindow + ",no_live_window identity_changed 0 " + keV3RulingNoLiveWindow +
+		",no_live_window no_window_row 0 " + keV3RulingNoLiveWindow + ",no_live_window not_keep_everything 0 " + keV3RulingNoLiveWindow
+	if got := p.waivers(leave.key); got != want || p.refusal(leave.key) != "" {
+		t.Fatalf("waivers %q, want %q; refusal %q", got, want, p.refusal(leave.key))
+	}
+	// The anomaly: stream 9 is in the pinned generation's load but has no window row. A new key holds, and the
+	// recorded key's waiver lapses at the wire because the served load it sealed changed.
+	load(7, 9)
+	anomaly := noWindow("managed/k/anomaly.mp4")
+	wantKEV3Err(t, "anomaly", p.record([]keV3Member{anomaly}, keV3NoLiveWindow), "may not enter V3 custody")
+	if why := p.refusal(leave.key); why == "" {
+		t.Fatal("the served load changed and the no-window key may still leave")
+	}
+}
