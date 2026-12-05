@@ -892,19 +892,29 @@ $$;
 -- no_live_window (Mooney, Dec 5, RULING-mooney-20261205-no-live-window.md): the evidence of a key with catalog rows
 -- whose every stream (catalog, recorded, managed path, collated source) has no keep-20 window row and is absent from
 -- the frozen pin's Best-14 load, which must be the served load; NULL otherwise. A stream in the pinned generation
--- without a window row is an anomaly and holds. The evidence binds the key, the frozen generation, the load and the
--- stream set.
+-- without a window row is an anomaly and holds. Every catalog row, collated source clip and path recording must
+-- resolve to a stream (u): an unknown stream is not a stream without a window, so one unknown among known streams
+-- holds too, and so does a key with no resolved stream. The recorded stream may be NULL (a dateless row). The
+-- evidence binds the key, the frozen generation, the load and the stream set.
 CREATE FUNCTION ke_v3_no_live_window(key text, recorded bigint) RETURNS text LANGUAGE sql STABLE AS $$
  WITH g AS (SELECT ke_v3_frozen_pin() g),
  l AS (SELECT (SELECT b.id FROM nas_cleanup_best14_loads b, g WHERE b.generation = g.g ORDER BY b.id DESC LIMIT 1) id),
  d AS (SELECT * FROM ke_v3_key_days(ARRAY[$1])),
+ src AS (SELECT c.id, r.stream_id FROM recording_collation_outputs o CROSS JOIN LATERAL unnest(o.source_clip_ids) i(id)
+   LEFT JOIN recording_clips c ON c.id = i.id LEFT JOIN recordings r ON r.id = c.recording_id WHERE o.object_key = $1),
+ u AS (SELECT 1 FROM recording_clips c LEFT JOIN recordings r ON r.id = c.recording_id
+    WHERE c.bucket = 'stoarama' AND c.object_key = $1 AND r.stream_id IS NULL
+   UNION ALL SELECT 1 FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id = o.collation_hour_id
+    LEFT JOIN recordings r ON r.id = h.recording_id WHERE o.object_key = $1 AND r.stream_id IS NULL
+   UNION ALL SELECT 1 FROM recording_joined_artifacts a JOIN recording_joined_stream_days sd ON sd.id = a.stream_day_id
+    LEFT JOIN recordings r ON r.id = sd.recording_id WHERE a.object_key = $1 AND r.stream_id IS NULL
+   UNION ALL SELECT 1 FROM src WHERE src.id IS NULL OR src.stream_id IS NULL
+   UNION ALL SELECT 1 FROM ke_v3_path_identity($1) pi WHERE pi.stream_id IS NULL),
  st AS (SELECT DISTINCT s FROM (SELECT d.stream_id s FROM d UNION ALL SELECT $2
-   UNION ALL SELECT pi.stream_id FROM ke_v3_path_identity($1) pi
-   UNION ALL SELECT r.stream_id FROM recording_collation_outputs o JOIN recording_clips c ON c.id = ANY(o.source_clip_ids)
-    JOIN recordings r ON r.id = c.recording_id WHERE o.object_key = $1) x WHERE s IS NOT NULL)
+   UNION ALL SELECT pi.stream_id FROM ke_v3_path_identity($1) pi UNION ALL SELECT src.stream_id FROM src) x WHERE s IS NOT NULL)
  SELECT ke_v3_class_sha(jsonb_build_array('no_live_window', $1, g.g, l.id, ARRAY(SELECT s FROM st ORDER BY s)))
  FROM g, l WHERE g.g IS NOT NULL AND l.id IS NOT NULL AND l.id = nas_cleanup_best14_current()
-  AND EXISTS(SELECT 1 FROM d)
+  AND EXISTS(SELECT 1 FROM d) AND EXISTS(SELECT 1 FROM st) AND NOT EXISTS(SELECT 1 FROM u)
   AND NOT EXISTS(SELECT 1 FROM st JOIN nas_media_keep20_effective_windows w ON w.stream_id = st.s)
   AND NOT EXISTS(SELECT 1 FROM st JOIN nas_cleanup_best14_days b ON b.stream_id = st.s AND b.load_id = l.id)
 $$;

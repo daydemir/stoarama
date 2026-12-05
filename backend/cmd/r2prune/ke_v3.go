@@ -271,22 +271,30 @@ func keV3AttemptLines(attempts []keV3Attempt) string {
 }
 
 // keV3WriteUnresolved publishes the exact unresolved-attempt list (an empty file when there is none), for the NAS
-// owner's hold: before a retire run and again after it.
-func keV3WriteUnresolved(ctx context.Context, path string) error {
+// owner's hold: before a retire run and again after it. It returns how many there are.
+func keV3WriteUnresolved(ctx context.Context, path string) (int, error) {
 	conn, err := pgx.Connect(ctx, "")
 	if err != nil {
-		return errors.New("KE V3 unresolved list: database unavailable")
+		return 0, errors.New("KE V3 unresolved list: database unavailable")
 	}
 	defer conn.Close(context.Background())
 	attempts, err := keV3Unresolved(ctx, conn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	fmt.Fprintf(os.Stderr, "KE V3 unresolved attempts: %d (%s)\n", len(attempts), path)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return 0, err
 	}
-	return os.WriteFile(path, []byte(keV3AttemptLines(attempts)), 0o444)
+	return len(attempts), os.WriteFile(path, []byte(keV3AttemptLines(attempts)), 0o444)
+}
+
+// keV3UnresolvedRefusal: a v3-custody run starts only when every earlier attempt is resolved (absent by HEAD).
+func keV3UnresolvedRefusal(n int) error {
+	if n == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d earlier KE V3 attempts are unresolved: run ke-v3-reconcile before a new run; nothing is sent", n)
 }
 
 func sha256Hex(b []byte) string {

@@ -57,6 +57,44 @@ func TestKEV3NoLiveWindowPostgres(t *testing.T) {
 	if got := p.waivers(leave.key); got != want || p.refusal(leave.key) != "" {
 		t.Fatalf("waivers %q, want %q; refusal %q", got, want, p.refusal(leave.key))
 	}
+	// Unknown streams (review Codex, 291d84a3): recording 91 has no stream. A key whose only catalog row is on it, a
+	// collated key on stream 9 whose source clip is on it, and one whose source clip does not exist all hold at record;
+	// a recorded key whose recording loses its stream lapses at the wire.
+	p.exec(`INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,stream_id,cron_expr)
+ VALUES (91,1,1,'r91','u',NULL,'* * * * *'),(92,1,1,'r92','u',9,'* * * * *')`)
+	onRecording := func(rec int, key string) keV3Member {
+		p.exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES ($1,1,'e','stoarama',$2,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z','S9/October/06/x.mp4')`, rec, key)
+		return keV3Member{key, 10, strings.Repeat("a", 32), 0, "", ""}
+	}
+	unknown := onRecording(91, "managed/k/unknown.mp4")
+	wantKEV3Err(t, "all unknown", p.record([]keV3Member{unknown}, keV3NoLiveWindow), "may not enter V3 custody")
+	p.exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,status,
+ manifest_object_key,manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES(901,'nlw__recording-90__date-2026-10-06__hour-10__generation-2','nlw',2,90,'2026-10-06',10,'collated','joined/nlw/manifest.json',
+ repeat('a',64),'{}',1,1,0,0,0)`)
+	collated := func(key, sources string) keV3Member {
+		p.exec(`INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,sha256,start_at,end_at,
+ source_clip_ids,r2_verified_at) VALUES (901,(SELECT count(*)+1 FROM recording_collation_outputs WHERE collation_hour_id=901),9,$1,
+ 'S9/October/06/nlw/'||md5($1),10,repeat('c',64),'2026-10-06T14:00:00Z','2026-10-06T14:01:00Z',(`+sources+`),now())`, key)
+		return keV3Member{key, 10, strings.Repeat("a", 32), 9, "2026-10-06", "2026-10-06"}
+	}
+	mixed := collated("joined/nlw/objects/"+strings.Repeat("a1", 32)+".mp4", `SELECT ARRAY[id] FROM recording_clips WHERE object_key='managed/k/unknown.mp4'`)
+	wantKEV3Err(t, "mixed known and unknown", p.record([]keV3Member{mixed}, keV3NoLiveWindow), "may not enter V3 custody")
+	ghost := collated("joined/nlw/objects/"+strings.Repeat("b2", 32)+".mp4", `SELECT ARRAY[987654]::bigint[]`)
+	wantKEV3Err(t, "unresolved source clip", p.record([]keV3Member{ghost}, keV3NoLiveWindow), "may not enter V3 custody")
+	known := collated("joined/nlw/objects/"+strings.Repeat("c3", 32)+".mp4", `SELECT ARRAY[id] FROM recording_clips WHERE object_key='managed/k/nowindow.mp4'`)
+	okKEV3(t, "collated, every stream known", p.record([]keV3Member{known}, keV3NoLiveWindow))
+	lapse := onRecording(92, "managed/k/lapse.mp4")
+	okKEV3(t, "lapse leaves", p.record([]keV3Member{lapse}, keV3NoLiveWindow))
+	p.exec(`UPDATE recordings SET stream_id = NULL WHERE id = 92`)
+	if why := p.refusal(lapse.key); why == "" {
+		t.Fatal("the key's recording lost its stream and the no-window key may still leave")
+	}
+	if why := p.refusal(known.key); why != "" {
+		t.Fatalf("an unrelated recording lost its stream and the known key holds: %s", why)
+	}
 	// The anomaly: stream 9 is in the pinned generation's load but has no window row. A new key holds, and the
 	// recorded key's waiver lapses at the wire because the served load it sealed changed.
 	load(7, 9)

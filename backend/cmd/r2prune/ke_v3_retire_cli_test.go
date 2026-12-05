@@ -82,14 +82,28 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts`).Scan(&attempts); err != nil || attempts != 0 || fake.deletes != 0 {
 		t.Fatalf("a refused run attempted %d / sent %d (%v)", attempts, fake.deletes, err)
 	}
-	if err := retire(in.freshPath, stat2, ledger); err != nil {
-		t.Fatalf("retire: %v", err)
+	// The send goes out, but the readback answers 500: the run fails and its attempt stays unresolved.
+	fake.onDelete = func([]string) { fake.status["managed/k/eve.mp4"] = 500 }
+	if err := retire(in.freshPath, stat2, ledger); err == nil || !strings.Contains(err.Error(), "no further batch") {
+		t.Fatalf("a non-404 readback: %v", err)
 	}
 	if fake.deletes != 1 {
 		t.Fatalf("want one DeleteObjects, got %d", fake.deletes)
 	}
 	if _, ok := fake.objects["managed/k/eve.mp4"]; ok {
 		t.Fatal("the custodied key is still in R2")
+	}
+	// An unresolved earlier attempt refuses the next run before any send, until ke-v3-reconcile resolves it by HEAD.
+	fake.onDelete = nil
+	if err := retire(in.freshPath, stat2, filepath.Join(d, "l3.jsonl")); err == nil || !strings.Contains(err.Error(), "1 earlier KE V3 attempts are unresolved") {
+		t.Fatalf("an unresolved attempt: %v", err)
+	}
+	if fake.deletes != 1 {
+		t.Fatalf("a refused run sent: %d DeleteObjects", fake.deletes)
+	}
+	delete(fake.status, "managed/k/eve.mp4")
+	if err := runKEV3Reconcile(ctx, []string{"--out", filepath.Join(d, "rec2"), "--apply"}); err != nil {
+		t.Fatal(err)
 	}
 	var absent int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_absent`).Scan(&absent); err != nil || absent != 1 {

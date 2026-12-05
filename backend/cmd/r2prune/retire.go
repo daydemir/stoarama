@@ -260,8 +260,8 @@ func runRetire(ctx context.Context, args []string) error {
 		}
 		evidence["ke-v3-registry-live"], evidence["ke-v3-registry-current-etag"] = reg.Live, reg.ETag
 		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, reg: reg}
-		if err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil {
-			return err
+		if n, err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil || n > 0 {
+			return errors.Join(err, keV3UnresolvedRefusal(n))
 		}
 	}
 	// A v3-custody run retires its whole reviewed list or nothing: a key the pinned generation serves, or one the
@@ -306,7 +306,8 @@ func runRetire(ctx context.Context, args []string) error {
 	}
 	err = retireRows(ctx, st, rows, live, pinned, pins, *limit, batch, record)
 	if basis == basisV3Custody {
-		err = errors.Join(err, keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"))
+		_, uerr := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv")
+		err = errors.Join(err, uerr)
 	}
 	return err
 }
@@ -466,7 +467,7 @@ func retireRefusal(key string, allowed []string, refuse map[string]string, serve
 func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pinned, pins map[string]string,
 	limit, batchSize int, record func([]ledgerRow) error) error {
 	var batch []retireRow
-	sent, failures := 0, 0
+	sent := 0
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -506,13 +507,20 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: "absent_from_wire_result"})
 			}
 		}
+		batch = batch[:0]
+		if err := record(out); err != nil {
+			return err
+		}
+		failures := 0
 		for _, row := range out {
 			if row.Outcome == outcomeFailed {
 				failures++
 			}
 		}
-		batch = batch[:0]
-		return record(out)
+		if failures > 0 {
+			return fmt.Errorf("%d keys were not deleted: see the ledger; no further batch is sent", failures)
+		}
+		return nil
 	}
 	for _, row := range rows {
 		if limit > 0 && sent >= limit {
@@ -539,13 +547,7 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 			}
 		}
 	}
-	if err := flush(); err != nil {
-		return err
-	}
-	if failures > 0 {
-		return fmt.Errorf("%d keys were not deleted: see the ledger", failures)
-	}
-	return nil
+	return flush()
 }
 
 // parseRetireList reads key<TAB>size rows: positive sizes, no duplicates, no
