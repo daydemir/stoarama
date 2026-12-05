@@ -131,6 +131,25 @@ func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, tota
 	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return insertKEV3Receipt(ctx, tx, rec, keys, total, seal) })
 }
 
+// keV3Prior loads a migration's original CREATE FUNCTION name(...) as pg_temp.name_prior, so a later rewrite is
+// compared row-for-row with the body it replaced.
+func keV3Prior(ctx context.Context, t *testing.T, conn *pgx.Conn, file, name string) {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("..", "..", "..", "infra", "sql", "migrations", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, head := string(body), "CREATE FUNCTION "+name+"("
+	i := strings.Index(src, head)
+	n := strings.Index(src[max(i, 0):], "\n$$;")
+	if i < 0 || n < 0 {
+		t.Fatalf("%s: no CREATE FUNCTION %s", file, name)
+	}
+	if _, err := conn.Exec(ctx, "CREATE FUNCTION pg_temp."+name+"_prior("+src[i+len(head):i+n+len("\n$$;")]); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestKEV3CustodyPostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -148,9 +167,12 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		}
 	}
 
-	// Every NAS source names a key that is otherwise eligible: each one alone refuses it, with its exact branch label,
-	// and 0334's labelled branches name exactly the keys 0333's ke_v3_nas_dependent does, over every clip and
-	// collated output (no-waiver equivalence, R6/F1). {key} is the case's key; {clip} its clip id; {out} its output id.
+	// Every NAS source names a key that is otherwise eligible: each one alone refuses it, with its exact branch label.
+	// 0335's key-driven ke_v3_nas_reasons returns exactly 0334's labelled rows, and ke_v3_nas_dependent exactly 0333's
+	// keys, over every clip and collated output (no-waiver equivalence, R6/F1).
+	// {key} is the case's key; {clip} its clip id; {out} its output id.
+	keV3Prior(ctx, t, conn, "0333_ke_v3_custody.sql", "ke_v3_nas_dependent")
+	keV3Prior(ctx, t, conn, "0334_ke_v3_nas_terminal.sql", "ke_v3_nas_reasons_unbounded")
 	sha := strings.Repeat("c", 64)
 	for _, table := range []string{"storage_survivor_reservations", "nas_cleanup_ke_source_scope", "nas_cleanup_ke_receipts"} {
 		exec("ALTER TABLE " + table + " DISABLE TRIGGER ALL") // their guards need the real keep-20 view and loaders
@@ -166,9 +188,11 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		var diff int
 		if err := conn.QueryRow(ctx, `WITH k AS (SELECT array_agg(object_key) a FROM (SELECT object_key FROM recording_clips
  UNION SELECT object_key FROM recording_collation_outputs) x),
- a AS (SELECT k FROM ke_v3_nas_dependent((SELECT a FROM k))), b AS (SELECT DISTINCT k FROM ke_v3_nas_reasons((SELECT a FROM k)))
- SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT SELECT * FROM b) x) + (SELECT count(*) FROM (SELECT * FROM b EXCEPT SELECT * FROM a) y)`).Scan(&diff); err != nil || diff != 0 {
-			t.Fatalf("%s: labelled reasons differ from ke_v3_nas_dependent on %d keys (%v)", name, diff, err)
+ a AS (SELECT * FROM ke_v3_nas_reasons((SELECT a FROM k))), b AS (SELECT * FROM pg_temp.ke_v3_nas_reasons_unbounded_prior((SELECT a FROM k))),
+ c AS (SELECT k FROM ke_v3_nas_dependent((SELECT a FROM k))), d AS (SELECT k FROM pg_temp.ke_v3_nas_dependent_prior((SELECT a FROM k)))
+ SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT SELECT * FROM b) x) + (SELECT count(*) FROM (SELECT * FROM b EXCEPT SELECT * FROM a) y)
+  + (SELECT count(*) FROM (SELECT * FROM c EXCEPT SELECT * FROM d) x) + (SELECT count(*) FROM (SELECT * FROM d EXCEPT SELECT * FROM c) y)`).Scan(&diff); err != nil || diff != 0 {
+			t.Fatalf("%s: 0335's key-driven rows differ from 0333/0334's on %d rows (%v)", name, diff, err)
 		}
 	}
 	const clipID = `(SELECT id FROM recording_clips WHERE object_key='{key}')`
