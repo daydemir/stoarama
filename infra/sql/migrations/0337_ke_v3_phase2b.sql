@@ -821,14 +821,12 @@ CREATE FUNCTION ke_v3_key_left_r2(k text) RETURNS boolean LANGUAGE sql STABLE AS
    OR EXISTS(SELECT 1 FROM ke_v3_retire_attempts a WHERE a.custody_id = c.id)))
 $$;
 
--- H2: a later survivor load would drop a transferred output and reopen cover, so no new load is admitted while any
--- cover transfer exists (permanent; only a later reviewed migration lifts it). New survivor rows and positive stitched
--- receipts never name a key that left R2.
+-- H2, narrowed to the transferred identities (NAS owner, Dec 5: no blanket stop on future survivor loads). A later
+-- load cannot reopen a transferred clip: nas_cleanup_ke_survivor_covers drops a clip when a survivor row of ANY load
+-- names a key that left R2, survivor rows are append-only (0286), and a transfer's survivor triple is a RESTRICT FK.
+-- New survivor rows and positive stitched receipts never name a key that left R2; a negative one lapses its waiver.
 CREATE FUNCTION ke_v3_cover_fence() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- IF TG_TABLE_NAME = 'nas_cleanup_ke_survivor_loads' AND EXISTS(SELECT 1 FROM ke_v3_cover_transfers) THEN
-  RAISE EXCEPTION 'KE survivor loads are closed: a KE V3 cover transfer exists';
- END IF;
  IF TG_TABLE_NAME = 'nas_cleanup_ke_survivors' THEN -- nested: loads have no object_key
   IF ke_v3_key_left_r2(NEW.object_key) THEN
    RAISE EXCEPTION 'KE survivor % left R2 for V3 custody', NEW.object_key;
@@ -841,10 +839,8 @@ BEGIN
  END IF;
  RETURN NEW;
 END $$;
-CREATE TRIGGER ke_v3_cover_fence BEFORE INSERT ON nas_cleanup_ke_survivor_loads FOR EACH ROW EXECUTE FUNCTION ke_v3_cover_fence();
 CREATE TRIGGER ke_v3_cover_fence BEFORE INSERT ON nas_cleanup_ke_survivors FOR EACH ROW EXECUTE FUNCTION ke_v3_cover_fence();
 CREATE TRIGGER ke_v3_cover_fence BEFORE INSERT ON nas_cleanup_ke_receipts FOR EACH ROW EXECUTE FUNCTION ke_v3_cover_fence();
-ALTER TABLE nas_cleanup_ke_survivor_loads ENABLE ALWAYS TRIGGER ke_v3_cover_fence;
 ALTER TABLE nas_cleanup_ke_survivors ENABLE ALWAYS TRIGGER ke_v3_cover_fence;
 ALTER TABLE nas_cleanup_ke_receipts ENABLE ALWAYS TRIGGER ke_v3_cover_fence;
 

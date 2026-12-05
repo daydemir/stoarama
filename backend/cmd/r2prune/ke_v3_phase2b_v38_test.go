@@ -190,15 +190,23 @@ func TestKEV3Phase2bV38CoverTransferPostgres(t *testing.T) {
 	}
 	t.Run("H2", func(t *testing.T) {
 		// The whole clip is uncovered (never just the row), and no later load, survivor row or positive stitched
-		// receipt can reopen it.
+		// receipt can reopen it. Loads themselves stay open (narrowed fence): a later load covering the same clip
+		// through another output still leaves the clip uncovered.
 		p.exec("ALTER TABLE nas_cleanup_ke_receipts ENABLE ALWAYS TRIGGER ke_v3_cover_fence")
 		okKEV3(t, "cover", p.conn.QueryRow(p.ctx, `SELECT count(*) FROM nas_cleanup_ke_survivor_covers(ARRAY[$1::bigint])`, p.clipID(src.key)).Scan(&covered))
 		if covered != 0 {
 			t.Fatalf("after the transfer the clip has %d covers", covered)
 		}
-		_, err := p.conn.Exec(p.ctx, `INSERT INTO nas_cleanup_ke_survivor_loads(survivors_sha256,outputs,clips,covers) VALUES (repeat('6',64),1,1,1)`)
-		wantKEV3Err(t, "new load", err, "KE survivor loads are closed")
-		_, err = p.conn.Exec(p.ctx, `INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+		other := "joined/c/objects/" + strings.Repeat("c9", 32) + ".mp4"
+		otherOut := p.output(other, 609, 70, "2026-10-06", src.key)
+		later := p.id(`INSERT INTO nas_cleanup_ke_survivor_loads(survivors_sha256,outputs,clips,covers) VALUES (repeat('6',64),1,1,1) RETURNING id`)
+		p.exec(`INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+ VALUES ($1,$2,$3,10,repeat('c',64),repeat('a',32),$4,'ke-cover')`, later, otherOut, other, p.clipID(src.key))
+		okKEV3(t, "cover after a later load", p.conn.QueryRow(p.ctx, `SELECT count(*) FROM nas_cleanup_ke_survivor_covers(ARRAY[$1::bigint])`, p.clipID(src.key)).Scan(&covered))
+		if covered != 0 {
+			t.Fatalf("a later load reopened the transferred clip: %d covers", covered)
+		}
+		_, err := p.conn.Exec(p.ctx, `INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
  SELECT max(load_id),max(output_id),$1,10,repeat('c',64),repeat('a',32),max(clip_id)+1,'ke-cover' FROM nas_cleanup_ke_survivors`, key)
 		wantKEV3Err(t, "new survivor", err, "left R2 for V3 custody")
 		_, err = p.conn.Exec(p.ctx, `INSERT INTO nas_cleanup_ke_receipts(phase,output_id,object_key,clip_id,expected_size,expected_etag,head_status,
@@ -229,9 +237,6 @@ func TestKEV3Phase2bV38CoverTransferPostgres(t *testing.T) {
 		wantKEV3Err(t, "orphan", err, "is not the exact same-statement transfer of every cover")
 	})
 	t.Run("refusals", func(t *testing.T) {
-		// New loads are closed once a cover transfer exists (H2, above); these cases seed their own past it.
-		p.exec("ALTER TABLE nas_cleanup_ke_survivor_loads DISABLE TRIGGER ke_v3_cover_fence")
-		defer p.exec("ALTER TABLE nas_cleanup_ke_survivor_loads ENABLE ALWAYS TRIGGER ke_v3_cover_fence")
 		member := func(k string) keV3Member {
 			return keV3Member{k, 10, strings.Repeat("a", 32), 7, "2026-10-09", "2026-10-09"}
 		}
