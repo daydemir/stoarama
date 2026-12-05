@@ -343,15 +343,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		return err
 	}
 	var eligible []keV3Custody
-	rehash := append([]keV3Drop(nil), gate.Rehash...)
 	for _, m := range gate.Members {
 		if why[m.Key] == "" {
 			eligible = append(eligible, m)
-		}
-		// 2c-B (v3.8.3): a live keep-20 key leaves only on a stat-v3 read proving V3's SHA256; without one it stays in
-		// R2 (refused above) and is read again by walker v4.
-		if why[m.Key] == keV3LiveKeep20 && m.SHA256 == "" {
-			rehash = append(rehash, keV3Drop{m.Key, m.Size, "live_keep20_no_v3_sha256"})
 		}
 	}
 	custody := []string(nil)
@@ -469,7 +463,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 	}
 	files := map[string]string{"refused.tsv": refused.String(), "eligible.tsv": elig.String(),
-		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held, "rehash.tsv": keV3Rehash(rehash)}
+		"unresolved.tsv": keV3AttemptLines(unresolved), "waived.tsv": waived, "held.tsv": held, "rehash.tsv": keV3Rehash(gate.Rehash)}
 	if custody != nil {
 		files["custody-exclude.txt"] = keV3Lines(custody)
 	}
@@ -481,7 +475,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	summary := map[string]any{"gate_receipt_sha256": gate.ReceiptSHA, "manifest_sha256": gate.ManifestSHA,
 		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "stat_receipt_sha256": gate.StatReceiptSHA,
 		"stat_walk_sha256": gate.StatWalkSHA, "stat_verified_at": gate.StatVerifiedAt.Format(time.RFC3339),
-		"gate_walk_format": gate.Format, "rehash_keys": len(rehash), "ke_manifest_sha256": ke.sha,
+		"rehash_keys": len(gate.Rehash), "ke_manifest_sha256": ke.sha,
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
 		"refused": reasons, "supersede": classes.String(), "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
@@ -505,9 +499,6 @@ func keV3Unchanged(in *inputSet) error {
 	}
 	return nil
 }
-
-// keV3LiveKeep20 is ke_v3_refusals' reason for a key inside its stream's live keep-20 window (0333).
-const keV3LiveKeep20 = "live_keep20_window"
 
 // keV3Rehash is rehash.tsv: each gate member dropped from the wave (key, size, why), for the next walker v3 MD5 walk.
 func keV3Rehash(drops []keV3Drop) string {

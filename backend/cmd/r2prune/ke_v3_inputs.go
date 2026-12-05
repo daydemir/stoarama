@@ -15,24 +15,19 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// keV3WalkFormat is a receipt's walk_format (phase2b-design-v3.8-delta.md v3.8.3 §V3 freshness): a strict enum, each
-// value pinned to the one v3walk.py that writes it. Every line carries stat = [ino, size, mtime_ns, ctime_ns,
-// birthtime_s, gencount], all int64 (no device number: the volume is bound by v3_uuid).
+// keV3WalkFormat is a receipt's walk_format (phase2b-design-v3.8-delta.md v3.8.4 §V3 freshness). The one format with
+// a baseline is stat-v3, written only by walker v5: each line is [status, size, md5, key, stat, sha256], stat = [ino,
+// size, mtime_ns, ctime_ns, birthtime_s, gencount], all int64 (no device number: the volume is bound by v3_uuid), and
+// sha256 the SHA256 of the same read.
 type keV3WalkFormat string
 
 const (
-	keV3StatV2 keV3WalkFormat = "stat-v2" // walker v3 (Durham Dec 5 09:26Z): [status, size, md5, key, stat]
-	keV3StatV3 keV3WalkFormat = "stat-v3" // walker v4 (~09:47Z): [status, size, md5, key, stat, sha256], the SHA256 of the same read
+	keV3StatV3    keV3WalkFormat = "stat-v3"
+	keV3WalkerSHA                = "fdcd68e62142684b2b15d4368bef209ce9a1fc18e98558da605d15df1dd8700a" // v3walk.py walker v5
 )
 
-// keV3Walkers pins each format's walker.
-var keV3Walkers = map[keV3WalkFormat]string{
-	keV3StatV2: "e43c1c63ed3c26e3f755cb4f0cebf6930064236292017a06c07c7421f6deff1f",
-	keV3StatV3: "5631240f8610175cb0773f0c29d9360d98d8fb8436182f6ac4228ad65056965f",
-}
-
-// keV3NoBaseline are the formats older walkers wrote (none, and the 09:11Z stat-v1): their MD5 receipts vouch for no
-// tuple, so every member drops. Any other format refuses the gate.
+// keV3NoBaseline are the formats of the walkers before it (none, and the 09:11Z stat-v1): their MD5 receipts vouch for
+// no tuple and no SHA256, so every member drops. Any other format refuses the gate.
 var keV3NoBaseline = map[keV3WalkFormat]bool{"": true, "stat-v1": true}
 
 // keV3Stat is one leaf's stat tuple as walker v3 and v4 record it.
@@ -50,12 +45,11 @@ type keV3Drop struct {
 // keV3Gate is a v3verify --md5 receipt of any age (the bytes V3 held when hashed) and a v3verify stat receipt within
 // the run's age (the bytes unchanged since), each checked end to end, then judged per member: a member stays only when
 // its stat line is ok, of its size, with exactly the MD5 walk's tuple. Every other member drops to Rehash. An MD5
-// receipt of an older walker has no stat baseline, so every member drops. A stat-v3 MD5 receipt also gives each
-// member its V3 SHA256 (keV3Custody.SHA256, the 2c-B bridge's V3 side).
+// receipt of an older walker has no stat baseline, so every member drops. The MD5 walk also gives each member its V3
+// SHA256 (keV3Custody.SHA256, the 2c-B bridge's V3 side).
 type keV3Gate struct {
 	ReceiptSHA, ManifestSHA, WalkSHA, WalkerSHA string
-	Format                                      keV3WalkFormat // the MD5 receipt's
-	VerifiedAt                                  time.Time      // the MD5 walk's
+	VerifiedAt                                  time.Time // the MD5 walk's
 	StatReceiptSHA, StatWalkSHA                 string
 	StatVerifiedAt                              time.Time
 	Members                                     []keV3Custody // Key, Size, ETag, NFD; identity is not the gate's
@@ -124,24 +118,18 @@ type keV3WalkLine struct {
 	Stat                     *keV3Stat // nil only on a line that is not ok and carries no tuple
 }
 
-// parseKEV3WalkLine is one walk line of format (J8): stat-v2 exactly five elements, stat-v3 exactly six; the fifth
-// exactly six JSON integers in int64 range (never a float), or empty only on a line that is not ok; stat-v3's sixth
-// 64 lowercase hex on an ok line of an MD5 receipt and ” on every other line. Anything else is malformed.
-func parseKEV3WalkLine(line string, format keV3WalkFormat, md5 bool) (keV3WalkLine, error) {
+// parseKEV3WalkLine is one stat-v3 walk line (J8): exactly six elements, typed; the fifth exactly six JSON integers in
+// int64 range (never a float), or empty only on a line that is not ok; the sixth 64 lowercase hex on an ok line of an
+// MD5 receipt and the empty string on every other line. Anything else is malformed.
+func parseKEV3WalkLine(line string, md5 bool) (keV3WalkLine, error) {
 	var w keV3WalkLine
 	var row, stat []json.RawMessage
-	n := map[keV3WalkFormat]int{keV3StatV2: 5, keV3StatV3: 6}[format]
-	bad := fmt.Errorf("walk line is not a %s [status, size, md5, key, stat%s] row", format, map[bool]string{true: ", sha256"}[n == 6])
-	if err := json.Unmarshal([]byte(line), &row); err != nil || len(row) != n || json.Unmarshal(row[0], &w.Status) != nil ||
+	bad := errors.New("walk line is not a stat-v3 [status, size, md5, key, stat, sha256] row")
+	if err := json.Unmarshal([]byte(line), &row); err != nil || len(row) != 6 || json.Unmarshal(row[0], &w.Status) != nil ||
 		json.Unmarshal(row[1], &w.Size) != nil || json.Unmarshal(row[2], &w.MD5) != nil || json.Unmarshal(row[3], &w.NFD) != nil ||
-		json.Unmarshal(row[4], &stat) != nil || stat == nil {
+		json.Unmarshal(row[4], &stat) != nil || stat == nil || json.Unmarshal(row[5], &w.SHA256) != nil ||
+		keV3SHA256Hex.MatchString(w.SHA256) != (md5 && w.Status == "ok") || (w.SHA256 != "" && !keV3SHA256Hex.MatchString(w.SHA256)) {
 		return w, bad
-	}
-	if n == 6 {
-		if json.Unmarshal(row[5], &w.SHA256) != nil || keV3SHA256Hex.MatchString(w.SHA256) != (md5 && w.Status == "ok") ||
-			(w.SHA256 != "" && !keV3SHA256Hex.MatchString(w.SHA256)) {
-			return w, bad
-		}
 	}
 	if len(stat) == 0 && w.Status != "ok" {
 		return w, nil
@@ -159,9 +147,9 @@ func parseKEV3WalkLine(line string, format keV3WalkFormat, md5 bool) (keV3WalkLi
 }
 
 // readKEV3Gate reads the MD5 receipt in dir and the stat receipt in statDir. The MD5 receipt passes with every key
-// matched; its walk proves each manifest key's size and MD5 = ETag and, under a pinned format, its stat tuple (and in
-// stat-v3 its SHA256). The stat receipt is a pinned format's (either), no older than the MD5 walk, and whole: one
-// well-formed line per manifest key in order. Its pass flag is not required (J4): it is judged per member.
+// matched; its walk proves each manifest key's size and MD5 = ETag and, under walker v5, its stat tuple and SHA256. The
+// stat receipt is walker v5's, no older than the MD5 walk, and whole: one well-formed line per manifest key in order.
+// Its pass flag is not required (J4): it is judged per member.
 func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir string) (keV3Gate, error) {
 	var g keV3Gate
 	md, err := readKEV3ReceiptDir(read, "gate", dir)
@@ -172,12 +160,12 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 	if !r.Pass || !r.MD5 || r.Missing != 0 || r.Differ != 0 || r.Clash != 0 || r.ManifestKeys <= 0 || r.Match != r.ManifestKeys {
 		return g, errors.New("gate receipt is not a passing v3verify --md5 receipt with every key matched")
 	}
-	walker, baseline := keV3Walkers[r.WalkFormat]
+	baseline := r.WalkFormat == keV3StatV3
 	if !baseline && !keV3NoBaseline[r.WalkFormat] {
-		return g, fmt.Errorf("gate walk_format %q is not stat-v2 or stat-v3", r.WalkFormat)
+		return g, fmt.Errorf("gate walk_format %q is not stat-v3", r.WalkFormat)
 	}
-	if baseline && r.WalkerSHA != walker {
-		return g, fmt.Errorf("gate walker %s is not %s's pinned walker %s", r.WalkerSHA, r.WalkFormat, walker)
+	if baseline && r.WalkerSHA != keV3WalkerSHA {
+		return g, fmt.Errorf("gate walker %s is not the pinned walker v5 %s", r.WalkerSHA, keV3WalkerSHA)
 	}
 	seen := map[string]bool{}
 	var total int64
@@ -201,7 +189,7 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 	if baseline {
 		i := 0
 		if err := md.walk.eachLine(func(line string) error {
-			w, err := parseKEV3WalkLine(line, r.WalkFormat, true)
+			w, err := parseKEV3WalkLine(line, true)
 			if err != nil {
 				return err
 			}
@@ -226,8 +214,8 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 	if err != nil {
 		return g, err
 	}
-	if pin, ok := keV3Walkers[st.r.WalkFormat]; !ok || st.r.WalkerSHA != pin {
-		return g, errors.New("stat receipt is not a pinned walker's (walk_format stat-v2 or stat-v3 under its walker)")
+	if st.r.WalkFormat != keV3StatV3 || st.r.WalkerSHA != keV3WalkerSHA {
+		return g, errors.New("stat receipt is not walker v5's (walk_format stat-v3 under the pinned walker)")
 	}
 	if st.verifiedAt.Before(md.verifiedAt) {
 		return g, errors.New("stat receipt is older than the MD5 walk")
@@ -260,8 +248,8 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 		kept = append(kept, m)
 	}
 	g.Members = kept
-	g.ReceiptSHA, g.ManifestSHA, g.WalkSHA, g.WalkerSHA, g.Format, g.VerifiedAt = md.rec.sha, md.manifest.sha, md.walk.sha,
-		r.WalkerSHA, r.WalkFormat, md.verifiedAt
+	g.ReceiptSHA, g.ManifestSHA, g.WalkSHA, g.WalkerSHA, g.VerifiedAt = md.rec.sha, md.manifest.sha, md.walk.sha, r.WalkerSHA,
+		md.verifiedAt
 	g.StatReceiptSHA, g.StatWalkSHA, g.StatVerifiedAt = st.rec.sha, st.walk.sha, st.verifiedAt
 	return g, nil
 }
@@ -292,7 +280,7 @@ func keV3StatLines(st keV3ReceiptDir) (map[string]keV3WalkLine, error) {
 	out := make(map[string]keV3WalkLine, len(keys))
 	i := 0
 	if err := st.walk.eachLine(func(line string) error {
-		w, err := parseKEV3WalkLine(line, st.r.WalkFormat, false)
+		w, err := parseKEV3WalkLine(line, false)
 		if err != nil {
 			return err
 		}

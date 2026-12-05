@@ -35,28 +35,38 @@ func keV3WalkJSON(row ...any) string {
 	return string(b) + "\n"
 }
 
-// keV3TestWalk is the walk of format that finds every row ok at its tuple: an MD5 walk proves each row's size and
-// ETag (and in stat-v3 its SHA256, the sha256 of the key here); a stat refresh carries no digest.
-func keV3TestWalk(rows [][3]string, format keV3WalkFormat, md5 bool) string {
+// keV3MD5Line is a stat-v3 line of an MD5 walk: row plus its SHA256 (hex on an ok line, else empty); keV3StatLine is
+// one of a stat refresh (always empty).
+func keV3MD5Line(row ...any) string {
+	sha := ""
+	if row[0] == "ok" {
+		sha = sha256Hex([]byte(fmt.Sprint(row[3])))
+	}
+	return keV3WalkJSON(append(row, sha)...)
+}
+
+func keV3StatLine(row ...any) string { return keV3WalkJSON(append(row, "")...) }
+
+// keV3TestSHA stands in for a SHA256 in hand-written walk lines.
+var keV3TestSHA = strings.Repeat("d", 64)
+
+// keV3TestWalk is the walk that finds every row ok at its tuple: an MD5 walk proves each row's size, ETag and SHA256;
+// a stat refresh carries no digest.
+func keV3TestWalk(rows [][3]string, md5 bool) string {
 	var b strings.Builder
 	for _, r := range rows { // already in key order in every test
-		row := []any{"ok", json.Number(r[1]), "", norm.NFD.String(r[0]), keV3TestTuple(r[0], r[1])}
-		sha := ""
 		if md5 {
-			row[2], sha = r[2], sha256Hex([]byte(r[0]))
+			b.WriteString(keV3MD5Line("ok", json.Number(r[1]), r[2], norm.NFD.String(r[0]), keV3TestTuple(r[0], r[1])))
+		} else {
+			b.WriteString(keV3StatLine("ok", json.Number(r[1]), "", norm.NFD.String(r[0]), keV3TestTuple(r[0], r[1])))
 		}
-		if format == keV3StatV3 {
-			row = append(row, sha)
-		}
-		b.WriteString(keV3WalkJSON(row...))
 	}
 	return b.String()
 }
 
 // writeKEV3Receipt writes one v3verify receipt directory: manifest.tsv (key, size, ETag), walk.jsonl and receipt.json
-// verified at at, in format under its pinned walker. edit may change the receipt.
-func writeKEV3Receipt(t *testing.T, dir string, rows [][3]string, walk string, md5 bool, at time.Time, format keV3WalkFormat,
-	edit func(map[string]any)) {
+// verified at at, stat-v3 under walker v5. edit may change the receipt.
+func writeKEV3Receipt(t *testing.T, dir string, rows [][3]string, walk string, md5 bool, at time.Time, edit func(map[string]any)) {
 	t.Helper()
 	var manifest strings.Builder
 	var total int64
@@ -70,8 +80,8 @@ func writeKEV3Receipt(t *testing.T, dir string, rows [][3]string, walk string, m
 	}
 	receipt := map[string]any{"manifest_sha256": sha256Hex([]byte(manifest.String())), "manifest_keys": len(rows),
 		"manifest_bytes": total, "v3_uuid": keV3VolumeUUID, "mount": "/Volumes/V3", "fs_type": "hfs", "md5": md5,
-		"walk_format": format, "verified_at": at.UTC().Format(time.RFC3339), "walk_sha256": sha256Hex([]byte(walk)),
-		"walker_sha256": keV3Walkers[format], "match": len(rows), "missing": 0, "differ": 0, "clash": 0, "pass": true}
+		"walk_format": keV3StatV3, "verified_at": at.UTC().Format(time.RFC3339), "walk_sha256": sha256Hex([]byte(walk)),
+		"walker_sha256": keV3WalkerSHA, "match": len(rows), "missing": 0, "differ": 0, "clash": 0, "pass": true}
 	if edit != nil {
 		edit(receipt)
 	}
@@ -81,27 +91,27 @@ func writeKEV3Receipt(t *testing.T, dir string, rows [][3]string, walk string, m
 	}
 }
 
-// writeKEV3Gate writes a stat-v2 gate the way v3verify.py does: the --md5 receipt in dir, verified two hours ago, and
+// writeKEV3Gate writes a gate the way v3verify.py does: the --md5 receipt in dir, verified two hours ago, and
 // an equal stat refresh verified now in dir-stat (keV3StatDir). An empty walk is the passing one; edit may change the
 // MD5 receipt.
 func writeKEV3Gate(t *testing.T, dir string, rows [][3]string, walk string, edit func(map[string]any)) string {
 	t.Helper()
 	if walk == "" {
-		walk = keV3TestWalk(rows, keV3StatV2, true)
+		walk = keV3TestWalk(rows, true)
 	}
-	writeKEV3Receipt(t, dir, rows, walk, true, time.Now().Add(-2*time.Hour), keV3StatV2, edit)
+	writeKEV3Receipt(t, dir, rows, walk, true, time.Now().Add(-2*time.Hour), edit)
 	writeKEV3Stat(t, keV3StatDir(dir), rows, "", nil)
 	return dir
 }
 
-// writeKEV3Stat writes a stat-v2 refresh (v3verify.py without --md5) verified now over rows; an empty walk finds
+// writeKEV3Stat writes a stat refresh (v3verify.py without --md5) verified now over rows; an empty walk finds
 // every tuple unchanged.
 func writeKEV3Stat(t *testing.T, dir string, rows [][3]string, walk string, edit func(map[string]any)) {
 	t.Helper()
 	if walk == "" {
-		walk = keV3TestWalk(rows, keV3StatV2, false)
+		walk = keV3TestWalk(rows, false)
 	}
-	writeKEV3Receipt(t, dir, rows, walk, false, time.Now(), keV3StatV2, edit)
+	writeKEV3Receipt(t, dir, rows, walk, false, time.Now(), edit)
 }
 
 func keV3StatDir(gate string) string { return gate + "-stat" }
@@ -126,7 +136,7 @@ func TestKEV3GateProvesEveryKey(t *testing.T) {
 		t.Fatalf("passing gate refused or misread: %+v %v", g, err)
 	}
 	ta, tb := keV3TestTuple(rows[0][0], "10"), keV3TestTuple(nfc, "20")
-	first := keV3WalkJSON("ok", 10, e, "managed/k/a.mp4", ta)
+	first := keV3MD5Line("ok", 10, e, "managed/k/a.mp4", ta)
 	for name, c := range map[string]struct {
 		walk string
 		edit func(map[string]any)
@@ -137,32 +147,35 @@ func TestKEV3GateProvesEveryKey(t *testing.T) {
 		"no md5":            {edit: func(r map[string]any) { r["md5"] = false }, want: "not a passing"},
 		"a differ":          {edit: func(r map[string]any) { r["differ"] = 1 }, want: "not a passing"},
 		"cancelling counts": {edit: func(r map[string]any) { r["differ"], r["missing"] = 1, -1 }, want: "not a passing"},
-		"other walker":      {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("5", 64) }, want: "pinned walker"},
-		"v4 walker on v2":   {edit: func(r map[string]any) { r["walker_sha256"] = keV3Walkers[keV3StatV3] }, want: "pinned walker"},
-		"unknown format":    {edit: func(r map[string]any) { r["walk_format"] = "stat-v9" }, want: "is not stat-v2 or stat-v3"},
-		"other volume":      {edit: func(r map[string]any) { r["v3_uuid"] = "X" }, want: "V3 volume"},
-		"no verified_at":    {edit: func(r map[string]any) { delete(r, "verified_at") }, want: "verified_at"},
-		"manifest moved":    {edit: func(r map[string]any) { r["manifest_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
-		"bytes differ":      {edit: func(r map[string]any) { r["manifest_bytes"] = 31 }, want: "its receipt 2 and 31"},
-		"wrong md5":         {walk: first + keV3WalkJSON("ok", 20, strings.Repeat("b", 32), nfd, tb), want: "does not prove"},
-		"wrong size":        {walk: first + keV3WalkJSON("ok", 21, e, nfd, tb), want: "does not prove"},
-		"fractional size":   {walk: first + `["ok", 20.5, "` + e + `", "` + nfd + `", [1,20,3,4,5,6]]` + "\n", want: "not a stat-v2 [status"},
-		"string size":       {walk: first + keV3WalkJSON("ok", "20", e, nfd, tb), want: "not a stat-v2 [status"},
-		"four elements":     {walk: first + keV3WalkJSON("ok", 20, e, nfd), want: "not a stat-v2 [status"},
-		"extra element":     {walk: first + keV3WalkJSON("ok", 20, e, nfd, tb, "x"), want: "not a stat-v2 [status"},
-		"five ints":         {walk: first + keV3WalkJSON("ok", 20, e, nfd, tb[:5]), want: "not a stat-v2 [status"},
-		"seven ints":        {walk: first + keV3WalkJSON("ok", 20, e, nfd, append(tb[:], 7)), want: "not a stat-v2 [status"},
-		"float in tuple":    {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5.5,6]]` + "\n", want: "not a stat-v2 [status"},
-		"string in tuple":   {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,"6"]]` + "\n", want: "not a stat-v2 [status"},
-		"past int64":        {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,9223372036854775808]]` + "\n", want: "not a stat-v2 [status"},
-		"null tuple":        {walk: first + keV3WalkJSON("ok", 20, e, nfd, nil), want: "not a stat-v2 [status"},
-		"ok with no tuple":  {walk: first + keV3WalkJSON("ok", 20, e, nfd, []int{}), want: "not a stat-v2 [status"},
-		"NFC path":          {walk: first + keV3WalkJSON("ok", 20, e, nfc, tb), want: "does not prove"},
-		"refused":           {walk: first + keV3WalkJSON("alias", 20, e, nfd, tb), want: "not ok"},
-		"short walk":        {walk: first, want: "proves 1 of 2"},
-		"extra walk":        {walk: first + keV3WalkJSON("ok", 20, e, nfd, tb) + first, want: "extra"},
-		"multipart etag":    {rows: [][3]string{{"managed/k/a.mp4", "10", e + "-2"}}, want: "single-part"},
-		"zero bytes":        {rows: [][3]string{{"managed/k/a.mp4", "0", e}}, want: "positive size"},
+		"other walker":      {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("5", 64) }, want: "pinned walker v5"},
+		"walker v4": {edit: func(r map[string]any) {
+			r["walker_sha256"] = "5631240f8610175cb0773f0c29d9360d98d8fb8436182f6ac4228ad65056965f"
+		}, want: "pinned walker v5"},
+		"stat-v2":          {edit: func(r map[string]any) { r["walk_format"] = "stat-v2" }, want: "is not stat-v3"},
+		"unknown format":   {edit: func(r map[string]any) { r["walk_format"] = "stat-v9" }, want: "is not stat-v3"},
+		"other volume":     {edit: func(r map[string]any) { r["v3_uuid"] = "X" }, want: "V3 volume"},
+		"no verified_at":   {edit: func(r map[string]any) { delete(r, "verified_at") }, want: "verified_at"},
+		"manifest moved":   {edit: func(r map[string]any) { r["manifest_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
+		"bytes differ":     {edit: func(r map[string]any) { r["manifest_bytes"] = 31 }, want: "its receipt 2 and 31"},
+		"wrong md5":        {walk: first + keV3MD5Line("ok", 20, strings.Repeat("b", 32), nfd, tb), want: "does not prove"},
+		"wrong size":       {walk: first + keV3MD5Line("ok", 21, e, nfd, tb), want: "does not prove"},
+		"fractional size":  {walk: first + `["ok", 20.5, "` + e + `", "` + nfd + `", [1,20,3,4,5,6], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"string size":      {walk: first + keV3MD5Line("ok", "20", e, nfd, tb), want: "not a stat-v3 [status"},
+		"five elements":    {walk: first + keV3WalkJSON("ok", 20, e, nfd, tb), want: "not a stat-v3 [status"},
+		"extra element":    {walk: first + keV3MD5Line("ok", 20, e, nfd, tb, "x"), want: "not a stat-v3 [status"},
+		"five ints":        {walk: first + keV3MD5Line("ok", 20, e, nfd, tb[:5]), want: "not a stat-v3 [status"},
+		"seven ints":       {walk: first + keV3MD5Line("ok", 20, e, nfd, append(tb[:], 7)), want: "not a stat-v3 [status"},
+		"float in tuple":   {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5.5,6], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"string in tuple":  {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,"6"], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"past int64":       {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,9223372036854775808], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"null tuple":       {walk: first + keV3MD5Line("ok", 20, e, nfd, nil), want: "not a stat-v3 [status"},
+		"ok with no tuple": {walk: first + keV3MD5Line("ok", 20, e, nfd, []int{}), want: "not a stat-v3 [status"},
+		"NFC path":         {walk: first + keV3MD5Line("ok", 20, e, nfc, tb), want: "does not prove"},
+		"refused":          {walk: first + keV3MD5Line("alias", 20, e, nfd, tb), want: "not ok"},
+		"short walk":       {walk: first, want: "proves 1 of 2"},
+		"extra walk":       {walk: first + keV3MD5Line("ok", 20, e, nfd, tb) + first, want: "extra"},
+		"multipart etag":   {rows: [][3]string{{"managed/k/a.mp4", "10", e + "-2"}}, want: "single-part"},
+		"zero bytes":       {rows: [][3]string{{"managed/k/a.mp4", "0", e}}, want: "positive size"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := rows
@@ -176,63 +189,36 @@ func TestKEV3GateProvesEveryKey(t *testing.T) {
 	}
 }
 
-// TestKEV3GateWalkFormats is v3.8.3's strict walk_format enum: stat-v2 (walker v3) and stat-v3 (walker v4, a sixth
-// element: the SHA256 of the same read on an ok MD5 line, ” on a stat line), either for the MD5 receipt or the stat
-// refresh, each parsed by its own shape.
-func TestKEV3GateWalkFormats(t *testing.T) {
+// TestKEV3GateSHA256 is v3.8.4's line: the sixth element is the SHA256 of the same read, 64 lowercase hex on an ok
+// MD5 line and empty on a stat line; it reaches each member for the 2c-B bridge.
+func TestKEV3GateSHA256(t *testing.T) {
 	e := strings.Repeat("a", 32)
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "20", e}}
-	write := func(t *testing.T, md5F, statF keV3WalkFormat, md5Walk, statWalk string, edit func(map[string]any)) string {
-		d := t.TempDir()
-		if md5Walk == "" {
-			md5Walk = keV3TestWalk(rows, md5F, true)
-		}
-		if statWalk == "" {
-			statWalk = keV3TestWalk(rows, statF, false)
-		}
-		writeKEV3Receipt(t, d, rows, md5Walk, true, time.Now().Add(-2*time.Hour), md5F, edit)
-		writeKEV3Receipt(t, keV3StatDir(d), rows, statWalk, false, time.Now(), statF, nil)
-		return d
-	}
-	for _, c := range []struct{ md5, stat keV3WalkFormat }{{keV3StatV3, keV3StatV3}, {keV3StatV2, keV3StatV3}, {keV3StatV3, keV3StatV2}} {
-		g, err := readTestGate(write(t, c.md5, c.stat, "", "", nil))
-		wantSHA := c.md5 == keV3StatV3
-		if err != nil || len(g.Members) != 2 || g.Format != c.md5 || (g.Members[1].SHA256 == sha256Hex([]byte(rows[1][0]))) != wantSHA ||
-			(!wantSHA && g.Members[1].SHA256 != "") {
-			t.Fatalf("%s MD5 receipt with a %s refresh: %+v %v", c.md5, c.stat, g, err)
-		}
+	g, err := readTestGate(writeKEV3Gate(t, t.TempDir(), rows, "", nil))
+	if err != nil || len(g.Members) != 2 || g.Members[1].SHA256 != sha256Hex([]byte(rows[1][0])) {
+		t.Fatalf("SHA256 not carried: %+v %v", g, err)
 	}
 	tb := keV3TestTuple(rows[1][0], "20")
-	first := keV3TestWalk(rows[:1], keV3StatV3, true)
-	firstStat := keV3TestWalk(rows[:1], keV3StatV3, false)
-	sha := sha256Hex([]byte(rows[1][0]))
-	for name, c := range map[string]struct {
-		md5, stat         keV3WalkFormat
-		md5Walk, statWalk string
-		edit              func(map[string]any)
-		want              string
-	}{
-		"v3 ok line without sha": {md5: keV3StatV3, stat: keV3StatV3, md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb), want: "not a stat-v3"},
-		"v3 ok line with ''":     {md5: keV3StatV3, stat: keV3StatV3, md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, ""), want: "not a stat-v3"},
-		"v3 upper-case sha":      {md5: keV3StatV3, stat: keV3StatV3, md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, strings.ToUpper(sha)), want: "not a stat-v3"},
-		"v3 short sha":           {md5: keV3StatV3, stat: keV3StatV3, md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, sha[:63]), want: "not a stat-v3"},
-		"v3 sha not a string":    {md5: keV3StatV3, stat: keV3StatV3, md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, 7), want: "not a stat-v3"},
-		"v3 stat line with sha":  {md5: keV3StatV3, stat: keV3StatV3, statWalk: firstStat + keV3WalkJSON("ok", 20, "", rows[1][0], tb, sha), want: "not a stat-v3"},
-		"v2 line with 6":         {md5: keV3StatV2, stat: keV3StatV3, md5Walk: keV3TestWalk(rows, keV3StatV3, true), want: "not a stat-v2"},
-		"v3 line with 5":         {md5: keV3StatV3, stat: keV3StatV3, md5Walk: keV3TestWalk(rows, keV3StatV2, true), want: "not a stat-v3"},
-		"v2 refresh with 6":      {md5: keV3StatV3, stat: keV3StatV2, statWalk: keV3TestWalk(rows, keV3StatV3, false), want: "not a stat-v2"},
-		"v3 under walker v3":     {md5: keV3StatV3, stat: keV3StatV3, edit: func(r map[string]any) { r["walker_sha256"] = keV3Walkers[keV3StatV2] }, want: "pinned walker"},
+	first, firstStat := keV3TestWalk(rows[:1], true), keV3TestWalk(rows[:1], false)
+	for name, c := range map[string]struct{ md5Walk, statWalk, want string }{
+		"ok line without sha": {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb), want: "not a stat-v3"},
+		"ok line with empty":  {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, ""), want: "not a stat-v3"},
+		"upper-case sha":      {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, strings.ToUpper(keV3TestSHA)), want: "not a stat-v3"},
+		"short sha":           {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, keV3TestSHA[:63]), want: "not a stat-v3"},
+		"sha not a string":    {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, 7), want: "not a stat-v3"},
+		"refused with sha":    {md5Walk: first + keV3WalkJSON("alias", 20, e, rows[1][0], tb, keV3TestSHA), want: "not a stat-v3"},
+		"stat line with sha":  {statWalk: firstStat + keV3WalkJSON("ok", 20, "", rows[1][0], tb, keV3TestSHA), want: "not a stat-v3"},
+		"stat line of five":   {statWalk: firstStat + keV3WalkJSON("ok", 20, "", rows[1][0], tb), want: "not a stat-v3"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := readTestGate(write(t, c.md5, c.stat, c.md5Walk, c.statWalk, c.edit)); err == nil || !strings.Contains(err.Error(), c.want) {
+			d := writeKEV3Gate(t, t.TempDir(), rows, c.md5Walk, nil)
+			if c.statWalk != "" {
+				writeKEV3Stat(t, keV3StatDir(d), rows, c.statWalk, nil)
+			}
+			if _, err := readTestGate(d); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("want %q, got %v", c.want, err)
 			}
 		})
-	}
-	d := write(t, keV3StatV3, keV3StatV3, "", "", nil)
-	writeKEV3Receipt(t, keV3StatDir(d), rows, keV3TestWalk(rows, keV3StatV3, false), false, time.Now(), "stat-v9", nil)
-	if _, err := readTestGate(d); err == nil || !strings.Contains(err.Error(), "not a pinned walker's") {
-		t.Fatalf("an unknown refresh format was accepted: %v", err)
 	}
 }
 
@@ -242,7 +228,7 @@ func TestKEV3GateStatFreshness(t *testing.T) {
 	e := strings.Repeat("a", 32)
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "20", e}}
 	ta, tb := keV3TestTuple(rows[0][0], "10"), keV3TestTuple(rows[1][0], "20")
-	okA := keV3WalkJSON("ok", 10, "", rows[0][0], ta)
+	okA := keV3StatLine("ok", 10, "", rows[0][0], ta)
 	gate := func(t *testing.T, walk string, edit func(map[string]any)) (keV3Gate, error) {
 		d := writeKEV3Gate(t, t.TempDir(), rows, "", nil)
 		writeKEV3Stat(t, keV3StatDir(d), rows, walk, edit)
@@ -256,16 +242,16 @@ func TestKEV3GateStatFreshness(t *testing.T) {
 	// Each changed field drops b alone: ino, size (with its line's size), mtime, ctime, birthtime, and gencount
 	// alone (an exchangedata(2) swap keeps mtime, ctime, ino and birthtime).
 	for name, c := range map[string]struct{ line, why string }{
-		"ino":                 {keV3WalkJSON("ok", 20, "", rows[1][0], bump(0, 1)), "stat_changed"},
-		"size":                {keV3WalkJSON("ok", 21, "", rows[1][0], bump(1, 1)), "stat_size"},
-		"mtime":               {keV3WalkJSON("ok", 20, "", rows[1][0], bump(2, 1)), "stat_changed"},
-		"ctime":               {keV3WalkJSON("ok", 20, "", rows[1][0], bump(3, 1_000_000_000)), "stat_changed"},
-		"birthtime":           {keV3WalkJSON("ok", 20, "", rows[1][0], bump(4, 1)), "stat_changed"},
-		"exchangedata swap":   {keV3WalkJSON("ok", 20, "", rows[1][0], bump(5, 1)), "stat_changed"},
-		"same-second write":   {keV3WalkJSON("fresh", 20, "", rows[1][0], bump(3, 1)), "stat_fresh"},
-		"changed during read": {keV3WalkJSON("changed", 20, "", rows[1][0], bump(2, 1)), "stat_changed"},
-		"no gencount":         {keV3WalkJSON("nogen", 20, "", rows[1][0], []int{}), "stat_nogen"},
-		"missing":             {keV3WalkJSON("missing", 0, "", rows[1][0], []int{}), "stat_missing"},
+		"ino":                 {keV3StatLine("ok", 20, "", rows[1][0], bump(0, 1)), "stat_changed"},
+		"size":                {keV3StatLine("ok", 21, "", rows[1][0], bump(1, 1)), "stat_size"},
+		"mtime":               {keV3StatLine("ok", 20, "", rows[1][0], bump(2, 1)), "stat_changed"},
+		"ctime":               {keV3StatLine("ok", 20, "", rows[1][0], bump(3, 1_000_000_000)), "stat_changed"},
+		"birthtime":           {keV3StatLine("ok", 20, "", rows[1][0], bump(4, 1)), "stat_changed"},
+		"exchangedata swap":   {keV3StatLine("ok", 20, "", rows[1][0], bump(5, 1)), "stat_changed"},
+		"same-second write":   {keV3StatLine("fresh", 20, "", rows[1][0], bump(3, 1)), "stat_fresh"},
+		"changed during read": {keV3StatLine("changed", 20, "", rows[1][0], bump(2, 1)), "stat_changed"},
+		"no gencount":         {keV3StatLine("nogen", 20, "", rows[1][0], []int{}), "stat_nogen"},
+		"missing":             {keV3StatLine("missing", 0, "", rows[1][0], []int{}), "stat_missing"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g, err := gate(t, okA+c.line, nil)
@@ -296,20 +282,21 @@ func TestKEV3GateStatFreshness(t *testing.T) {
 		if i == 617 {
 			tu[5]++
 		}
-		walk.WriteString(keV3WalkJSON("ok", 10, "", r[0], tu))
+		walk.WriteString(keV3StatLine("ok", 10, "", r[0], tu))
 	}
 	d = writeKEV3Gate(t, t.TempDir(), big, "", nil)
 	writeKEV3Stat(t, keV3StatDir(d), big, walk.String(), nil)
 	if g, err := readTestGate(d); err != nil || len(g.Members) != 999 || len(g.Rehash) != 1 || g.Rehash[0].Key != big[617][0] {
 		t.Fatalf("one touched key: %d kept, %+v, %v", len(g.Members), g.Rehash, err)
 	}
-	// An old-walker MD5 receipt (stat-v1 or older: no tuple it vouches for) drops every member, never a soft pass.
+	// A pre-stat-v3 MD5 receipt (no tuple and no SHA256 it vouches for) drops every member, never a soft pass, so 2c-B
+	// never releases a live keep-20 key on it either.
 	d = t.TempDir()
 	var old string
 	for _, r := range rows {
 		old += keV3WalkJSON("ok", json.Number(r[1]), r[2], r[0])
 	}
-	writeKEV3Receipt(t, d, rows, old, true, time.Now().Add(-time.Hour), keV3StatV2, func(r map[string]any) {
+	writeKEV3Receipt(t, d, rows, old, true, time.Now().Add(-time.Hour), func(r map[string]any) {
 		delete(r, "walk_format")
 		r["walker_sha256"] = strings.Repeat("d", 64)
 	})
@@ -324,15 +311,16 @@ func TestKEV3GateStatFreshness(t *testing.T) {
 		want string
 	}{
 		"other volume":   {edit: func(r map[string]any) { r["v3_uuid"] = "X" }, want: "V3 volume"},
-		"stat-v1":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v1" }, want: "not a pinned walker's"},
-		"other walker":   {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("d", 64) }, want: "not a pinned walker's"},
+		"stat-v1":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v1" }, want: "not walker v5's"},
+		"stat-v2":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v2" }, want: "not walker v5's"},
+		"other walker":   {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("d", 64) }, want: "not walker v5's"},
 		"older than md5": {edit: func(r map[string]any) { r["verified_at"] = time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339) }, want: "older than the MD5 walk"},
 		"walk moved":     {edit: func(r map[string]any) { r["walk_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
 		"key count":      {edit: func(r map[string]any) { r["manifest_keys"] = 3 }, want: "its receipt 3"},
-		"malformed line": {walk: okA + keV3WalkJSON("ok", 20, "", rows[1][0], tb[:5]), want: "not a stat-v2 [status"},
+		"malformed line": {walk: okA + keV3StatLine("ok", 20, "", rows[1][0], tb[:5]), want: "not a stat-v3 [status"},
 		"short walk":     {walk: okA, want: "answers 1 of 2"},
-		"out of order":   {walk: keV3WalkJSON("ok", 20, "", rows[1][0], tb) + okA, want: "out of key order"},
-		"extra line":     {walk: okA + keV3WalkJSON("ok", 20, "", rows[1][0], tb) + okA, want: "extra"},
+		"out of order":   {walk: keV3StatLine("ok", 20, "", rows[1][0], tb) + okA, want: "out of key order"},
+		"extra line":     {walk: okA + keV3StatLine("ok", 20, "", rows[1][0], tb) + okA, want: "extra"},
 	} {
 		t.Run("whole "+name, func(t *testing.T) {
 			if _, err := gate(t, c.walk, c.edit); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -508,9 +496,8 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if got := mustRead(t, filepath.Join(d, "dry", "eligible.tsv")); got != "managed/k/a.mp4\t10\t"+e+"\nmanaged/k/eve.mp4\t10\t"+e+"\n" {
 		t.Fatalf("eligible list %q", got)
 	}
-	// 2c-B: the live keep-20 key on a stat-v2 receipt (no V3 SHA256) stays and goes on the re-read list.
-	if got := mustRead(t, filepath.Join(d, "dry", "rehash.tsv")); got != "managed/k/live.mp4\t10\tlive_keep20_no_v3_sha256\n" {
-		t.Fatalf("re-read list %q", got)
+	if got := mustRead(t, filepath.Join(d, "dry", "rehash.tsv")); got != "" {
+		t.Fatalf("an unchanged stat refresh dropped keys: %q", got)
 	}
 	// The apply needs the freeze row: frozen, at the current.json ETag the run read, naming the pinned generation.
 	if err := runKEV3Record(ctx, args("unfrozen", "--apply")); err == nil || !strings.Contains(err.Error(), "publication freeze unproven") {

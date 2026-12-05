@@ -20,7 +20,7 @@
 --    never updated or waived as a set), proven at commit;
 --  * V3 retire attempts in the survivor reservation history check, and transferred reservations out of NAS raw cover
 --    and raw-permit receipts;
---  * v3.8 (phase2b-design-v3.8-delta.md v3.8.3, sha256 6346fa11…4e4e): classes retired_plan_ref, ke_cover_transfer
+--  * v3.8 (phase2b-design-v3.8-delta.md v3.8.4, sha256 bd848265…ff4e): classes retired_plan_ref, ke_cover_transfer
 --    (ke_v3_cover_transfers), no_catalog_identity and multi_stream_identity (ke_v3_custody_identities), nas_terminal's
 --    retry variant, one waiver row shape, per-class rulings (v3.8's: RULING-mooney-20261205-phase2b-v38.md), and
 --    §V3 freshness: each receipt seals the stat refresh it was judged under, and a retire attempt binds its custody's

@@ -48,7 +48,7 @@ type keV3Custody struct {
 	Size              int64
 	ETag              string
 	NFD               []byte
-	SHA256            string // V3's SHA256 of the same read, from a stat-v3 MD5 walk only
+	SHA256            string // V3's SHA256 of the same read, from a stat-v3 MD5 walk; empty under an older walker
 	Stream            int64
 	FirstDay, LastDay string
 }
