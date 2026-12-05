@@ -138,13 +138,14 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	live.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
-	fresh := keV3Gate{ReceiptSHA: strings.Repeat("6", 64), VerifiedAt: time.Now()}
+	fresh := keV3Gate{ReceiptSHA: recorded, StatReceiptSHA: keV3TestStat, StatVerifiedAt: time.Now()}
 	list := strings.Repeat("7", 64)
 	var pinned string
 	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
 		t.Fatal(err)
 	}
 	keV3RegistryChain(t, fake.reg, pinned)
+	keV3Freeze(t, exec, fake.reg, pinned)
 	reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
 	if err != nil {
 		t.Fatal(err)
@@ -195,15 +196,21 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The gate must be within its age, and newer than the receipt that recorded the custody.
-	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: time.Now().Add(-25 * time.Hour)}, "run-stale", "managed/k/c.mp4")
-	wantErr("stale gate", err, "is not within")
-	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: time.Now().Add(time.Hour)}, "run-future", "managed/k/c.mp4")
-	wantErr("future gate", err, "is not within")
-	_, _, err = runWith(keV3Gate{ReceiptSHA: recorded, VerifiedAt: time.Now()}, "run-reused", "managed/k/c.mp4")
-	wantErr("record gate reused", err, "gate_not_newer_than_custody")
-	_, _, err = runWith(keV3Gate{ReceiptSHA: fresh.ReceiptSHA, VerifiedAt: recordedAt.Add(-time.Minute)}, "run-older", "managed/k/c.mp4")
-	wantErr("gate older than custody", err, "gate_not_newer_than_custody")
+	// The gate is custody's MD5 receipt with a stat receipt within its age and newer than the one custody was recorded
+	// under (J5): an MD5 receipt of any age retires once its stat refresh is newer.
+	stat := func(md5, sha string, at time.Time) keV3Gate {
+		return keV3Gate{ReceiptSHA: md5, StatReceiptSHA: sha, StatVerifiedAt: at}
+	}
+	_, _, err = runWith(stat(recorded, keV3TestStat, time.Now().Add(-25*time.Hour)), "run-stale", "managed/k/c.mp4")
+	wantErr("stale stat receipt", err, "is not within")
+	_, _, err = runWith(stat(recorded, keV3TestStat, time.Now().Add(time.Hour)), "run-future", "managed/k/c.mp4")
+	wantErr("future stat receipt", err, "is not within")
+	_, _, err = runWith(stat(strings.Repeat("6", 64), keV3TestStat, time.Now()), "run-other-md5", "managed/k/c.mp4")
+	wantErr("another MD5 receipt", err, "gate_not_custody_receipt")
+	_, _, err = runWith(stat(recorded, keV3RecordStat, time.Now()), "run-reused", "managed/k/c.mp4")
+	wantErr("record stat receipt reused", err, "gate_not_newer_than_custody")
+	_, _, err = runWith(stat(recorded, keV3TestStat, recordedAt.Add(time.Minute)), "run-older", "managed/k/c.mp4")
+	wantErr("stat receipt older than custody's", err, "gate_not_newer_than_custody")
 
 	// The exact HEAD comes before the attempt: a rewritten object, or one carrying a version id, burns no key.
 	_, _, err = run("run-0001", "managed/k/a.mp4")
@@ -231,30 +238,31 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	// A gate still fresh now but due to age out before the wire's clock runs out is refused before its attempt too.
 	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list, reg: reg}.
 		DeleteObjects(ctx, []string{"managed/k/c.mp4"})
-	wantErr("ages out on the wire", err, "refused before its attempt: gate verified")
-	// The served set is the R2 registry the run read: a public pin that is not its live generation, a pin row a
-	// writer holds, or a generation published since the read, refuses before any attempt.
+	wantErr("ages out on the wire", err, "refused before its attempt: gate stat receipt verified")
+	// The served set is the pinned registry the run read, under the frozen tuple: a registry read at another
+	// generation, current.json moved since the read, or a pin or freeze row a writer holds refuses before any attempt.
 	moved := reg
 	moved.Live = strings.Repeat("f", 32)
 	_, _, err = runReg(fresh, moved, "run-0002d", "managed/k/c.mp4")
-	wantErr("pin moved", err, "registry's current generation is "+moved.Live)
+	wantErr("pin moved", err, "the freeze names generation "+pinned)
 	fake.reg.generation(t, strings.Repeat("6", 32), pinned, 7, "joined/new.mp4")
+	fake.reg.current(strings.Repeat("6", 32))
 	_, _, err = run("run-0002f", "managed/k/c.mp4")
-	wantErr("published", err, "published since")
-	if reg, err = keV3ReadRegistry(ctx, live.s3, live.bucket); err != nil {
-		t.Fatal(err)
-	}
-	pinTx, err := peer.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pinTx.Exec(ctx, "SELECT 1 FROM gss_public_generation_pin WHERE singleton FOR UPDATE"); err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = run("run-0002e", "managed/k/c.mp4")
-	wantErr("pin busy", err, "pin is busy")
-	if err := pinTx.Rollback(ctx); err != nil {
-		t.Fatal(err)
+	wantErr("published", err, "not the "+reg.ETag+" this run read")
+	fake.reg.current(pinned)
+	for _, row := range []string{"gss_public_generation_pin WHERE singleton", "publication_freeze"} {
+		lockTx, err := peer.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lockTx.Exec(ctx, "SELECT 1 FROM "+row+" FOR UPDATE"); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = run("run-0002e", "managed/k/c.mp4")
+		wantErr(row+" busy", err, "publication freeze unproven")
+		if err := lockTx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
 		t.Fatal("a refusal after the HEADs wrote an attempt or sent a DELETE")
@@ -344,7 +352,7 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		fake.objects[key] = keV3FakeObject{size: 10, etag: etag}
 	}
 	if err := keV3Record(ctx, conn, waived, func(r *keV3Receipt) {
-		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt, r.Supersede = endpoint, strings.Repeat("4", 64), recordedAt, keV3SupersedeNASTerminal
+		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt, r.Classes = endpoint, strings.Repeat("4", 64), recordedAt, keV3Classes{keV3NASTerminal}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -352,11 +360,42 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	again.plan, again.day, again.state = 3, "2026-10-07", "retired"
 	keV3AddUnit(exec, 22, again)
 	fake.onDelete = nil
-	_, _, err = run("run-0007", "managed/k/w07.mp4")
+	second := stat(strings.Repeat("4", 64), keV3TestStat, time.Now())
+	_, _, err = runWith(second, "run-0007", "managed/k/w07.mp4")
 	wantErr("re-enrolled day", err, "refused before its attempt: day_unit")
-	deleted, failed, err = run("run-0008", "managed/k/w06.mp4")
+	deleted, failed, err = runWith(second, "run-0008", "managed/k/w06.mp4")
 	if err != nil || fmt.Sprint(deleted) != "[managed/k/w06.mp4]" || len(failed) != 0 || absent("managed/k/w06.mp4") != 1 ||
 		attempts("managed/k/w07.mp4") != 0 || fake.deletes != 4 {
 		t.Fatalf("waived key not retired: %v %v %v (deletes %d)", deleted, failed, err, fake.deletes)
 	}
+	// Phase-1/2a custody has no stat baseline: it never retires, whatever the gate.
+	exec("ALTER TABLE ke_v3_receipts DISABLE TRIGGER ke_v3_receipts_rows")
+	exec(`UPDATE ke_v3_receipts SET stat_receipt_sha256=NULL, stat_walk_sha256=NULL, stat_verified_at=NULL WHERE receipt_sha256=$1`, second.ReceiptSHA)
+	exec("ALTER TABLE ke_v3_receipts ENABLE ALWAYS TRIGGER ke_v3_receipts_rows")
+	_, _, err = runWith(second, "run-0009", "managed/k/w07.mp4")
+	wantErr("no stat baseline", err, "custody_has_no_stat_baseline")
+
+	// Review K7 (G12): the end-of-batch tripwire passes only while the freeze row, the pin and current.json are the
+	// tuple this run read; a generation, a freeze ETag or a publication that moved stops the run loudly.
+	trip := keV3Store{store: live, want: want, gate: fresh, maxAge: keV3GateMaxAge, run: "run-trip", list: list, reg: reg}
+	if err := trip.tripwire(ctx); err != nil {
+		t.Fatalf("tripwire on the unchanged tuple: %v", err)
+	}
+	for name, edit := range map[string]func(*keV3Registry){
+		"another generation": func(r *keV3Registry) { r.Live = strings.Repeat("f", 32) },
+		"another ETag":       func(r *keV3Registry) { r.ETag = strings.Repeat("e", 32) },
+	} {
+		moved := trip
+		edit(&moved.reg)
+		wantErr("tripwire: "+name, moved.tripwire(ctx), "KE V3 TRIPWIRE")
+	}
+	fake.reg.current(strings.Repeat("6", 32))
+	wantErr("tripwire: published", trip.tripwire(ctx), "KE V3 TRIPWIRE")
+	fake.reg.current(pinned)
+	if err := trip.tripwire(ctx); err != nil {
+		t.Fatalf("tripwire after current.json returned: %v", err)
+	}
+	exec(`ALTER TABLE publication_freeze DISABLE TRIGGER publication_freeze_rows`)
+	exec(`DELETE FROM publication_freeze`)
+	wantErr("tripwire: no freeze row", trip.tripwire(ctx), "KE V3 TRIPWIRE")
 }

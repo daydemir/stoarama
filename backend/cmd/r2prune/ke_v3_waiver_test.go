@@ -19,6 +19,7 @@ import (
 func TestKEV3WaiversPostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
 	keV3Fence(exec, strings.Repeat("e", 64))
+	keV3FreezePin(exec)
 	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
  clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/c.mp4',10,'2026-10-04T14:00:00Z',
  '2026-10-04T14:00:00Z','2026-10-04T14:01:00Z','S7/October/04/c.mp4')`)
@@ -44,7 +45,7 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 	c := keV3Member{"managed/k/c.mp4", 10, etag, 7, "2026-10-04", "2026-10-04"}
 	nas := keV3Member{"managed/k/nas.mp4", 10, etag, 7, "2026-10-03", "2026-10-03"}
 	eve := keV3Member{"managed/k/eve.mp4", 10, etag, 7, "2026-11-09", "2026-11-09"}
-	waive := func(r *keV3Receipt) { r.Supersede = keV3SupersedeNASTerminal }
+	waive := func(r *keV3Receipt) { r.Classes = keV3Classes{keV3NASTerminal} }
 	wantErr := func(name string, err error, want string) {
 		t.Helper()
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -94,15 +95,15 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 	wantErr("unexpected waiver", tampered("(SELECT count(*) FROM ev),", "0,", a), "differ from its sealed")
 	wantErr("wrong hash", tampered("string_agg(line, ''", "string_agg(line || 'x', ''", a), "differ from its sealed")
 	// A waiver that is not its unit's live evidence waives nothing, so the admission refuses the key.
-	wantErr("wrong kind", tampered("ev.unit_id, 1, ev.kind, ev.evidence_sha256 FROM ev",
-		"ev.unit_id, 1, 'legacy_names_terminal', ev.evidence_sha256 FROM ev", a), "may not enter V3 custody: day_unit")
-	wantErr("wrong evidence", tampered("1, ev.kind, ev.evidence_sha256 FROM ev", "1, ev.kind, repeat('0', 64) FROM ev", a),
+	wantErr("wrong kind", tampered("ev.attempt, ev.kind, ev.evidence_sha256, ke_v3_class_ruling",
+		"ev.attempt, 'legacy_names_terminal', ev.evidence_sha256, ke_v3_class_ruling", a), "may not enter V3 custody: day_unit")
+	wantErr("wrong evidence", tampered("ev.kind, ev.evidence_sha256, ke_v3_class_ruling", "ev.kind, repeat('0', 64), ke_v3_class_ruling", a),
 		"may not enter V3 custody: day_unit")
 	wantErr("swapped custody", tampered("JOIN c ON c.object_key = ev.k", "JOIN c ON c.object_key <> ev.k", a, b),
 		"may not enter V3 custody: day_unit")
 	// An extra waiver of another key's unit, beside each key's own, is refused at birth.
 	wantErr("another key's unit", tampered("JOIN c ON c.object_key = ev.k", "JOIN c ON true", a, b),
-		"is not the live nas_terminal evidence")
+		"is not live evidence of its class")
 
 	// A passing unit is waived in the record's own statement: the key enters custody and may leave.
 	ok("record a", keV3Record(ctx, conn, []keV3Member{a}, waive))
@@ -129,7 +130,7 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 		t.Fatalf("restored unit: refusal %q", why)
 	}
 	// A key attempt (and the FK locks it takes on custody) leaves the waiver waiving.
-	ok("attempt", keV3Attempts(ctx, conn, []string{a.key}, "run-waived", strings.Repeat("7", 64), strings.Repeat("6", 64)))
+	ok("attempt", keV3TestAttempts(ctx, conn, []string{a.key}, "run-waived"))
 	if why := refusal(a.key); why != "" {
 		t.Fatalf("after attempt: refusal %q", why)
 	}
@@ -139,8 +140,8 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 	if why := refusal(a.key); why != "day_unit" {
 		t.Fatalf("re-enrolled day: refusal %q", why)
 	}
-	late := `INSERT INTO ke_v3_waivers(custody_id,class,reason,source_id,attempt,kind,evidence_sha256)
- SELECT c.id,'nas_terminal','day_unit',e.unit_id,1,e.kind,e.evidence_sha256 FROM ke_v3_custody c,
+	late := `INSERT INTO ke_v3_waivers(custody_id,class,reason,source_id,attempt,kind,evidence_sha256,ruling_sha256)
+ SELECT c.id,'nas_terminal','day_unit',e.unit_id,1,e.kind,e.evidence_sha256,ke_v3_class_ruling('nas_terminal', e.kind) FROM ke_v3_custody c,
  ke_v3_nas_terminal_evidence(ARRAY[c.object_key],ARRAY[c.stream_id],ARRAY[c.first_day],ARRAY[c.last_day],ARRAY[c.size_bytes]) e
  WHERE c.object_key=$1 AND e.unit_id=$2 AND e.cause IS NULL`
 	_, err = conn.Exec(ctx, late, a.key, unit(13))
@@ -300,7 +301,7 @@ func TestKEV3WaiversPostgres(t *testing.T) {
 // statement; without the class, or for a unit that does not pass, the day-unit reason refuses.
 func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
-	keV3RecordRegistry(t, ctx, cfg, exec)
+	reg, pinned := keV3RecordRegistry(t, ctx, cfg, exec)
 	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
  clip_start_at,clip_end_at,display_path) VALUES (70,1,'e','stoarama','managed/k/c.mp4',10,'2026-10-04T14:00:00Z',
  '2026-10-04T14:00:00Z','2026-10-04T14:01:00Z','S7/October/04/c.mp4')`)
@@ -325,15 +326,16 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/c.mp4", "10", e}, {"managed/k/eve.mp4", "10", e},
 		{"managed/k/nas.mp4", "10", e}}
 	d := t.TempDir()
-	_, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`, "x/none\n")
+	_, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`)
 	report := func(out, name string) string { t.Helper(); return mustRead(t, filepath.Join(d, out, name)) }
-	// waived reads waived.tsv without its evidence hashes, which the evidence test pins.
+	// waived reads waived.tsv's nas_terminal day-unit rows as key, size, unit and kind (the evidence test pins the hashes).
 	waived := func(out string) string {
 		t.Helper()
 		var b strings.Builder
 		for _, l := range strings.SplitAfter(report(out, "waived.tsv"), "\n") {
-			if f := strings.Split(strings.TrimSuffix(l, "\n"), "\t"); len(f) == 5 && len(f[4]) == 64 {
-				fmt.Fprintf(&b, "%s\n", strings.Join(f[:4], "\t"))
+			if f := strings.Split(strings.TrimSuffix(l, "\n"), "\t"); len(f) == 8 && f[2] == "nas_terminal" && f[3] == "day_unit" &&
+				f[5] == "1" && len(f[7]) == 64 {
+				fmt.Fprintf(&b, "%s\n", strings.Join([]string{f[0], f[1], f[4], f[6]}, "\t"))
 			}
 		}
 		return b.String()
@@ -347,7 +349,7 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 		report("plain", "eligible.tsv") != "managed/k/eve.mp4\t10\t"+e+"\n" || waived("plain") != "" || report("plain", "held.tsv") != held {
 		t.Fatalf("plain record: refused %q eligible %q waived %q held %q", got, report("plain", "eligible.tsv"), waived("plain"), report("plain", "held.tsv"))
 	}
-	if err := runKEV3Record(ctx, args("bad", "--supersede", "nas")); err == nil || !strings.Contains(err.Error(), "the only class") {
+	if err := runKEV3Record(ctx, args("bad", "--supersede", "nas")); err == nil || !strings.Contains(err.Error(), "classes are") {
 		t.Fatalf("unknown class: %v", err)
 	}
 	if err := runKEV3Record(ctx, args("dry", "--supersede", "nas_terminal")); err != nil {
@@ -362,20 +364,28 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 		Keys  map[string]int   `json:"waived_keys"`
 		Bytes map[string]int64 `json:"waived_bytes"`
 	}
-	if err := json.Unmarshal([]byte(report("dry", "summary.json")), &summary); err != nil || summary.Keys["exact_partition"] != 1 ||
-		summary.Keys["legacy_names_terminal"] != 1 || summary.Bytes["legacy_names_terminal"] != 10 {
+	if err := json.Unmarshal([]byte(report("dry", "summary.json")), &summary); err != nil || summary.Keys["nas_terminal"] != 2 ||
+		summary.Bytes["nas_terminal"] != 20 {
 		t.Fatalf("summary %+v %v", summary, err)
 	}
 	var n int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("dry run recorded %d (%v)", n, err)
 	}
+	keV3Freeze(t, exec, reg, pinned)
+	evidence := sha256Hex([]byte(report("dry", "waived.tsv") + report("dry", "transfers.tsv")))
+	// Evidence that moved after the reviewed dry run, with the same keys, classes and counts, refuses before any write.
+	err = runKEV3Record(ctx, args("stale", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256",
+		sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", sha256Hex([]byte(report("dry", "waived.tsv")+"x"))))
+	if err == nil || !strings.Contains(err.Error(), "is not the reviewed "+sha256Hex([]byte(report("dry", "waived.tsv")+"x"))) {
+		t.Fatalf("stale evidence: %v", err)
+	}
 	// Evidence that moves under the record locks, while every key stays eligible, refuses the whole record.
 	keV3RecordLockedTest = func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE nas_cleanup_day_units SET permit_token_sha256=repeat('8',64) WHERE ordinal=12`)
 		return err
 	}
-	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply"))
+	err = runKEV3Record(ctx, args("moved", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence))
 	keV3RecordLockedTest = nil
 	if err == nil || !strings.Contains(err.Error(), "waiver evidence moved under the record locks") {
 		t.Fatalf("moved evidence: %v", err)
@@ -383,7 +393,24 @@ func TestKEV3RecordSupersedePostgres(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("moved evidence recorded %d (%v)", n, err)
 	}
-	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply")); err != nil {
+	// The statement re-judges the candidates: a waiver it commits with other evidence than the reviewed waived.tsv, at
+	// the same keys, classes and count, refuses before commit (review5-codex 3).
+	keV3RecordInsertedTest = func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `ALTER TABLE ke_v3_waivers DISABLE TRIGGER ke_v3_waivers_rows;
+ UPDATE ke_v3_waivers SET evidence_sha256 = repeat('0', 64) WHERE id = (SELECT max(id) FROM ke_v3_waivers);
+ ALTER TABLE ke_v3_waivers ENABLE ALWAYS TRIGGER ke_v3_waivers_rows`)
+		return err
+	}
+	err = runKEV3Record(ctx, args("swapped", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256",
+		sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence))
+	keV3RecordInsertedTest = nil
+	if err == nil || !strings.Contains(err.Error(), "committed waivers are not the reviewed waived.tsv") {
+		t.Fatalf("other committed evidence: %v", err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_custody`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("other committed evidence recorded %d (%v)", n, err)
+	}
+	if err := runKEV3Record(ctx, args("apply", "--supersede", "nas_terminal", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(report("dry", "eligible.tsv"))), "--expect-evidence-sha256", evidence)); err != nil {
 		t.Fatal(err)
 	}
 	var sealed struct {

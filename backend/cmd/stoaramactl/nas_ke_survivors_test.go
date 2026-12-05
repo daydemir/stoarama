@@ -1,8 +1,8 @@
 package main
 
 import (
-	"context"
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -369,12 +369,12 @@ func TestNASBest14DaysDigestIsMandatory(t *testing.T) {
 	}
 	digest := nasBest14SHA(raw)
 	for name, expected := range map[string]string{
-		"absent":         "",
-		"short":          "abc",
-		"uppercase":      strings.ToUpper(digest),
-		"non-hex":        strings.Repeat("z", 64),
-		"mismatched":     strings.Repeat("0", 64),
-		"one hex short":  digest[:63],
+		"absent":        "",
+		"short":         "abc",
+		"uppercase":     strings.ToUpper(digest),
+		"non-hex":       strings.Repeat("z", 64),
+		"mismatched":    strings.Repeat("0", 64),
+		"one hex short": digest[:63],
 	} {
 		if _, err := loadNASBest14Days(ctx, cfg, path, expected, ""); err == nil {
 			t.Errorf("%s digest was accepted", name)
@@ -466,11 +466,11 @@ func TestNASKEsurvivorsLoaderAcceptsAFullCoverAndRecordsLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, digest := range map[string]string{
-		"absent":       "",
-		"short":        "abc",
-		"uppercase":    strings.ToUpper(keFileSHA(t, path)),
-		"non-hex":      strings.Repeat("z", 64),
-		"mismatched":   strings.Repeat("0", 64),
+		"absent":        "",
+		"short":         "abc",
+		"uppercase":     strings.ToUpper(keFileSHA(t, path)),
+		"non-hex":       strings.Repeat("z", 64),
+		"mismatched":    strings.Repeat("0", 64),
 		"one hex short": keFileSHA(t, path)[:63],
 	} {
 		if _, err := loadNASKESurvivors(ctx, cfg, path, digest); err == nil {
@@ -658,9 +658,9 @@ func TestNASBest14DaysParsesTheLedger(t *testing.T) {
 		t.Fatalf("days: %+v %v", days, err)
 	}
 	for name, body := range map[string]string{
-		"empty":            "",
-		"header only":      header,
-		"no date column":   "recording_id\tstream_id\n30\t3\n",
+		"empty":             "",
+		"header only":       header,
+		"no date column":    "recording_id\tstream_id\n30\t3\n",
 		"short recording":   header + "30\t3\t2026-09-01\tRRRRRRRRRRRR\n",
 		"bad date":          header + strings.ReplaceAll(good.String(), "2026-09-01", "2026-9-1"),
 		"repeated day":      header + strings.ReplaceAll(good.String(), "2026-09-02", "2026-09-01"),

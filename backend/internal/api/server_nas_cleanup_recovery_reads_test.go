@@ -88,6 +88,41 @@ func TestNASCleanupRecoveryReadHeldPersistsExactDryRunReceipt(t *testing.T) {
 	}
 }
 
+// A reservation whose custody moved to V3 (0337: a survivor transfer, or its key's V3 retire attempt) is no longer R2
+// recovery proof: the exact items fall back to name and size, and nothing is read in full.
+func TestNASCleanupRecoveryReadSkipsReservationThatLeftForV3(t *testing.T) {
+	f := newCleanupFixture(t, 24)
+	f.useClientVersion(nasFastCopyClientVersion)
+	_, manifest, _ := f.admit("held-left-v3", syntheticFiles(100, 2, 2))
+	tasks := f.leaseV2(2, 0, 0, "")
+	if len(tasks) != 2 {
+		t.Fatalf("dry-run leases %d", len(tasks))
+	}
+	for i, task := range tasks {
+		if _, err := f.pool.Exec(f.ctx, `INSERT INTO storage_survivor_reservations(id,store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,etag,manifest_sha256)
+		  SELECT id,'r2',bucket,$1,object_key,'raw',id,size_bytes,sha256,trim(both '"' from etag),$2 FROM recording_clips WHERE id=$3`,
+			f.s.r2.EndpointSHA256(), manifest, task.Item.SourceID); err != nil {
+			t.Fatal(err)
+		}
+		moved := `INSERT INTO ke_v3_survivor_transfers(predecessor_id) VALUES ($1)`
+		if i == 1 {
+			moved = `INSERT INTO ke_v3_left_r2(object_key) SELECT object_key FROM recording_clips WHERE id=$1`
+		}
+		if _, err := f.pool.Exec(f.ctx, moved, task.Item.SourceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := f.bucket.counts()
+	for _, result := range f.observe(tasks, nil) {
+		if result.Delete || result.Recovery != cleanupRecoveryNameSizeMatched {
+			t.Fatalf("dry-run result %+v, want %s", result, cleanupRecoveryNameSizeMatched)
+		}
+	}
+	if after, _ := f.bucket.counts(); after != before {
+		t.Fatalf("a reservation that left for V3 was read in full: %d reads", after-before)
+	}
+}
+
 func TestNASCleanupRecoveryReadHeldRejectsReplacementAfterFullGET(t *testing.T) {
 	var bucket *fakeCleanupBucket
 	var itemSize int64

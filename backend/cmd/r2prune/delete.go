@@ -84,7 +84,7 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 		return nil, nil, errors.New("direct R2 delete requires live survivor admission")
 	}
 	var out *s3.DeleteObjectsOutput
-	err := s.wireGuard(ctx, s.bucket, keys, func(wireCtx context.Context) error {
+	err := s.wireGuard(ctx, s.bucket, keys, s.refs, func(wireCtx context.Context) error {
 		// A multipart upload is a writer the fence cannot see; it could
 		// complete onto a key after this DELETE.
 		if err := r2.RequireNoMultipartUploads(wireCtx, s.s3, s.bucket); err != nil {
@@ -709,6 +709,18 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 			return abortBatch(rows, outcomeSkippedSurvivor, "release_invalid:"+err.Error(), record)
 		}
 	}
+	// (b0) No R2 survivor or cover this batch rests on may have a KE V3 retire
+	// attempt: its object may already be gone. The guarded wire checks the same
+	// refs again under 1187 and each ref's key lock, through the DELETE.
+	// (A test double stands in for R2 and the wire together, so only the live
+	// store checks.)
+	if s, ok := st.(store); ok {
+		s.refs = kDeleterRefs(r, adm, rows)
+		if retired, err := keV3RetiredRef(ctx, s.refs); err != nil || retired != "" {
+			return abortBatch(rows, outcomeSkippedSurvivor, fmt.Sprintf("survivor_or_cover_v3_retired:%s:%v", retired, err), record)
+		}
+		st = s
+	}
 	// (b) Every distinct R2 survivor must HEAD back exactly as kept.
 	proven := map[string]bool{}
 	// headETag records what each survivor actually is now, for the same-bytes
@@ -840,6 +852,22 @@ func deleteBatchOnce(ctx context.Context, st objectStore, r *rules, adm *admissi
 		result = append(result, ledgerRow{Key: k, Size: size, Outcome: outcomeFailed, Detail: "absent from DeleteObjects response"})
 	}
 	return record(result)
+}
+
+// kDeleterRefs is every actual R2 survivor and best-14 cover key a batch rests on, sorted and distinct.
+func kDeleterRefs(r *rules, adm *admission, rows []manifestRow) []string {
+	set := map[string]bool{}
+	for _, row := range rows {
+		if row.Survivor != nil && row.Survivor.Store == "r2" {
+			set[row.Survivor.Key] = true
+		}
+		if r.NASBasis == basisInventory {
+			for _, k := range adm.best14ServedCovers(object{Key: row.Key, Size: row.Size}, r.Best14Coverage[row.Key]) {
+				set[k.Key] = true
+			}
+		}
+	}
+	return sortedKeys(set)
 }
 
 // checkBest14Covers proves a best-14 candidate's covering output before the

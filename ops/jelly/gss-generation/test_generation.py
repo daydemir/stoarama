@@ -98,6 +98,9 @@ class MockStore:
         self.outstanding = None
         self.delay_pin = False
         self.outstanding_pin = None
+        # 0337's freeze row as FREEZE_SQL reads it: one row, frozen=false.
+        self.freeze_row = '1\tt'
+        self.frozen = None
 
     def state(self):
         return gss.registry(self.objects[gss.CURRENT])['generation'], self.pin
@@ -109,7 +112,7 @@ class MockStore:
         self.pin = gen
 
     def etag(self, key):
-        return '"' + hashlib.sha256(self.objects[key]).hexdigest() + '"'
+        return '"' + hashlib.md5(self.objects[key]).hexdigest() + '"'
 
     def s3(self, command, *args, check=True, single_attempt=False):
         def arg(flag):
@@ -138,7 +141,8 @@ class MockStore:
         else:
             raise AssertionError(command)
         blob = self.objects.get(key) or self.metadata[key]
-        return subprocess.CompletedProcess([], 0, json.dumps({'ETag': '"' + hashlib.sha256(blob).hexdigest() + '"'}), '')
+        return subprocess.CompletedProcess([], 0, json.dumps({'ETag': '"' + hashlib.md5(blob).hexdigest() + '"',
+                                                              'ContentLength': len(blob)}), '')
 
     def held(self):
         """Every object the fixture's registry lists is treated as already held,
@@ -154,6 +158,20 @@ class MockStore:
         self.objects[key] = payload
 
     def pg(self, sql, write=False):
+        if not write and sql == gss.FREEZE_SQL:
+            if self.freeze_row is None:
+                raise SystemExit('psql failed: relation "publication_freeze" does not exist')
+            return self.freeze_row
+        freeze = re.fullmatch(r"BEGIN; UPDATE publication_freeze SET frozen=true, frozen_at=clock_timestamp\(\), "
+                              r"current_etag='([a-f0-9]{32})', generation='([a-f0-9]{32})' WHERE singleton AND NOT frozen "
+                              r"AND \(SELECT generation FROM gss_public_generation_pin WHERE singleton FOR SHARE\)='([a-f0-9]{32})' "
+                              r"RETURNING generation, current_etag; COMMIT;", sql)
+        if write and freeze:
+            etag, gen, pinned = freeze.groups()
+            if self.freeze_row != '1\tt' or pinned != self.pin or gen != self.pin:
+                return ''
+            self.freeze_row, self.frozen = '1\tf', (gen, etag)
+            return '%s\t%s' % (gen, etag)
         if not write and sql.startswith('SELECT object_key FROM delivery_keep_holds'):
             return ''  # nothing held yet: every hold row must be inserted
         if not write and sql.startswith('SELECT object_key,etag,size_bytes FROM delivery_keep_holds'):
@@ -901,6 +919,162 @@ class StageTests(unittest.TestCase):
         (self.home / 'gen' / gss.LEDGER).write_bytes(self.store.ledger)
         self.stage(self.store.ledger_sha)
         self.assertEqual(self.writes, [])
+
+
+
+class FreezeTests(unittest.TestCase):
+    """0337's publication freeze from the publisher's side: stage, swap and rollback refuse unless the one freeze row
+    reads frozen=false (missing, duplicated or unreadable is frozen), and `freeze` sets it only after its proofs."""
+
+    SUNNY, JELLY = 'gui/501/com.example.gss-republish', 'gui/502/com.example.served-autoqueue'
+
+    def setUp(self):
+        self.store = MockStore()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(patch.stopall)
+        self.home = Path(directory.name)
+        self.writes = []
+
+        def s3(command, *args, **kwargs):
+            if command in ('put-object', 'copy-object'):
+                self.writes.append(command)
+            return self.store.s3(command, *args, **kwargs)
+        patch.multiple(gss, s3=s3, pg=self.store.pg, ctl=self.store.ctl, B='fake-bucket', H=directory.name,
+                       initialize_clients=lambda: None).start()
+        self.ledger_path = str(self.home / 'best14-days.tsv')
+        Path(self.ledger_path).write_bytes(self.store.ledger)
+        self.loaded, self.disabled, self.pids = set(), {self.SUNNY, self.JELLY}, {}
+        self.commands = []
+        patch.object(gss.subprocess, 'run', self.fake_run).start()
+        self.output = io.StringIO()
+        for redirect in (contextlib.redirect_stdout, contextlib.redirect_stderr):
+            context = redirect(self.output)
+            context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+
+    def fake_run(self, argv, **kwargs):
+        """launchctl (locally or over ssh) and pgrep, as the feeders and processes the test sets."""
+        self.commands.append(argv)
+        if argv[0] == 'ssh':
+            argv = argv[4:]
+        if argv[0] == 'pgrep':
+            pids = self.pids.get(argv[-1], [])
+            return subprocess.CompletedProcess(argv, 0 if pids else 1, ''.join('%d\n' % p for p in pids), '')
+        assert argv[0] == 'launchctl', argv
+        if argv[1] == 'print':
+            return subprocess.CompletedProcess(argv, 0 if argv[2] in self.loaded else 113, '', '')
+        domain = argv[2]
+        lines = ''.join('\t"%s" => disabled\n' % s.rsplit('/', 1)[1] for s in self.disabled if s.startswith(domain + '/'))
+        return subprocess.CompletedProcess(argv, 0, 'disabled services = {\n%s}\n' % lines, '')
+
+    def stage_ok(self):
+        Path(gss.last_stage_path()).write_text(json.dumps({'directory': 'gen', 'generation': CANDIDATE, 'outcome': 'ok'}))
+
+    def freeze(self, *extra):
+        return gss.main(['freeze', '--sunny-host', 'sunny', '--sunny-feeder', self.SUNNY, '--jelly-feeder', self.JELLY, *extra])
+
+    def publish(self):
+        return (gss.main(['swap', ATTEMPT, PARENT, CANDIDATE, '--ledger', self.ledger_path, '--ledger-sha256', self.store.ledger_sha]),
+                gss.main(['rollback', ATTEMPT, CANDIDATE, PARENT]),
+                gss.main(['stage', 'gen', '--ledger-sha256', self.store.ledger_sha]))
+
+    def test_frozen_missing_duplicated_or_unreadable_refuses_every_publish(self):
+        for row in ('1\tf', '0\t', '2\tt', '1\t', None):
+            self.store.freeze_row = row
+            self.assertEqual(self.publish(), (gss.FROZEN,) * 3, row)
+            self.assertEqual(self.store.state(), (PARENT, PARENT))
+            self.assertEqual(self.writes, [])
+            self.assertFalse((self.home / 'generation-attempts').exists())
+
+    def test_unfrozen_row_admits_a_swap(self):
+        self.assertEqual(gss.main(['swap', ATTEMPT, PARENT, CANDIDATE, '--ledger', self.ledger_path,
+                                   '--ledger-sha256', self.store.ledger_sha]), 0)
+        self.assertEqual(self.store.state(), (CANDIDATE, CANDIDATE))
+
+    def test_freeze_sets_the_row_after_its_proofs(self):
+        self.stage_ok()
+        self.assertEqual(self.freeze(), 0)
+        etag = hashlib.md5(self.store.objects[gss.CURRENT]).hexdigest()
+        self.assertEqual(self.store.frozen, (PARENT, etag))
+        proof = json.loads((self.home / 'publication-freeze.json').read_text())
+        self.assertEqual((proof['generation'], proof['current_etag'], proof['last_stage']['proof']), (PARENT, etag, 'recorded'))
+        self.assertEqual([f['service'] for f in proof['feeders']], [self.SUNNY, self.JELLY])
+        self.assertEqual(proof['writers']['gss_gen.py_sha256'], hashlib.sha256((HERE / 'gss_gen.py').read_bytes()).hexdigest())
+        self.assertIn(['ssh', '-o', 'BatchMode=yes', 'sunny', 'launchctl', 'print', self.SUNNY], self.commands)
+        self.assertEqual(self.publish(), (gss.FROZEN,) * 3)
+        self.assertRaisesRegex(RuntimeError, 'was not set', self.freeze)
+
+    def test_freeze_refuses_without_each_proof(self):
+        def refused(pattern, *extra):
+            with self.assertRaisesRegex(RuntimeError, pattern):
+                self.freeze(*extra)
+            self.assertIsNone(self.store.frozen)
+        refused('last stage outcome is unknown')
+        Path(gss.last_stage_path()).write_text(json.dumps({'directory': 'gen', 'generation': CANDIDATE, 'outcome': 'running'}))
+        refused('last stage outcome is unknown')
+        refused('not the directory the last stage recorded', '--last-stage', 'other')
+        self.stage_ok()
+        self.pids = {'aws': [4242]}
+        refused('aws processes are running')
+        self.pids = {r'gss_gen\.py': [4243]}
+        refused('aws processes are running')
+        self.pids = {}
+        self.loaded = {self.JELLY}
+        refused('feeder .*served-autoqueue is not booted out')
+        self.loaded, self.disabled = set(), {self.JELLY}
+        refused('feeder .*gss-republish is not booted out')
+        self.disabled = {self.SUNNY, self.JELLY}
+        self.store.objects[gss.CURRENT] = body(PARENT, OTHER)
+        refused('not the staged registry of the pinned generation')
+
+    def test_freeze_proves_a_running_stage_by_listing(self):
+        (self.home / 'gen').mkdir()
+        reg, assets = registry(CANDIDATE, PARENT)
+        (self.home / 'gen/registry.json.gz').write_bytes(reg)
+        key, blob = next(iter(assets.items()))
+        (self.home / 'gen/uploads.tsv').write_text('key\tlocal_path\tsha256\tsize_bytes\tcontent_type\tetag\n'
+                                                  '%s\tx\t%s\t%d\tapplication/gzip\t%s\n'
+                                                  % (key, hashlib.sha256(blob).hexdigest(), len(blob), hashlib.md5(blob).hexdigest()))
+        Path(gss.last_stage_path()).write_text(json.dumps({'directory': 'gen', 'generation': CANDIDATE, 'outcome': 'running'}))
+        self.assertEqual(self.freeze('--last-stage', 'gen'), 0)
+        self.assertEqual(json.loads((self.home / 'publication-freeze.json').read_text())['last_stage']['proof'], 'listed')
+
+    def test_freeze_listing_mismatch_refuses(self):
+        (self.home / 'gen').mkdir()
+        reg, _ = registry(CANDIDATE, PARENT)
+        (self.home / 'gen/registry.json.gz').write_bytes(reg)
+        (self.home / 'gen/uploads.tsv').write_text('key\tlocal_path\tsha256\tsize_bytes\tcontent_type\tetag\n'
+                                                  'assets/missing\tx\t%s\t1\tapplication/gzip\t%s\n' % ('0' * 64, '0' * 32))
+        with self.assertRaisesRegex(RuntimeError, 'not listed as expected'):
+            self.freeze('--last-stage', 'gen')
+        self.assertIsNone(self.store.frozen)
+
+    def test_freeze_refuses_a_pending_write_and_there_is_no_unfreeze(self):
+        self.stage_ok()
+        gss.write_durable_json(self.home / 'generation-transition.json',
+                               {'attempt': ATTEMPT, 'parent': PARENT, 'candidate': CANDIDATE, 'pending': 'current'})
+        self.assertEqual(self.freeze(), 8)
+        self.assertIsNone(self.store.frozen)
+        for argv in (['unfreeze'], ['freeze'], ['freeze', '--sunny-host', 'sunny', '--sunny-feeder', self.SUNNY],
+                     ['verify', PARENT, '--last-stage', 'gen']):
+            with self.assertRaises(SystemExit):
+                gss.main(argv)
+
+    def test_stage_records_its_outcome(self):
+        (self.home / 'gen').mkdir()
+        reg, assets = registry(CANDIDATE, PARENT)
+        (self.home / 'gen/registry.json.gz').write_bytes(reg)
+        (self.home / 'gen' / gss.LEDGER).write_bytes(self.store.ledger)
+        (self.home / 'gen/uploads.tsv').write_text('key\tlocal_path\tsha256\tsize_bytes\tcontent_type\tetag\n')
+        (self.home / 'gen/holds.tsv').write_text('bucket\tobject_key\tetag\tsize_bytes\trecording_id\tkind\tsha256\trelative_path\n')
+        for key, blob in assets.items():
+            path = self.home / 'gen/objects' / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        self.assertEqual(gss.main(['stage', 'gen', '--ledger-sha256', self.store.ledger_sha]), 0)
+        self.assertEqual(json.loads(gss.last_stage_path().read_text()),
+                         {'directory': 'gen', 'generation': CANDIDATE, 'outcome': 'ok'})
 
 
 if __name__ == '__main__':

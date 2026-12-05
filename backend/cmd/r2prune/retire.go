@@ -7,7 +7,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -34,11 +36,20 @@ import (
 // every --allowed-prefix means the reviewed list is wrong, not that one key
 // should be skipped. A key the fresh listing no longer shows at its listed size
 // is the only per-key skip.
+//
+// --basis v3-custody (phase2b-design-v3.7) drops --served, --refuse-keys and
+// --roster-release: the one served set is the pinned generation's registry,
+// read under the publication freeze. It retires its whole reviewed list or
+// nothing: a key that is pinned, re-hashed, or not in the fresh listing at its
+// size refuses the run, and --limit is refused. A batch with any failed member
+// ends the run.
+// Its K rows refuse unless their source's rule supersedes them (keV3KHeld), and
+// its DB holds pass over exactly the (set, key) pairs a live class releases.
 type retireBasis string
 
 // basisOutsideKeep is the owner's Dec 4 rule above. basisV3Custody retires keep-everything objects that Durham's V3
 // holds byte-exactly (lead ruling, Dec 4: "Copy everything to V3 regardless of phase; phases only gate deletes"):
-// --list is a fresh v3verify --md5 gate's manifest.tsv, and every batch goes through keV3Store's wire.
+// --list is a subset of the custody's v3verify --md5 gate manifest, and every batch goes through keV3Store's wire.
 const (
 	basisOutsideKeep retireBasis = "outside-keep"
 	basisV3Custody   retireBasis = "v3-custody"
@@ -82,35 +93,45 @@ func runRetire(ctx context.Context, args []string) error {
 	protectPath := fs.String("db-protect", "", "protect.sql export (DB holds, owner prefixes, repair scope)")
 	ledgerPath := fs.String("ledger", "", "new ledger JSONL path")
 	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
-	gateDir := fs.String("gate", "", "v3-custody: fresh v3verify --md5 receipt directory whose manifest.tsv is --list")
+	gateDir := fs.String("gate", "", "v3-custody: the custody's v3verify --md5 receipt directory; --list is a subset of its manifest.tsv")
+	statDir := fs.String("stat-gate", "", "v3-custody: fresh v3verify stat receipt directory, newer than the custody's")
 	runID := fs.String("run-id", "", "v3-custody: this run's attempt id")
-	walker := fs.String("walker-sha256", "", "v3-custody: reviewed SHA-256 of v3walk.py")
 	root := fs.String("copier-root", "", "v3-custody: directory holding every v3copy ledger (ledger-*)")
 	maxAge := fs.Duration("gate-max-age", 0, "v3-custody: the reviewed oldest gate this run accepts (at most "+keV3GateMaxAge.String()+")")
 	var keepPaths, refusePaths, allowed multiFlag
-	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused")
-	fs.Var(&refusePaths, "refuse-keys", "live delivery roster (repeatable); refused unless released")
+	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); every key in it is refused (v3-custody: unless its source's rule supersedes it)")
+	fs.Var(&refusePaths, "refuse-keys", "outside-keep: live delivery roster (repeatable); refused unless released")
 	fs.Var(&allowed, "allowed-prefix", "prefix this run may delete under (repeatable)")
 	fs.Parse(args)
 	basis, err := parseRetireBasis(*basisFlag)
 	if err != nil {
 		return err
 	}
-	if *listPath == "" || *expected == "" || *freshPath == "" || *servedPath == "" || *releasePath == "" ||
-		*protectPath == "" || *ledgerPath == "" || len(keepPaths) == 0 || len(refusePaths) == 0 || len(allowed) == 0 {
-		return errors.New("--list, --expected-sha256, --fresh-listing, --served, --roster-release, --db-protect, --ledger, --keep, --refuse-keys and --allowed-prefix are required")
+	if *listPath == "" || *expected == "" || *freshPath == "" || *protectPath == "" || *ledgerPath == "" ||
+		len(keepPaths) == 0 || len(allowed) == 0 {
+		return errors.New("--list, --expected-sha256, --fresh-listing, --db-protect, --ledger, --keep and --allowed-prefix are required")
+	}
+	rosterFlags := *servedPath != "" || *releasePath != "" || len(refusePaths) != 0
+	if basis == basisV3Custody && rosterFlags {
+		return errors.New("--served, --refuse-keys and --roster-release are dropped for --basis v3-custody: the served set is the pinned generation's registry")
+	}
+	if basis != basisV3Custody && (*servedPath == "" || *releasePath == "" || len(refusePaths) == 0) {
+		return errors.New("--served, --refuse-keys and --roster-release are required with --basis outside-keep")
 	}
 	if *limit < 0 {
 		return errors.New("--limit cannot be negative")
 	}
+	if basis == basisV3Custody && *limit != 0 {
+		return errors.New("--limit is refused for --basis v3-custody: it retires its whole reviewed list or nothing")
+	}
 	v3Flags := 0
-	for _, set := range []bool{*gateDir != "", *runID != "", *walker != "", *root != "", *maxAge != 0} {
+	for _, set := range []bool{*gateDir != "", *statDir != "", *runID != "", *root != "", *maxAge != 0} {
 		if set {
 			v3Flags++
 		}
 	}
 	if (basis == basisV3Custody && v3Flags != 5) || (basis != basisV3Custody && v3Flags != 0) {
-		return errors.New("--gate, --run-id, --walker-sha256, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
+		return errors.New("--gate, --stat-gate, --run-id, --copier-root and --gate-max-age are required with --basis v3-custody, and only with it")
 	}
 	if err := keV3MaxAge(*maxAge); basis == basisV3Custody && err != nil {
 		return err
@@ -119,7 +140,8 @@ func runRetire(ctx context.Context, args []string) error {
 		return fmt.Errorf("--run-id %q: want 8-128 of [A-Za-z0-9._:-]", *runID)
 	}
 	in := newInputSet()
-	pins := map[string]string{}
+	pins := map[string]string{}     // every input file, re-hashed before each batch
+	evidence := map[string]string{} // the live registry the run was judged against: ledger header only, not a file
 	read := func(name, path string) (sourceFile, error) {
 		f, err := in.file(path)
 		if err == nil {
@@ -135,16 +157,26 @@ func runRetire(ctx context.Context, args []string) error {
 		return fmt.Errorf("--list SHA-256 %s is not the reviewed %s", list.sha, *expected)
 	}
 	var gate keV3Gate
-	var rows []retireRow
+	rows, err := parseRetireList(list)
+	if err != nil {
+		return err
+	}
 	if basis == basisV3Custody {
-		if gate, err = readKEV3Gate(read, *gateDir, *walker); err != nil {
+		if gate, err = readKEV3Gate(read, *gateDir, *statDir); err != nil {
 			return err
-		}
-		if list.sha != gate.ManifestSHA {
-			return errors.New("--list is not the gate's manifest.tsv")
 		}
 		if err := keV3Fresh(gate, *maxAge); err != nil {
 			return err
+		}
+		var rehash []keV3Drop
+		if rows, rehash, err = keV3GateRows(gate, rows); err != nil {
+			return err
+		}
+		if err := os.WriteFile(*ledgerPath+".rehash.tsv", []byte(keV3Rehash(rehash)), 0o644); err != nil {
+			return err
+		}
+		if len(rehash) > 0 {
+			return fmt.Errorf("%d --list keys dropped to the re-hash list: a v3-custody run retires its whole list or nothing", len(rehash))
 		}
 		busy, err := keV3Copying(*root)
 		if err != nil {
@@ -153,12 +185,169 @@ func runRetire(ctx context.Context, args []string) error {
 		if err := keV3NotCopying(gate.Members, busy); err != nil {
 			return err
 		}
-		for _, m := range gate.Members {
-			rows = append(rows, retireRow{m.Key, m.Size})
-		}
-	} else if rows, err = parseRetireList(list); err != nil {
+	}
+	protect, err := read("db_protect", *protectPath)
+	if err != nil {
 		return err
 	}
+	r := &rules{Keys: map[string]keyRule{}}
+	if err := r.loadDBProtect(protect); err != nil {
+		return err
+	}
+	var kRows map[string][]keV3KRow
+	holds := map[string][]string{}
+	if basis == basisV3Custody {
+		if kRows, err = keV3KRows(read, keepPaths); err != nil {
+			return err
+		}
+		if err := protect.eachTSV(2, func(c []string) error {
+			if retireKeyHolds[c[0]] || c[0] == "page_link" {
+				holds[c[1]] = append(holds[c[1]], c[0])
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	} else if err := retireOutsideKeep(read, rows, keepPaths, refusePaths, *servedPath, *releasePath, allowed, protect, r); err != nil {
+		return err
+	}
+	fresh, err := read("fresh_listing", *freshPath)
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, row := range rows {
+		want[row.Key] = true
+	}
+	live := map[string]int64{}
+	if err := eachSnapshot(fresh.data, func(o object) error {
+		if want[o.Key] {
+			live[o.Key] = o.Size
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	st, err := newObjectStore(r.repairProof)
+	if err != nil {
+		return err
+	}
+	pinned := map[string]string{}
+	if basis == basisV3Custody {
+		live, ok := st.(store)
+		if !ok {
+			return errors.New("--basis v3-custody needs the live R2 store")
+		}
+		// The one served set is the pinned generation's registry, under the freeze this run proves first; every batch
+		// re-proves the frozen tuple and current.json under the wire's locks.
+		reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
+		if err != nil {
+			return err
+		}
+		keys := make([]string, len(rows))
+		for i, row := range rows {
+			keys[i] = row.Key
+		}
+		skip, err := keV3RetireJudge(ctx, reg, keys)
+		if err != nil {
+			return err
+		}
+		want := map[string]keV3Custody{}
+		for _, m := range gate.Members {
+			want[m.Key] = m
+		}
+		for _, row := range rows {
+			if why := keV3RetireRefusal(want[row.Key], allowed, kRows, holds, r, skip); why != "" {
+				return fmt.Errorf("reviewed list key %q is protected (%s): the list is wrong, nothing is sent", row.Key, why)
+			}
+			if reg.Keys[row.Key] {
+				pinned[row.Key] = keV3ServedPinned
+			}
+		}
+		evidence["ke-v3-registry-live"], evidence["ke-v3-registry-current-etag"] = reg.Live, reg.ETag
+		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, reg: reg}
+		if n, err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil || n > 0 {
+			return errors.Join(err, keV3UnresolvedRefusal(n))
+		}
+	}
+	// A v3-custody run retires its whole reviewed list or nothing: a key the pinned generation serves, or one the
+	// fresh listing does not show at its size, refuses the run before any send instead of being skipped.
+	if basis == basisV3Custody {
+		for _, row := range rows {
+			if size, ok := live[row.Key]; pinned[row.Key] != "" || !ok || size != row.Size {
+				return fmt.Errorf("reviewed list key %q is pinned or not in the fresh listing at its size: a v3-custody run retires its whole list or nothing", row.Key)
+			}
+		}
+	}
+	f, err := os.OpenFile(*ledgerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	var bytes int64
+	for _, row := range rows {
+		bytes += row.Size
+	}
+	inputs := maps.Clone(pins)
+	maps.Copy(inputs, evidence)
+	head, _ := json.Marshal(retireHeader{Basis: basis, Started: clock().UTC().Format("2006-01-02T15:04:05Z"),
+		Inputs: inputs, Keys: len(rows), Bytes: bytes})
+	w.Write(append(head, '\n'))
+	if err := flushSync(w, f); err != nil {
+		return err
+	}
+	record := func(out []ledgerRow) error {
+		at := clock().UTC().Format("2006-01-02T15:04:05Z")
+		for _, row := range out {
+			row.At = at
+			b, _ := json.Marshal(row)
+			w.Write(append(b, '\n'))
+		}
+		return flushSync(w, f)
+	}
+	batch := deleteBatchSize
+	if basis == basisV3Custody {
+		batch = keV3BatchSize
+	}
+	err = retireRows(ctx, st, rows, live, pinned, pins, *limit, batch, record)
+	if basis == basisV3Custody {
+		_, uerr := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv")
+		err = errors.Join(err, uerr)
+	}
+	return err
+}
+
+// keV3GateRows keeps the --list rows the gate passes and returns the ones it dropped, for the re-hash list. A row
+// that is not a gate manifest member at its size refuses the run: the list is wrong.
+func keV3GateRows(g keV3Gate, rows []retireRow) ([]retireRow, []keV3Drop, error) {
+	size, drop := map[string]int64{}, map[string]keV3Drop{}
+	for _, m := range g.Members {
+		size[m.Key] = m.Size
+	}
+	for _, d := range g.Rehash {
+		size[d.Key], drop[d.Key] = d.Size, d
+	}
+	var kept []retireRow
+	var dropped []keV3Drop
+	for _, r := range rows {
+		if n, ok := size[r.Key]; !ok || n != r.Size {
+			return nil, nil, fmt.Errorf("--list key %q is not in the gate manifest at its size", r.Key)
+		}
+		if d, ok := drop[r.Key]; ok {
+			dropped = append(dropped, d)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	return kept, dropped, nil
+}
+
+// retireOutsideKeep is --basis outside-keep's whole-run refusal: a key in K, in
+// --served, on the roster and not released, held by a DB set or owner prefix, or
+// outside every --allowed-prefix refuses the run.
+func retireOutsideKeep(read func(string, string) (sourceFile, error), rows []retireRow, keepPaths, refusePaths []string,
+	servedPath, releasePath string, allowed []string, protect sourceFile, r *rules) error {
 	refuse := map[string]string{}
 	for _, p := range keepPaths {
 		src, err := read("keep", p)
@@ -183,11 +372,11 @@ func runRetire(ctx context.Context, args []string) error {
 			return fmt.Errorf("%s names no K rows: an empty K export refuses the run", p)
 		}
 	}
-	served, err := readKeySet(read, "served", *servedPath, true)
+	served, err := readKeySet(read, "served", servedPath, true)
 	if err != nil {
 		return err
 	}
-	release, err := readKeySet(read, "roster_release", *releasePath, false)
+	release, err := readKeySet(read, "roster_release", releasePath, false)
 	if err != nil {
 		return err
 	}
@@ -202,14 +391,6 @@ func runRetire(ctx context.Context, args []string) error {
 		} else if n == 0 {
 			return fmt.Errorf("%s names no refuse keys: an empty roster refuses the run", p)
 		}
-	}
-	protect, err := read("db_protect", *protectPath)
-	if err != nil {
-		return err
-	}
-	r := &rules{Keys: map[string]keyRule{}}
-	if err := r.loadDBProtect(protect); err != nil {
-		return err
 	}
 	// Every DB key hold refuses on its own row, whatever order the export
 	// lists it in: loadDBProtect keeps one reason per key (and lets a NAS
@@ -233,92 +414,25 @@ func runRetire(ctx context.Context, args []string) error {
 			return fmt.Errorf("reviewed list key %q is protected (%s): the list is wrong, nothing is sent", row.Key, why)
 		}
 	}
-	fresh, err := read("fresh_listing", *freshPath)
-	if err != nil {
-		return err
+	return nil
+}
+
+// keV3RetireRefusal names why a gate member may not leave under --basis v3-custody, or "": outside every
+// --allowed-prefix, a K row no rule supersedes (a served row is superseded: a pinned key is skipped on its own, and
+// the run holds the freeze), or an offline DB hold no live class releases.
+func keV3RetireRefusal(m keV3Custody, allowed []string, kRows map[string][]keV3KRow, holds map[string][]string, r *rules, skip keV3Skip) string {
+	if !slices.ContainsFunc(allowed, func(p string) bool { return strings.HasPrefix(m.Key, p) }) {
+		return "outside_allowed_prefix"
 	}
-	want := map[string]bool{}
-	for _, row := range rows {
-		want[row.Key] = true
+	if source := keV3KHeld(kRows[m.Key], m, true, skip.transferred[m.Key]); source != "" {
+		return "k_roster:" + source
 	}
-	live := map[string]int64{}
-	if err := eachSnapshot(fresh.data, func(o object) error {
-		if want[o.Key] {
-			live[o.Key] = o.Size
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	st, err := newObjectStore(r.repairProof)
-	if err != nil {
-		return err
-	}
-	if basis == basisV3Custody {
-		live, ok := st.(store)
-		if !ok {
-			return errors.New("--basis v3-custody needs the live R2 store")
-		}
-		// The served set also comes from the R2 registry itself, beside --served: every key any generation registry
-		// names refuses the run, and every batch re-proves the registry and the pin unchanged.
-		reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if reg.Keys[row.Key] {
-				return fmt.Errorf("reviewed list key %q is served by an R2 registry generation (live %s): nothing is sent", row.Key, reg.Live)
-			}
-		}
-		pins["ke-v3-registry-live"], pins["ke-v3-registry-sha256"] = reg.Live, reg.Digest
-		pins["ke-v3-registry-generations"] = strconv.Itoa(reg.Generations)
-		want := map[string]keV3Custody{}
-		for _, m := range gate.Members {
-			want[m.Key] = m
-		}
-		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, reg: reg}
-		if err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil {
-			return err
-		}
-	}
-	f, err := os.OpenFile(*ledgerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w := bufio.NewWriter(f)
-	var bytes int64
-	for _, row := range rows {
-		bytes += row.Size
-	}
-	head, _ := json.Marshal(retireHeader{Basis: basis, Started: clock().UTC().Format("2006-01-02T15:04:05Z"),
-		Inputs: pins, Keys: len(rows), Bytes: bytes})
-	w.Write(append(head, '\n'))
-	if err := flushSync(w, f); err != nil {
-		return err
-	}
-	record := func(out []ledgerRow) error {
-		at := clock().UTC().Format("2006-01-02T15:04:05Z")
-		for _, row := range out {
-			row.At = at
-			b, _ := json.Marshal(row)
-			w.Write(append(b, '\n'))
-		}
-		return flushSync(w, f)
-	}
-	batch := deleteBatchSize
-	if basis == basisV3Custody {
-		batch = keV3BatchSize
-	}
-	err = retireRows(ctx, st, rows, live, pins, *limit, batch, record)
-	if basis == basisV3Custody {
-		err = errors.Join(err, keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"))
-	}
-	return err
+	return keV3OfflineHold(m.Key, holds, r, skip)
 }
 
 // retireKeyHolds are the DB protect sets that hold a key outright. page_link is
-// the one omitted: it restates the roster, and --roster-release lifts it.
+// the one omitted: it restates the roster, and --roster-release lifts it (the
+// v3-custody basis holds it too, unless not_live_served releases it).
 var retireKeyHolds = map[string]bool{"stitch_input_hold": true, "nas_copy_pending": true, "nas_restore_pending": true,
 	"nas_incident": true, "nas_cleanup_hold": true, "r2_survivor_key": true, "owner_keep_key": true}
 
@@ -353,12 +467,14 @@ func retireRefusal(key string, allowed []string, refuse map[string]string, serve
 
 // retireRows sends the admitted rows in DeleteObjects batches. Before every
 // batch each pinned input is re-hashed from disk; any change stops the run. A
-// key the fresh listing does not show at its listed size is skipped. A wire
-// error records the batch as failed and stops: deleting is never retried.
-func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pins map[string]string,
+// key the fresh listing does not show at its listed size, or one pinned names (the
+// pinned generation serves it), is skipped (outside-keep only: v3-custody refuses
+// such a list before this). A batch with a wire error or any failed member is
+// recorded and ends the run: no further batch is sent and deleting is never retried.
+func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[string]int64, pinned, pins map[string]string,
 	limit, batchSize int, record func([]ledgerRow) error) error {
 	var batch []retireRow
-	sent, failures := 0, 0
+	sent := 0
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -398,17 +514,30 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 				out = append(out, ledgerRow{Key: row.Key, Size: row.Size, Outcome: outcomeFailed, Detail: "absent_from_wire_result"})
 			}
 		}
+		batch = batch[:0]
+		if err := record(out); err != nil {
+			return err
+		}
+		failures := 0
 		for _, row := range out {
 			if row.Outcome == outcomeFailed {
 				failures++
 			}
 		}
-		batch = batch[:0]
-		return record(out)
+		if failures > 0 {
+			return fmt.Errorf("%d keys were not deleted: see the ledger; no further batch is sent", failures)
+		}
+		return nil
 	}
 	for _, row := range rows {
 		if limit > 0 && sent >= limit {
 			break
+		}
+		if why := pinned[row.Key]; why != "" {
+			if err := record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedProtected, Detail: why}}); err != nil {
+				return err
+			}
+			continue
 		}
 		if size, ok := live[row.Key]; !ok || size != row.Size {
 			if err := record([]ledgerRow{{Key: row.Key, Size: row.Size, Outcome: outcomeSkippedChanged,
@@ -425,13 +554,7 @@ func retireRows(ctx context.Context, st objectStore, rows []retireRow, live map[
 			}
 		}
 	}
-	if err := flush(); err != nil {
-		return err
-	}
-	if failures > 0 {
-		return fmt.Errorf("%d keys were not deleted: see the ledger", failures)
-	}
-	return nil
+	return flush()
 }
 
 // parseRetireList reads key<TAB>size rows: positive sizes, no duplicates, no

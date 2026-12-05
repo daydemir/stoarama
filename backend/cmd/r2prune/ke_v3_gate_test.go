@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,17 +16,51 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-const keV3TestWalker = "4444444444444444444444444444444444444444444444444444444444444444"
-
-func sha256Hex(b []byte) string {
-	s := sha256.Sum256(b)
-	return hex.EncodeToString(s[:])
+// keV3TestTuple is a key's stat tuple in the test gates: [ino, size, mtime_ns, ctime_ns, birthtime_s, gencount].
+func keV3TestTuple(key, size string) keV3Stat {
+	n, _ := strconv.ParseInt(size, 10, 64)
+	h := sha256.Sum256([]byte(key))
+	ino := int64(h[0])<<16 | int64(h[1])<<8 | int64(h[2]) + 1
+	return keV3Stat{ino, n, 1_790_000_000_000_000_000, 1_790_000_100_000_000_000, 1_790_000_000, 1656}
 }
 
-// writeKEV3Gate writes a gate directory the way v3verify.py --md5 does: manifest.tsv (key, size, ETag), walk.jsonl
-// (one [status, size, md5, NFD key] line per key in key order) and receipt.json, verified now. edit may change the
-// receipt.
-func writeKEV3Gate(t *testing.T, dir string, rows [][3]string, walk string, edit func(map[string]any)) string {
+func keV3WalkJSON(row ...any) string {
+	b, _ := json.Marshal(row)
+	return string(b) + "\n"
+}
+
+// keV3MD5Line is a stat-v3 line of an MD5 walk: row plus its SHA256 (hex on an ok line, else empty); keV3StatLine is
+// one of a stat refresh (always empty).
+func keV3MD5Line(row ...any) string {
+	sha := ""
+	if row[0] == "ok" {
+		sha = sha256Hex([]byte(fmt.Sprint(row[3])))
+	}
+	return keV3WalkJSON(append(row, sha)...)
+}
+
+func keV3StatLine(row ...any) string { return keV3WalkJSON(append(row, "")...) }
+
+// keV3TestSHA stands in for a SHA256 in hand-written walk lines.
+var keV3TestSHA = strings.Repeat("d", 64)
+
+// keV3TestWalk is the walk that finds every row ok at its tuple: an MD5 walk proves each row's size, ETag and SHA256;
+// a stat refresh carries no digest.
+func keV3TestWalk(rows [][3]string, md5 bool) string {
+	var b strings.Builder
+	for _, r := range rows { // already in key order in every test
+		if md5 {
+			b.WriteString(keV3MD5Line("ok", json.Number(r[1]), r[2], norm.NFD.String(r[0]), keV3TestTuple(r[0], r[1])))
+		} else {
+			b.WriteString(keV3StatLine("ok", json.Number(r[1]), "", norm.NFD.String(r[0]), keV3TestTuple(r[0], r[1])))
+		}
+	}
+	return b.String()
+}
+
+// writeKEV3Receipt writes one v3verify receipt directory: manifest.tsv (key, size, ETag), walk.jsonl and receipt.json
+// verified at at, stat-v3 under walker v5. edit may change the receipt.
+func writeKEV3Receipt(t *testing.T, dir string, rows [][3]string, walk string, md5 bool, at time.Time, edit func(map[string]any)) {
 	t.Helper()
 	var manifest strings.Builder
 	var total int64
@@ -36,19 +69,13 @@ func writeKEV3Gate(t *testing.T, dir string, rows [][3]string, walk string, edit
 		n, _ := strconv.ParseInt(r[1], 10, 64)
 		total += n
 	}
-	if walk == "" {
-		for _, r := range rows { // already in key order in every test
-			b, _ := json.Marshal([]any{"ok", json.Number(r[1]), r[2], norm.NFD.String(r[0])})
-			walk += string(b) + "\n"
-		}
-	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	receipt := map[string]any{"manifest_sha256": sha256Hex([]byte(manifest.String())), "manifest_keys": len(rows),
-		"manifest_bytes": total, "v3_uuid": keV3VolumeUUID, "mount": "/Volumes/V3", "fs_type": "hfs", "md5": true,
-		"verified_at": time.Now().UTC().Format(time.RFC3339), "walk_sha256": sha256Hex([]byte(walk)),
-		"walker_sha256": keV3TestWalker, "match": len(rows), "missing": 0, "differ": 0, "clash": 0, "pass": true}
+		"manifest_bytes": total, "v3_uuid": keV3VolumeUUID, "mount": "/Volumes/V3", "fs_type": "hfs", "md5": md5,
+		"walk_format": keV3StatV3, "verified_at": at.UTC().Format(time.RFC3339), "walk_sha256": sha256Hex([]byte(walk)),
+		"walker_sha256": keV3WalkerSHA, "match": len(rows), "missing": 0, "differ": 0, "clash": 0, "pass": true}
 	if edit != nil {
 		edit(receipt)
 	}
@@ -56,27 +83,54 @@ func writeKEV3Gate(t *testing.T, dir string, rows [][3]string, walk string, edit
 	for name, body := range map[string]string{"manifest.tsv": manifest.String(), "walk.jsonl": walk, "receipt.json": string(b)} {
 		writeRetireFile(t, filepath.Join(dir, name), body)
 	}
+}
+
+// writeKEV3Gate writes a gate the way v3verify.py does: the --md5 receipt in dir, verified two hours ago, and
+// an equal stat refresh verified now in dir-stat (keV3StatDir). An empty walk is the passing one; edit may change the
+// MD5 receipt.
+func writeKEV3Gate(t *testing.T, dir string, rows [][3]string, walk string, edit func(map[string]any)) string {
+	t.Helper()
+	if walk == "" {
+		walk = keV3TestWalk(rows, true)
+	}
+	writeKEV3Receipt(t, dir, rows, walk, true, time.Now().Add(-2*time.Hour), edit)
+	writeKEV3Stat(t, keV3StatDir(dir), rows, "", nil)
 	return dir
+}
+
+// writeKEV3Stat writes a stat refresh (v3verify.py without --md5) verified now over rows; an empty walk finds
+// every tuple unchanged.
+func writeKEV3Stat(t *testing.T, dir string, rows [][3]string, walk string, edit func(map[string]any)) {
+	t.Helper()
+	if walk == "" {
+		walk = keV3TestWalk(rows, false)
+	}
+	writeKEV3Receipt(t, dir, rows, walk, false, time.Now(), edit)
+}
+
+func keV3StatDir(gate string) string { return gate + "-stat" }
+
+// keV3GateArgs are the record and retire flags naming a test gate and its stat refresh.
+func keV3GateArgs(gate string) []string {
+	return []string{"--gate", gate, "--stat-gate", keV3StatDir(gate)}
 }
 
 func readTestGate(dir string) (keV3Gate, error) {
 	in := newInputSet()
-	return readKEV3Gate(func(_, p string) (sourceFile, error) { return in.file(p) }, dir, keV3TestWalker)
+	return readKEV3Gate(func(_, p string) (sourceFile, error) { return in.file(p) }, dir, keV3StatDir(dir))
 }
 
 func TestKEV3GateProvesEveryKey(t *testing.T) {
 	e := strings.Repeat("a", 32)
-	nfc, nfd := "managed/k/é.mp4", "managed/k/é.mp4"
+	nfc, nfd := "managed/k/\u00e9.mp4", "managed/k/e\u0301.mp4"
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {nfc, "20", e}}
 	g, err := readTestGate(writeKEV3Gate(t, t.TempDir(), rows, "", nil))
-	if err != nil || len(g.Members) != 2 || string(g.Members[1].NFD) != nfd || keV3Fresh(g, time.Hour) != nil {
+	if err != nil || len(g.Members) != 2 || len(g.Rehash) != 0 || string(g.Members[1].NFD) != nfd || keV3Fresh(g, time.Hour) != nil ||
+		g.StatReceiptSHA == "" || g.StatReceiptSHA == g.ReceiptSHA || !g.StatVerifiedAt.After(g.VerifiedAt) {
 		t.Fatalf("passing gate refused or misread: %+v %v", g, err)
 	}
-	line := func(row ...any) string {
-		b, _ := json.Marshal(row)
-		return string(b) + "\n"
-	}
-	first := line("ok", 10, e, "managed/k/a.mp4")
+	ta, tb := keV3TestTuple(rows[0][0], "10"), keV3TestTuple(nfc, "20")
+	first := keV3MD5Line("ok", 10, e, "managed/k/a.mp4", ta)
 	for name, c := range map[string]struct {
 		walk string
 		edit func(map[string]any)
@@ -87,22 +141,38 @@ func TestKEV3GateProvesEveryKey(t *testing.T) {
 		"no md5":            {edit: func(r map[string]any) { r["md5"] = false }, want: "not a passing"},
 		"a differ":          {edit: func(r map[string]any) { r["differ"] = 1 }, want: "not a passing"},
 		"cancelling counts": {edit: func(r map[string]any) { r["differ"], r["missing"] = 1, -1 }, want: "not a passing"},
-		"other walker":      {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("5", 64) }, want: "walker"},
-		"other volume":      {edit: func(r map[string]any) { r["v3_uuid"] = "X" }, want: "V3 volume"},
-		"no verified_at":    {edit: func(r map[string]any) { delete(r, "verified_at") }, want: "verified_at"},
-		"manifest moved":    {edit: func(r map[string]any) { r["manifest_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
-		"bytes differ":      {edit: func(r map[string]any) { r["manifest_bytes"] = 31 }, want: "its receipt 31"},
-		"wrong md5":         {walk: first + line("ok", 20, strings.Repeat("b", 32), nfd), want: "does not prove"},
-		"wrong size":        {walk: first + line("ok", 21, e, nfd), want: "does not prove"},
-		"fractional size":   {walk: first + `["ok", 20.5, "` + e + `", "` + nfd + `"]` + "\n", want: "not a [status"},
-		"string size":       {walk: first + line("ok", "20", e, nfd), want: "not a [status"},
-		"extra element":     {walk: first + line("ok", 20, e, nfd, "x"), want: "not a [status"},
-		"NFC path":          {walk: first + line("ok", 20, e, nfc), want: "does not prove"},
-		"refused":           {walk: first + line("alias", 20, e, nfd), want: "not ok"},
-		"short walk":        {walk: first, want: "proves 1 of 2"},
-		"extra walk":        {walk: first + line("ok", 20, e, nfd) + first, want: "extra"},
-		"multipart etag":    {rows: [][3]string{{"managed/k/a.mp4", "10", e + "-2"}}, want: "single-part"},
-		"zero bytes":        {rows: [][3]string{{"managed/k/a.mp4", "0", e}}, want: "positive size"},
+		"other walker":      {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("5", 64) }, want: "pinned walker v5"},
+		"walker v4": {edit: func(r map[string]any) {
+			r["walker_sha256"] = "5631240f8610175cb0773f0c29d9360d98d8fb8436182f6ac4228ad65056965f"
+		}, want: "pinned walker v5"},
+		"stat-v2":          {edit: func(r map[string]any) { r["walk_format"] = "stat-v2" }, want: "is not stat-v3"},
+		"unknown format":   {edit: func(r map[string]any) { r["walk_format"] = "stat-v9" }, want: "is not stat-v3"},
+		"other volume":     {edit: func(r map[string]any) { r["v3_uuid"] = "X" }, want: "V3 volume"},
+		"no verified_at":   {edit: func(r map[string]any) { delete(r, "verified_at") }, want: "verified_at"},
+		"manifest moved":   {edit: func(r map[string]any) { r["manifest_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
+		"bytes differ":     {edit: func(r map[string]any) { r["manifest_bytes"] = 31 }, want: "its receipt 2 and 31"},
+		"wrong md5":        {walk: first + keV3MD5Line("ok", 20, strings.Repeat("b", 32), nfd, tb), want: "does not prove"},
+		"wrong size":       {walk: first + keV3MD5Line("ok", 21, e, nfd, tb), want: "does not prove"},
+		"fractional size":  {walk: first + `["ok", 20.5, "` + e + `", "` + nfd + `", [1,20,3,4,5,6], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"string size":      {walk: first + keV3MD5Line("ok", "20", e, nfd, tb), want: "not a stat-v3 [status"},
+		"five elements":    {walk: first + keV3WalkJSON("ok", 20, e, nfd, tb), want: "not a stat-v3 [status"},
+		"extra element":    {walk: first + keV3MD5Line("ok", 20, e, nfd, tb, "x"), want: "not a stat-v3 [status"},
+		"five ints":        {walk: first + keV3MD5Line("ok", 20, e, nfd, tb[:5]), want: "not a stat-v3 [status"},
+		"seven ints":       {walk: first + keV3MD5Line("ok", 20, e, nfd, append(tb[:], 7)), want: "not a stat-v3 [status"},
+		"float in tuple":   {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5.5,6], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"string in tuple":  {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,"6"], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"past int64":       {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,9223372036854775808], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"null tuple":       {walk: first + keV3MD5Line("ok", 20, e, nfd, nil), want: "not a stat-v3 [status"},
+		"null in tuple":    {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,null,5,6], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"null size":        {walk: first + `["ok", null, "` + e + `", "` + nfd + `", [1,20,3,4,5,6], "` + keV3TestSHA + `"]` + "\n", want: "not a stat-v3 [status"},
+		"null sha":         {walk: first + `["ok", 20, "` + e + `", "` + nfd + `", [1,20,3,4,5,6], null]` + "\n", want: "not a stat-v3 [status"},
+		"ok with no tuple": {walk: first + keV3MD5Line("ok", 20, e, nfd, []int{}), want: "not a stat-v3 [status"},
+		"NFC path":         {walk: first + keV3MD5Line("ok", 20, e, nfc, tb), want: "does not prove"},
+		"refused":          {walk: first + keV3MD5Line("alias", 20, e, nfd, tb), want: "not ok"},
+		"short walk":       {walk: first, want: "proves 1 of 2"},
+		"extra walk":       {walk: first + keV3MD5Line("ok", 20, e, nfd, tb) + first, want: "extra"},
+		"multipart etag":   {rows: [][3]string{{"managed/k/a.mp4", "10", e + "-2"}}, want: "single-part"},
+		"zero bytes":       {rows: [][3]string{{"managed/k/a.mp4", "0", e}}, want: "positive size"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := rows
@@ -114,11 +184,158 @@ func TestKEV3GateProvesEveryKey(t *testing.T) {
 			}
 		})
 	}
-	for name, at := range map[string]time.Time{"stale": time.Now().Add(-25 * time.Hour), "future": time.Now().Add(time.Hour)} {
-		g, err := readTestGate(writeKEV3Gate(t, t.TempDir(), rows, "", func(r map[string]any) { r["verified_at"] = at.UTC().Format(time.RFC3339) }))
-		if err != nil || keV3Fresh(g, keV3GateMaxAge) == nil {
-			t.Fatalf("%s gate accepted: %v", name, err)
+}
+
+// TestKEV3GateSHA256 is v3.8.4's line: the sixth element is the SHA256 of the same read, 64 lowercase hex on an ok
+// MD5 line and empty on a stat line; it reaches each member for the 2c-B bridge.
+func TestKEV3GateSHA256(t *testing.T) {
+	e := strings.Repeat("a", 32)
+	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "20", e}}
+	g, err := readTestGate(writeKEV3Gate(t, t.TempDir(), rows, "", nil))
+	if err != nil || len(g.Members) != 2 || g.Members[1].SHA256 != sha256Hex([]byte(rows[1][0])) {
+		t.Fatalf("SHA256 not carried: %+v %v", g, err)
+	}
+	tb := keV3TestTuple(rows[1][0], "20")
+	first, firstStat := keV3TestWalk(rows[:1], true), keV3TestWalk(rows[:1], false)
+	for name, c := range map[string]struct{ md5Walk, statWalk, want string }{
+		"ok line without sha": {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb), want: "not a stat-v3"},
+		"ok line with empty":  {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, ""), want: "not a stat-v3"},
+		"upper-case sha":      {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, strings.ToUpper(keV3TestSHA)), want: "not a stat-v3"},
+		"short sha":           {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, keV3TestSHA[:63]), want: "not a stat-v3"},
+		"sha not a string":    {md5Walk: first + keV3WalkJSON("ok", 20, e, rows[1][0], tb, 7), want: "not a stat-v3"},
+		"refused with sha":    {md5Walk: first + keV3WalkJSON("alias", 20, e, rows[1][0], tb, keV3TestSHA), want: "not a stat-v3"},
+		"stat line with sha":  {statWalk: firstStat + keV3WalkJSON("ok", 20, "", rows[1][0], tb, keV3TestSHA), want: "not a stat-v3"},
+		"stat line of five":   {statWalk: firstStat + keV3WalkJSON("ok", 20, "", rows[1][0], tb), want: "not a stat-v3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := writeKEV3Gate(t, t.TempDir(), rows, c.md5Walk, nil)
+			if c.statWalk != "" {
+				writeKEV3Stat(t, keV3StatDir(d), rows, c.statWalk, nil)
+			}
+			if _, err := readTestGate(d); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want %q, got %v", c.want, err)
+			}
+		})
+	}
+}
+
+// TestKEV3GateStatFreshness is J10: the stat refresh is checked whole, then judged per member against the MD5 walk's
+// tuple; a member that does not match exactly drops to the re-hash list, and only it.
+func TestKEV3GateStatFreshness(t *testing.T) {
+	e := strings.Repeat("a", 32)
+	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "20", e}}
+	ta, tb := keV3TestTuple(rows[0][0], "10"), keV3TestTuple(rows[1][0], "20")
+	okA := keV3StatLine("ok", 10, "", rows[0][0], ta)
+	gate := func(t *testing.T, walk string, edit func(map[string]any)) (keV3Gate, error) {
+		d := writeKEV3Gate(t, t.TempDir(), rows, "", nil)
+		writeKEV3Stat(t, keV3StatDir(d), rows, walk, edit)
+		return readTestGate(d)
+	}
+	bump := func(i int, by int64) keV3Stat {
+		s := tb
+		s[i] += by
+		return s
+	}
+	// Each changed field drops b alone: ino, size (with its line's size), mtime, ctime, birthtime, and gencount
+	// alone (an exchangedata(2) swap keeps mtime, ctime, ino and birthtime).
+	for name, c := range map[string]struct{ line, why string }{
+		"ino":                 {keV3StatLine("ok", 20, "", rows[1][0], bump(0, 1)), "stat_changed"},
+		"size":                {keV3StatLine("ok", 21, "", rows[1][0], bump(1, 1)), "stat_size"},
+		"mtime":               {keV3StatLine("ok", 20, "", rows[1][0], bump(2, 1)), "stat_changed"},
+		"ctime":               {keV3StatLine("ok", 20, "", rows[1][0], bump(3, 1_000_000_000)), "stat_changed"},
+		"birthtime":           {keV3StatLine("ok", 20, "", rows[1][0], bump(4, 1)), "stat_changed"},
+		"exchangedata swap":   {keV3StatLine("ok", 20, "", rows[1][0], bump(5, 1)), "stat_changed"},
+		"same-second write":   {keV3StatLine("fresh", 20, "", rows[1][0], bump(3, 1)), "stat_fresh"},
+		"changed during read": {keV3StatLine("changed", 20, "", rows[1][0], bump(2, 1)), "stat_changed"},
+		"no gencount":         {keV3StatLine("nogen", 20, "", rows[1][0], []int{}), "stat_nogen"},
+		"missing":             {keV3StatLine("missing", 0, "", rows[1][0], []int{}), "stat_missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, err := gate(t, okA+c.line, nil)
+			if err != nil || len(g.Members) != 1 || g.Members[0].Key != rows[0][0] ||
+				fmt.Sprint(g.Rehash) != fmt.Sprint([]keV3Drop{{rows[1][0], 20, c.why}}) {
+				t.Fatalf("want only b dropped (%s): %+v %+v %v", c.why, g.Members, g.Rehash, err)
+			}
+		})
+	}
+	// A remount as another disk keeps every baseline: the tuple has no device number, the volume is bound by v3_uuid.
+	if g, err := gate(t, "", func(r map[string]any) { r["mount_dev"] = 99 }); err != nil || len(g.Members) != 2 {
+		t.Fatalf("remounted stat refresh refused: %+v %v", g, err)
+	}
+	// A key the stat refresh never saw drops.
+	d := writeKEV3Gate(t, t.TempDir(), rows, "", nil)
+	writeKEV3Stat(t, keV3StatDir(d), rows[:1], "", nil)
+	if g, err := readTestGate(d); err != nil || len(g.Members) != 1 || fmt.Sprint(g.Rehash) != fmt.Sprint([]keV3Drop{{rows[1][0], 20, "stat_absent"}}) {
+		t.Fatalf("unseen key kept: %+v %v", g, err)
+	}
+	// One touched key in a 1,000-key refresh drops only that key.
+	var big [][3]string
+	for i := 0; i < 1000; i++ {
+		big = append(big, [3]string{fmt.Sprintf("managed/k/%04d.mp4", i), "10", e})
+	}
+	var walk strings.Builder
+	for i, r := range big {
+		tu := keV3TestTuple(r[0], r[1])
+		if i == 617 {
+			tu[5]++
 		}
+		walk.WriteString(keV3StatLine("ok", 10, "", r[0], tu))
+	}
+	d = writeKEV3Gate(t, t.TempDir(), big, "", nil)
+	writeKEV3Stat(t, keV3StatDir(d), big, walk.String(), nil)
+	if g, err := readTestGate(d); err != nil || len(g.Members) != 999 || len(g.Rehash) != 1 || g.Rehash[0].Key != big[617][0] {
+		t.Fatalf("one touched key: %d kept, %+v, %v", len(g.Members), g.Rehash, err)
+	}
+	// A pre-stat-v3 MD5 receipt (no tuple and no SHA256 it vouches for) drops every member, never a soft pass, so 2c-B
+	// never releases a live keep-20 key on it either.
+	d = t.TempDir()
+	var old string
+	for _, r := range rows {
+		old += keV3WalkJSON("ok", json.Number(r[1]), r[2], r[0])
+	}
+	writeKEV3Receipt(t, d, rows, old, true, time.Now().Add(-time.Hour), func(r map[string]any) {
+		delete(r, "walk_format")
+		r["walker_sha256"] = strings.Repeat("d", 64)
+	})
+	writeKEV3Stat(t, keV3StatDir(d), rows, "", nil)
+	if g, err := readTestGate(d); err != nil || len(g.Members) != 0 || len(g.Rehash) != 2 || g.Rehash[0].Why != "no_stat_baseline" {
+		t.Fatalf("old-walker receipt soft-passed: %+v %v", g, err)
+	}
+	// The refresh as a whole: walker v3's, newer than the MD5 walk, one well-formed line per manifest key in order.
+	for name, c := range map[string]struct {
+		walk string
+		edit func(map[string]any)
+		want string
+	}{
+		"other volume":   {edit: func(r map[string]any) { r["v3_uuid"] = "X" }, want: "V3 volume"},
+		"stat-v1":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v1" }, want: "not walker v5's"},
+		"stat-v2":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v2" }, want: "not walker v5's"},
+		"other walker":   {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("d", 64) }, want: "not walker v5's"},
+		"older than md5": {edit: func(r map[string]any) { r["verified_at"] = time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339) }, want: "older than the MD5 walk"},
+		"walk moved":     {edit: func(r map[string]any) { r["walk_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
+		"key count":      {edit: func(r map[string]any) { r["manifest_keys"] = 3 }, want: "its receipt 3"},
+		"malformed line": {walk: okA + keV3StatLine("ok", 20, "", rows[1][0], tb[:5]), want: "not a stat-v3 [status"},
+		"short walk":     {walk: okA, want: "answers 1 of 2"},
+		"out of order":   {walk: keV3StatLine("ok", 20, "", rows[1][0], tb) + okA, want: "out of key order"},
+		"extra line":     {walk: okA + keV3StatLine("ok", 20, "", rows[1][0], tb) + okA, want: "extra"},
+	} {
+		t.Run("whole "+name, func(t *testing.T) {
+			if _, err := gate(t, c.walk, c.edit); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want %q, got %v", c.want, err)
+			}
+		})
+	}
+	// keV3Fresh ages the stat refresh, never the MD5 receipt (two hours old here).
+	for name, at := range map[string]time.Time{"stale": time.Now().Add(-25 * time.Hour), "future": time.Now().Add(time.Hour)} {
+		d := writeKEV3Gate(t, t.TempDir(), rows, "", func(r map[string]any) { r["verified_at"] = at.Add(-time.Hour).UTC().Format(time.RFC3339) })
+		writeKEV3Stat(t, keV3StatDir(d), rows, "", func(r map[string]any) { r["verified_at"] = at.UTC().Format(time.RFC3339) })
+		g, err := readTestGate(d)
+		if err != nil || keV3Fresh(g, keV3GateMaxAge) == nil {
+			t.Fatalf("%s stat refresh accepted: %v", name, err)
+		}
+	}
+	if g, err := gate(t, "", nil); err != nil || keV3Fresh(g, time.Hour) != nil {
+		t.Fatalf("a two-hour-old MD5 receipt with a fresh stat refresh refused: %v", err)
 	}
 }
 
@@ -236,19 +453,19 @@ func keV3Fence(exec func(string, ...any), endpointSHA string) {
  VALUES('stoarama',$1,now()-interval '9 days',now()-interval '2 days')`, endpointSHA)
 }
 
-// TestKEV3RecordPostgres records a gate end to end: refused keys (K, live window, not KE, served, already in custody)
-// are reported and left out, the rest are sealed in one receipt under the drained fence and the record locks, and the
-// copier exclusion names every custody key.
+// TestKEV3RecordPostgres records a gate end to end: refused keys (K, live window, not KE, served by the pinned
+// generation, already in custody) are reported and left out, the rest are sealed in one receipt under the drained
+// fence, the record locks and the publication freeze, and the copier exclusion names every custody key. A key only an
+// unpinned generation names (a.mp4) leaves ("old gss versions i dont care").
 func TestKEV3RecordPostgres(t *testing.T) {
 	ctx, cfg, exec := keV3Schema(t)
-	reg, pinned := keV3RecordRegistry(t, ctx, cfg, exec)
-	reg.generation(t, strings.Repeat("7", 32), pinned, 8, "managed/k/served.mp4")
+	reg, pinned := keV3RecordRegistry(t, ctx, cfg, exec, "managed/k/listed.mp4")
+	reg.generation(t, strings.Repeat("7", 32), pinned, 8, "managed/k/a.mp4")
 	e := strings.Repeat("a", 32)
 	rows := [][3]string{{"managed/k/a.mp4", "10", e}, {"managed/k/b.mp4", "10", e}, {"managed/k/eve.mp4", "10", e},
-		{"managed/k/listed.mp4", "10", e}, {"managed/k/live.mp4", "10", e}, {"managed/k/nonke.mp4", "10", e},
-		{"managed/k/served.mp4", "10", e}}
+		{"managed/k/listed.mp4", "10", e}, {"managed/k/live.mp4", "10", e}, {"managed/k/nonke.mp4", "10", e}}
 	d := t.TempDir()
-	files, args := keV3RecordInputs(t, d, rows, `{"key":"managed/k/b.mp4","source":"ke-sole-copy"}`, "managed/k/listed.mp4\n")
+	files, args := keV3RecordInputs(t, d, rows, `{"key":"managed/k/b.mp4","source":"ke-sole-copy"}`)
 	kPath, freshPath, root, fresh := files.kPath, files.freshPath, files.root, files.fresh
 	if err := runKEV3Record(ctx, args("dry")); err != nil {
 		t.Fatal(err)
@@ -268,15 +485,32 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if n := custody(); n != 0 {
 		t.Fatalf("dry run recorded %d", n)
 	}
-	wantRefused := "managed/k/b.mp4\t10\tin_k\nmanaged/k/listed.mp4\t10\tserved_live_or_rollback\nmanaged/k/live.mp4\t10\tlive_keep20_window\n" +
-		"managed/k/nonke.mp4\t10\tnot_keep_everything\nmanaged/k/served.mp4\t10\tserved_live_or_rollback\n"
+	wantRefused := "managed/k/b.mp4\t10\tin_k:ke-sole-copy\nmanaged/k/listed.mp4\t10\tserved_pinned_generation\n" +
+		"managed/k/live.mp4\t10\tlive_keep20_window\nmanaged/k/nonke.mp4\t10\tnot_keep_everything\n"
 	if got := mustRead(t, filepath.Join(d, "dry", "refused.tsv")); got != wantRefused {
 		t.Fatalf("refused report %q", got)
 	}
 	if got := mustRead(t, filepath.Join(d, "dry", "eligible.tsv")); got != "managed/k/a.mp4\t10\t"+e+"\nmanaged/k/eve.mp4\t10\t"+e+"\n" {
 		t.Fatalf("eligible list %q", got)
 	}
-	if err := runKEV3Record(ctx, args("apply", "--apply")); err != nil {
+	if got := mustRead(t, filepath.Join(d, "dry", "rehash.tsv")); got != "" {
+		t.Fatalf("an unchanged stat refresh dropped keys: %q", got)
+	}
+	// An apply records exactly a reviewed dry run's eligible.tsv or nothing.
+	reviewed := []string{"--apply", "--expect-eligible-sha256", sha256Hex([]byte(mustRead(t, filepath.Join(d, "dry", "eligible.tsv")))), "--expect-evidence-sha256", sha256Hex(nil)}
+	if err := runKEV3Record(ctx, args("noexpect", "--apply")); err == nil || !strings.Contains(err.Error(), "come together") {
+		t.Fatalf("apply without the reviewed set: %v", err)
+	}
+	if err := runKEV3Record(ctx, args("subset", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/eve.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil))); err == nil ||
+		!strings.Contains(err.Error(), "is not the reviewed") || custody() != 0 {
+		t.Fatalf("apply of another set: %v (custody %d)", err, custody())
+	}
+	// The apply needs the freeze row: frozen, at the current.json ETag the run read, naming the pinned generation.
+	if err := runKEV3Record(ctx, args("unfrozen", reviewed...)); err == nil || !strings.Contains(err.Error(), "publication freeze unproven") {
+		t.Fatalf("record without the freeze: %v", err)
+	}
+	keV3Freeze(t, exec, reg, pinned)
+	if err := runKEV3Record(ctx, args("apply", reviewed...)); err != nil {
 		t.Fatal(err)
 	}
 	var keys, stream int64
@@ -291,7 +525,7 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	// A later gate over a custody key reports it in custody.
 	gate2 := writeKEV3Gate(t, filepath.Join(d, "gate2"), rows[:1], "", nil)
-	if err := runKEV3Record(ctx, append(args("again", "--apply"), "--gate", gate2)); err != nil ||
+	if err := runKEV3Record(ctx, append(args("again", "--apply", "--expect-eligible-sha256", sha256Hex(nil), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate2)...)); err != nil ||
 		mustRead(t, filepath.Join(d, "again", "refused.tsv")) != "managed/k/a.mp4\t10\tin_custody\n" {
 		t.Fatalf("custody key not reported: %v", err)
 	}
@@ -311,20 +545,20 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runKEV3Record(ctx, append(args("locked", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "busy") {
+	if err := runKEV3Record(ctx, append(args("locked", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
 		t.Fatalf("record crossed a held day lane: %v", err)
 	}
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
 		t.Fatal(err)
 	}
-	// A registry whose current generation is not the public pin refuses the apply.
+	// A registry whose current generation is not the frozen tuple refuses the apply.
 	reg.current(strings.Repeat("5", 32))
-	if err := runKEV3Record(ctx, append(args("pinmoved", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "registry's current generation") {
-		t.Fatalf("record under a registry the pin does not serve: %v", err)
+	if err := runKEV3Record(ctx, append(args("pinmoved", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "the freeze names generation") {
+		t.Fatalf("record under a registry the freeze does not name: %v", err)
 	}
 	reg.current(pinned)
 	exec("DELETE FROM r2_retirement_writer_fences")
-	if err := runKEV3Record(ctx, append(args("unfenced", "--apply"), "--gate", gate3)); err == nil || !strings.Contains(err.Error(), "fence") {
+	if err := runKEV3Record(ctx, append(args("unfenced", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("record without the drained fence: %v", err)
 	}
 	if n := custody(); n != 2 {
@@ -332,8 +566,9 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	// A stale or future gate, or no reviewed age, refuses before anything is read from the catalog.
 	for name, at := range map[string]time.Time{"stale": time.Now().Add(-2 * time.Hour), "future": time.Now().Add(time.Hour)} {
-		g := writeKEV3Gate(t, filepath.Join(d, "gate-"+name), rows[:1], "", func(r map[string]any) { r["verified_at"] = at.UTC().Format(time.RFC3339) })
-		if err := runKEV3Record(ctx, append(args(name), "--gate", g)); err == nil || !strings.Contains(err.Error(), "is not within") {
+		g := writeKEV3Gate(t, filepath.Join(d, "gate-"+name), rows[:1], "", func(r map[string]any) { r["verified_at"] = at.Add(-time.Hour).UTC().Format(time.RFC3339) })
+		writeKEV3Stat(t, keV3StatDir(g), rows[:1], "", func(r map[string]any) { r["verified_at"] = at.UTC().Format(time.RFC3339) })
+		if err := runKEV3Record(ctx, append(args(name), keV3GateArgs(g)...)); err == nil || !strings.Contains(err.Error(), "is not within") {
 			t.Fatalf("%s gate recorded: %v", name, err)
 		}
 	}
@@ -356,9 +591,9 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 }
 
-// keV3RecordRegistry serves an R2 registry whose live generation is the database's public pin, through the store
-// the record reads, with #797's drained fence on its endpoint.
-func keV3RecordRegistry(t *testing.T, ctx context.Context, cfg *pgx.ConnConfig, exec func(string, ...any)) (*keV3RegistryFake, string) {
+// keV3RecordRegistry serves an R2 registry whose live generation is the database's public pin (naming served too),
+// through the store the record reads, with #797's drained fence on its endpoint.
+func keV3RecordRegistry(t *testing.T, ctx context.Context, cfg *pgx.ConnConfig, exec func(string, ...any), served ...string) (*keV3RegistryFake, string) {
 	t.Helper()
 	keV3PGEnv(t, cfg)
 	reg := newKEV3RegistryFake()
@@ -372,15 +607,26 @@ func keV3RecordRegistry(t *testing.T, ctx context.Context, cfg *pgx.ConnConfig, 
 		t.Fatal(err)
 	}
 	keV3RegistryChain(t, reg, pinned)
+	if len(served) > 0 {
+		reg.generation(t, pinned, strings.Repeat("1", 32), 5, append([]string{"joined/live.mp4"}, served...)...)
+		reg.current(pinned)
+	}
 	keV3Fence(exec, keV3RegistryStore(t, reg).endpointSHA)
 	return reg, pinned
+}
+
+// keV3Freeze sets 0337's publication freeze at the registry's current.json ETag and the pinned generation.
+func keV3Freeze(t *testing.T, exec func(string, ...any), reg *keV3RegistryFake, pinned string) {
+	t.Helper()
+	exec(`UPDATE publication_freeze SET frozen=true, frozen_at=now(), current_etag=$1, generation=$2`,
+		reg.objects[keV3RegistryPrefix+"/current.json"].etag, pinned)
 }
 
 type keV3RecordFiles struct{ gate, kPath, freshPath, root, fresh string }
 
 // keV3RecordInputs writes one record run's inputs under d for gate rows (the KE manifest, a fresh listing, the K
-// roster line k, the --served list and a finished copier ledger) and returns them with the run's flags.
-func keV3RecordInputs(t *testing.T, d string, rows [][3]string, k, served string) (keV3RecordFiles, func(out string, extra ...string) []string) {
+// roster line k and a finished copier ledger) and returns them with the run's flags.
+func keV3RecordInputs(t *testing.T, d string, rows [][3]string, k string) (keV3RecordFiles, func(out string, extra ...string) []string) {
 	t.Helper()
 	gate := writeKEV3Gate(t, filepath.Join(d, "gate"), rows, "", nil)
 	var ke, fresh strings.Builder
@@ -391,13 +637,12 @@ func keV3RecordInputs(t *testing.T, d string, rows [][3]string, k, served string
 	kePath := writeRetireFile(t, filepath.Join(d, "ke.tsv"), ke.String())
 	freshPath := writeRetireFile(t, filepath.Join(d, "fresh.tsv"), fresh.String())
 	kPath := writeRetireFile(t, filepath.Join(d, "k.jsonl"), k+"\n")
-	servedPath := writeRetireFile(t, filepath.Join(d, "served.txt"), served)
 	root := filepath.Join(d, "copier")
 	writeKEV3Ledger(t, filepath.Join(root, "ledger-3"), true, []string{ke.String()}, map[int]int{0: 0}, true)
 	return keV3RecordFiles{gate, kPath, freshPath, root, fresh.String()}, func(out string, extra ...string) []string {
-		return append([]string{"--gate", gate, "--walker-sha256", keV3TestWalker, "--ke-manifest", kePath,
+		return append(append(keV3GateArgs(gate), "--ke-manifest", kePath,
 			"--ke-manifest-sha256", sha256Hex([]byte(ke.String())), "--fresh-listing", freshPath, "--copier-root", root,
-			"--keep", kPath, "--served", servedPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)}, extra...)
+			"--keep", kPath, "--gate-max-age", "1h", "--out", filepath.Join(d, out)), extra...)
 	}
 }
 
@@ -409,10 +654,10 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	gate := writeKEV3Gate(t, filepath.Join(f.dir, "gate"), [][3]string{{"x/a", "10", e}, {"x/b", "20", e}}, "", nil)
 	root := filepath.Join(f.dir, "copier")
 	writeKEV3Ledger(t, filepath.Join(root, "ledger-3"), true, []string{"x/a\t10\n"}, map[int]int{0: 0}, false)
-	f.list = filepath.Join(gate, "manifest.tsv")
+	f.list = writeRetireFile(t, filepath.Join(f.dir, "list.tsv"), "x/a\t10\nx/b\t20\n")
 	v3 := func(extra ...string) []string {
-		args := f.args(t, append([]string{"--gate", gate, "--run-id", "run-00001", "--walker-sha256", keV3TestWalker,
-			"--copier-root", root, "--gate-max-age", "24h"}, extra...)...)
+		args := keV3RetireArgs(f.args(t, append(append(keV3GateArgs(gate), "--run-id", "run-00001",
+			"--copier-root", root, "--gate-max-age", "24h"), extra...)...))
 		args[1] = "v3-custody"
 		return args
 	}
@@ -420,14 +665,17 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 		args []string
 		want string
 	}{
-		"gate without basis": {append(f.args(t), "--gate", gate), "only with it"},
-		"basis without gate": {func() []string { a := f.args(t); a[1] = "v3-custody"; return a }(), "required with --basis v3-custody"},
-		"age without basis":  {append(f.args(t), "--gate-max-age", "1h"), "only with it"},
-		"no age":             {v3("--gate-max-age", "0s"), "required with --basis v3-custody"},
-		"bad run id":         {v3("--run-id", "x"), "--run-id"},
-		"age over the cap":   {v3("--gate-max-age", "25h"), "--gate-max-age"},
-		"stale gate":         {v3("--gate-max-age", "1ns"), "is not within"},
-		"live store only":    {v3(), "needs the live R2 store"},
+		"gate without basis":              {append(f.args(t), "--gate", gate), "only with it"},
+		"basis without gate":              {func() []string { a := keV3RetireArgs(f.args(t)); a[1] = "v3-custody"; return a }(), "required with --basis v3-custody"},
+		"roster flags with v3":            {func() []string { a := v3(); return append(a, "--served", f.served) }(), "dropped for --basis v3-custody"},
+		"outside-keep without the roster": {keV3RetireArgs(f.args(t)), "required with --basis outside-keep"},
+		"age without basis":               {append(f.args(t), "--gate-max-age", "1h"), "only with it"},
+		"no age":                          {v3("--gate-max-age", "0s"), "required with --basis v3-custody"},
+		"bad run id":                      {v3("--run-id", "x"), "--run-id"},
+		"age over the cap":                {v3("--gate-max-age", "25h"), "--gate-max-age"},
+		"stale gate":                      {v3("--gate-max-age", "1ns"), "is not within"},
+		"no stat gate":                    {v3("--stat-gate", ""), "required with --basis v3-custody"},
+		"live store only":                 {v3(), "needs the live R2 store"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := runRetire(context.Background(), c.args); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -439,13 +687,35 @@ func TestRetireV3CustodyInputs(t *testing.T) {
 	if err := runRetire(context.Background(), v3()); err == nil || !strings.Contains(err.Error(), "not finished") {
 		t.Fatalf("a key in an unfinished copier chunk was admitted: %v", err)
 	}
-	f.list = writeRetireFile(t, filepath.Join(f.dir, "other.tsv"), "x/a\t10\t"+e+"\n")
-	if err := runRetire(context.Background(), v3()); err == nil || !strings.Contains(err.Error(), "gate's manifest") {
-		t.Fatalf("a list other than the gate's manifest was admitted: %v", err)
+	for name, list := range map[string]string{"other key": "x/c\t10\n", "other size": "x/a\t11\n"} {
+		f.list = writeRetireFile(t, filepath.Join(f.dir, "other.tsv"), list)
+		if err := runRetire(context.Background(), v3()); err == nil || !strings.Contains(err.Error(), "not in the gate manifest") {
+			t.Fatalf("%s: a list row outside the gate's manifest was admitted: %v", name, err)
+		}
+	}
+	// A list key the stat refresh drops goes to the re-hash list; a list of only such keys sends nothing.
+	writeKEV3Stat(t, keV3StatDir(gate), [][3]string{{"x/a", "10", e}}, "", nil)
+	f.list = writeRetireFile(t, filepath.Join(f.dir, "dropped.tsv"), "x/b\t20\n")
+	if err := runRetire(context.Background(), v3()); err == nil || !strings.Contains(err.Error(), "re-hash list") ||
+		mustRead(t, f.ledger+".rehash.tsv") != "x/b\t20\tstat_absent\n" {
+		t.Fatalf("a dropped key was not sent to re-hash: %v", err)
 	}
 	if f.fake.deleteCount() != 0 {
 		t.Fatal("nothing may be sent")
 	}
+}
+
+// keV3RetireArgs drops the outside-keep roster flags (--served, --roster-release, --refuse-keys) from a retire command.
+func keV3RetireArgs(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--served" || args[i] == "--roster-release" || args[i] == "--refuse-keys" {
+			i++
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
 }
 
 // TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4).
@@ -454,7 +724,7 @@ func TestKEV3RecordBounded(t *testing.T) {
 	for i := range rows {
 		rows[i] = [3]string{fmt.Sprintf("managed/k/%05d.mp4", i), "10", strings.Repeat("a", 32)}
 	}
-	_, args := keV3RecordInputs(t, t.TempDir(), rows, `{"key":"managed/k/none.mp4","source":"ke-sole-copy"}`, "")
+	_, args := keV3RecordInputs(t, t.TempDir(), rows, `{"key":"managed/k/none.mp4","source":"ke-sole-copy"}`)
 	want := fmt.Sprintf("gate has %d keys: record at most %d per receipt", keV3RecordMax+1, keV3RecordMax)
 	if err := runKEV3Record(context.Background(), args("out")); err == nil || err.Error() != want {
 		t.Fatalf("got %v, want %s", err, want)
