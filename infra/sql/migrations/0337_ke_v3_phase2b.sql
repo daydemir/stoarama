@@ -713,7 +713,9 @@ CREATE FUNCTION ke_v3_clip_source_active(clip bigint) RETURNS boolean LANGUAGE s
   OR EXISTS(SELECT 1 FROM nas_cleanup_plans p WHERE p.mode <> 'retired' AND nas_cleanup_manifest_keys(p.manifest) && ARRAY['raw:' || $1])
 $$;
 
--- The cover predecessors of a key now, judged against custody's size and ETag: ok when the key has any, the one
+-- The cover predecessors of a key now, judged against custody's size and ETag: ok when the key has a survivor row (a
+-- stitched receipt only ever comes from a survivor cover, so a receipt alone is never a cover; H2's any-load
+-- exclusion relies on a survivor row naming every transferred key), the one
 -- registered output of the key (exactly one) resolves every survivor row (any load) and stitched receipt to the same
 -- key with its clip in the output's sources, every survivor row is at custody's size and ETag, every stitched receipt
 -- is an exact present HEAD of that object (H9: status 200, head size = expected = custody size, normalized head ETag =
@@ -723,7 +725,7 @@ CREATE FUNCTION ke_v3_cover_set(k text, n bigint, e text) RETURNS TABLE (ok bool
  WITH o AS MATERIALIZED (SELECT o.id, o.source_clip_ids FROM recording_collation_outputs o WHERE o.object_key = $1),
  s AS MATERIALIZED (SELECT s.* FROM nas_cleanup_ke_survivors s WHERE s.object_key = $1),
  r AS MATERIALIZED (SELECT x.* FROM nas_cleanup_ke_receipts x WHERE x.object_key = $1 AND ke_v3_stitched(x))
- SELECT (EXISTS(SELECT 1 FROM s) OR EXISTS(SELECT 1 FROM r)) AND (SELECT count(*) = 1 FROM o)
+ SELECT EXISTS(SELECT 1 FROM s) AND (SELECT count(*) = 1 FROM o)
    AND NOT EXISTS(SELECT 1 FROM s WHERE NOT (s.size_bytes = $2 AND s.etag = $3
     AND EXISTS(SELECT 1 FROM o WHERE o.id = s.output_id AND s.clip_id = ANY(o.source_clip_ids)) AND NOT ke_v3_clip_source_active(s.clip_id)))
    AND NOT EXISTS(SELECT 1 FROM r WHERE NOT coalesce(r.verdict = 'present' AND r.head_status = 200 AND r.head_size = r.expected_size
@@ -843,6 +845,9 @@ CREATE TRIGGER ke_v3_cover_fence BEFORE INSERT ON nas_cleanup_ke_survivors FOR E
 CREATE TRIGGER ke_v3_cover_fence BEFORE INSERT ON nas_cleanup_ke_receipts FOR EACH ROW EXECUTE FUNCTION ke_v3_cover_fence();
 ALTER TABLE nas_cleanup_ke_survivors ENABLE ALWAYS TRIGGER ke_v3_cover_fence;
 ALTER TABLE nas_cleanup_ke_receipts ENABLE ALWAYS TRIGGER ke_v3_cover_fence;
+-- The narrowed fence rests on survivor rows and loads staying append-only (0286), so their guards fire in every role.
+ALTER TABLE nas_cleanup_ke_survivors ENABLE ALWAYS TRIGGER nas_cleanup_ke_survivors_guard;
+ALTER TABLE nas_cleanup_ke_survivor_loads ENABLE ALWAYS TRIGGER nas_cleanup_ke_survivor_loads_guard;
 
 -- Does a live waiver of (class, source) set aside a reason row (reason, source)? Its own source; not_live_served's
 -- reason from every source; ke_cover_transfer's ke_receipt from every stitched receipt (its source-0 row).

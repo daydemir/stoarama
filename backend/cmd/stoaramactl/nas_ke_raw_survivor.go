@@ -154,6 +154,7 @@ func nasKERawCheckK(file, expected string, rows []nasKERawRow) (string, error) {
 
 const nasKERawConflictsSQL = ` AND NOT EXISTS(SELECT 1 FROM nas_cleanup_ke_survivors c WHERE c.clip_id=x.clip_id
   AND c.load_id=(SELECT max(id) FROM nas_cleanup_ke_survivor_loads))
+ AND NOT EXISTS(SELECT 1 FROM nas_cleanup_ke_survivors c WHERE c.clip_id=x.clip_id AND ke_v3_key_left_r2(c.object_key))
  AND NOT EXISTS(SELECT 1 FROM storage_survivor_reservations s WHERE s.store='r2' AND (s.bucket,s.location)=(x.bucket,x.object_key))
  AND NOT EXISTS(SELECT 1 FROM r2_retirement_reservations s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
  AND NOT EXISTS(SELECT 1 FROM r2_object_retirements s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))

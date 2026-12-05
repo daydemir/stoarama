@@ -206,6 +206,9 @@ func TestKEV3Phase2bV38CoverTransferPostgres(t *testing.T) {
 		if covered != 0 {
 			t.Fatalf("a later load reopened the transferred clip: %d covers", covered)
 		}
+		if got, want := p.waivers(key), "ke_cover_transfer ke_receipt 0 "+keV3RulingV38+",ke_cover_transfer ke_survivor 0 "+keV3RulingV38; got != want || p.refusal(key) != "" {
+			t.Fatalf("after a later load: waivers %q, want %q; refusal %q", got, want, p.refusal(key))
+		}
 		_, err := p.conn.Exec(p.ctx, `INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
  SELECT max(load_id),max(output_id),$1,10,repeat('c',64),repeat('a',32),max(clip_id)+1,'ke-cover' FROM nas_cleanup_ke_survivors`, key)
 		wantKEV3Err(t, "new survivor", err, "left R2 for V3 custody")
