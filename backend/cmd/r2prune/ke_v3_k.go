@@ -32,7 +32,8 @@ type keV3KRow struct {
 }
 
 // keV3KRows reads every K roster, every row of each key kept (a key may have rows of several sources). An empty
-// roster or a row without a key refuses.
+// roster, or a row without a key or a source, refuses: keV3KHeld reports a hold as its source, so a blank source
+// would read as no hold.
 func keV3KRows(read func(string, string) (sourceFile, error), paths []string) (map[string][]keV3KRow, error) {
 	out := map[string][]keV3KRow{}
 	for _, p := range paths {
@@ -43,7 +44,7 @@ func keV3KRows(read func(string, string) (sourceFile, error), paths []string) (m
 		n := 0
 		if err := src.eachLine(func(line string) error {
 			var row keV3KRow
-			if err := json.Unmarshal([]byte(line), &row); err != nil || row.Key == "" {
+			if err := json.Unmarshal([]byte(line), &row); err != nil || row.Key == "" || row.Source == "" {
 				return fmt.Errorf("%s: bad K row", p)
 			}
 			out[row.Key] = append(out[row.Key], row)

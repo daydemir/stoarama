@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -133,7 +134,8 @@ func runRetire(ctx context.Context, args []string) error {
 		return fmt.Errorf("--run-id %q: want 8-128 of [A-Za-z0-9._:-]", *runID)
 	}
 	in := newInputSet()
-	pins := map[string]string{}
+	pins := map[string]string{}     // every input file, re-hashed before each batch
+	evidence := map[string]string{} // the live registry the run was judged against: ledger header only, not a file
 	read := func(name, path string) (sourceFile, error) {
 		f, err := in.file(path)
 		if err == nil {
@@ -256,7 +258,7 @@ func runRetire(ctx context.Context, args []string) error {
 				pinned[row.Key] = keV3ServedPinned
 			}
 		}
-		pins["ke-v3-registry-live"], pins["ke-v3-registry-current-etag"] = reg.Live, reg.ETag
+		evidence["ke-v3-registry-live"], evidence["ke-v3-registry-current-etag"] = reg.Live, reg.ETag
 		st = keV3Store{store: live, want: want, gate: gate, maxAge: *maxAge, run: *runID, list: list.sha, reg: reg}
 		if err := keV3WriteUnresolved(ctx, *ledgerPath+".unresolved.tsv"); err != nil {
 			return err
@@ -272,8 +274,10 @@ func runRetire(ctx context.Context, args []string) error {
 	for _, row := range rows {
 		bytes += row.Size
 	}
+	inputs := maps.Clone(pins)
+	maps.Copy(inputs, evidence)
 	head, _ := json.Marshal(retireHeader{Basis: basis, Started: clock().UTC().Format("2006-01-02T15:04:05Z"),
-		Inputs: pins, Keys: len(rows), Bytes: bytes})
+		Inputs: inputs, Keys: len(rows), Bytes: bytes})
 	w.Write(append(head, '\n'))
 	if err := flushSync(w, f); err != nil {
 		return err
