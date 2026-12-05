@@ -6,14 +6,9 @@
 -- No authority changes: the 1,000-key bound, the wrappers and every caller are unchanged.
 SET LOCAL lock_timeout = '5s';
 
--- The object keys a plan manifest names: plan_manifest finds its plans through this, as reserved files do through
--- nas_cleanup_manifest_keys (0206/0207). jsonb_typeof(manifest) = 'array' is a nas_cleanup_plans CHECK.
-CREATE FUNCTION nas_cleanup_manifest_object_keys(manifest jsonb) RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
- SELECT ARRAY(SELECT e ->> 'object_key' FROM jsonb_array_elements(manifest) e WHERE e ->> 'object_key' IS NOT NULL)
-$$;
-
--- Follow 0267: never build a write-blocking index on a large live table. A table over 128 MiB needs the exact index
--- precreated outside this transaction with CREATE INDEX CONCURRENTLY (the statement the exception names).
+-- Follow 0267: never build a write-blocking index on a large live table. A table whose heap and TOAST pass 128 MiB
+-- needs the exact index precreated outside this transaction with CREATE INDEX CONCURRENTLY (the statement the
+-- exception names; the manifest GIN needs 0335 first). ke_v3_joined_artifacts_key serves ke_v3_key_days.
 DO $$
 DECLARE ix record;
 BEGIN
@@ -30,13 +25,13 @@ BEGIN
   ('nas_cleanup_plans', 'ke_v3_plan_manifest_keys', 'gin (nas_cleanup_manifest_object_keys(manifest)) WITH (fastupdate=off)'),
   ('recording_joined_artifacts', 'ke_v3_joined_artifacts_key', 'btree (object_key)')) v(tbl, name, def) LOOP
   IF to_regclass(ix.name) IS NULL THEN
-   IF pg_relation_size(ix.tbl::regclass) > 134217728 THEN
+   IF pg_table_size(ix.tbl::regclass) > 134217728 THEN
     RAISE EXCEPTION 'precreate % with CREATE INDEX CONCURRENTLY % ON % USING % before migration', ix.name, ix.name, ix.tbl, ix.def;
    END IF;
    EXECUTE format('CREATE INDEX %I ON %I USING %s', ix.name, ix.tbl, ix.def);
   END IF;
   IF NOT EXISTS(SELECT 1 FROM pg_index i WHERE i.indexrelid = to_regclass(ix.name) AND i.indrelid = ix.tbl::regclass
-    AND i.indisvalid AND i.indisready AND NOT i.indisunique AND split_part(pg_get_indexdef(i.indexrelid), ' USING ', 2) = ix.def) THEN
+    AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique AND split_part(pg_get_indexdef(i.indexrelid), ' USING ', 2) = ix.def) THEN
    RAISE EXCEPTION '% exists but is not the valid exact KE V3 index: DROP INDEX CONCURRENTLY %, then precreate it before migration',
     ix.name, ix.name;
   END IF;

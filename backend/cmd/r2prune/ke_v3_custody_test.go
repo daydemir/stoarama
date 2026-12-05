@@ -168,7 +168,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	}
 
 	// Every NAS source names a key that is otherwise eligible: each one alone refuses it, with its exact branch label.
-	// 0335's key-driven ke_v3_nas_reasons returns exactly 0334's labelled rows, and ke_v3_nas_dependent exactly 0333's
+	// 0336's key-driven ke_v3_nas_reasons returns exactly 0334's labelled rows, and ke_v3_nas_dependent exactly 0333's
 	// keys, over every clip and collated output (no-waiver equivalence, R6/F1).
 	// {key} is the case's key; {clip} its clip id; {out} its output id.
 	keV3Prior(ctx, t, conn, "0333_ke_v3_custody.sql", "ke_v3_nas_dependent")
@@ -192,7 +192,7 @@ func TestKEV3CustodyPostgres(t *testing.T) {
  c AS (SELECT k FROM ke_v3_nas_dependent((SELECT a FROM k))), d AS (SELECT k FROM pg_temp.ke_v3_nas_dependent_prior((SELECT a FROM k)))
  SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT SELECT * FROM b) x) + (SELECT count(*) FROM (SELECT * FROM b EXCEPT SELECT * FROM a) y)
   + (SELECT count(*) FROM (SELECT * FROM c EXCEPT SELECT * FROM d) x) + (SELECT count(*) FROM (SELECT * FROM d EXCEPT SELECT * FROM c) y)`).Scan(&diff); err != nil || diff != 0 {
-			t.Fatalf("%s: 0335's key-driven rows differ from 0333/0334's on %d rows (%v)", name, diff, err)
+			t.Fatalf("%s: 0336's key-driven rows differ from 0333/0334's on %d rows (%v)", name, diff, err)
 		}
 	}
 	const clipID = `(SELECT id FROM recording_clips WHERE object_key='{key}')`
