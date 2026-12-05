@@ -1258,7 +1258,7 @@ func TestRedirectOnHeadFails(t *testing.T) {
 	t.Setenv("R2_BUCKET", "stoarama")
 	st, err := storeFromEnv()
 	st.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
-	st.wireGuard = func(ctx context.Context, _ string, _ []string, send func(context.Context) error) error {
+	st.wireGuard = func(ctx context.Context, _ string, _, _ []string, send func(context.Context) error) error {
 		return send(ctx)
 	}
 	if err != nil {
@@ -1306,7 +1306,7 @@ func TestHeadRequiresExact200(t *testing.T) {
 			t.Setenv("R2_BUCKET", "stoarama")
 			st, err := storeFromEnv()
 			st.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
-			st.wireGuard = func(ctx context.Context, _ string, _ []string, send func(context.Context) error) error {
+			st.wireGuard = func(ctx context.Context, _ string, _, _ []string, send func(context.Context) error) error {
 				return send(ctx)
 			}
 			if err != nil {

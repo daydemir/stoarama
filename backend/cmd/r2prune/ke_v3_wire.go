@@ -17,13 +17,14 @@ import (
 // keV3Store is the live store for retire --basis v3-custody. Each batch (at most keV3BatchSize keys) goes through
 // the unchanged #797 wire guard with one more admission in the same transaction G, under the same locks:
 //  1. the gate is still within its reviewed age;
-//  2. 0333's loader, NAS day-lane and per-key try-locks (ke_v3_wire_locks), then the public generation pin row
-//     FOR SHARE NOWAIT, which must still be the R2 registry's live generation read at the start of the run (keV3PinIs):
-//     serving reads only that row, and every pin write updates it, so what is served cannot change before the send;
+//  2. inside the #797 fence, before its survivor and hold checks: 0333's loader, NAS day-lane and per-key try-locks
+//     (ke_v3_wire_locks), then the pin row and the publication_freeze row FOR SHARE NOWAIT through the DeleteObjects,
+//     which must be the frozen tuple this run read (keV3Frozen: the registry's generation at current.json's ETag);
+//     under them, each key's live waivers name the per-(set, key) holds the fence passes over (keV3LiveSkips);
 //  3. a pre-check: custody at the gate's size and ETag on this endpoint, recorded under an older receipt than this
 //     gate, never attempted, and no live refusal;
 //  4. an exact HEAD per key: HTTP 200, the custody size and ETag, no version id;
-//  5. before anything is attempted: the R2 registry unchanged since the run read it (no generation published), no
+//  5. before anything is attempted: current.json unchanged since the run read it (no generation published), no
 //     multipart upload in the bucket, at least keV3SendReserve left on the wire's
 //     clock, and the gate within its age until that clock runs out, so a byte mismatch, a stale upload, a slow
 //     provider or an aging gate burns no key;
@@ -32,7 +33,8 @@ import (
 //
 // The store's own send then checks for multipart uploads and sends the one DeleteObjects. After the guard returns,
 // every attempted key is read back: only an exact HTTP 404 records it absent. Anything else stays held and is
-// reported; nothing is retried, and only ke-v3-reconcile's HEAD can resolve it.
+// reported; nothing is retried, and only ke-v3-reconcile's HEAD can resolve it. Last, the tripwire (keV3Tripwire)
+// re-reads the frozen tuple and current.json: it cannot undo a DeleteObjects, so a mismatch stops the run loudly.
 type keV3Store struct {
 	store
 	want   map[string]keV3Custody
@@ -47,8 +49,9 @@ type keV3Store struct {
 func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[string]string, error) {
 	marked := false
 	inner := s.store
-	inner.wireGuard = func(ctx context.Context, bucket string, keys []string, send func(context.Context) error) error {
-		return r2PruneLiveWireWith(ctx, bucket, s.endpointSHA, s.opened, keys, func(ctx context.Context, tx pgx.Tx) error {
+	inner.wireGuard = func(ctx context.Context, bucket string, keys, _ []string, send func(context.Context) error) error {
+		frozen := func(ctx context.Context, tx pgx.Tx) error { return keV3Frozen(ctx, tx, s.reg) }
+		return r2PruneLiveWireWith(ctx, bucket, s.endpointSHA, s.opened, keys, keV3LiveSkips(keys, frozen), func(ctx context.Context, tx pgx.Tx) error {
 			return s.admit(ctx, tx, keys, &marked)
 		}, func(ctx context.Context) error {
 			// The gate's age is checked once more at the send; admit already required it to hold past the wire's clock.
@@ -66,7 +69,7 @@ func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, 
 	if gone != nil {
 		gone = fmt.Errorf("readback: %w", gone)
 	}
-	if err = errors.Join(err, gone); err != nil {
+	if err = errors.Join(err, gone, s.tripwire(ctx)); err != nil {
 		return nil, nil, fmt.Errorf("%w (held after readback: %d of %d)", err, len(held), len(keys))
 	}
 	// The ledger says what the readback proved: an exact 404 is deleted whatever the wire answered for it.
@@ -90,15 +93,10 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	if err := keV3Fresh(s.gate, s.maxAge); err != nil {
 		return err
 	}
-	var ok bool
-	if err := tx.QueryRow(ctx, "SELECT ke_v3_wire_locks($1)", keys).Scan(&ok); err != nil {
-		return fmt.Errorf("KE V3 wire locks: %w", err)
-	}
-	if !ok {
-		return errors.New("KE V3 wire blocked: a loader, the NAS day lane or a key lock is busy")
-	}
-	if err := keV3PinIs(ctx, tx, s.reg.Live); err != nil {
-		return err
+	for _, k := range keys {
+		if s.reg.Keys[k] {
+			return fmt.Errorf("KE key %s is served by the pinned generation %s: it never reaches the wire", k, s.reg.Live)
+		}
 	}
 	sizes, etags := make([]int64, len(keys)), make([]string, len(keys))
 	for i, k := range keys {
@@ -158,6 +156,29 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	*marked = true
 	if _, err := tx.Exec(ctx, "SELECT ke_v3_retire_admit($1, $2, $3)", keys, s.run, s.gate.ReceiptSHA); err != nil {
 		return fmt.Errorf("KE V3 wire admission: %w", err)
+	}
+	return nil
+}
+
+// tripwire is the end-of-batch check (phase2b-design-v3.7 G12): the freeze row still frozen at this run's tuple, the
+// pin naming it, and current.json at its ETag. It is not a guard (the DeleteObjects is sent): a mismatch stops the run
+// with KE V3 TRIPWIRE, which the run wrapper alerts to the lead and the NAS owner.
+func (s keV3Store) tripwire(ctx context.Context) error {
+	conn, err := pgx.Connect(ctx, "")
+	if err != nil {
+		return errors.New("KE V3 TRIPWIRE: database unavailable for the end-of-batch freeze check: stop and alert the lead and the NAS owner")
+	}
+	defer conn.Close(context.Background())
+	var gen, etag string
+	err = conn.QueryRow(ctx, `SELECT ke_v3_frozen_pin(), current_etag FROM publication_freeze`).Scan(&gen, &etag)
+	if err == nil && (gen != s.reg.Live || etag != s.reg.ETag) {
+		err = fmt.Errorf("frozen tuple %s at %s, this run read %s at %s", gen, etag, s.reg.Live, s.reg.ETag)
+	}
+	if err == nil {
+		err = s.reg.unchanged(ctx, s.s3, s.bucket)
+	}
+	if err != nil {
+		return fmt.Errorf("KE V3 TRIPWIRE: the publication moved under the run (%w): stop and alert the lead and the NAS owner", err)
 	}
 	return nil
 }

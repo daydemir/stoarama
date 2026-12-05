@@ -201,11 +201,17 @@ func TestNASDayHoldReleaseWritesAndReadsThePinnedList(t *testing.T) {
 		t.Fatal("an approved list was overwritten")
 	}
 	for name, mutate := range map[string]func(nasDayHoldReleaseList) nasDayHoldReleaseList{
-		"no schema":    func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.SchemaVersion = 0; return l },
-		"no load":      func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.GSSLoadID = 0; return l },
-		"no clips":     func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = nil; return l },
-		"descending":   func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = []nasDayHoldReleaseRow{{2}, {1}}; return l },
-		"duplicate":    func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = []nasDayHoldReleaseRow{{2}, {2}}; return l },
+		"no schema": func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.SchemaVersion = 0; return l },
+		"no load":   func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.GSSLoadID = 0; return l },
+		"no clips":  func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = nil; return l },
+		"descending": func(l nasDayHoldReleaseList) nasDayHoldReleaseList {
+			l.Clips = []nasDayHoldReleaseRow{{2}, {1}}
+			return l
+		},
+		"duplicate": func(l nasDayHoldReleaseList) nasDayHoldReleaseList {
+			l.Clips = []nasDayHoldReleaseRow{{2}, {2}}
+			return l
+		},
 		"non-positive": func(l nasDayHoldReleaseList) nasDayHoldReleaseList { l.Clips = []nasDayHoldReleaseRow{{0}}; return l },
 	} {
 		p := filepath.Join(t.TempDir(), "bad.json")

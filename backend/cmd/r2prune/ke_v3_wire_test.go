@@ -145,6 +145,7 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	keV3RegistryChain(t, fake.reg, pinned)
+	keV3Freeze(t, exec, fake.reg, pinned)
 	reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
 	if err != nil {
 		t.Fatal(err)
@@ -232,29 +233,30 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	_, _, err = keV3Store{store: live, want: want, gate: fresh, maxAge: 20 * time.Second, run: "run-0002c", list: list, reg: reg}.
 		DeleteObjects(ctx, []string{"managed/k/c.mp4"})
 	wantErr("ages out on the wire", err, "refused before its attempt: gate verified")
-	// The served set is the R2 registry the run read: a public pin that is not its live generation, a pin row a
-	// writer holds, or a generation published since the read, refuses before any attempt.
+	// The served set is the pinned registry the run read, under the frozen tuple: a registry read at another
+	// generation, current.json moved since the read, or a pin or freeze row a writer holds refuses before any attempt.
 	moved := reg
 	moved.Live = strings.Repeat("f", 32)
 	_, _, err = runReg(fresh, moved, "run-0002d", "managed/k/c.mp4")
-	wantErr("pin moved", err, "registry's current generation is "+moved.Live)
+	wantErr("pin moved", err, "the freeze names generation "+pinned)
 	fake.reg.generation(t, strings.Repeat("6", 32), pinned, 7, "joined/new.mp4")
+	fake.reg.current(strings.Repeat("6", 32))
 	_, _, err = run("run-0002f", "managed/k/c.mp4")
-	wantErr("published", err, "published since")
-	if reg, err = keV3ReadRegistry(ctx, live.s3, live.bucket); err != nil {
-		t.Fatal(err)
-	}
-	pinTx, err := peer.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pinTx.Exec(ctx, "SELECT 1 FROM gss_public_generation_pin WHERE singleton FOR UPDATE"); err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = run("run-0002e", "managed/k/c.mp4")
-	wantErr("pin busy", err, "pin is busy")
-	if err := pinTx.Rollback(ctx); err != nil {
-		t.Fatal(err)
+	wantErr("published", err, "not the "+reg.ETag+" this run read")
+	fake.reg.current(pinned)
+	for _, row := range []string{"gss_public_generation_pin WHERE singleton", "publication_freeze"} {
+		lockTx, err := peer.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lockTx.Exec(ctx, "SELECT 1 FROM "+row+" FOR UPDATE"); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = run("run-0002e", "managed/k/c.mp4")
+		wantErr(row+" busy", err, "publication freeze unproven")
+		if err := lockTx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if attempts("managed/k/c.mp4") != 0 || fake.deletes != 0 {
 		t.Fatal("a refusal after the HEADs wrote an attempt or sent a DELETE")
@@ -344,7 +346,7 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 		fake.objects[key] = keV3FakeObject{size: 10, etag: etag}
 	}
 	if err := keV3Record(ctx, conn, waived, func(r *keV3Receipt) {
-		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt, r.Supersede = endpoint, strings.Repeat("4", 64), recordedAt, keV3SupersedeNASTerminal
+		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt, r.Classes = endpoint, strings.Repeat("4", 64), recordedAt, keV3Classes{keV3NASTerminal}
 	}); err != nil {
 		t.Fatal(err)
 	}

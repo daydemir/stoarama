@@ -131,6 +131,13 @@ func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, tota
 	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error { return insertKEV3Receipt(ctx, tx, rec, keys, total, seal) })
 }
 
+// keV3FreezePin sets 0337's publication freeze on the pinned generation at a fixed current.json ETag, as a test with
+// no registry needs for retire attempts and waiver seals.
+func keV3FreezePin(exec func(string, ...any)) {
+	exec(`UPDATE publication_freeze SET frozen=true, frozen_at=now(), current_etag=repeat('e',32),
+ generation=(SELECT generation FROM gss_public_generation_pin WHERE singleton)`)
+}
+
 // keV3Prior loads a migration's original CREATE FUNCTION name(...) as pg_temp.name_prior, so a later rewrite is
 // compared row-for-row with the body it replaced.
 func keV3Prior(ctx context.Context, t *testing.T, conn *pgx.Conn, file, name string) {
@@ -168,8 +175,9 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	}
 
 	// Every NAS source names a key that is otherwise eligible: each one alone refuses it, with its exact branch label.
-	// 0336's key-driven ke_v3_nas_reasons returns exactly 0334's labelled rows, and ke_v3_nas_dependent exactly 0333's
-	// keys, over every clip and collated output (no-waiver equivalence, R6/F1).
+	// 0336's key-driven ke_v3_nas_reasons returns exactly 0334's labelled rows (0337 names ke_receipt's own receipt id
+	// as its source, checked below), and ke_v3_nas_dependent exactly 0333's keys, over every clip and collated output
+	// (no-waiver equivalence, R6/F1).
 	// {key} is the case's key; {clip} its clip id; {out} its output id.
 	keV3Prior(ctx, t, conn, "0333_ke_v3_custody.sql", "ke_v3_nas_dependent")
 	keV3Prior(ctx, t, conn, "0334_ke_v3_nas_terminal.sql", "ke_v3_nas_reasons_unbounded")
@@ -188,7 +196,8 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		var diff int
 		if err := conn.QueryRow(ctx, `WITH k AS (SELECT array_agg(object_key) a FROM (SELECT object_key FROM recording_clips
  UNION SELECT object_key FROM recording_collation_outputs) x),
- a AS (SELECT * FROM ke_v3_nas_reasons((SELECT a FROM k))), b AS (SELECT * FROM pg_temp.ke_v3_nas_reasons_unbounded_prior((SELECT a FROM k))),
+ a AS (SELECT k, reason::text, CASE WHEN reason::text = 'ke_receipt' THEN 0 ELSE source_id END FROM ke_v3_nas_reasons((SELECT a FROM k))),
+ b AS (SELECT k, reason::text, CASE WHEN reason::text = 'ke_receipt' THEN 0 ELSE source_id END FROM pg_temp.ke_v3_nas_reasons_unbounded_prior((SELECT a FROM k))),
  c AS (SELECT k FROM ke_v3_nas_dependent((SELECT a FROM k))), d AS (SELECT k FROM pg_temp.ke_v3_nas_dependent_prior((SELECT a FROM k)))
  SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT SELECT * FROM b) x) + (SELECT count(*) FROM (SELECT * FROM b EXCEPT SELECT * FROM a) y)
   + (SELECT count(*) FROM (SELECT * FROM c EXCEPT SELECT * FROM d) x) + (SELECT count(*) FROM (SELECT * FROM d EXCEPT SELECT * FROM c) y)`).Scan(&diff); err != nil || diff != 0 {
@@ -355,6 +364,8 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 		return err
 	}
 	wantErr("no attempt", admit(a.key, run, gate), "no attempt")
+	wantErr("unfrozen attempt", keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate), "need the publication freeze")
+	keV3FreezePin(exec)
 	if err := keV3Attempts(ctx, conn, []string{a.key, eve.key}, run, list, gate); err != nil {
 		t.Fatal(err)
 	}

@@ -43,7 +43,7 @@ func TestProviderDeleteRequiresLiveFenceBeforeAnyWire(t *testing.T) {
 		t.Fatal("missing wire guard accepted")
 	}
 	checked := false
-	st.wireGuard = func(_ context.Context, bucket string, got []string, _ func(context.Context) error) error {
+	st.wireGuard = func(_ context.Context, bucket string, got, _ []string, _ func(context.Context) error) error {
 		checked = bucket == "stoarama" && len(got) == 2 && got[0] == keys[0] && got[1] == keys[1]
 		return errors.New("live exact survivor protected")
 	}
@@ -51,7 +51,7 @@ func TestProviderDeleteRequiresLiveFenceBeforeAnyWire(t *testing.T) {
 		t.Fatal("live batch refusal was not atomic", err)
 	}
 
-	st.wireGuard = func(context.Context, string, []string, func(context.Context) error) error { return nil }
+	st.wireGuard = func(context.Context, string, []string, []string, func(context.Context) error) error { return nil }
 	if _, _, err = st.DeleteObjects(context.Background(), keys); err == nil || calls.Load() != 0 {
 		t.Fatal("guard without a wire result was not refused", err)
 	}
@@ -92,7 +92,7 @@ func TestDeleteRefusesUnknownWritersBeforeTheWire(t *testing.T) {
 	}
 	st.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
 	guarded := 0
-	st.wireGuard = func(ctx context.Context, _ string, _ []string, send func(context.Context) error) error {
+	st.wireGuard = func(ctx context.Context, _ string, _, _ []string, send func(context.Context) error) error {
 		guarded++
 		return send(ctx)
 	}
@@ -203,7 +203,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(context.Background())
-		err = r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, opened, keys)
+		err = r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, opened, keys, nil)
 		if want == "" {
 			if err != nil {
 				t.Fatal("drained exact fence refused:", err)
@@ -316,7 +316,7 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wire.Rollback(context.Background())
-	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", endpoint, opened, keys); err != nil {
+	if err := r2PruneCheckWireFence(ctx, wire, "stoarama", endpoint, opened, keys, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{

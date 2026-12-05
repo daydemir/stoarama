@@ -143,6 +143,8 @@ func fail(err error) {
 type store struct {
 	repairProof repairScopeProof
 	wireGuard   wireDeleteGuard
+	// refs are the K deleter's survivor and cover keys for the batch it sends (deleteBatchOnce sets them).
+	refs        []string
 	s3          *s3.Client
 	bucket      string
 	endpointSHA string

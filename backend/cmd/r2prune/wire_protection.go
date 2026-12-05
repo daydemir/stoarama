@@ -18,7 +18,10 @@ import (
 // writer/retirement fences through the wire call. The reviewed offline
 // protection export still classifies plans, but cannot guarantee that a
 // survivor hasn't been added since export.
-type wireDeleteGuard func(context.Context, string, []string, func(context.Context) error) error
+//
+// refs are the K deleter's actual R2 survivor and cover keys for the batch: each must have no KE V3 retire attempt
+// (checked under the same lock, with each ref's key lock, through the wire call).
+type wireDeleteGuard func(ctx context.Context, bucket string, keys, refs []string, send func(context.Context) error) error
 
 const wireDeleteTimeout = 30 * time.Second
 
@@ -26,18 +29,17 @@ const wireDeleteTimeout = 30 * time.Second
 // to the moment the store opened, before any identity HEAD: only an exact
 // bucket+endpoint fence active since then admits its DELETEs.
 func r2PruneLiveWireGuard(endpointSHA string, opened time.Time) wireDeleteGuard {
-	return func(ctx context.Context, bucket string, keys []string, send func(context.Context) error) error {
-		return r2PruneLiveWire(ctx, bucket, endpointSHA, opened, keys, send)
+	return func(ctx context.Context, bucket string, keys, refs []string, send func(context.Context) error) error {
+		return r2PruneLiveWireWith(ctx, bucket, endpointSHA, opened, keys, nil, func(ctx context.Context, tx pgx.Tx) error {
+			return keV3RefsNotRetired(ctx, tx, bucket, refs)
+		}, send)
 	}
 }
 
-func r2PruneLiveWire(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string, send func(context.Context) error) error {
-	return r2PruneLiveWireWith(ctx, bucket, endpointSHA, opened, keys, func(context.Context, pgx.Tx) error { return nil }, send)
-}
-
-// r2PruneLiveWireWith is the guard with one more admission (retire --basis v3-custody) run in the same transaction,
-// after every check above and under the same locks, right before the send.
-func r2PruneLiveWireWith(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string,
+// r2PruneLiveWireWith is the guard with one more admission run in the same transaction, after every check above and
+// under the same locks, right before the send: the K deleter's ref check, or retire --basis v3-custody's admission,
+// whose skips (nil for every generic delete) name the per-(set, key) holds its typed classes waive under the lock.
+func r2PruneLiveWireWith(ctx context.Context, bucket, endpointSHA string, opened time.Time, keys []string, skips wireSkips,
 	extra func(context.Context, pgx.Tx) error, send func(context.Context) error) error {
 	// Only the existing same-host PG* environment, never a DSN argument or
 	// fallback DB. Missing configuration is a refusal, not a legacy route.
@@ -58,7 +60,7 @@ func r2PruneLiveWireWith(ctx context.Context, bucket, endpointSHA string, opened
 		return errors.New("direct R2 delete survivor transaction unavailable")
 	}
 	defer tx.Rollback(context.Background())
-	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, opened, keys); err != nil {
+	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, opened, keys, skips); err != nil {
 		return err
 	}
 	if err := extra(ctx, tx); err != nil {
@@ -69,7 +71,23 @@ func r2PruneLiveWireWith(ctx context.Context, bucket, endpointSHA string, opened
 	return send(ctx)
 }
 
-func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA string, opened time.Time, keys []string) error {
+// wireSkips judges, under the wire's locks, which batch keys a typed V3 class releases from which hold (nil: none).
+type wireSkips func(context.Context, pgx.Tx) (keV3Skip, error)
+
+// keV3Skip is the per-(set, key) skips of the typed V3 basis (phase2b-design-v3.7 §Wire basis), each a key whose live
+// class predicate holds under the lock:
+//   - pageLink (not_live_served): protect.sql's page_link set;
+//   - ownerKeepPrefix (owner_keep_prefix): protect.sql's owner_keep_prefix set, and r2_owner_keep_held replaced by
+//     its explicit three-part check (ke_v3_owner_keep_prefix_ok), never skipped;
+//   - transferred (v3_transfer): protect.sql's r2_survivor_key set and the survivor guard (the wire already holds the
+//     key's lock exclusively through ke_v3_wire_locks).
+//
+// nas_incident, nas_cleanup_hold, owner_keep_key and every other set are never skipped.
+type keV3Skip struct {
+	pageLink, ownerKeepPrefix, transferred map[string]bool
+}
+
+func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA string, opened time.Time, keys []string, skips wireSkips) error {
 	// The wire phase holds the protection epoch row shared, first, as 0201
 	// requires: delivery holds and protection metadata lock it FOR UPDATE.
 	var one int
@@ -110,21 +128,41 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
  AND table_schema=ANY(current_schemas(false)))`, bucket, repairManifestSHA, repairScopeCount).Scan(&exact); err != nil || !exact {
 		return errors.New("direct R2 delete live reviewed protection scope unavailable")
 	}
+	var skip keV3Skip
+	if skips != nil {
+		var err error
+		if skip, err = skips(ctx, tx); err != nil {
+			return err
+		}
+	}
 	// This is the existing exact-key survivor write guard shared by all
 	// supported R2 writers. No KE flag, policy pick or stale export can
-	// override it. One refusal stops the whole wire batch.
-	if _, err := tx.Exec(ctx, `SELECT storage_survivor_guard_r2_write($1,k) FROM unnest($2::text[]) k`, bucket, keys); err != nil {
+	// override it. One refusal stops the whole wire batch. Only a key whose
+	// live v3_transfer waiver moved its reservation's custody to V3 skips it.
+	if _, err := tx.Exec(ctx, `SELECT storage_survivor_guard_r2_write($1,k) FROM unnest($2::text[]) k`, bucket,
+		keysExcept(keys, skip.transferred)); err != nil {
 		return errors.New("direct R2 delete blocked by live survivor protection")
 	}
 	var held string
-	err := tx.QueryRow(ctx, `SELECT k FROM unnest($2::text[]) k WHERE r2_owner_keep_held($1,k) LIMIT 1`, bucket, keys).Scan(&held)
+	err := tx.QueryRow(ctx, `SELECT k FROM unnest($2::text[]) k WHERE r2_owner_keep_held($1,k) LIMIT 1`, bucket,
+		keysExcept(keys, skip.ownerKeepPrefix)).Scan(&held)
 	if err == nil {
 		return fmt.Errorf("direct R2 delete blocked by live owner keep: %s", held)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return errors.New("direct R2 delete live owner keep check unavailable")
 	}
+	if len(skip.ownerKeepPrefix) > 0 {
+		err := tx.QueryRow(ctx, `SELECT k FROM unnest($1::text[]) k WHERE NOT ke_v3_owner_keep_prefix_ok(k) LIMIT 1`,
+			keysIn(keys, skip.ownerKeepPrefix)).Scan(&held)
+		if err == nil {
+			return fmt.Errorf("direct R2 delete blocked by live owner keep (prefix, recovery, repair or writer): %s", held)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return errors.New("direct R2 delete live owner keep check unavailable")
+		}
+	}
+	sets, setKeys := liveHoldSkip(keys, skip)
 	var set string
-	err = tx.QueryRow(ctx, liveHoldQuery, keys, liveHoldSkip).Scan(&set, &held)
+	err = tx.QueryRow(ctx, liveHoldQuery, keys, sets, setKeys).Scan(&set, &held)
 	if err == nil {
 		return fmt.Errorf("direct R2 delete blocked by live %s hold: %s", set, held)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
@@ -136,9 +174,47 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 //go:embed sql/protect.sql
 var protectSQL string
 
-// liveHoldSkip names the export rows that are not holds: an exemption, and the
-// repair-scope sentinel the scope query above already checks exactly.
-var liveHoldSkip = []string{"page_exempt", "owner_keep_scope"}
+// liveHoldSkip is the (set, key) pairs the live hold check passes over: for every key, the export rows that are not
+// holds (an exemption, and the repair-scope sentinel the scope query above already checks exactly), and each typed V3
+// skip.
+func liveHoldSkip(keys []string, skip keV3Skip) (sets, setKeys []string) {
+	add := func(set, k string) { sets, setKeys = append(sets, set), append(setKeys, k) }
+	for _, k := range keys {
+		add("page_exempt", k)
+		add("owner_keep_scope", k)
+		if skip.pageLink[k] {
+			add("page_link", k)
+		}
+		if skip.ownerKeepPrefix[k] {
+			add("owner_keep_prefix", k)
+		}
+		if skip.transferred[k] {
+			add("r2_survivor_key", k)
+		}
+	}
+	return sets, setKeys
+}
+
+// keysExcept and keysIn split keys by a skip set, in order.
+func keysExcept(keys []string, skip map[string]bool) []string {
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if !skip[k] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func keysIn(keys []string, skip map[string]bool) []string {
+	out := make([]string, 0, len(skip))
+	for _, k := range keys {
+		if skip[k] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
 
 // liveHoldQuery re-runs every protect.sql export set live, under the lock,
 // for the batch keys only, so the offline export and the wire share one source.
@@ -154,5 +230,6 @@ func mustLiveHoldQuery(src string) string {
 		parts[i] = "SELECT * FROM (" + m[1] + ") q"
 	}
 	return "SELECT s,k FROM (" + strings.Join(parts, "\nUNION ALL ") + `) h(s,k)
- WHERE s <> ALL($2::text[]) AND EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE x=k OR (s='owner_keep_prefix' AND starts_with(x,k))) LIMIT 1`
+ WHERE EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE (x=k OR (s='owner_keep_prefix' AND starts_with(x,k)))
+  AND NOT EXISTS(SELECT 1 FROM unnest($2::text[],$3::text[]) p(ps,pk) WHERE p.ps=h.s AND p.pk=x)) LIMIT 1`
 }

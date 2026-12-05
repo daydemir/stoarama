@@ -1061,6 +1061,7 @@ func (s *Server) cleanupPrefetchRecovery(ctx context.Context, cid int64, clientV
  LEFT JOIN storage_survivor_reservations h ON p.mode='dry_run' AND NOT h.nas_ke_name_size AND h.store='r2' AND h.bucket=$4 AND h.endpoint_sha256=$5
   AND h.location=m.item->>'object_key' AND h.source_kind=m.item->>'kind' AND h.source_id=(m.item->>'source_id')::bigint
   AND h.size_bytes=(m.item->>'size_bytes')::bigint AND h.sha256=m.item->>'sha256' AND h.manifest_sha256=p.plan_sha256
+  AND NOT EXISTS(SELECT 1 FROM ke_v3_survivor_transfers t WHERE t.predecessor_id=h.id)
  WHERE i.id=ANY($1) AND p.connection_id=$2 AND
  coalesce(m.item->>'permit_reason','')<>$3 AND
  (i.state='leased' AND p.mode IN ('dry_run','enabled') OR

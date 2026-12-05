@@ -32,7 +32,7 @@ func TestKEV3RestoreProofPostgres(t *testing.T) {
 	}
 	defer conn.Close(context.Background())
 	if err := keV3Record(ctx, conn, []keV3Member{{"managed/k/a.mp4", 10, strings.Repeat("a", 32), 7, "2026-10-01", "2026-10-01"}},
-		func(r *keV3Receipt) { r.Supersede = keV3SupersedeNASTerminal }); err != nil {
+		func(r *keV3Receipt) { r.Classes = keV3Classes{keV3NASTerminal} }); err != nil {
 		t.Fatal(err)
 	}
 	// The fixture seeds catalog rows without their unrelated parents (accounts, keys, destinations, streams); drop

@@ -159,7 +159,8 @@ const nasKERawConflictsSQL = ` AND NOT EXISTS(SELECT 1 FROM nas_cleanup_ke_survi
  AND NOT EXISTS(SELECT 1 FROM r2_object_retirements s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
  AND NOT EXISTS(SELECT 1 FROM r2_inverse_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
  AND NOT EXISTS(SELECT 1 FROM r2_keep28_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
- AND NOT EXISTS(SELECT 1 FROM r2_nonraw_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))`
+ AND NOT EXISTS(SELECT 1 FROM r2_nonraw_intents s WHERE (s.bucket,s.object_key)=(x.bucket,x.object_key))
+ AND NOT EXISTS(SELECT 1 FROM ke_v3_custody s JOIN ke_v3_retire_attempts a ON a.custody_id=s.id WHERE s.object_key=x.object_key)`
 
 // Catalogue and currently SHA-verified NAS inventory must agree exactly;
 // pending or completed retirement and any existing reservation block a new
