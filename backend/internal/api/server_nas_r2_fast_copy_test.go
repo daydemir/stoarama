@@ -550,13 +550,17 @@ func TestNASR2ContinuousCopyRechecksMismatchAfterHEAD(t *testing.T) {
 
 func TestNASR2ContinuousCopyExactHistoricalBlockDigest(t *testing.T) {
 	for _, mutation := range []struct {
-		name string
-		sql  string
+		name             string
+		sql              string
+		expectedReason   string
+		expectedExtraRow bool
 	}{
-		{"late committed backdated block", `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='checksum_mismatch',updated_at='2025-01-01T00:00:00Z' WHERE source_id=904`},
-		{"changed old reason", `UPDATE nas_r2_copy_items SET blocked_reason='path_conflict' WHERE source_id=903`},
-		{"changed old timestamp", `UPDATE nas_r2_copy_items SET updated_at=updated_at+interval '1 microsecond' WHERE source_id=903`},
-		{"missing baseline identity", `UPDATE nas_r2_copy_items SET state='pending',blocked_reason='' WHERE source_id=903`},
+		{name: "late committed backdated block", sql: `UPDATE nas_r2_copy_items SET state='blocked',blocked_reason='checksum_mismatch',updated_at='2025-01-01T00:00:00Z' WHERE source_id=904`},
+		// The blocked-row trigger already refuses changing reason or
+		// reopening. Simulate a stale reviewed digest, not a trigger bypass.
+		{name: "changed old reason", expectedReason: "path_conflict"},
+		{name: "changed old timestamp", sql: `UPDATE nas_r2_copy_items SET updated_at=updated_at+interval '1 microsecond' WHERE source_id=903`},
+		{name: "missing baseline identity", expectedExtraRow: true},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			f, _ := guardedFastCopyFixture(t)
@@ -571,8 +575,18 @@ func TestNASR2ContinuousCopyExactHistoricalBlockDigest(t *testing.T) {
 			if err != nil || got != f.s.cfg.NASR2FastCopyGuardBaseline {
 				t.Fatalf("exact baseline digest %s err=%v", got, err)
 			}
-			if _, err := f.pool.Exec(f.ctx, mutation.sql); err != nil {
-				t.Fatal(err)
+			if mutation.sql != "" {
+				if _, err := f.pool.Exec(f.ctx, mutation.sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mutation.expectedReason != "" {
+				digest := sha256.Sum256([]byte(fmt.Sprintf("%d\t%s\t%d\n", oldID, mutation.expectedReason, at.UnixMicro())))
+				f.s.cfg.NASR2FastCopyGuardBaseline = hex.EncodeToString(digest[:])
+			}
+			if mutation.expectedExtraRow {
+				digest := sha256.Sum256([]byte(fmt.Sprintf("%d\tpartial_conflict\t%d\n%d\tchecksum_mismatch\t%d\n", oldID, at.UnixMicro(), oldID+1000000, at.UnixMicro())))
+				f.s.cfg.NASR2FastCopyGuardBaseline = hex.EncodeToString(digest[:])
 			}
 			out := copyCall(f, "lease", 0, nasR2CopyControl{FreeBytes: nasR2FastCopyGuardFloor + nasR2FastCopyGuardReserve + 1e9})
 			if out.Code != 409 || !strings.Contains(out.Body.String(), "continuous copy mismatch hold") {
