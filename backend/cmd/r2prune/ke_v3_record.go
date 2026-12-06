@@ -753,21 +753,29 @@ func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, cla
 	return nil
 }
 
-// keV3DryFenceClock bounds the dry run's whole connection: connect, BEGIN and the fence. It is the wire's clock plus
-// the slack its cleanup needs, so the client gives up only after the server's own bounds have ended every wait.
+// keV3DryFenceClock bounds the dry run's whole connection: connect, BEGIN, the fence and its rollback. It is the
+// wire's clock plus slack, so the client normally gives up only after the server's own bounds ended every wait.
 const keV3DryFenceClock = wireDeleteTimeout + 10*time.Second
+
+// keV3DryFenceRollbackTimeout bounds the dry run's rollback after the fence: the run's own clock may already be spent
+// when the fence ends, and the rollback is the proof that no lock outlives the call.
+const keV3DryFenceRollbackTimeout = 5 * time.Second
+
+// keV3DryFenceBrokenTest, set only by tests, runs right after the dry fence's own fence returns, before its rollback.
+var keV3DryFenceBrokenTest func(*pgx.Conn)
 
 // keV3DryFence runs keV3RecordFence, all but the freeze tuple (keV3FreezeAtApply), in a read-write transaction (FOR
 // SHARE needs one, whatever the session default) that is always rolled back: it writes nothing. It opens its own
 // connection, as runKEV3Record and r2PruneLiveWireWith do, so a client deadline (pgx closes its connection on one)
 // can't break the record run's main connection, and the run still writes its reports.
 //
-// It holds no lock once it returns, even when its context ends while a statement waits on one. pgx v5.7.6 cancels
-// asynchronously, so the client's deadline alone would let a peer fail pg_try_advisory_xact_lock(7343226011187) just
-// after the return; instead the server holds every bound (statement_timeout, lock_timeout, transaction_timeout and
-// idle_in_transaction_session_timeout on the connection's startup parameters), so it always ends a wait first and
-// Rollback completes normally. Should the fence still end on a context error, the backend is terminated and its
-// disappearance from pg_stat_activity is proved before the refusal is returned.
+// It leaves no lock once it returns on any path. The server holds every bound worth holding (statement_timeout,
+// lock_timeout, transaction_timeout and idle_in_transaction_session_timeout on the connection's startup parameters),
+// so a lock wait it takes always ends server-side first. keV3RecordFence's own client clock is the same 30 s as the
+// server's statement_timeout, so a slow statement that is not a lock wait may end on the client clock first: that is
+// a normal end, not a rare backstop, and it takes the terminate path below. The rollback runs under its own bounded
+// clock; when it cannot be confirmed (a dropped transport) every lock may still be held, so the backend is terminated
+// and its disappearance from pg_stat_activity is proved before the refusal is returned.
 func keV3DryFence(ctx context.Context, eligible []keV3Custody, classes keV3Classes, endpoint string, opened time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, keV3DryFenceClock)
 	defer cancel()
@@ -778,6 +786,8 @@ func keV3DryFence(ctx context.Context, eligible []keV3Custody, classes keV3Class
 	// No statement of the dry run may outlive its wait, so none can still hold a lock after it.
 	cfg.RuntimeParams["statement_timeout"] = strconv.FormatInt(wireDeleteTimeout.Milliseconds(), 10)
 	cfg.RuntimeParams["lock_timeout"] = "2000"
+	// transaction_timeout needs PostgreSQL 17+: an older server refuses every dry-run connect with 42704 (unrecognized
+	// configuration parameter), which fails closed: no dry run passes there at all.
 	cfg.RuntimeParams["transaction_timeout"] = strconv.FormatInt((wireDeleteTimeout + 5*time.Second).Milliseconds(), 10)
 	cfg.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt((wireDeleteTimeout + 5*time.Second).Milliseconds(), 10)
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -791,17 +801,54 @@ func keV3DryFence(ctx context.Context, eligible []keV3Custody, classes keV3Class
 		return wireRefusal("KE V3 dry-run fence: transaction unavailable", err)
 	}
 	err = keV3RecordFence(ctx, tx, eligible, classes, endpoint, opened, keV3FreezeAtApply)
-	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-		// The server's bounds should have ended the wait already; if they did not, no lock this run took may outlive
-		// it, so the backend goes and its absence is proved (without the driver's text, as every refusal is).
-		if cleanup := keV3TerminateBackend(pid); cleanup != nil {
-			err = fmt.Errorf("%w (backend %d: %s)", err, pid, wireRefusal("cleanup failed", cleanup))
-		}
+	if hook := keV3DryFenceBrokenTest; hook != nil {
+		hook(conn)
 	}
-	if rbErr := tx.Rollback(context.Background()); rbErr != nil && err == nil {
-		return wireRefusal("KE V3 dry-run fence: transaction rollback failed", rbErr)
+	rbCtx, rbCancel := context.WithTimeout(context.Background(), keV3DryFenceRollbackTimeout)
+	rbErr := tx.Rollback(rbCtx)
+	rbCancel()
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && rbErr == nil {
+		return err
+	}
+	// Either the fence ended on a context end (a wait may first have been cancelled client-side) or the rollback could
+	// not be confirmed (a dropped transport): no lock this run took may outlive it, so the backend goes and its
+	// absence is proved.
+	if err == nil {
+		err = wireRefusal("KE V3 dry-run fence: transaction rollback failed", rbErr)
+	} else if rbErr != nil {
+		// The original refusal stays first, so errors.Is still sees its context end.
+		err = fmt.Errorf("%w (%s)", err, wireNote("rollback", rbErr))
+	}
+	if cleanup := keV3TerminateBackend(pid); cleanup != nil {
+		err = fmt.Errorf("%w (backend %d: %s)", err, pid, wireRefusal("cleanup failed", cleanup))
 	}
 	return err
+}
+
+// wireCause reduces a driver or S3 error to the cause wireRefusal names, parenthesised ("(SQLSTATE x)",
+// "(deadline exceeded)" or ""), and never its text.
+func wireCause(err error) string {
+	return strings.TrimSpace(wireRefusal("", err).Error())
+}
+
+// wireNote names a cleanup error's reduced cause after label ("rollback: SQLSTATE x", "rollback: failed"), never the
+// driver's text.
+func wireNote(label string, err error) string {
+	msg := strings.Trim(wireCause(err), "()")
+	if msg == "" {
+		msg = "failed"
+	}
+	return label + ": " + msg
+}
+
+// wireRefusalOrPass names a refusal that may already be one: a deliberate wireBlocked passes through with msg in
+// front, and only anything else (a driver or S3 error) is reduced to its cause.
+func wireRefusalOrPass(msg string, err error) error {
+	var blocked wireBlocked
+	if errors.As(err, &blocked) {
+		return wireBlocked{msg: msg + ": " + blocked.msg, cause: blocked.cause}
+	}
+	return wireRefusal(msg, err)
 }
 
 // keV3TerminateBackend ends backend pid on a fresh short connection and waits until it is gone from pg_stat_activity:

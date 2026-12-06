@@ -789,6 +789,49 @@ END $$`)
 	if err := afterTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The same holds when the fence ends on a non-context refusal and its rollback cannot be confirmed: a dropped
+	// transport after the fence took its locks must still leave nothing held. The DDL peer ends the fence's freeze
+	// pin check as 55P03 (not a context end) while it holds the wire locks, and the hook then closes the fence's
+	// connection so the rollback fails.
+	ddlBlock, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = ddlBlock.Exec(ctx, "LOCK TABLE publication_freeze IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	keV3DryFenceBrokenTest = func(fence *pgx.Conn) { fence.PgConn().Conn().Close() }
+	broken := keV3DryFence(ctx, holds, keV3Classes{keV3NotLiveServed}, fenced, time.Now())
+	keV3DryFenceBrokenTest = nil
+	if broken == nil || !strings.Contains(broken.Error(), "SQLSTATE 55P03") || !strings.Contains(broken.Error(), "rollback:") ||
+		errors.Is(broken, context.Canceled) || errors.Is(broken, context.DeadlineExceeded) {
+		t.Fatalf("a fence whose rollback could not be confirmed: %v", broken)
+	}
+	if err := ddlBlock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	brokenAfter, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brokenAfter.Close(context.Background())
+	brokenTx, err := brokenAfter.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var brokenFree bool
+	if err := brokenTx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(7343226011187) AND pg_try_advisory_xact_lock(7343226011103)
+ AND pg_try_advisory_xact_lock(7343226011101) AND pg_try_advisory_xact_lock(7343226011220)
+ AND pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'),13)
+ AND pg_try_advisory_xact_lock(nas_stitch_r2_hold_lock('stoarama','managed/k/b.mp4'))`).Scan(&brokenFree); err != nil || !brokenFree {
+		t.Fatalf("the unrolled-back dry fence still holds a wire lock: %v", err)
+	}
+	if err := brokenTx.QueryRow(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR UPDATE NOWAIT").Scan(&epochFree); err != nil {
+		t.Fatalf("the unrolled-back dry fence still holds the protection epoch: %v", err)
+	}
+	if err := brokenTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	exec("DELETE FROM r2_retirement_writer_fences")
 	if err := runKEV3Record(ctx, append(args("dryunfenced"), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("dry run passed without the drained fence: %v", err)
@@ -956,6 +999,9 @@ func keV3RetireArgs(args []string) []string {
 // TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4), and a
 // gate of exactly keV3RecordMax is not (the cap's other edge; 804c lowered it to 300 for the 30 s wire budget).
 func TestKEV3RecordBounded(t *testing.T) {
+	if keV3RecordMax != 300 {
+		t.Fatalf("keV3RecordMax is %d, not the 300 804c set for the 30 s wire budget", keV3RecordMax)
+	}
 	if err := keV3RecordCap(keV3RecordMax); err != nil {
 		t.Fatalf("%d keys refused: %v", keV3RecordMax, err)
 	}

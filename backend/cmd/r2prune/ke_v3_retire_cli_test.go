@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -434,6 +435,108 @@ func TestKEV3CopyEscapedHoldsPostgres(t *testing.T) {
 		if got := keV3OfflineHold(key, holds, r, keV3Skip{}); got != "db:nas_cleanup_hold" {
 			t.Fatalf("%q decodes to no cleanup hold: %q", key, got)
 		}
+	}
+}
+
+// TestKEV3RetireCLIReducesWireAdmissionPostgres drives runRetire's retired-admission path with keys that pass the offline
+// judge, then makes the wire's final admission raise a database exception carrying a secret. The ledger row for the
+// failed key must name the SQLSTATE only, never the raised text, and nothing may be deleted.
+func TestKEV3RetireCLIReducesWireAdmissionPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	keV3PGEnv(t, cfg)
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	endpoint := r2.EndpointSHA256(srv.URL)
+	keV3Fence(exec, endpoint)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	keV3RegistryChain(t, fake.reg, pinned)
+	keV3Freeze(t, exec, fake.reg, pinned)
+
+	e := strings.Repeat("a", 32)
+	key := "managed/k/eve.mp4"
+	rows := [][3]string{{key, "10", e}}
+	fake.objects[key] = keV3FakeObject{size: 10, etag: e}
+	d := t.TempDir()
+	in, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`)
+	if err := runKEV3Record(ctx, args("rec", "--apply", "--expect-eligible-sha256", sha256Hex([]byte(key+"\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil))); err != nil {
+		t.Fatal(err)
+	}
+	// The wire's last admission raises: the fault sits under the same secret the driver's text must never reach.
+	exec(`CREATE OR REPLACE FUNCTION ke_v3_retire_admit(keys text[], run text, gate text, stat text) RETURNS void
+ LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE EXCEPTION 'secret-detail-xyz'; END $$`)
+	stat2 := filepath.Join(d, "stat2")
+	writeKEV3Receipt(t, stat2, rows, keV3TestWalk(rows, false), false, time.Now().Add(time.Second), nil)
+	list := key + "\t10\n"
+	listPath := writeRetireFile(t, filepath.Join(d, "list.tsv"), list)
+	protect := writeRetireFile(t, filepath.Join(d, "protect.tsv"), "owner_keep_prefix\tx/held/\n")
+	ledger := filepath.Join(d, "ledger.jsonl")
+	live, err := storeFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
+	prev := newObjectStore
+	newObjectStore = func(_ repairScopeProof) (objectStore, error) { return live, nil }
+	t.Cleanup(func() { newObjectStore = prev })
+
+	if err := runRetire(ctx, []string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
+		"--fresh-listing", in.freshPath, "--keep", in.kPath, "--db-protect", protect, "--allowed-prefix", "managed/",
+		"--ledger", ledger, "--gate", in.gate, "--stat-gate", stat2, "--run-id", "run-admit-00001", "--copier-root", in.root,
+		"--gate-max-age", "24h"}); err == nil || !strings.Contains(err.Error(), "SQLSTATE P0001") {
+		t.Fatalf("a raising wire admission: %v", err)
+	}
+	if fake.deletes != 0 {
+		t.Fatalf("a refused admission sent %d DeleteObjects", fake.deletes)
+	}
+	var detail string
+	for _, line := range strings.Split(strings.TrimSpace(mustRead(t, ledger)), "\n") {
+		var row ledgerRow
+		if err := json.Unmarshal([]byte(line), &row); err == nil && row.Outcome == outcomeFailed {
+			detail = row.Detail
+		}
+	}
+	if !strings.Contains(detail, "SQLSTATE P0001") || strings.Contains(detail, "secret-detail-xyz") {
+		t.Fatalf("the retire ledger's detail for a raising admission: %q", detail)
+	}
+}
+
+// TestKEV3RetireRefusalKeepsOwnerKeepKeyThroughSkips: the same backstop for owner_keep_key, which needs the complete
+// repair proof and so has no synthetic run-level case. The holds come from retireDBHolds over a COPY-format export, and
+// the key is refused by name both with no skips and beside a live not_live_served and v3_transfer waiver.
+func TestKEV3RetireRefusalKeepsOwnerKeepKeyThroughSkips(t *testing.T) {
+	key := "repaired/raw/7/keep.mp4"
+	protect := writeRetireFile(t, filepath.Join(t.TempDir(), "protect.tsv"),
+		"owner_keep_key\t"+key+"\npage_link\tmanaged/a.mp4\n")
+	holds, err := retireDBHolds(mustFile(t, protect))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := keV3Custody{Key: key, Size: 10, ETag: strings.Repeat("a", 32)}
+	for name, c := range map[string]struct {
+		skip  keV3Skip
+		holds map[string][]string
+	}{
+		"no skips":            {keV3Skip{}, holds},
+		"every typed waiving": {keV3Skip{pageLink: map[string]bool{key: true}, transferred: map[string]bool{key: true}}, holds},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := keV3RetireRefusal(m, []string{"repaired/", "managed/"}, nil, c.holds, &rules{}, c.skip); got != "db:owner_keep_key" {
+				t.Fatalf("an owner_keep_key hold: %q", got)
+			}
+		})
 	}
 }
 

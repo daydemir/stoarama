@@ -241,7 +241,9 @@ func keV3RefsNotRetired(ctx context.Context, tx pgx.Tx, bucket string, refs []st
 	}
 	var locked bool
 	if err := tx.QueryRow(ctx, `SELECT bool_and(pg_try_advisory_xact_lock_shared(nas_stitch_r2_hold_lock($1, k)))
- FROM unnest($2::text[]) k`, bucket, refs).Scan(&locked); err != nil || !locked {
+ FROM unnest($2::text[]) k`, bucket, refs).Scan(&locked); err != nil {
+		return wireRefusal("direct R2 delete survivor or cover key lock check unavailable", err)
+	} else if !locked {
 		return wireBlocked{msg: "direct R2 delete blocked: a survivor or cover key lock is busy"}
 	}
 	var key string

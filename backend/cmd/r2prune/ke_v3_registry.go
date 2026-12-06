@@ -145,14 +145,15 @@ func keV3ReadRegistry(ctx context.Context, c *s3.Client, bucket string) (keV3Reg
 	return reg, nil
 }
 
-// unchanged refuses unless current.json still carries the ETag the served set was read at.
+// unchanged refuses unless current.json still carries the ETag the served set was read at. A moved publication is our
+// own refusal (wireBlocked); a failed HEAD is the driver's error, which the caller reduces.
 func (r keV3Registry) unchanged(ctx context.Context, c *s3.Client, bucket string) error {
 	cur, err := keV3CurrentHead(ctx, c, bucket)
 	if err != nil {
 		return err
 	}
 	if cur.ETag != r.ETag {
-		return fmt.Errorf("KE V3 registry: current.json is %s, not the %s this run read", cur.ETag, r.ETag)
+		return wireBlocked{msg: fmt.Sprintf("KE V3 registry: current.json is %s, not the %s this run read", cur.ETag, r.ETag)}
 	}
 	return nil
 }
