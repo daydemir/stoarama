@@ -105,11 +105,14 @@ func keV3SkipsOf(rows pgx.Rows) (keV3Skip, error) {
 	for rows.Next() {
 		var key, class string
 		if err := rows.Scan(&key, &class); err != nil {
-			return keV3Skip{}, err
+			return keV3Skip{}, wireRefusal("KE V3 class candidates unavailable", err)
 		}
 		skip.add(key, class)
 	}
-	return skip, rows.Err()
+	if err := rows.Err(); err != nil {
+		return keV3Skip{}, wireRefusal("KE V3 class candidates unavailable", err)
+	}
+	return skip, nil
 }
 
 // keV3OfflineHold is the first offline --db-protect hold the typed V3 basis keeps on key ("" when none): every
@@ -146,19 +149,9 @@ func keV3RetireJudge(ctx context.Context, reg keV3Registry, keys []string) (keV3
 			return err
 		}
 		for start := 0; start < len(keys); start += keV3RetirePage {
-			rows, err := tx.Query(ctx, `SELECT DISTINCT k, class::text FROM ke_v3_live_waivers($1) WHERE `+keV3SkipFilter,
-				keys[start:min(start+keV3RetirePage, len(keys))])
-			if err != nil {
-				return fmt.Errorf("KE V3 live waivers: %w", err)
-			}
-			for rows.Next() {
-				var key, class string
-				if err := rows.Scan(&key, &class); err != nil {
-					return err
-				}
-				skip.add(key, class)
-			}
-			if err := rows.Err(); err != nil {
+			if err := keV3ReadWaivers(ctx, tx, keys[start:min(start+keV3RetirePage, len(keys))], func(k, c string) {
+				skip.add(k, c)
+			}); err != nil {
 				return err
 			}
 		}
@@ -166,14 +159,34 @@ func keV3RetireJudge(ctx context.Context, reg keV3Registry, keys []string) (keV3
 	})
 }
 
+// keV3ReadWaivers reads each key's live waivers of the holds a typed class releases, and hands every (key, class) row
+// to fn. Its own refusal keeps the driver's text out of the wire's.
+func keV3ReadWaivers(ctx context.Context, tx pgx.Tx, keys []string, fn func(key, class string)) error {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT k, class::text FROM ke_v3_live_waivers($1) WHERE `+keV3SkipFilter, keys)
+	if err != nil {
+		return wireRefusal("KE V3 live waivers unavailable", err)
+	}
+	for rows.Next() {
+		var key, class string
+		if err := rows.Scan(&key, &class); err != nil {
+			return wireRefusal("KE V3 live waivers unavailable", err)
+		}
+		fn(key, class)
+	}
+	if err := rows.Err(); err != nil {
+		return wireRefusal("KE V3 live waivers unavailable", err)
+	}
+	return nil
+}
+
 // keV3WireLocks takes 0333's loader, NAS day-lane and per-key try-locks for keys; busy refuses.
 func keV3WireLocks(ctx context.Context, tx pgx.Tx, keys []string) error {
 	var ok bool
 	if err := tx.QueryRow(ctx, "SELECT ke_v3_wire_locks($1)", keys).Scan(&ok); err != nil {
-		return fmt.Errorf("KE V3 wire locks: %w", err)
+		return wireRefusal("KE V3 wire locks unavailable", err)
 	}
 	if !ok {
-		return errors.New("KE V3 wire blocked: a loader, the NAS day lane or a key lock is busy")
+		return wireBlocked{msg: "KE V3 wire blocked: a loader, the NAS day lane or a key lock is busy"}
 	}
 	return nil
 }
@@ -183,17 +196,17 @@ func keV3WireLocks(ctx context.Context, tx pgx.Tx, keys []string) error {
 // waived reason is the hold itself (keV3SkipFilter, as record and the retire judge).
 func keV3LiveSkips(keys []string, frozen func(context.Context, pgx.Tx) error) wireSkips {
 	return func(ctx context.Context, tx pgx.Tx) (keV3Skip, error) {
+		skip := newKEV3Skip()
 		if err := keV3WireLocks(ctx, tx, keys); err != nil {
 			return keV3Skip{}, err
 		}
 		if err := frozen(ctx, tx); err != nil {
 			return keV3Skip{}, err
 		}
-		rows, err := tx.Query(ctx, `SELECT DISTINCT k, class::text FROM ke_v3_live_waivers($1) WHERE `+keV3SkipFilter, keys)
-		if err != nil {
-			return keV3Skip{}, fmt.Errorf("KE V3 live waivers: %w", err)
+		if err := keV3ReadWaivers(ctx, tx, keys, skip.add); err != nil {
+			return keV3Skip{}, err
 		}
-		return keV3SkipsOf(rows)
+		return skip, nil
 	}
 }
 
@@ -228,15 +241,17 @@ func keV3RefsNotRetired(ctx context.Context, tx pgx.Tx, bucket string, refs []st
 	}
 	var locked bool
 	if err := tx.QueryRow(ctx, `SELECT bool_and(pg_try_advisory_xact_lock_shared(nas_stitch_r2_hold_lock($1, k)))
- FROM unnest($2::text[]) k`, bucket, refs).Scan(&locked); err != nil || !locked {
-		return fmt.Errorf("direct R2 delete blocked: a survivor or cover key lock is busy (%v)", err)
+ FROM unnest($2::text[]) k`, bucket, refs).Scan(&locked); err != nil {
+		return wireRefusal("direct R2 delete survivor or cover key lock check unavailable", err)
+	} else if !locked {
+		return wireBlocked{msg: "direct R2 delete blocked: a survivor or cover key lock is busy"}
 	}
 	var key string
 	err := tx.QueryRow(ctx, keV3RetiredRefSQL, refs).Scan(&key)
 	if err == nil {
-		return fmt.Errorf("direct R2 delete blocked: survivor or cover %s has a KE V3 retire attempt", key)
+		return wireBlocked{msg: fmt.Sprintf("direct R2 delete blocked: survivor or cover %s has a KE V3 retire attempt", key)}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return errors.New("direct R2 delete KE V3 retire attempt check unavailable")
+		return wireRefusal("direct R2 delete KE V3 retire attempt check unavailable", err)
 	}
 	return nil
 }
@@ -245,7 +260,7 @@ func keV3RefsNotRetired(ctx context.Context, tx pgx.Tx, bucket string, refs []st
 // (ke_v3_freeze_lock), for a caller that reads no registry (reconcile, which never sends a DELETE).
 func keV3FreezeHeld(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, "SELECT ke_v3_freeze_lock()"); err != nil {
-		return fmt.Errorf("KE V3 refused: publication freeze unproven: %w", err)
+		return wireRefusal("KE V3 refused: publication freeze unproven", err)
 	}
 	return nil
 }

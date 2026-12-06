@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
@@ -350,6 +352,16 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	}
 }
 
+// TestLiveHoldQueryPinnedSHAPins the live hold query byte for byte: it is the one statement that runs protect.sql's
+// sets at the wire, so a change to it must be a reviewed change with its test pins moved.
+func TestLiveHoldQueryPinnedSHA(t *testing.T) {
+	const pinned = "1bc1e32ba237d2140a0c817df539763220fa08a0c2dc0a8f07b140fee6465942"
+	if got := sha256Hex([]byte(liveHoldQuery)); got != pinned {
+		t.Fatalf("the live hold query changed (SHA-256 %s): rerun TestLiveHoldQueryIsKeyDrivenPostgres and "+
+			"TestCleanupHoldTwinsPostgres, then set pinned to %s", got, got)
+	}
+}
+
 func TestLiveHoldQueryCoversEveryExportSet(t *testing.T) {
 	if got, want := strings.Count(liveHoldQuery, "SELECT * FROM ("), strings.Count(protectSQL, "COPY ("); got != want || want == 0 {
 		t.Fatalf("live hold query runs %d of %d export sets", got, want)
@@ -360,4 +372,71 @@ func TestLiveHoldQueryCoversEveryExportSet(t *testing.T) {
 		}
 	}()
 	mustLiveHoldQuery(protectSQL + "\nCOPY (SELECT 1) TO STDOUT WITH CSV;")
+}
+
+// TestMustLiveHoldQueryRefusesBadSources: an export source whose -- wire: twins or COPY sets the live hold check cannot
+// run one set per key must stop r2prune at start-up, naming the problem, rather than run a check that admits held keys.
+func TestMustLiveHoldQueryRefusesBadSources(t *testing.T) {
+	for name, c := range map[string]struct{ src, want string }{
+		"orphan twin": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'y',k FROM u\n", "no COPY set selects it"},
+		"two twins name one set": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t\n\n-- wire: SELECT 'x',k FROM t2\n",
+			"twins name the set x"},
+		"twin arms differ": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t UNION SELECT 'y',k FROM u\n",
+			"unions arms of two names"},
+		"copy arms differ": {"COPY (SELECT 'x',k FROM t UNION SELECT 'y',k FROM u) TO STDOUT;\n", "unions arms of two names"},
+		// Two COPY sets carry one name: a twin for it could replace only one, so the other would run held-first.
+		"twin for a name two sets carry": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\nCOPY (SELECT 'x',k FROM u) TO STDOUT;\n" +
+			"-- wire: SELECT 'x',k FROM t WHERE k = ANY($1::text[])\n", "which 2 COPY sets select"},
+		// The original body's arms must carry its set's name whatever the twin does.
+		"copy body arm of another name beside a twin": {"COPY (SELECT 'x',k FROM t UNION SELECT 'y',k FROM u) TO STDOUT;\n" +
+			"-- wire: SELECT 'x',k FROM t WHERE k = ANY($1::text[])\n", "unions arms of two names"},
+		// A comment line that means to be a twin but misses the prefix silently drops an arm.
+		"mistyped twin prefix":         {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n--wire: SELECT 'x',k FROM t\n", "exact prefix"},
+		"mistyped twin prefix spacing": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n  --  wire: SELECT 'x',k FROM t\n", "exact prefix"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				got, _ := recover().(string)
+				if !strings.Contains(got, c.want) {
+					t.Fatalf("want a panic naming %q, got %q", c.want, got)
+				}
+			}()
+			mustLiveHoldQuery(c.src)
+			t.Fatalf("mustLiveHoldQuery accepted a source it cannot run")
+		})
+	}
+	// A valid twin replaces its set's COPY body: the live check runs the key-driven form, never the held-first one.
+	valid := "COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t WHERE k = ANY($1::text[])\n"
+	q := mustLiveHoldQuery(valid)
+	if !strings.Contains(q, "(SELECT 'x',k FROM t WHERE k = ANY($1::text[]))") || strings.Contains(q, "(SELECT 'x',k FROM t) q(s,k)") {
+		t.Fatalf("the twin did not replace its COPY body: %s", q)
+	}
+}
+
+// TestWireRefusalReducesSDKError pins the one refusal shape an AWS SDK error may produce: its HTTP status and smithy
+// code, and never the SDK's own message, which carries the request's endpoint.
+func TestWireRefusalReducesSDKError(t *testing.T) {
+	const marker = "secret-endpoint-marker-xyz"
+	sdk := &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+		Err:      &smithy.GenericAPIError{Code: "SlowDown", Message: marker + " https://account.r2.cloudflarestorage.com"},
+	}
+	// Wrapped as the SDK wraps it: an OperationError around the response error.
+	err := wireRefusalOrPass("KE V3 DeleteObjects", &smithy.OperationError{ServiceID: "S3", OperationName: "DeleteObjects", Err: sdk})
+	want := "KE V3 DeleteObjects (HTTP 503 SlowDown)"
+	if err == nil || err.Error() != want || strings.Contains(err.Error(), marker) {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+	// A deliberate refusal keeps its text, and a bare API error without a response still names its code.
+	var blocked wireBlocked
+	if err := wireRefusalOrPass("outer", wireBlocked{msg: "our own reason"}); !errors.As(err, &blocked) || blocked.msg != "outer: our own reason" {
+		t.Fatalf("a deliberate refusal was reduced: %v", err)
+	}
+	if got := wireRefusal("x", &smithy.GenericAPIError{Code: "NoSuchKey"}).Error(); got != "x (NoSuchKey)" {
+		t.Fatalf("an API error without a response: %q", got)
+	}
+	// A plain error names no cause at all.
+	if got := wireRefusal("x", errors.New(marker)).Error(); got != "x" || strings.Contains(got, marker) {
+		t.Fatalf("a plain error's refusal: %q", got)
+	}
 }

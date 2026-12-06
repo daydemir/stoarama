@@ -62,6 +62,9 @@ func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, 
 		})
 	}
 	deleted, failed, err := inner.DeleteObjects(ctx, keys)
+	if err != nil {
+		err = wireRefusalOrPass("KE V3 DeleteObjects", err)
+	}
 	if !marked {
 		return deleted, failed, err
 	}
@@ -95,7 +98,7 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	}
 	for _, k := range keys {
 		if s.reg.Keys[k] {
-			return fmt.Errorf("KE key %s is served by the pinned generation %s: it never reaches the wire", k, s.reg.Live)
+			return wireBlocked{msg: fmt.Sprintf("KE key %s is served by the pinned generation %s: it never reaches the wire", k, s.reg.Live)}
 		}
 	}
 	sizes, etags := make([]int64, len(keys)), make([]string, len(keys))
@@ -119,31 +122,33 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
  WHERE why IS NOT NULL LIMIT 1`, keys, sizes, etags, s.endpointSHA, s.gate.ReceiptSHA, s.gate.StatReceiptSHA,
 		s.gate.StatVerifiedAt).Scan(&key, &why)
 	if err == nil {
-		return fmt.Errorf("KE key %s refused before its attempt: %s", key, why)
+		return wireBlocked{msg: fmt.Sprintf("KE key %s refused before its attempt: %s", key, why)}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("KE V3 pre-check: %w", err)
+		return wireRefusal("KE V3 pre-check", err)
 	}
 	for _, k := range keys {
 		status, size, etag, version, err := s.headExact(ctx, k)
 		if err != nil || status != http.StatusOK || size != s.want[k].Size || etag != s.want[k].ETag || version != "" {
-			return fmt.Errorf("KE key %s is not its V3 custody object at the wire (HTTP %d, %d bytes, ETag %q, version %q, %v)",
-				k, status, size, etag, version, err)
+			return wireRefusal(fmt.Sprintf("KE key %s is not its V3 custody object at the wire (HTTP %d, %d bytes, ETag %q, version %q)",
+				k, status, size, etag, version), err)
 		}
 	}
 	if err := s.reg.unchanged(ctx, s.s3, s.bucket); err != nil {
-		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
+		return wireRefusalOrPass("KE V3 wire refused before its attempt", err)
 	}
 	if err := r2.RequireNoMultipartUploads(ctx, s.s3, s.bucket); err != nil {
-		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
+		// writer_admission.go returns only fixed errors.New texts here (no wrapped SDK error), so the reason is ours
+		// and stays; an outer refusal would reduce anything else.
+		return wireBlocked{msg: "KE V3 wire refused before its attempt: " + err.Error()}
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) < keV3SendReserve {
-		return fmt.Errorf("KE V3 wire refused before its attempt: under %s left on the wire's clock", keV3SendReserve)
+		return wireBlocked{msg: fmt.Sprintf("KE V3 wire refused before its attempt: under %s left on the wire's clock", keV3SendReserve)}
 	}
 	// The gate must stay within its age until the wire's clock runs out, so the send's own age check never holds a
 	// key this batch is about to attempt.
 	if err := keV3Fresh(s.gate, s.maxAge-time.Until(deadline)); err != nil {
-		return fmt.Errorf("KE V3 wire refused before its attempt: %w", err)
+		return wireBlocked{msg: "KE V3 wire refused before its attempt: " + err.Error()}
 	}
 	mark, err := pgx.Connect(ctx, "")
 	if err != nil {
@@ -151,14 +156,14 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	}
 	defer mark.Close(context.Background())
 	if _, err := mark.Exec(ctx, "SET lock_timeout = '5s'"); err != nil {
-		return err
+		return wireRefusal("KE V3 attempt database unavailable", err)
 	}
 	if err := keV3Attempts(ctx, mark, keys, s.run, s.list, s.gate.ReceiptSHA, s.gate.StatReceiptSHA); err != nil {
-		return fmt.Errorf("KE V3 attempt: %w", err)
+		return wireRefusalOrPass("KE V3 attempt", err)
 	}
 	*marked = true
 	if _, err := tx.Exec(ctx, "SELECT ke_v3_retire_admit($1, $2, $3, $4)", keys, s.run, s.gate.ReceiptSHA, s.gate.StatReceiptSHA); err != nil {
-		return fmt.Errorf("KE V3 wire admission: %w", err)
+		return wireRefusal("KE V3 wire admission", err)
 	}
 	return nil
 }
@@ -174,14 +179,24 @@ func (s keV3Store) tripwire(ctx context.Context) error {
 	defer conn.Close(context.Background())
 	var gen, etag string
 	err = conn.QueryRow(ctx, `SELECT ke_v3_frozen_pin(), current_etag FROM publication_freeze`).Scan(&gen, &etag)
-	if err == nil && (gen != s.reg.Live || etag != s.reg.ETag) {
-		err = fmt.Errorf("frozen tuple %s at %s, this run read %s at %s", gen, etag, s.reg.Live, s.reg.ETag)
+	var why string
+	switch {
+	case err != nil:
+		why = wireNote("freeze check", err)
+	case gen != s.reg.Live || etag != s.reg.ETag:
+		why = fmt.Sprintf("frozen tuple %s at %s, this run read %s at %s", gen, etag, s.reg.Live, s.reg.ETag)
+	default:
+		if err = s.reg.unchanged(ctx, s.s3, s.bucket); err != nil {
+			var blocked wireBlocked
+			if errors.As(err, &blocked) {
+				why = blocked.msg
+			} else {
+				why = wireNote("current.json check", err)
+			}
+		}
 	}
-	if err == nil {
-		err = s.reg.unchanged(ctx, s.s3, s.bucket)
-	}
-	if err != nil {
-		return fmt.Errorf("KE V3 TRIPWIRE: the publication moved under the run (%w): stop and alert the lead and the NAS owner", err)
+	if why != "" {
+		return fmt.Errorf("KE V3 TRIPWIRE: the publication moved under the run (%s): stop and alert the lead and the NAS owner", why)
 	}
 	return nil
 }
@@ -197,7 +212,10 @@ func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]stri
 			absent = append(absent, k)
 			continue
 		}
-		held[k] = fmt.Sprintf("held: readback HTTP %d %v", status, err)
+		held[k] = fmt.Sprintf("held: readback HTTP %d", status)
+		if err != nil {
+			held[k] += " " + wireNote("head", err)
+		}
 	}
 	if len(absent) == 0 {
 		return held, nil
@@ -211,9 +229,13 @@ func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]stri
 	for i := range runs {
 		runs[i] = s.run
 	}
-	return held, pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		return keV3Absent(ctx, tx, absent, runs, s.endpointSHA)
 	})
+	if err != nil {
+		err = wireRefusalOrPass("KE V3 absent record failed", err)
+	}
+	return held, err
 }
 
 // headExact is one no-retry HEAD and the exact status it answered: 200 with the object's size, ETag and version id,

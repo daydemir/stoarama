@@ -473,34 +473,34 @@ func TestKEV3Phase2bFreezePostgres(t *testing.T) {
 	})
 	t.Run("not frozen", func(t *testing.T) {
 		p, reg := setup(t)
-		refuses(t, p, reg, "missing, duplicated, not frozen or incomplete")
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 55000)")
 	})
 	t.Run("missing row", func(t *testing.T) {
 		p, reg := setup(t)
 		freeze(p)
 		p.exec(`ALTER TABLE publication_freeze DISABLE TRIGGER publication_freeze_rows; DELETE FROM publication_freeze;
  ALTER TABLE publication_freeze ENABLE ALWAYS TRIGGER publication_freeze_rows`)
-		refuses(t, p, reg, "missing, duplicated, not frozen or incomplete")
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 55000)")
 	})
 	t.Run("unreadable row", func(t *testing.T) {
 		p, reg := setup(t)
 		freeze(p)
 		p.exec(`ALTER TABLE publication_freeze RENAME TO publication_freeze_gone`)
-		refuses(t, p, reg, "publication_freeze")
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 42P01)")
 	})
 	t.Run("duplicate row", func(t *testing.T) {
 		p, reg := setup(t)
 		freeze(p)
 		p.exec(`ALTER TABLE publication_freeze DROP CONSTRAINT publication_freeze_pkey; ALTER TABLE publication_freeze DISABLE TRIGGER publication_freeze_rows;
  INSERT INTO publication_freeze SELECT * FROM publication_freeze; ALTER TABLE publication_freeze ENABLE ALWAYS TRIGGER publication_freeze_rows`)
-		refuses(t, p, reg, "missing, duplicated, not frozen or incomplete")
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 55000)")
 	})
 	t.Run("NULL field", func(t *testing.T) {
 		p, reg := setup(t)
 		freeze(p)
 		p.exec(`ALTER TABLE publication_freeze DROP CONSTRAINT publication_freeze_check; ALTER TABLE publication_freeze DISABLE TRIGGER publication_freeze_rows;
  UPDATE publication_freeze SET current_etag=NULL; ALTER TABLE publication_freeze ENABLE ALWAYS TRIGGER publication_freeze_rows`)
-		refuses(t, p, reg, "missing, duplicated, not frozen or incomplete")
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 55000)")
 	})
 	t.Run("ETag mismatch", func(t *testing.T) {
 		p, reg := setup(t)
@@ -515,7 +515,9 @@ func TestKEV3Phase2bFreezePostgres(t *testing.T) {
 		freeze(p)
 		p.exec(`ALTER TABLE gss_public_generation_pin DISABLE TRIGGER gss_public_generation_pin_frozen;
  UPDATE gss_public_generation_pin SET generation=repeat('f',32); ALTER TABLE gss_public_generation_pin ENABLE ALWAYS TRIGGER gss_public_generation_pin_frozen`)
-		refuses(t, p, reg, "is not the frozen generation")
+		// The function refuses a pin that is not the frozen generation before it returns a tuple, so this is its
+		// curated refusal, not the generation-mismatch text below it.
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 55000)")
 	})
 	t.Run("clear before any attempt", func(t *testing.T) {
 		p, _ := setup(t)

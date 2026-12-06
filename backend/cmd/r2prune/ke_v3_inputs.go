@@ -320,11 +320,12 @@ func keV3MaxAge(d time.Duration) error {
 }
 
 // keV3Fresh refuses a gate whose stat receipt was verified longer than maxAge ago, or in the future (beyond a minute
-// of clock skew). The MD5 receipt has no age cap: the stat receipt proves its bytes unchanged since.
+// of clock skew). The MD5 receipt has no age cap: the stat receipt proves its bytes unchanged since. The refusal is
+// ours (wireBlocked), so an outer wire refusal keeps naming the receipt and its age instead of reducing it to a cause.
 func keV3Fresh(g keV3Gate, maxAge time.Duration) error {
 	age := clock().Sub(g.StatVerifiedAt)
 	if age < -time.Minute || age > maxAge {
-		return fmt.Errorf("gate stat receipt verified at %s is not within %s of now", g.StatVerifiedAt.Format(time.RFC3339), maxAge)
+		return wireBlocked{msg: fmt.Sprintf("gate stat receipt verified at %s is not within %s of now", g.StatVerifiedAt.Format(time.RFC3339), maxAge)}
 	}
 	return nil
 }

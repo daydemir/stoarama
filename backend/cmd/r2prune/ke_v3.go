@@ -213,7 +213,7 @@ func keV3Attempts(ctx context.Context, conn *pgx.Conn, keys []string, run, list,
 			return err
 		}
 		if tag.RowsAffected() != int64(len(keys)) {
-			return fmt.Errorf("attempt rows %d for %d keys: a key has no V3 custody", tag.RowsAffected(), len(keys))
+			return wireBlocked{msg: fmt.Sprintf("attempt rows %d for %d keys: a key has no V3 custody", tag.RowsAffected(), len(keys))}
 		}
 		return nil
 	})
@@ -235,7 +235,7 @@ func keV3Absent(ctx context.Context, q keV3Exec, keys, runs []string, endpoint s
 		return err
 	}
 	if tag.RowsAffected() != int64(len(keys)) {
-		return fmt.Errorf("absent rows %d for %d keys", tag.RowsAffected(), len(keys))
+		return wireBlocked{msg: fmt.Sprintf("absent rows %d for %d keys", tag.RowsAffected(), len(keys))}
 	}
 	return nil
 }
