@@ -791,19 +791,10 @@ END $$`)
 	if err := afterTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// The same holds when the fence ends on a non-context refusal and its rollback cannot be confirmed: a dropped
-	// transport after the fence took its locks must still leave nothing held. The DDL peer ends the fence's freeze
-	// pin check as 55P03 (not a context end) while it holds the wire locks, and a TCP proxy in front of the cluster
-	// then stops forwarding the fence's connection in both directions without closing it: the backend stays alive, idle
-	// in transaction, still holding every wire lock, so only terminating it can free them. (Closing the client socket
-	// instead lets the server end the backend by itself, which proves nothing about the terminate path.)
-	ddlBlock, err := peer.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = ddlBlock.Exec(ctx, "LOCK TABLE publication_freeze IN ACCESS EXCLUSIVE MODE"); err != nil {
-		t.Fatal(err)
-	}
+	// A successful fence still holds its transaction locks until rollback. A TCP proxy stops forwarding the
+	// fence connection without closing it; prove an independent session is blocked before interrupting rollback.
+	// Unlike a SQLSTATE 55P03 refusal, a successful statement leaves the PostgreSQL transaction and its locks live.
+	// Only the bounded cleanup can free that backend while the proxy retains the connection.
 	proxy := newKEV3PGProxy(t, cfg.Host, cfg.Port)
 	// Both the fence and its cleanup connect from the environment, so both reach the cluster through the proxy.
 	oldHost, oldPort := os.Getenv("PGHOST"), os.Getenv("PGPORT")
@@ -813,14 +804,21 @@ END $$`)
 	var fencePid uint32
 	keV3DryFenceBrokenTest = func(fence *pgx.Conn) {
 		fencePid = fence.PgConn().PID()
+		if fence.PgConn().TxStatus() != 'T' {
+			t.Fatal("the dry fence did not leave a live transaction")
+		}
+		var peerAcquired bool
+		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(7343226011187)").Scan(&peerAcquired); err != nil || peerAcquired {
+			t.Fatalf("the independent session was not blocked by the live fence: acquired=%v err=%v", peerAcquired, err)
+		}
 		proxy.pause()
 	}
+	defer func() { keV3DryFenceBrokenTest = nil }()
 	start = time.Now()
 	broken := keV3DryFence(ctx, holds, keV3Classes{keV3NotLiveServed}, fenced, time.Now())
 	took := time.Since(start)
 	keV3DryFenceBrokenTest = nil
-	if broken == nil || !strings.Contains(broken.Error(), "SQLSTATE 55P03") || !strings.Contains(broken.Error(), "rollback:") ||
-		errors.Is(broken, context.Canceled) || errors.Is(broken, context.DeadlineExceeded) {
+	if broken == nil || !strings.Contains(broken.Error(), "transaction rollback failed") {
 		t.Fatalf("a fence whose rollback could not be confirmed: %v", broken)
 	}
 	// The rollback's own 5 s clock, not the backend's 35 s idle-in-transaction bound, is what ended it: the terminate
@@ -862,9 +860,6 @@ END $$`)
 	proxy.close()
 	t.Setenv("PGHOST", oldHost)
 	t.Setenv("PGPORT", oldPort)
-	if err := ddlBlock.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
 	exec("DELETE FROM r2_retirement_writer_fences")
 	if err := runKEV3Record(ctx, append(args("dryunfenced"), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("dry run passed without the drained fence: %v", err)

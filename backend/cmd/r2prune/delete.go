@@ -88,7 +88,8 @@ func (s store) DeleteObjects(ctx context.Context, keys []string) ([]string, map[
 		// A multipart upload is a writer the fence cannot see; it could
 		// complete onto a key after this DELETE.
 		if err := r2.RequireNoMultipartUploads(wireCtx, s.s3, s.bucket); err != nil {
-			return err
+			// This helper returns fixed refusal text, never a provider error.
+			return wireBlocked{msg: err.Error()}
 		}
 		var err error
 		out, err = s.s3.DeleteObjects(wireCtx, &s3.DeleteObjectsInput{Bucket: aws.String(s.bucket),
