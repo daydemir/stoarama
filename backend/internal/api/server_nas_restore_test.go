@@ -201,6 +201,9 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	tamperedID := mustRequest(tampered, "original")
 	missing := newClip(keStream, "ke-missing")
 	missingID := mustRequest(missing, "original")
+	// A KE original whose key a KE V3 retire attempt names: Durham's V3 holds it and its R2 object may be gone.
+	durham := newClip(keStream, "ke-durham")
+	durhamID := mustRequest(durham, "original")
 	// recording_clips inserts are fenced too: catalogue every clip first.
 	otherLate, keLateTest := newClip(otherStream, "other-late"), newClip(keStream, "ke-late-test")
 	late, ghost := newClip(keStream, "ke-late"), newClip(keStream, "ke-ghost")
@@ -301,7 +304,23 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	if code, _ := call(47, "/lease", `{"max_tasks":0}`); code != http.StatusBadRequest {
 		t.Fatalf("max_tasks=0 status=%d", code)
 	}
+	// The V3 custody and retire attempt rows, written directly (their own admissions are 0333/0337's tests).
+	exec(`ALTER TABLE ke_v3_receipts DISABLE TRIGGER ALL; ALTER TABLE ke_v3_custody DISABLE TRIGGER ALL;
+ ALTER TABLE ke_v3_retire_attempts DISABLE TRIGGER ALL`)
+	exec(`WITH x AS (INSERT INTO ke_v3_receipts(bucket,endpoint_sha256,volume_uuid,mount,fs_type,ke_manifest_sha256,manifest_sha256,walk_sha256,
+ walker_sha256,receipt_sha256,keys,bytes,members_sha256,verified_at,waivers,waivers_sha256) VALUES ('stoarama',repeat('e',64),
+ '1AB69FCC-F409-3CC0-9215-B7AC35609F21','/Volumes/V3','hfs',repeat('1',64),repeat('2',64),repeat('3',64),repeat('4',64),repeat('5',64),
+ 1,$2,repeat('6',64),now(),0,repeat('7',64)) RETURNING id),
+ c AS (INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
+  SELECT x.id,$1,$2,repeat('a',32),convert_to($1,'UTF8'),78,'2026-10-01','2026-10-01' FROM x RETURNING id)
+ INSERT INTO ke_v3_retire_attempts(custody_id,run_id,list_sha256,gate_receipt_sha256) SELECT c.id,'run-durham-1',repeat('8',64),repeat('9',64) FROM c`,
+		durham.key, len(durham.body))
+	exec(`ALTER TABLE ke_v3_receipts ENABLE TRIGGER ALL; ALTER TABLE ke_v3_custody ENABLE TRIGGER ALL;
+ ALTER TABLE ke_v3_retire_attempts ENABLE TRIGGER ALL`)
 	tasks := lease(64)
+	if st, outcome := state(durhamID); st != "failed" || outcome != nasRestoreKEV3OnDurham {
+		t.Fatalf("a restore of a V3-retired key is %s/%s, want failed/%s", st, outcome, nasRestoreKEV3OnDurham)
+	}
 	var leased []int64
 	for id := range tasks {
 		leased = append(leased, id)

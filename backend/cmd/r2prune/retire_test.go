@@ -210,6 +210,23 @@ func TestRetireFailsWhenTheWireRefusesAKey(t *testing.T) {
 	}
 }
 
+// TestRetireRowsStopsAtTheFirstFailedBatch: a batch with any failed member is written to the ledger and the run
+// ends there; the next batch is never sent.
+func TestRetireRowsStopsAtTheFirstFailedBatch(t *testing.T) {
+	fake := newFakeStore("stoarama", map[string]fakeObject{"x/a": {10, "e1"}, "x/b": {20, "e2"}})
+	fake.failKeys["x/a"] = "InternalError"
+	var got []ledgerRow
+	record := func(out []ledgerRow) error { got = append(got, out...); return nil }
+	rows := []retireRow{{Key: "x/a", Size: 10}, {Key: "x/b", Size: 20}}
+	err := retireRows(context.Background(), fake, rows, map[string]int64{"x/a": 10, "x/b": 20}, map[string]string{}, map[string]string{}, 0, 1, record)
+	if err == nil || !strings.Contains(err.Error(), "no further batch") {
+		t.Fatalf("want a stop, got %v", err)
+	}
+	if fake.deletes != 1 || len(got) != 1 || got[0].Outcome != outcomeFailed || !fake.keeps("x/b") {
+		t.Fatalf("sent %d batches, ledger %v", fake.deletes, got)
+	}
+}
+
 func TestRetireRefusesEmptyK(t *testing.T) {
 	f := newRetireFixture(t, "x/b\t20\n")
 	writeRetireFile(t, f.k, "")

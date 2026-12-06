@@ -16,6 +16,8 @@ import (
 	"testing"
 
 	"github.com/daydemir/stoarama/backend/internal/r2"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func rawFixtureRow(body []byte) nasKERawRow {
@@ -142,6 +144,13 @@ func TestKERawReservationUsesActualWriterFenceAndProof(t *testing.T) {
 	if err = nasKERawCheckRows(ctx, pool, rows, store.Bucket(), store.EndpointSHA256()); err != nil {
 		t.Fatal(err)
 	}
+	// H2 (0337): a later load that omits the clip leaves its latest-load stitched cover empty, and the CLI still refuses
+	// a raw reservation for it once a key that ever covered it left R2.
+	keLeftR2(t, pool, row.ClipID, func(tx pgx.Tx, left bool) {
+		if err := nasKERawCheckRows(ctx, tx, rows, store.Bucket(), store.EndpointSHA256()); (err == nil) == left {
+			t.Fatalf("raw check with the old cover left R2 %v: %v", left, err)
+		}
+	})
 	if _, err = nasKERawProve(ctx, store, rows); err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +176,47 @@ func TestKERawReservationUsesActualWriterFenceAndProof(t *testing.T) {
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_ke_raw_cover($1)`, row.ClipID).Scan(&n); err != nil || n != 1 {
 		t.Fatal("exact approved reservation not visible", n, err)
 	}
+	keLeftR2(t, pool, row.ClipID, func(tx pgx.Tx, left bool) {
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_ke_raw_cover($1)`, row.ClipID).Scan(&n); err != nil || (n == 0) != left {
+			t.Fatalf("raw cover with the old cover left R2 %v: %d %v", left, n, err)
+		}
+	})
 	if err = nasKERawCheckRows(ctx, pool, rows, store.Bucket(), store.EndpointSHA256()); err == nil {
 		t.Fatal("repeat load admitted")
 	}
+}
+
+// keLeftR2 runs check in a rolled-back transaction where load A's survivor row names an old cover of clip and a later
+// load B omits the clip: first as is (left=false), then with ke_v3_key_left_r2 stubbed to name the old cover
+// (left=true). The real left-R2 state (custody plus a cover transfer) is r2prune's H2 fixture; this isolates the
+// any-load clause that alone keeps such a clip closed once the latest load stops naming it.
+func keLeftR2(t *testing.T, pool *pgxpool.Pool, clip int64, check func(tx pgx.Tx, left bool)) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO nas_cleanup_ke_survivor_loads(survivors_sha256,outputs,clips,covers) VALUES(repeat('7',64),1,1,1)`, nil},
+		{`INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+ SELECT max(id),1,'joined/h2/old.mp4',10,repeat('c',64),repeat('a',32),$1,'ke-cover' FROM nas_cleanup_ke_survivor_loads`, []any{clip}},
+		{`INSERT INTO nas_cleanup_ke_survivor_loads(survivors_sha256,outputs,clips,covers) VALUES(repeat('8',64),1,1,1)`, nil},
+		{`INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+ SELECT max(id),2,'joined/h2/other.mp4',10,repeat('c',64),repeat('a',32),$1,'ke-cover' FROM nas_cleanup_ke_survivor_loads`, []any{clip + 1}},
+	} {
+		if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(tx, false)
+	if _, err := tx.Exec(ctx, `CREATE OR REPLACE FUNCTION ke_v3_key_left_r2(k text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 = 'joined/h2/old.mp4' $$`); err != nil {
+		t.Fatal(err)
+	}
+	check(tx, true)
 }

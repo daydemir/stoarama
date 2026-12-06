@@ -419,7 +419,7 @@ func nasKESurvivorImport(ctx context.Context, tx pgx.Tx, store *r2.Client, rows 
   JOIN recording_collation_outputs o ON o.object_key=i.object_key
   JOIN nas_ke_survivor_import_clip c ON c.ordinal=i.ordinal
   ON CONFLICT (load_id,output_id,clip_id) DO NOTHING`, loadID); err != nil {
-		return nil, errors.New("KE survivor import failed")
+		return nil, fmt.Errorf("KE survivor import failed: %w", err)
 	}
 	var recorded int64
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM nas_cleanup_ke_survivors WHERE load_id=$1`, loadID).Scan(&recorded); err != nil {

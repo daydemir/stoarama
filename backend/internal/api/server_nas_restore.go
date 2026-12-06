@@ -67,6 +67,9 @@ const (
 	nasRestoreVerifyTimeout  = 40 * time.Second
 	nasRestoreRecordTimeout  = 10 * time.Second
 	nasRestoreMaxObjectBytes = r2.MaxConditionalPutBytes
+	// nasRestoreKEV3OnDurham is the outcome of a restore refused because a KE V3
+	// retire attempt names its key (phase2b-design-v3.7 §No NAS cover).
+	nasRestoreKEV3OnDurham = "ke_v3_on_durham"
 )
 
 // Client outcomes. uploaded/exists ask the API to verify the object;
@@ -202,6 +205,18 @@ func (s *Server) handleAccountConnectionRestoreLease(w http.ResponseWriter, r *h
 		  lease_expires_at=NULL, outcome='lease_expired', last_error='lease expired before a result was reported'
 		WHERE connection_id=$1 AND state='leased' AND lease_expires_at<now() AND nas_restore_admitted(nas_restore_requests)`, connectionID); err != nil {
 		util.WriteError(w, http.StatusInternalServerError, "requeue expired restores failed")
+		return
+	}
+	// Durham's V3 holds a key a KE V3 retire attempt names, and its R2 object may
+	// be gone: its restore fails visibly instead of sitting pending (re-upload
+	// from V3 is its own path).
+	if _, err := tx.Exec(ctx, `
+		UPDATE nas_restore_requests q SET state='failed', completed_at=now(), outcome=$2,
+		  last_error='KE V3 retired this key from R2: Durham V3 holds it'
+		WHERE q.connection_id=$1 AND q.state='pending' AND EXISTS (SELECT 1 FROM ke_v3_custody c
+		  JOIN ke_v3_retire_attempts a ON a.custody_id=c.id WHERE c.object_key IN (q.object_key, q.source_object_key))`,
+		connectionID, nasRestoreKEV3OnDurham); err != nil {
+		util.WriteError(w, http.StatusInternalServerError, "fail KE V3 retired restores failed")
 		return
 	}
 	rows, err := tx.Query(ctx, `

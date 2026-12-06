@@ -86,7 +86,7 @@ class Store:
         return gss.registry(self.objects[gss.CURRENT])['generation'], gss.pin_state()[0]
 
     def etag(self, key):
-        return '"' + hashlib.sha256(self.objects[key]).hexdigest() + '"'
+        return '"' + hashlib.md5(self.objects[key]).hexdigest() + '"'
 
     def s3(self, command, *args, check=True, single_attempt=False):
         def arg(flag):
@@ -109,7 +109,8 @@ class Store:
         else:
             raise AssertionError(command)
         blob = self.objects.get(key) or self.metadata[key]
-        return subprocess.CompletedProcess([], 0, json.dumps({'ETag': '"' + hashlib.sha256(blob).hexdigest() + '"'}), '')
+        return subprocess.CompletedProcess([], 0, json.dumps({'ETag': '"' + hashlib.md5(blob).hexdigest() + '"',
+                                                              'ContentLength': len(blob)}), '')
 
 
 @unittest.skipUnless(DATABASE_URL and STOARAMACTL and PSQL,
@@ -159,7 +160,16 @@ class CutoverRouteTests(unittest.TestCase):
         raise AssertionError('this test must not read local/*.env')
 
     def scoped_pg(self, query, write=False):
-        return self.sql(self.scoped, query)
+        p = subprocess.run([PSQL, self.scoped, '-XqAt', '-F', '\t', '-v', 'ON_ERROR_STOP=1', '-f', '-'],
+                           input=query, capture_output=True, text=True)
+        if p.returncode:
+            raise SystemExit('psql failed: ' + p.stderr[-400:])
+        return p.stdout
+
+    def refused(self, body, message):
+        p = subprocess.run([PSQL, self.scoped, '-XqAt', '-v', 'ON_ERROR_STOP=1', '-c', body], capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0, body)
+        self.assertIn(message, p.stderr)
 
     def dsn(self, search_path=None):
         url = urllib.parse.urlsplit(DATABASE_URL)
@@ -224,6 +234,65 @@ class CutoverRouteTests(unittest.TestCase):
         rc = gss.swap(ATTEMPT, PARENT, CANDIDATE, ledger=f.name, digest=hashlib.sha256(altered).hexdigest())
         self.assertEqual(rc, 3)
         self.assertEqual(self.store.state(), (PARENT, PARENT))
+
+
+    # 0337's publication freeze, end to end on the real schema: the publisher's flag read, `freeze`'s one guarded
+    # statement, and the pin and freeze-row triggers.
+    def freeze(self):
+        Path(self.home, 'last-stage.json').write_text(json.dumps({'directory': 'gen', 'generation': PARENT, 'outcome': 'ok'}))
+        with mock.patch.multiple(gss, initialize_clients=lambda: None, no_orphans=lambda: {},
+                                 feeder_off=lambda prefix, service: {'service': service}):
+            return gss.main(['freeze', '--sunny-host', 'sunny', '--sunny-feeder', 'gui/1/a.b', '--jelly-feeder', 'gui/1/c.d'])
+
+    def publish_swap(self):
+        with mock.patch.object(gss, 'initialize_clients', lambda: None):
+            return gss.main(['swap', ATTEMPT, PARENT, CANDIDATE, '--ledger', self.days.name, '--ledger-sha256', self.sha])
+
+    def freeze_row(self):
+        return self.sql(self.scoped, 'SELECT frozen, current_etag, generation FROM publication_freeze').rstrip('\n')
+
+    def test_freeze_sets_the_row_and_the_pin_cannot_move(self):
+        self.assertEqual(self.freeze_row(), 'f\t\t')
+        self.assertEqual(self.freeze(), 0)
+        self.assertEqual(self.freeze_row(), 't\t%s\t%s' % (self.store.etag(gss.CURRENT).strip('"'), PARENT))
+        self.assertEqual(self.publish_swap(), gss.FROZEN)
+        self.assertEqual(self.store.state(), (PARENT, PARENT))
+        frozen = 'publication is frozen for KE V3 retirement'
+        self.refused("UPDATE gss_public_generation_pin SET generation='%s'" % OTHER, frozen)
+        self.refused('DELETE FROM gss_public_generation_pin', frozen)
+        self.refused("INSERT INTO gss_public_generation_pin(singleton, generation) VALUES (false, '%s')" % OTHER, frozen)
+        self.refused('TRUNCATE gss_public_generation_pin', frozen)
+        self.sql(self.scoped, 'UPDATE gss_public_generation_pin SET generation=generation')  # a no-op passes
+        self.assertEqual(self.pin(), PARENT)
+        # The row: never deleted, truncated or inserted; a frozen tuple never changes; freezing again is refused.
+        self.refused('DELETE FROM publication_freeze', 'publication_freeze is one seeded row: DELETE refused')
+        self.refused('TRUNCATE publication_freeze', 'publication_freeze is one seeded row: TRUNCATE refused')
+        self.refused('INSERT INTO publication_freeze(singleton, frozen) VALUES (true, false)', 'INSERT refused')
+        self.refused("UPDATE publication_freeze SET current_etag='%s'" % ('0' * 32), 'a frozen publication tuple never changes')
+        with self.assertRaisesRegex(RuntimeError, 'was not set'):
+            self.freeze()
+
+    def test_freeze_must_name_the_pinned_generation(self):
+        self.refused("UPDATE publication_freeze SET frozen=true, frozen_at=now(), current_etag='%s', generation='%s'"
+                     % ('0' * 32, OTHER), 'publication freeze must name the pinned generation')
+        self.refused("UPDATE publication_freeze SET frozen=true, generation='%s'" % PARENT, 'violates check constraint')
+
+    def test_a_missing_freeze_row_freezes_the_publisher_and_the_pin(self):
+        self.sql(self.scoped, 'ALTER TABLE publication_freeze DISABLE TRIGGER publication_freeze_rows; DELETE FROM publication_freeze;'
+                 ' ALTER TABLE publication_freeze ENABLE ALWAYS TRIGGER publication_freeze_rows')
+        self.assertEqual(self.publish_swap(), gss.FROZEN)
+        self.assertEqual(self.store.state(), (PARENT, PARENT))
+        self.refused("UPDATE gss_public_generation_pin SET generation='%s'" % OTHER, 'freeze row is missing')
+
+    def test_an_unreadable_freeze_row_freezes_the_publisher_and_the_pin(self):
+        self.sql(self.scoped, 'ALTER TABLE publication_freeze RENAME TO publication_freeze_gone')
+        self.assertEqual(self.publish_swap(), gss.FROZEN)
+        self.assertEqual(self.store.state(), (PARENT, PARENT))
+        self.refused("UPDATE gss_public_generation_pin SET generation='%s'" % OTHER, 'publication_freeze')
+
+    def test_an_unfrozen_row_admits_the_publisher(self):
+        self.assertEqual(self.publish_swap(), 0)
+        self.assertEqual(self.store.state(), (CANDIDATE, CANDIDATE))
 
 
 if __name__ == '__main__':

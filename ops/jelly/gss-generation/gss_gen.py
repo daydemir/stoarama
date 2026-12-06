@@ -7,6 +7,12 @@
 #                                  candidate's reviewed ledger with it (0290 refuses any other movement)
 #   gss_gen.py rollback ATTEMPT CANDIDATE PARENT   cancel attempt, then repair either/both pointers
 #   gss_gen.py verify ID                   verify both pointers against the staged registry
+#   gss_gen.py freeze --sunny-feeder SVC --jelly-feeder SVC [--last-stage DIR]
+#                                  KE V3 phase 2b (0337): prove the publication is idle and set the one
+#                                  publication_freeze row with current.json's ETag and the pinned generation.
+#                                  There is no unfreeze: a reviewed reactivation migration replaces the guard.
+#   stage, swap and rollback read the freeze row right after generation.lock and refuse unless it reads
+#   frozen=false (a missing or unreadable row is frozen).
 # Credentials only via env files; nothing secret is printed.
 import time, csv, gzip, hashlib, io, json, datetime, os, subprocess, sys, urllib.parse
 import fcntl
@@ -530,6 +536,7 @@ def stage(directory, digest):
     # hold insert, so a build missing it, or carrying the freeze copy, writes
     # nothing at all.
     ledger_windows(os.path.join(d, LEDGER), digest, reg, staged_windows(d, reg))
+    write_durable_json(last_stage_path(), {'directory': directory, 'generation': gen, 'outcome': 'running'})
     ups = list(csv.DictReader(open(d + '/uploads.tsv'), delimiter='\t'))
     for u in ups:
         path = os.path.join(d, u['local_path'])
@@ -571,7 +578,128 @@ def stage(directory, digest):
     if not head(gk):
         s3('put-object', '--bucket', B, '--key', gk, '--body', d + '/registry.json.gz', '--content-type', 'application/gzip', '--if-none-match', '*')
     assert staged(gen) == Path(d + '/registry.json.gz').read_bytes(), 'staged registry differs'
+    write_durable_json(last_stage_path(), {'directory': directory, 'generation': gen, 'outcome': 'ok'})
     print(json.dumps({'generation': gen, 'uploaded_or_present': len(ups), 'holds_added': len(vals), 'objects_held': len(objs)}))
+
+
+FREEZE_SQL = 'SELECT count(*), bool_and(frozen IS FALSE) FROM publication_freeze'
+FROZEN = 9  # exit status: the publication is frozen (or its freeze row is missing or unreadable)
+
+
+class Frozen(RuntimeError):
+    pass
+
+
+def require_unfrozen():
+    """0337's publication freeze: only the one freeze row reading frozen=false
+    admits a publish. A missing, duplicated or unreadable row is frozen."""
+    try:
+        out = pg(FREEZE_SQL).strip()
+    except (SystemExit, OSError, RuntimeError) as error:
+        raise Frozen('publication freeze row unreadable: refusing (a missing row is frozen)') from error
+    if out != '1\tt':
+        raise Frozen('publication is frozen for KE V3 retirement (or its freeze row is missing): refusing')
+
+
+def last_stage_path():
+    return Path(H) / 'last-stage.json'
+
+
+def stage_listed(directory):
+    """Every asset and registry put a stage of DIR makes is listed with its expected size and ETag."""
+    d = os.path.join(H, directory)
+    reg = json.loads(gzip.decompress(open(d + '/registry.json.gz', 'rb').read()))
+    gen = generation_id(reg['generation'])
+    for u in csv.DictReader(open(d + '/uploads.tsv'), delimiter='\t'):
+        h = head(u['key'])
+        if not h or h['ContentLength'] != int(u['size_bytes']) or h['ETag'].strip('"') != u['etag']:
+            raise RuntimeError('last stage put is not listed as expected: ' + u['key'])
+    if staged(gen) != Path(d + '/registry.json.gz').read_bytes():
+        raise RuntimeError('last stage registry is not listed as expected: ' + gen)
+    return {'directory': directory, 'generation': gen, 'proof': 'listed'}
+
+
+def last_stage(directory):
+    """The last stage run has a definite outcome: it recorded success, or (--last-stage DIR) every put it made is
+    listed with the expected size and ETag. Anything else is unknown and refuses."""
+    try:
+        record = json.loads(last_stage_path().read_text())
+    except FileNotFoundError:
+        record = None
+    if record is not None and (not isinstance(record, dict) or set(record) != {'directory', 'generation', 'outcome'}
+                               or record['outcome'] not in ('running', 'ok')):
+        raise RuntimeError('last stage record is unreadable')
+    if record is not None and record['outcome'] == 'ok' and directory is None:
+        return dict(record, proof='recorded')
+    if directory is None:
+        raise RuntimeError('the last stage outcome is unknown: pass --last-stage DIR to prove its puts are listed')
+    if record is not None and record['directory'] != directory:
+        raise RuntimeError('--last-stage is not the directory the last stage recorded')
+    return stage_listed(directory)
+
+
+FEEDER = re.compile(r'(gui/[0-9]+|user/[0-9]+|system)/[A-Za-z0-9._-]+')
+
+
+def feeder_off(prefix, service):
+    """A feeder (launchd service target DOMAIN/LABEL) is booted out and disabled across reboots."""
+    if not FEEDER.fullmatch(service):
+        raise ValueError('feeder must be a launchd service target DOMAIN/LABEL')
+    domain, label = service.rsplit('/', 1)
+    loaded = subprocess.run([*prefix, 'launchctl', 'print', service], capture_output=True, text=True)
+    disabled = subprocess.run([*prefix, 'launchctl', 'print-disabled', domain], capture_output=True, text=True)
+    off = re.search(r'"%s" => (disabled|true)' % re.escape(label), disabled.stdout)
+    if loaded.returncode == 0 or disabled.returncode or not off:
+        raise RuntimeError('feeder %s is not booted out and disabled' % service)
+    return {'service': service, 'loaded': False, 'disabled': off.group(0)}
+
+
+def no_orphans():
+    """No other publisher and no aws or s3api process runs (PIDs only)."""
+    own = {os.getpid(), os.getppid()}
+    found = {}
+    for name, args in (('gss_gen', ['-f', r'gss_gen\.py']), ('aws', ['-x', 'aws']), ('s3api', ['-f', 's3api'])):
+        p = subprocess.run(['pgrep', *args], capture_output=True, text=True)
+        if p.returncode not in (0, 1):
+            raise RuntimeError('process listing failed')
+        pids = sorted(int(x) for x in p.stdout.split() if int(x) not in own)
+        if pids:
+            found[name] = pids
+    if found:
+        raise RuntimeError('publisher or aws processes are running: %s' % json.dumps(found))
+    return {'gss_gen': [], 'aws': [], 's3api': []}
+
+
+def freeze(sunny_host, sunny_feeder, jelly_feeder, last_stage_dir):
+    """Under generation.lock: prove the publication idle, then set the freeze in one guarded statement."""
+    require_no_pending_write()
+    pin, _, _ = pin_state()
+    body, etag = get(CURRENT)
+    etag = etag.strip('"')
+    if not re.fullmatch('[a-f0-9]{32}', etag):
+        raise RuntimeError('current.json ETag is not a single-part MD5')
+    if registry(body)['generation'] != pin or body != staged(pin):
+        raise RuntimeError('current.json is not the staged registry of the pinned generation ' + pin)
+    proof = {
+        'generation': pin, 'current_etag': etag,
+        'last_stage': last_stage(last_stage_dir),
+        'processes': no_orphans(),
+        'feeders': [feeder_off(['ssh', '-o', 'BatchMode=yes', sunny_host], sunny_feeder), feeder_off([], jelly_feeder)],
+        'writers': {'gss_gen.py_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                    'statement': 'only gss_gen.py writes generations/, archive/ and current.json'},
+    }
+    if (head(CURRENT) or {}).get('ETag', '').strip('"') != etag:
+        raise RuntimeError('current.json moved during the freeze proofs')
+    out = pg("BEGIN; UPDATE publication_freeze SET frozen=true, frozen_at=clock_timestamp(), current_etag='%s', "
+             "generation='%s' WHERE singleton AND NOT frozen AND (SELECT generation FROM gss_public_generation_pin "
+             "WHERE singleton FOR SHARE)='%s' RETURNING generation, current_etag; COMMIT;" % (etag, pin, pin),
+             write=True).strip()
+    if out != '%s\t%s' % (pin, etag):
+        raise RuntimeError('publication freeze was not set (already frozen, or the pin moved)')
+    proof['frozen_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    write_durable_json(Path(H) / 'publication-freeze.json', proof)
+    print(json.dumps(proof))
+    return 0
 
 
 def initialize_clients():
@@ -597,13 +725,21 @@ def options(args):
 
 USAGE = ('usage: gss_gen.py stage DIR --ledger-sha256 SHA | verify ID | '
          'swap ATTEMPT PARENT CANDIDATE --ledger FILE --ledger-sha256 SHA | '
-         'rollback ATTEMPT CANDIDATE PARENT [--ledger FILE --ledger-sha256 SHA]')
+         'rollback ATTEMPT CANDIDATE PARENT [--ledger FILE --ledger-sha256 SHA] | '
+         'freeze --sunny-host HOST --sunny-feeder SVC --jelly-feeder SVC [--last-stage DIR]')
+FREEZE_FLAGS = {'sunny_host', 'sunny_feeder', 'jelly_feeder', 'last_stage'}
 
 
 def main(args):
     args, flags = options(list(args))
     ledger, digest = flags.get('ledger'), flags.get('ledger_sha256')
-    if len(args) == 2 and args[0] in ('stage', 'verify'):
+    if args == ['freeze']:
+        step = 'freeze'
+        if not set(flags) <= FREEZE_FLAGS or not {'sunny_host', 'sunny_feeder', 'jelly_feeder'} <= set(flags):
+            raise SystemExit(USAGE)
+    elif set(flags) & FREEZE_FLAGS:
+        raise SystemExit(USAGE)
+    elif len(args) == 2 and args[0] in ('stage', 'verify'):
         step, arg = args
         if step == 'stage' and not digest:
             raise SystemExit('stage requires --ledger-sha256')
@@ -623,8 +759,8 @@ def main(args):
     # because 0290 already guarantees the parent it returns to is backed, and the
     # reviewed parent bytes make the first activation's reverse leg possible.
     # `stage` proves the build's own ledger copy before writing anything.
-    if (step != 'stage' and bool(ledger) != bool(digest)) or (step == 'swap' and not ledger) or \
-            (step in ('stage', 'verify') and ledger):
+    if (step not in ('stage', 'freeze') and bool(ledger) != bool(digest)) or (step == 'swap' and not ledger) or \
+            (step in ('stage', 'verify', 'freeze') and ledger) or (step == 'freeze' and digest):
         raise SystemExit(USAGE)
     ledger = os.path.join(H, ledger) if ledger and not os.path.isabs(ledger) else ledger
     # All supported Jelly operations share a lock; it is released by the OS
@@ -640,6 +776,14 @@ def main(args):
         except OSError as error:
             print('UNRESOLVED DIVERGENCE: publication lock unavailable:', error, file=sys.stderr)
             return 8
+        # 0337: a publish, pointer move or repair runs only while the freeze row
+        # reads frozen=false; missing or unreadable is frozen.
+        if step in ('stage', 'swap', 'rollback'):
+            try:
+                require_unfrozen()
+            except Frozen as error:
+                print(error, file=sys.stderr)
+                return FROZEN
         # Cancellation must be durable even if the credentials are missing.
         if step == 'rollback':
             return rollback(attempt, arg, target, initialize=initialize_clients, ledger=ledger, digest=digest)
@@ -651,6 +795,8 @@ def main(args):
             print(error, file=sys.stderr)
             return 8
         initialize_clients()
+        if step == 'freeze':
+            return freeze(flags['sunny_host'], flags['sunny_feeder'], flags['jelly_feeder'], flags.get('last_stage'))
         if step == 'stage':
             stage(arg, digest)
         elif step == 'verify':
