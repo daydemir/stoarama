@@ -18,13 +18,30 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// KE V3 custody (migration 0333): the append-only evidence that a keep-everything object has an exact copy on
-// Durham's V3 (a v3verify --md5 receipt: V3 MD5 = the single-part R2 ETag), and the one-send-per-key attempt and
-// exact-404 readback rows around retire --basis v3-custody. Files: ke_v3_inputs.go (gate, copier ledgers),
-// ke_v3_record.go (ke-v3-record, ke-v3-reconcile), ke_v3_wire.go (the retire store).
+// KE V3 custody (migration 0333, name_size proof 0341): the append-only evidence that a keep-everything object has an
+// exact copy on Durham's V3. Two proofs exist (keV3Proof): 0333's v3verify --md5 receipt (V3 MD5 = the single-part R2
+// ETag) and 0341's name_size receipt (the exact NFD name and size, no content read: "we dont need checksum v3
+// verification just file name + size exact match", Deniz, Dec 6). Both share the one-send-per-key attempt and exact-404
+// readback rows around retire --basis v3-custody. Files: ke_v3_inputs.go (gate, copier ledgers), ke_v3_record.go
+// (ke-v3-record, ke-v3-reconcile), ke_v3_wire.go (the retire store).
 
 // keV3VolumeUUID is Durham's V3 volume, the only custody target; 0333 checks the same constant.
 const keV3VolumeUUID = "1AB69FCC-F409-3CC0-9215-B7AC35609F21"
+
+// keV3Proof is a custody receipt's proof kind (0341's proof_kind): how much of a V3 leaf it vouches for. md5 is 0333's
+// historic proof (V3 MD5 = the single-part R2 ETag, from a content read); name_size is Deniz's, Dec 6: "we dont need
+// checksum v3 verification just file name + size exact match". The parser is the same v5 stat-v3 reader either way;
+// only what it demands of a line, and what the receipt may be used for, differs.
+type keV3Proof int
+
+const (
+	keV3ProofMD5      keV3Proof = iota
+	keV3ProofNameSize           // stat-v3 only, no digest read, the exact NFD name and size on V3
+)
+
+var keV3ProofNames = [...]string{"md5", "name_size"}
+
+func (p keV3Proof) String() string { return keV3ProofNames[p] }
 
 // keV3BatchSize bounds one v3-custody wire batch: its exact HEADs, two refusal passes and the DELETE all run inside
 // the guard's wireDeleteTimeout.
@@ -54,6 +71,7 @@ type keV3Custody struct {
 }
 
 type keV3Receipt struct {
+	Proof                                                                   keV3Proof
 	EndpointSHA, KEManifestSHA, ManifestSHA, WalkSHA, WalkerSHA, ReceiptSHA string
 	VerifiedAt                                                              time.Time
 	StatReceiptSHA, StatWalkSHA                                             string // the stat receipt it was judged under
@@ -163,9 +181,9 @@ const keV3RecordSQL = `WITH m AS MATERIALIZED (SELECT u.k, u.sz, u.e, u.p, u.s, 
    ARRAY(SELECT e FROM m ORDER BY k), $1) e),
  r AS (INSERT INTO ke_v3_receipts(bucket,endpoint_sha256,volume_uuid,mount,fs_type,ke_manifest_sha256,manifest_sha256,
    walk_sha256,walker_sha256,receipt_sha256,keys,bytes,members_sha256,verified_at,stat_receipt_sha256,stat_walk_sha256,
-   stat_verified_at,waivers,waivers_sha256)
+   stat_verified_at,waivers,waivers_sha256,proof_kind)
   SELECT 'stoarama',$1,'` + keV3VolumeUUID + `','/Volumes/V3','hfs',$2,$3,$4,$5,$6,$7,$8,$9,$10,$19,$20,$21,(SELECT count(*) FROM ev),
-   encode(sha256(convert_to(coalesce((SELECT string_agg(line, '' ORDER BY k COLLATE "C", reason, source_id) FROM ev), ''), 'UTF8')), 'hex')
+   encode(sha256(convert_to(coalesce((SELECT string_agg(line, '' ORDER BY k COLLATE "C", reason, source_id) FROM ev), ''), 'UTF8')), 'hex'),$22
   RETURNING id),
  c AS (INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
   SELECT r.id, m.k, m.sz, m.e, m.p, m.s, m.f, m.l FROM r, m RETURNING id, object_key),
@@ -200,7 +218,8 @@ func keV3RecordArgs(rec keV3Receipt, keys, total int64, seal string) []any {
 	}
 	id := keV3Identities(rec.Members) // keys, streams, firsts, lasts, sizes: NULL identity where the catalog has none
 	return []any{rec.EndpointSHA, rec.KEManifestSHA, rec.ManifestSHA, rec.WalkSHA, rec.WalkerSHA, rec.ReceiptSHA, keys, total,
-		seal, rec.VerifiedAt, k, sz, e, p, id[1], id[2], id[3], rec.Classes.sql(), rec.StatReceiptSHA, rec.StatWalkSHA, rec.StatVerifiedAt}
+		seal, rec.VerifiedAt, k, sz, e, p, id[1], id[2], id[3], rec.Classes.sql(), rec.StatReceiptSHA, rec.StatWalkSHA,
+		rec.StatVerifiedAt, rec.Proof.String()}
 }
 
 // keV3Attempts commits this run's one attempt per key, all or none, bound to the custody MD5 receipt and the stat

@@ -48,8 +48,9 @@ import (
 type retireBasis string
 
 // basisOutsideKeep is the owner's Dec 4 rule above. basisV3Custody retires keep-everything objects that Durham's V3
-// holds byte-exactly (lead ruling, Dec 4: "Copy everything to V3 regardless of phase; phases only gate deletes"):
-// --list is a subset of the custody's v3verify --md5 gate manifest, and every batch goes through keV3Store's wire.
+// holds exactly (lead ruling, Dec 4: "Copy everything to V3 regardless of phase; phases only gate deletes"): --list is
+// a subset of the custody's gate manifest, and every batch goes through keV3Store's wire. The gate is a v3verify --md5
+// receipt (md5 proof) or a stat receipt (name_size: "just file name + size exact match", Dec 6).
 const (
 	basisOutsideKeep retireBasis = "outside-keep"
 	basisV3Custody   retireBasis = "v3-custody"
@@ -93,8 +94,8 @@ func runRetire(ctx context.Context, args []string) error {
 	protectPath := fs.String("db-protect", "", "protect.sql export (DB holds, owner prefixes, repair scope)")
 	ledgerPath := fs.String("ledger", "", "new ledger JSONL path")
 	limit := fs.Int("limit", 0, "delete at most this many keys (0: all), for a canary")
-	gateDir := fs.String("gate", "", "v3-custody: the custody's v3verify --md5 receipt directory; --list is a subset of its manifest.tsv")
-	statDir := fs.String("stat-gate", "", "v3-custody: fresh v3verify stat receipt directory, newer than the custody's")
+	gateDir := fs.String("gate", "", "v3-custody: the custody's v3verify receipt directory (--md5 or stat); --list is a subset of its manifest.tsv")
+	statDir := fs.String("stat-gate", "", "v3-custody: fresh v3verify stat receipt directory, strictly newer than the custody's")
 	runID := fs.String("run-id", "", "v3-custody: this run's attempt id")
 	root := fs.String("copier-root", "", "v3-custody: directory holding every v3copy ledger (ledger-*)")
 	maxAge := fs.Duration("gate-max-age", 0, "v3-custody: the reviewed oldest gate this run accepts (at most "+keV3GateMaxAge.String()+")")
@@ -167,6 +168,11 @@ func runRetire(ctx context.Context, args []string) error {
 		}
 		if err := keV3Fresh(gate, *maxAge); err != nil {
 			return err
+		}
+		// A retire proof is the custody's proof plus a strictly newer matching stat: a name_size receipt recorded with
+		// itself as its stat cannot also be the retire gate.
+		if gate.StatReceiptSHA == gate.ReceiptSHA {
+			return errors.New("--basis v3-custody needs a stat receipt strictly newer than the custody receipt")
 		}
 		var rehash []keV3Drop
 		if rows, rehash, err = keV3GateRows(gate, rows); err != nil {

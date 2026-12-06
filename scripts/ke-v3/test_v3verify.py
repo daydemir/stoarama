@@ -1,6 +1,6 @@
-"""Offline tests for v3walk (real temp tree on a case-insensitive local volume) and v3verify (fake Durham answers).
+"""Offline tests for v3walk v5 (real temp tree on a local volume) and v3verify (fake Durham answers).
 No V3 read or write. run: python3 test_v3verify.py"""
-import hashlib, json, os, subprocess, sys, tempfile
+import hashlib, json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -8,6 +8,8 @@ sys.argv += ['--v3-uuid', 'U']
 walk_ns = {'__name__': 'v3walk'}
 exec((HERE / 'v3walk.py').read_text(), walk_ns)
 import v3verify
+
+TUPLE = [301775370, 3, 1_796_584_465_915_059_002, 1_796_584_465_915_059_002, 1_796_584_465, 2]
 
 def walker_tests():
     with tempfile.TemporaryDirectory() as d:
@@ -21,12 +23,15 @@ def walker_tests():
         reads = []
         real_read = os.read
         walk_ns['os'].read = lambda fd, n: reads.append(fd) or real_read(fd, n)
+        # Every file's ctime must be in a whole second strictly before the walker's clock read, or it refuses it fresh.
+        time.sleep(1.1)
         def check(key, want, d=dev):
             walk_ns['names'].clear(); reads.clear()
-            status, size, digest, = walk_ns['check'](key, rfd, d, True)
+            status, size, digest, tup, sha = walk_ns['check'](key, rfd, d, True)
             assert status == want, (key, status, want)
             if status == 'ok':
-                assert size == 3 and digest == hashlib.md5(b'abc').hexdigest()
+                assert size == 3 and digest == hashlib.md5(b'abc').hexdigest() and sha == hashlib.sha256(b'abc').hexdigest()
+                assert len(tup) == 6 and tup[1] == 3 and tup[5] > 0, tup
             else:
                 assert not reads, '%s read content despite %s' % (key, status)
             print('ok walk', key, status)
@@ -39,6 +44,17 @@ def walker_tests():
         check('a/d/plain/x', 'notdir')
         check('a/b', 'notreg')
         check('a/b/x.mp4', 'device', dev + 1)  # another device: refused before any read
+        # The stat mode reads nothing and still carries the tuple; the sha256 is empty.
+        walk_ns['names'].clear(); reads.clear()
+        status, size, digest, tup, sha = walk_ns['check']('a/b/x.mp4', rfd, dev, False)
+        assert (status, size, digest, sha) == ('ok', 3, '', '') and tup[1] == 3, (status, size, digest, tup, sha)
+        assert not reads, 'stat mode read content'
+        print('ok walk stat mode')
+        # A file whose ctime is this walker's own second is not ok: a same-second write could hide behind it.
+        (root / 'a/now.mp4').write_bytes(b'abc')
+        walk_ns['names'].clear()
+        assert walk_ns['check']('a/now.mp4', rfd, dev, False)[0] == 'fresh', 'a fresh file passed'
+        print('ok walk fresh')
         walk_ns['os'].read = real_read
         os.close(rfd)
 
@@ -46,11 +62,14 @@ HEAD = b''
 def fake(stdout, code=0):
     v3verify.remote = lambda cmd, stdin=None: subprocess.CompletedProcess([], code, stdout, b'boom')
 
-def verify(name, manifest, stdout, want, code=0, raises=None):
+def st(n=3, tup=None):
+    return TUPLE[:1] + [n] + TUPLE[2:] if tup is None else tup
+
+def verify(name, manifest, stdout, want, code=0, raises=None, md5=True):
     fake(stdout, code)
     with tempfile.TemporaryDirectory() as d:
         m = Path(d, 'm.tsv'); m.write_text(manifest)
-        sys.argv[1:] = [str(m), str(Path(d, 'out')), '--v3-uuid', 'U', '--md5']
+        sys.argv[1:] = [str(m), str(Path(d, 'out')), '--v3-uuid', 'U'] + (['--md5'] if md5 else [])
         try:
             v3verify.main(); rc = 0
         except SystemExit as e:
@@ -61,24 +80,34 @@ def verify(name, manifest, stdout, want, code=0, raises=None):
         assert not raises, (name, 'did not raise')
         r = json.loads(Path(d, 'out', 'receipt.json').read_text())
         assert r['pass'] is want and rc == (0 if want else 1), (name, r)
+        assert r['walk_format'] == 'stat-v3', r
     print('ok verify', name)
 
 M = 'a/b/x.mp4\t3\t' + 'a' * 32 + '\n'
-line = lambda s='ok', n=3, h='a' * 32, k='a/b/x.mp4': (json.dumps([s, n, h, k]) + '\n').encode()
+def line(s='ok', n=3, h='a' * 32, k='a/b/x.mp4', tup=None, sha='a' * 64):
+    return (json.dumps([s, n, h, k, st(n, tup) if s == 'ok' else [], sha if s == 'ok' else '']) + '\n').encode()
 verify('pass', M, line(), True)
 verify('md5 differs', M, line(h='b' * 32), False)
 verify('size differs', M, line(n=4), False)
 verify('walker refused', M, line(s='link', n=0, h=''), False)
+verify('fresh', M, line(s='fresh'), False)
 verify('nonzero exit', M, line(), False, code=1, raises='remote walk failed')
 verify('missing line', M, b'', False, raises='answered 0 lines')
 verify('extra line', M, line() + line(), False, raises='answered 2 lines')
 verify('other key', M, line(k='a/b/y.mp4'), False, raises='answered 1 lines')
 verify('malformed', M, b'not json\n', False, raises='Expecting value')
+verify('five fields', M, (json.dumps(['ok', 3, 'a' * 32, 'a/b/x.mp4', st()]) + '\n').encode(), False, raises='stat tuple')
+verify('no tuple', M, (json.dumps(['ok', 3, 'a' * 32, 'a/b/x.mp4', [], 'a' * 64]) + '\n').encode(), False, raises='stat tuple')
+verify('short tuple', M, line(tup=TUPLE[:5]), False, raises='stat tuple')
+verify('no sha256', M, (json.dumps(['ok', 3, 'a' * 32, 'a/b/x.mp4', st(), '']) + '\n').encode(), False, raises='stat tuple')
 verify('manifest clash', M + 'A/b/x.mp4\t3\t' + 'a' * 32 + '\n', line(k='A/b/x.mp4') + line(), False)
 verify('no etag', 'a/b/x.mp4\t3\n', line(), False, raises='no single-part ETag')
 verify('multipart etag', 'a/b/x.mp4\t3\t' + 'a' * 32 + '-2\n', line(), False, raises='no single-part ETag')
+# The name+size receipt Deniz asked for: no --md5, no digests on the walk, the size and the tuple alone.
 for bad in ('/abs', 'a/./b', 'a//b', 'a/../b', 'a/\x01', 'a/\u2028b', 'a/\x85b'):
     verify('unsafe ' + repr(bad), bad + '\t1\t' + 'a' * 32 + '\n', line(), False, raises='unsafe key')
+verify('name-size pass', 'a/b/x.mp4\t3\n', (json.dumps(['ok', 3, '', 'a/b/x.mp4', st(), '']) + '\n').encode(), True, md5=False)
+verify('name-size size differs', 'a/b/x.mp4\t4\n', (json.dumps(['ok', 3, '', 'a/b/x.mp4', st(), '']) + '\n').encode(), False, md5=False)
 walker_tests()
 
 def finalize_tests():

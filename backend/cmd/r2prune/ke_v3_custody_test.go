@@ -20,6 +20,12 @@ import (
 // Nov 10-30 (New York days), 8 has a window but is not keep-everything, 9 has no window row. The window view is
 // replaced by a table so a test can move it.
 func keV3Schema(t *testing.T) (context.Context, *pgx.ConnConfig, func(string, ...any)) {
+	return keV3SchemaTo(t, "")
+}
+
+// keV3SchemaTo is keV3Schema with the migrations applied only through name (sorted), and all of them when name is "".
+// A migration test builds the pre-0341 schema, populates it, then applies 0341 itself.
+func keV3SchemaTo(t *testing.T, through string) (context.Context, *pgx.ConnConfig, func(string, ...any)) {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("STOARAMA_TEST_DATABASE_URL"))
 	if dsn == "" {
@@ -47,7 +53,8 @@ func keV3Schema(t *testing.T) (context.Context, *pgx.ConnConfig, func(string, ..
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if err := db.MigrateUp(ctx, pool, filepath.Join("..", "..", "..", "infra", "sql", "migrations")); err != nil {
+	dir := migrationDirThrough(t, through)
+	if err := db.MigrateUp(ctx, pool, dir); err != nil {
 		t.Fatal(err)
 	}
 	seed, err := pgx.ConnectConfig(ctx, cfg.ConnConfig.Copy())
@@ -153,6 +160,34 @@ func keV3Insert(ctx context.Context, conn *pgx.Conn, rec keV3Receipt, keys, tota
 func keV3FreezePin(exec func(string, ...any)) {
 	exec(`UPDATE publication_freeze SET frozen=true, frozen_at=now(), current_etag=repeat('e',32),
  generation=(SELECT generation FROM gss_public_generation_pin WHERE singleton)`)
+}
+
+// migrationDirThrough is the migrations directory with only the files sorted before name linked, for a test that
+// applies the rest itself; name "" is the whole directory.
+func migrationDirThrough(t *testing.T, name string) string {
+	t.Helper()
+	src := filepath.Join("..", "..", "..", "infra", "sql", "migrations")
+	if name == "" {
+		return src
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") || e.Name() >= name {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(src, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, e.Name()), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 // keV3Prior loads a migration's original CREATE FUNCTION name(...) as pg_temp.name_prior, so a later rewrite is
