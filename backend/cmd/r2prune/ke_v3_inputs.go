@@ -43,14 +43,20 @@ type keV3Drop struct {
 	Why  string
 }
 
-// keV3Gate is a v3verify --md5 receipt of any age (the bytes V3 held when hashed) and a v3verify stat receipt within
-// the run's age (the bytes unchanged since), each checked end to end, then judged per member: a member stays only when
-// its stat line is ok, of its size, with exactly the MD5 walk's tuple. Every other member drops to Rehash. An MD5
-// receipt of an older walker has no stat baseline, so every member drops. The MD5 walk also gives each member its V3
-// SHA256 (keV3Custody.SHA256, the 2c-B bridge's V3 side).
+// keV3Gate is a v3verify receipt checked end to end, then judged per member: a member stays only when its stat line
+// is ok, of its size, with exactly the gate walk's tuple. Every other member drops to Rehash. Two proofs exist:
+//   - md5: a --md5 receipt of any age (the bytes V3 held when hashed) and a stat receipt within the run's age (the
+//     bytes unchanged since), as 0333 recorded it; the MD5 walk also gives each member its V3 SHA256
+//     (keV3Custody.SHA256, the 2c-B bridge's V3 side), and an older walker's receipt has no stat baseline, so every
+//     member drops.
+//   - name_size: v5's stat-v3 receipt alone (no digests read), the exact NFD name and size on the V3 volume with its
+//     stat tuple. Deniz, Nov 29 and Dec 6: "we dont need checksums. but file name plus size exact same is fine
+//     enough for dupe check". The receipt is its own stat proof at record; a retire run still needs a strictly newer
+//     matching one.
 type keV3Gate struct {
+	Proof                                       keV3Proof
 	ReceiptSHA, ManifestSHA, WalkSHA, WalkerSHA string
-	VerifiedAt                                  time.Time // the MD5 walk's
+	VerifiedAt                                  time.Time // the gate walk's
 	StatReceiptSHA, StatWalkSHA                 string
 	StatVerifiedAt                              time.Time
 	Members                                     []keV3Custody // Key, Size, ETag, NFD; identity is not the gate's
@@ -65,7 +71,7 @@ type keV3GateReceipt struct {
 	UUID          string         `json:"v3_uuid"`
 	Mount         string         `json:"mount"`
 	FS            string         `json:"fs_type"`
-	MD5           bool           `json:"md5"`
+	MD5           *bool          `json:"md5"`
 	WalkFormat    keV3WalkFormat `json:"walk_format"`
 	VerifiedAt    string         `json:"verified_at"`
 	WalkSHA       string         `json:"walk_sha256"`
@@ -93,6 +99,9 @@ func readKEV3ReceiptDir(read func(string, string) (sourceFile, error), name, dir
 	}
 	if err := json.Unmarshal(d.rec.data, &d.r); err != nil {
 		return d, fmt.Errorf("%s receipt: %w", name, err)
+	}
+	if d.r.MD5 == nil {
+		return d, fmt.Errorf("%s receipt must explicitly name its md5 proof flag", name)
 	}
 	if d.r.UUID != keV3VolumeUUID || d.r.Mount != "/Volumes/V3" || d.r.FS != "hfs" {
 		return d, fmt.Errorf("%s receipt is not for the V3 volume", name)
@@ -158,10 +167,12 @@ func keV3AnyNull(vs []json.RawMessage) bool {
 	return false
 }
 
-// readKEV3Gate reads the MD5 receipt in dir and the stat receipt in statDir. The MD5 receipt passes with every key
-// matched; its walk proves each manifest key's size and MD5 = ETag and, under walker v5, its stat tuple and SHA256. The
-// stat receipt is walker v5's, no older than the MD5 walk, and whole: one well-formed line per manifest key in order.
-// Its pass flag is not required (J4): it is judged per member.
+// readKEV3Gate reads the gate receipt in dir and the stat receipt in statDir (empty: the same receipt, allowed only
+// under name_size). An md5 gate passes with every key matched; its walk proves each manifest key's size and MD5 = ETag
+// and, under walker v5, its stat tuple and SHA256. A name_size gate is walker v5's own stat receipt: its walk proves
+// each manifest key's exact NFD name and size only, and carries no digest at all. Either stat receipt is walker v5's,
+// no older than the gate walk, and whole: one well-formed line per manifest key in order. Its pass flag is not required
+// (J4): it is judged per member.
 func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir string) (keV3Gate, error) {
 	var g keV3Gate
 	md, err := readKEV3ReceiptDir(read, "gate", dir)
@@ -169,16 +180,30 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 		return g, err
 	}
 	r := md.r
-	if !r.Pass || !r.MD5 || r.Missing != 0 || r.Differ != 0 || r.Clash != 0 || r.ManifestKeys <= 0 || r.Match != r.ManifestKeys {
-		return g, errors.New("gate receipt is not a passing v3verify --md5 receipt with every key matched")
+	// The receipt names its own proof: a --md5 receipt is 0333's content proof, a stat receipt is Deniz's name and
+	// size one. Nothing else may claim either.
+	proof := keV3ProofNameSize
+	if *r.MD5 {
+		proof = keV3ProofMD5
+	}
+	if !r.Pass || r.Missing != 0 || r.Differ != 0 || r.Clash != 0 || r.ManifestKeys <= 0 || r.Match != r.ManifestKeys {
+		return g, errors.New("gate receipt is not a passing v3verify receipt with every key matched")
 	}
 	baseline := r.WalkFormat == keV3StatV3
-	if !baseline && !keV3NoBaseline[r.WalkFormat] {
-		return g, fmt.Errorf("gate walk_format %q is not stat-v3", r.WalkFormat)
+	switch proof {
+	case keV3ProofMD5:
+		if !baseline && !keV3NoBaseline[r.WalkFormat] {
+			return g, fmt.Errorf("gate walk_format %q is not stat-v3", r.WalkFormat)
+		}
+	case keV3ProofNameSize:
+		if !baseline {
+			return g, fmt.Errorf("name_size gate walk_format %q is not stat-v3", r.WalkFormat)
+		}
 	}
 	if baseline && r.WalkerSHA != keV3WalkerSHA {
 		return g, fmt.Errorf("gate walker %s is not the pinned walker v5 %s", r.WalkerSHA, keV3WalkerSHA)
 	}
+	g.Proof = proof
 	seen := map[string]bool{}
 	var total int64
 	if err := md.manifest.eachTSV(3, func(c []string) error {
@@ -201,7 +226,7 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 	if baseline {
 		i := 0
 		if err := md.walk.eachLine(func(line string) error {
-			w, err := parseKEV3WalkLine(line, true)
+			w, err := parseKEV3WalkLine(line, proof == keV3ProofMD5)
 			if err != nil {
 				return err
 			}
@@ -209,10 +234,22 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 				return errors.New("walk line is extra or not ok")
 			}
 			m := &g.Members[i]
-			if w.NFD != norm.NFD.String(m.Key) || w.Size != m.Size || w.MD5 != m.ETag {
-				return fmt.Errorf("walk line for %q does not prove its manifest size and MD5", m.Key)
+			if w.NFD != norm.NFD.String(m.Key) || w.Size != m.Size {
+				return fmt.Errorf("walk line for %q does not prove its manifest size", m.Key)
 			}
-			m.NFD, m.SHA256, tuples[i] = []byte(w.NFD), w.SHA256, *w.Stat
+			switch proof {
+			case keV3ProofMD5:
+				if w.MD5 != m.ETag {
+					return fmt.Errorf("walk line for %q does not prove its manifest size and MD5", m.Key)
+				}
+				m.SHA256 = w.SHA256
+			case keV3ProofNameSize:
+				// A stat walk reads no content: any digest on it is a lie about what it proved.
+				if w.MD5 != "" || w.SHA256 != "" {
+					return fmt.Errorf("name_size walk line for %q carries a digest", m.Key)
+				}
+			}
+			m.NFD, tuples[i] = []byte(w.NFD), *w.Stat
 			i++
 			return nil
 		}); err != nil {
@@ -222,15 +259,30 @@ func readKEV3Gate(read func(string, string) (sourceFile, error), dir, statDir st
 			return g, fmt.Errorf("gate walk proves %d of %d keys", i, len(g.Members))
 		}
 	}
+	if statDir == "" {
+		// record-time name_size custody: the gate receipt is its own stat refresh. An md5 gate cannot be.
+		if proof != keV3ProofNameSize {
+			return g, errors.New("an md5 gate needs its own stat receipt")
+		}
+		statDir = dir
+	}
 	st, err := readKEV3ReceiptDir(read, "stat", statDir)
 	if err != nil {
 		return g, err
+	}
+	if *st.r.MD5 {
+		return g, errors.New("stat receipt must have md5=false")
 	}
 	if st.r.WalkFormat != keV3StatV3 || st.r.WalkerSHA != keV3WalkerSHA {
 		return g, errors.New("stat receipt is not walker v5's (walk_format stat-v3 under the pinned walker)")
 	}
 	if st.verifiedAt.Before(md.verifiedAt) {
-		return g, errors.New("stat receipt is older than the MD5 walk")
+		return g, errors.New("stat receipt is older than the gate walk")
+	}
+	// An md5 gate is never its own stat refresh: it needs a distinct later read. A name_size receipt may be its own
+	// (record-time custody) or a later one (retire); the wire still requires that later one to be strictly newer.
+	if proof == keV3ProofMD5 && st.rec.sha == md.rec.sha {
+		return g, errors.New("md5 gate and stat receipt are the same receipt")
 	}
 	lines, err := keV3StatLines(st)
 	if err != nil {

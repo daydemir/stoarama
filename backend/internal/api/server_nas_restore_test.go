@@ -308,9 +308,9 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 	exec(`ALTER TABLE ke_v3_receipts DISABLE TRIGGER ALL; ALTER TABLE ke_v3_custody DISABLE TRIGGER ALL;
  ALTER TABLE ke_v3_retire_attempts DISABLE TRIGGER ALL`)
 	exec(`WITH x AS (INSERT INTO ke_v3_receipts(bucket,endpoint_sha256,volume_uuid,mount,fs_type,ke_manifest_sha256,manifest_sha256,walk_sha256,
- walker_sha256,receipt_sha256,keys,bytes,members_sha256,verified_at,waivers,waivers_sha256) VALUES ('stoarama',repeat('e',64),
+ walker_sha256,receipt_sha256,keys,bytes,members_sha256,verified_at,waivers,waivers_sha256,proof_kind) VALUES ('stoarama',repeat('e',64),
  '1AB69FCC-F409-3CC0-9215-B7AC35609F21','/Volumes/V3','hfs',repeat('1',64),repeat('2',64),repeat('3',64),repeat('4',64),repeat('5',64),
- 1,$2,repeat('6',64),now(),0,repeat('7',64)) RETURNING id),
+ 1,$2,repeat('6',64),now(),0,repeat('7',64),'md5') RETURNING id),
  c AS (INSERT INTO ke_v3_custody(receipt_id,object_key,size_bytes,etag,v3_path_nfd,stream_id,first_day,last_day)
   SELECT x.id,$1,$2,repeat('a',32),convert_to($1,'UTF8'),78,'2026-10-01','2026-10-01' FROM x RETURNING id)
  INSERT INTO ke_v3_retire_attempts(custody_id,run_id,list_sha256,gate_receipt_sha256) SELECT c.id,'run-durham-1',repeat('8',64),repeat('9',64) FROM c`,

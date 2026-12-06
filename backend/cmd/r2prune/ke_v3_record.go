@@ -245,16 +245,20 @@ func keV3RecordCap(n int) error {
 // v3_transfer member's custody transfer, each ke_cover_transfer member's cover transfers and each
 // multi_stream_identity member's source tuples, in the record's one statement; the database re-judges and seals them.
 //
-//	r2prune ke-v3-record --gate G --stat-gate T --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
+//	r2prune ke-v3-record --gate G [--stat-gate T] --ke-manifest M --ke-manifest-sha256 S --fresh-listing F \
 //	                     --copier-root C --keep K... --gate-max-age D --out O [--supersede C[,C...]] [--apply]
+//
+// --gate is a v3verify --md5 receipt (the historic md5 proof) or a v3verify stat receipt (name_size: the exact NFD
+// name and size on V3, no content read). A name_size record binds that one receipt: --stat-gate, when given, must be the
+// same directory. An md5 record needs its own later stat receipt, as before.
 //
 // The served set is the pinned generation's registry (keV3ReadRegistry). --apply requires, under the locks, the
 // publication freeze to name that generation at the current.json ETag this run read (keV3Frozen), and current.json
 // unchanged.
 func runKEV3Record(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ke-v3-record", flag.ExitOnError)
-	gateDir := fs.String("gate", "", "v3verify --md5 receipt directory (walker v3, any age)")
-	statDir := fs.String("stat-gate", "", "v3verify stat receipt directory over the same keys (walker v3, within --gate-max-age)")
+	gateDir := fs.String("gate", "", "v3verify receipt directory: a --md5 receipt (md5 proof) or stat receipt (name_size)")
+	statDir := fs.String("stat-gate", "", "v3verify stat receipt directory over the same keys, within --gate-max-age (default: --gate itself, name_size only)")
 	kePath := fs.String("ke-manifest", "", "the KE copy manifest, key<TAB>size")
 	keSHA := fs.String("ke-manifest-sha256", "", "reviewed SHA-256 of --ke-manifest")
 	freshPath := fs.String("fresh-listing", "", "r2prune list snapshot taken after the copy")
@@ -268,9 +272,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	var keepPaths multiFlag
 	fs.Var(&keepPaths, "keep", "K roster JSONL (repeatable); a key is refused unless a rule supersedes each of its rows")
 	fs.Parse(args)
-	if *gateDir == "" || *statDir == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
+	if *gateDir == "" || *kePath == "" || *keSHA == "" || *freshPath == "" || *root == "" ||
 		*outDir == "" || len(keepPaths) == 0 {
-		return errors.New("--gate, --stat-gate, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
+		return errors.New("--gate, --ke-manifest, --ke-manifest-sha256, --fresh-listing, --copier-root, --keep and --out are required")
 	}
 	if *apply != (*expect != "") || *apply != (*expectEvidence != "") {
 		return errors.New("--apply, --expect-eligible-sha256 and --expect-evidence-sha256 come together: an apply records exactly a reviewed dry run's eligible.tsv, waived.tsv and transfers.tsv")
@@ -287,6 +291,11 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	gate, err := readKEV3Gate(read, *gateDir, *statDir)
 	if err != nil {
 		return err
+	}
+	// A name_size record binds one receipt: the gate directory is its own stat refresh, and a separate --stat-gate must
+	// name that same receipt, never a second walk.
+	if gate.Proof == keV3ProofNameSize && gate.StatReceiptSHA != gate.ReceiptSHA {
+		return errors.New("a name_size record takes one receipt: --gate is its own stat, so a separate --stat-gate must be that same directory")
 	}
 	if err := keV3Fresh(gate, *maxAge); err != nil {
 		return err
@@ -441,7 +450,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			if err := recordKEV3Receipt(ctx, tx, keV3Receipt{EndpointSHA: endpointSHA, KEManifestSHA: ke.sha,
 				ManifestSHA: gate.ManifestSHA, WalkSHA: gate.WalkSHA, WalkerSHA: gate.WalkerSHA, ReceiptSHA: gate.ReceiptSHA,
 				VerifiedAt: gate.VerifiedAt, StatReceiptSHA: gate.StatReceiptSHA, StatWalkSHA: gate.StatWalkSHA,
-				StatVerifiedAt: gate.StatVerifiedAt, Members: eligible, Classes: classes}); err != nil {
+				StatVerifiedAt: gate.StatVerifiedAt, Members: eligible, Classes: classes, Proof: gate.Proof}); err != nil {
 				return err
 			}
 			if keV3RecordInsertedTest != nil {
@@ -514,8 +523,9 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		}
 	}
 	summary := map[string]any{"gate_receipt_sha256": gate.ReceiptSHA, "manifest_sha256": gate.ManifestSHA,
-		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "stat_receipt_sha256": gate.StatReceiptSHA,
-		"stat_walk_sha256": gate.StatWalkSHA, "stat_verified_at": gate.StatVerifiedAt.Format(time.RFC3339),
+		"gate_verified_at": gate.VerifiedAt.Format(time.RFC3339), "proof_kind": gate.Proof.String(),
+		"stat_receipt_sha256": gate.StatReceiptSHA,
+		"stat_walk_sha256":    gate.StatWalkSHA, "stat_verified_at": gate.StatVerifiedAt.Format(time.RFC3339),
 		"rehash_keys": len(gate.Rehash), "ke_manifest_sha256": ke.sha,
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
