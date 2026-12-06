@@ -233,7 +233,7 @@ func TestKEV3RetireCLIRefusesEveryDBKeyHoldPostgres(t *testing.T) {
 		refused(plain, set)
 	}
 	// owner_keep_key holds only repaired/ keys and needs the complete 5037-key repair proof, which no synthetic
-	// fixture can satisfy; TestKEV3RetireRefusalKeepsCleanupHoldThroughSkips covers its refusal at the judge.
+	// fixture can satisfy; TestKEV3RetireRefusalKeepsOwnerKeepKeyThroughSkips covers its refusal at the judge.
 	if !retireKeyHolds["owner_keep_key"] {
 		t.Fatal("owner_keep_key is no longer a retireKeyHolds set")
 	}

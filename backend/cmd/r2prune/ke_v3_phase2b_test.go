@@ -486,7 +486,7 @@ func TestKEV3Phase2bFreezePostgres(t *testing.T) {
 		p, reg := setup(t)
 		freeze(p)
 		p.exec(`ALTER TABLE publication_freeze RENAME TO publication_freeze_gone`)
-		refuses(t, p, reg, "publication_freeze is unreadable (SQLSTATE 42P01)")
+		refuses(t, p, reg, "publication freeze unproven (SQLSTATE 42P01)")
 	})
 	t.Run("duplicate row", func(t *testing.T) {
 		p, reg := setup(t)

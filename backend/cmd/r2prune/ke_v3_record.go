@@ -705,7 +705,11 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 				if err == nil && status == http.StatusNotFound {
 					absentKeys, absentRuns = append(absentKeys, a.Key), append(absentRuns, a.Run)
 				}
-				fmt.Fprintf(&report, "%s\t%d\t%v\n", a.line(), status, err)
+				var note string
+				if err != nil {
+					note = wireNote("head", err)
+				}
+				fmt.Fprintf(&report, "%s\t%d\t%s\n", a.line(), status, note)
 			}
 			found += len(absentKeys)
 			if !*apply || len(absentKeys) == 0 {

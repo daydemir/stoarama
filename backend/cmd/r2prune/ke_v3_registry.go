@@ -16,7 +16,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // keV3RegistryPrefix is the public GSS delivery registry. current.json is the live generation; generations/<id>.json
@@ -72,7 +71,7 @@ func keV3RegistryGet(ctx context.Context, c *s3.Client, bucket, key string, want
 	var reg keV3RegistryBody
 	out, err := c.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(`"` + want.ETag + `"`)})
 	if err != nil {
-		return reg, fmt.Errorf("KE V3 registry %s unreadable as %s: %w", key, want.ETag, err)
+		return reg, wireRefusalOrPass("KE V3 registry "+key+" unreadable as "+want.ETag, err)
 	}
 	defer out.Body.Close()
 	wire := &keV3Wire{r: out.Body, h: md5.New()}
@@ -88,13 +87,23 @@ func keV3RegistryGet(ctx context.Context, c *s3.Client, bucket, key string, want
 	}
 	dec := json.NewDecoder(r)
 	if err := dec.Decode(&reg); err != nil {
-		return reg, fmt.Errorf("KE V3 registry %s is not a generation registry: %w", key, err)
+		// The decoder hands back a read error as its own: only its reduced cause names it, never its text.
+		return reg, errors.New("KE V3 registry " + key + " is not a generation registry (" + wireNote("body", err) + ")")
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return reg, fmt.Errorf("KE V3 registry %s does not end with its registry (%v)", key, err)
+		msg := "KE V3 registry " + key + " does not end with its registry"
+		if err != nil {
+			msg += " (" + wireNote("body", err) + ")"
+		}
+		return reg, errors.New(msg)
 	}
 	if _, err := io.Copy(io.Discard, body); err != nil || wire.n != want.Size || hex.EncodeToString(wire.h.Sum(nil)) != want.ETag {
-		return reg, fmt.Errorf("KE V3 registry %s delivered %d bytes, MD5 %x, not its pinned %d, %s (%v)", key, wire.n, wire.h.Sum(nil), want.Size, want.ETag, err)
+		msg := fmt.Sprintf("KE V3 registry %s delivered %d bytes, MD5 %x, not its pinned %d, %s",
+			key, wire.n, wire.h.Sum(nil), want.Size, want.ETag)
+		if err != nil {
+			msg += " (" + wireNote("body", err) + ")"
+		}
+		return reg, errors.New(msg)
 	}
 	if !keV3Gen.MatchString(reg.Generation) || len(reg.Files) == 0 || reg.Assets == nil {
 		return reg, fmt.Errorf("KE V3 registry %s is not a complete generation registry", key)
@@ -116,7 +125,7 @@ func keV3RegistryKey(generation string) string {
 func keV3CurrentHead(ctx context.Context, c *s3.Client, bucket string) (keV3Listed, error) {
 	head, err := c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(keV3RegistryPrefix + "/current.json")})
 	if err != nil {
-		return keV3Listed{}, fmt.Errorf("KE V3 registry: current.json unreadable: %w", err)
+		return keV3Listed{}, wireRefusalOrPass("KE V3 registry: current.json unreadable", err)
 	}
 	return keV3Listed{ETag: strings.Trim(aws.ToString(head.ETag), `"`), Size: aws.ToInt64(head.ContentLength)}, nil
 }
@@ -134,7 +143,7 @@ func keV3ReadRegistry(ctx context.Context, c *s3.Client, bucket string) (keV3Reg
 	}
 	body, err := keV3RegistryGet(ctx, c, bucket, keV3RegistryKey(current.Generation), cur)
 	if err != nil {
-		return keV3Registry{}, fmt.Errorf("KE V3 registry: current.json is not the immutable registry of its generation %s: %w", current.Generation, err)
+		return keV3Registry{}, wireRefusalOrPass("KE V3 registry: current.json is not the immutable registry of its generation "+current.Generation, err)
 	}
 	reg := keV3Registry{Live: current.Generation, ETag: cur.ETag, Keys: map[string]bool{}}
 	for _, m := range []map[string]keV3RegistryEntry{body.Files, body.Assets} {
@@ -166,11 +175,8 @@ func keV3Frozen(ctx context.Context, tx pgx.Tx, reg keV3Registry) error {
 	var gen, etag string
 	if err := tx.QueryRow(ctx, "SELECT generation, current_etag FROM ke_v3_freeze_lock()").Scan(&gen, &etag); err != nil {
 		// The row, its locks or the pin could not be read: the function's own text stays out of a refusal that can
-		// reach a ledger row, so only its SQLSTATE does.
-		var pe *pgconn.PgError
-		if errors.As(err, &pe) && pe.Code == "42P01" {
-			return wireBlocked{msg: "KE V3 refused: publication_freeze is unreadable (SQLSTATE 42P01)"}
-		}
+		// reach a ledger row, so only its SQLSTATE does. A missing table, a missing row and a busy row are all
+		// "unproven": nothing names which relation the server was looking for.
 		return wireRefusal("KE V3 refused: publication freeze unproven", err)
 	}
 	if gen != reg.Live || etag != reg.ETag {

@@ -62,6 +62,9 @@ func (s keV3Store) DeleteObjects(ctx context.Context, keys []string) ([]string, 
 		})
 	}
 	deleted, failed, err := inner.DeleteObjects(ctx, keys)
+	if err != nil {
+		err = wireRefusalOrPass("KE V3 DeleteObjects", err)
+	}
 	if !marked {
 		return deleted, failed, err
 	}
@@ -134,7 +137,9 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 		return wireRefusalOrPass("KE V3 wire refused before its attempt", err)
 	}
 	if err := r2.RequireNoMultipartUploads(ctx, s.s3, s.bucket); err != nil {
-		return wireRefusalOrPass("KE V3 wire refused before its attempt", err)
+		// writer_admission.go returns only fixed errors.New texts here (no wrapped SDK error), so the reason is ours
+		// and stays; an outer refusal would reduce anything else.
+		return wireBlocked{msg: "KE V3 wire refused before its attempt: " + err.Error()}
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) < keV3SendReserve {
@@ -154,7 +159,7 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 		return wireRefusal("KE V3 attempt database unavailable", err)
 	}
 	if err := keV3Attempts(ctx, mark, keys, s.run, s.list, s.gate.ReceiptSHA, s.gate.StatReceiptSHA); err != nil {
-		return wireRefusal("KE V3 attempt", err)
+		return wireRefusalOrPass("KE V3 attempt", err)
 	}
 	*marked = true
 	if _, err := tx.Exec(ctx, "SELECT ke_v3_retire_admit($1, $2, $3, $4)", keys, s.run, s.gate.ReceiptSHA, s.gate.StatReceiptSHA); err != nil {
@@ -224,12 +229,13 @@ func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]stri
 	for i := range runs {
 		runs[i] = s.run
 	}
-	return held, pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if err := keV3Absent(ctx, tx, absent, runs, s.endpointSHA); err != nil {
-			return wireRefusal("KE V3 absent record failed", err)
-		}
-		return nil
+	err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return keV3Absent(ctx, tx, absent, runs, s.endpointSHA)
 	})
+	if err != nil {
+		err = wireRefusalOrPass("KE V3 absent record failed", err)
+	}
+	return held, err
 }
 
 // headExact is one no-retry HEAD and the exact status it answered: 200 with the object's size, ETag and version id,

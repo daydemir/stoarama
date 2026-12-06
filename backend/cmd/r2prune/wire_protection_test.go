@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/daydemir/stoarama/backend/internal/db"
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
@@ -408,5 +410,33 @@ func TestMustLiveHoldQueryRefusesBadSources(t *testing.T) {
 	q := mustLiveHoldQuery(valid)
 	if !strings.Contains(q, "(SELECT 'x',k FROM t WHERE k = ANY($1::text[]))") || strings.Contains(q, "(SELECT 'x',k FROM t) q(s,k)") {
 		t.Fatalf("the twin did not replace its COPY body: %s", q)
+	}
+}
+
+// TestWireRefusalReducesSDKError pins the one refusal shape an AWS SDK error may produce: its HTTP status and smithy
+// code, and never the SDK's own message, which carries the request's endpoint.
+func TestWireRefusalReducesSDKError(t *testing.T) {
+	const marker = "secret-endpoint-marker-xyz"
+	sdk := &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+		Err:      &smithy.GenericAPIError{Code: "SlowDown", Message: marker + " https://account.r2.cloudflarestorage.com"},
+	}
+	// Wrapped as the SDK wraps it: an OperationError around the response error.
+	err := wireRefusalOrPass("KE V3 DeleteObjects", &smithy.OperationError{ServiceID: "S3", OperationName: "DeleteObjects", Err: sdk})
+	want := "KE V3 DeleteObjects (HTTP 503 SlowDown)"
+	if err == nil || err.Error() != want || strings.Contains(err.Error(), marker) {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+	// A deliberate refusal keeps its text, and a bare API error without a response still names its code.
+	var blocked wireBlocked
+	if err := wireRefusalOrPass("outer", wireBlocked{msg: "our own reason"}); !errors.As(err, &blocked) || blocked.msg != "outer: our own reason" {
+		t.Fatalf("a deliberate refusal was reduced: %v", err)
+	}
+	if got := wireRefusal("x", &smithy.GenericAPIError{Code: "NoSuchKey"}).Error(); got != "x (NoSuchKey)" {
+		t.Fatalf("an API error without a response: %q", got)
+	}
+	// A plain error names no cause at all.
+	if got := wireRefusal("x", errors.New(marker)).Error(); got != "x" || strings.Contains(got, marker) {
+		t.Fatalf("a plain error's refusal: %q", got)
 	}
 }

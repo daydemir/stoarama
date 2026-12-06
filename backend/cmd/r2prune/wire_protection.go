@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -198,9 +200,20 @@ func wireSkipRefusal(err error) error {
 
 // wireRefusal names a refusal's cause by its SQLSTATE, or as a deadline or cancel, so an operator can tell a timed-out
 // check (57014) from a held lock (55P03) or a real hold. It never carries the driver's text, which can hold a
-// connection path into every ledger row of the batch.
+// connection path into every ledger row of the batch. An S3 error keeps only its fixed parts, "HTTP 503 SlowDown": the
+// status the service answered and the smithy API error code, never Error()/ErrorMessage(), whose text carries the
+// request's endpoint.
 func wireRefusal(msg string, err error) error {
 	var pe *pgconn.PgError
+	var api smithy.APIError
+	var resp *smithyhttp.ResponseError
+	var s3 []string
+	if errors.As(err, &resp) && resp.Response != nil {
+		s3 = append(s3, "HTTP "+strconv.Itoa(resp.HTTPStatusCode()))
+	}
+	if errors.As(err, &api) && api.ErrorCode() != "" {
+		s3 = append(s3, api.ErrorCode())
+	}
 	switch {
 	// A context end comes first: when the run's own clock ends a statement, the driver may still hand back the
 	// server's cancel or a timeout, and the refusal must stay recognisable as that context end after any wrapping
@@ -211,6 +224,8 @@ func wireRefusal(msg string, err error) error {
 		return wireBlocked{msg: msg + " (canceled)", cause: context.Canceled}
 	case errors.As(err, &pe):
 		return wireBlocked{msg: msg + " (SQLSTATE " + pe.Code + ")"}
+	case len(s3) > 0:
+		return wireBlocked{msg: msg + " (" + strings.Join(s3, " ") + ")"}
 	}
 	return wireBlocked{msg: msg}
 }

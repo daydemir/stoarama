@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -791,8 +793,10 @@ END $$`)
 	}
 	// The same holds when the fence ends on a non-context refusal and its rollback cannot be confirmed: a dropped
 	// transport after the fence took its locks must still leave nothing held. The DDL peer ends the fence's freeze
-	// pin check as 55P03 (not a context end) while it holds the wire locks, and the hook then closes the fence's
-	// connection so the rollback fails.
+	// pin check as 55P03 (not a context end) while it holds the wire locks, and a TCP proxy in front of the cluster
+	// then stops forwarding the fence's connection in both directions without closing it: the backend stays alive, idle
+	// in transaction, still holding every wire lock, so only terminating it can free them. (Closing the client socket
+	// instead lets the server end the backend by itself, which proves nothing about the terminate path.)
 	ddlBlock, err := peer.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -800,15 +804,37 @@ END $$`)
 	if _, err = ddlBlock.Exec(ctx, "LOCK TABLE publication_freeze IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
-	keV3DryFenceBrokenTest = func(fence *pgx.Conn) { fence.PgConn().Conn().Close() }
+	proxy := newKEV3PGProxy(t, cfg.Host, cfg.Port)
+	// Both the fence and its cleanup connect from the environment, so both reach the cluster through the proxy.
+	oldHost, oldPort := os.Getenv("PGHOST"), os.Getenv("PGPORT")
+	t.Setenv("PGHOST", "127.0.0.1")
+	t.Setenv("PGPORT", strconv.Itoa(proxy.port))
+	// The fence's pid must be read before forwarding stops: no SELECT can reach the server afterwards.
+	var fencePid uint32
+	keV3DryFenceBrokenTest = func(fence *pgx.Conn) {
+		fencePid = fence.PgConn().PID()
+		proxy.pause()
+	}
+	start = time.Now()
 	broken := keV3DryFence(ctx, holds, keV3Classes{keV3NotLiveServed}, fenced, time.Now())
+	took := time.Since(start)
 	keV3DryFenceBrokenTest = nil
 	if broken == nil || !strings.Contains(broken.Error(), "SQLSTATE 55P03") || !strings.Contains(broken.Error(), "rollback:") ||
 		errors.Is(broken, context.Canceled) || errors.Is(broken, context.DeadlineExceeded) {
 		t.Fatalf("a fence whose rollback could not be confirmed: %v", broken)
 	}
-	if err := ddlBlock.Rollback(ctx); err != nil {
-		t.Fatal(err)
+	// The rollback's own 5 s clock, not the backend's 35 s idle-in-transaction bound, is what ended it: the terminate
+	// ran while the server would still have held the locks.
+	if idle := wireDeleteTimeout + 5*time.Second; took > idle/2 {
+		t.Fatalf("the unrolled-back dry fence returned in %s, not well under the %s idle-in-transaction bound", took, idle)
+	}
+	if fencePid == 0 {
+		t.Fatal("the dry fence's backend pid was never recorded")
+	}
+	var fenceAlive bool
+	if err := conn.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)", fencePid).Scan(&fenceAlive); err != nil ||
+		fenceAlive {
+		t.Fatalf("the terminated dry fence backend %d is still in pg_stat_activity (%v)", fencePid, err)
 	}
 	brokenAfter, err := pgx.ConnectConfig(ctx, cfg.Copy())
 	if err != nil {
@@ -830,6 +856,13 @@ END $$`)
 		t.Fatalf("the unrolled-back dry fence still holds the protection epoch: %v", err)
 	}
 	if err := brokenTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	proxy.resume()
+	proxy.close()
+	t.Setenv("PGHOST", oldHost)
+	t.Setenv("PGPORT", oldPort)
+	if err := ddlBlock.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	exec("DELETE FROM r2_retirement_writer_fences")
@@ -866,6 +899,148 @@ END $$`)
 	writeRetireFile(t, freshPath, strings.Replace(fresh, e, strings.Repeat("c", 32), 1))
 	if err := runKEV3Record(ctx, args("moved")); err == nil || !strings.Contains(err.Error(), "fresh listing") {
 		t.Fatalf("a moved ETag was accepted: %v", err)
+	}
+}
+
+// keV3PGProxy is a test-only TCP proxy in front of the scratch cluster. pause stops every connection it has open at
+// that moment from forwarding in either direction without closing anything: the server keeps the backend alive, idle in
+// transaction, still holding every lock it took, so only a terminate can free them. Connections opened after the pause
+// forward normally, so the terminate still reaches the server. resume and close release everything.
+type keV3PGProxy struct {
+	ln       net.Listener
+	port     int
+	upstream string
+	mu       sync.Mutex
+	cond     *sync.Cond
+	closed   bool
+	conns    map[*keV3PGProxyConn]bool
+}
+
+type keV3PGProxyConn struct {
+	client, server net.Conn
+	paused         bool // guarded by the proxy's mu
+}
+
+func newKEV3PGProxy(t *testing.T, host string, port uint16) *keV3PGProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &keV3PGProxy{ln: ln, port: ln.Addr().(*net.TCPAddr).Port,
+		upstream: net.JoinHostPort(host, strconv.Itoa(int(port))), conns: map[*keV3PGProxyConn]bool{}}
+	p.cond = sync.NewCond(&p.mu)
+	t.Cleanup(p.close)
+	go func() {
+		for {
+			c, err := p.ln.Accept()
+			if err != nil {
+				return
+			}
+			go p.handle(c)
+		}
+	}()
+	return p
+}
+
+func (p *keV3PGProxy) handle(client net.Conn) {
+	upstream, err := net.Dial("tcp", p.upstream)
+	if err != nil {
+		client.Close()
+		return
+	}
+	pc := &keV3PGProxyConn{client: client, server: upstream}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		client.Close()
+		upstream.Close()
+		return
+	}
+	p.conns[pc] = true
+	p.mu.Unlock()
+	done := make(chan struct{}, 2)
+	go func() { p.pump(pc, upstream, client); done <- struct{}{} }()
+	go func() { p.pump(pc, client, upstream); done <- struct{}{} }()
+	<-done
+	// One direction ended (a client that gave up, or a backend the terminate ended). A paused connection may not reach
+	// or leave the server, so its close waits as well: the client's own departure must not end the backend.
+	p.wait(pc)
+	p.mu.Lock()
+	delete(p.conns, pc)
+	p.mu.Unlock()
+	client.Close()
+	upstream.Close()
+}
+
+// pump forwards src to dst, holding at each pause point of this connection.
+func (p *keV3PGProxy) pump(pc *keV3PGProxyConn, dst, src net.Conn) {
+	buf := make([]byte, 32<<10)
+	for {
+		if !p.wait(pc) {
+			return
+		}
+		n, err := src.Read(buf)
+		if n > 0 {
+			if !p.wait(pc) {
+				return
+			}
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// wait blocks while this connection is paused and reports whether forwarding may continue: false once the proxy is
+// closed.
+func (p *keV3PGProxy) wait(pc *keV3PGProxyConn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for pc.paused && !p.closed {
+		p.cond.Wait()
+	}
+	return !p.closed
+}
+
+// pause holds every connection open now; a connection opened later forwards normally.
+func (p *keV3PGProxy) pause() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for pc := range p.conns {
+		pc.paused = true
+	}
+}
+
+func (p *keV3PGProxy) resume() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for pc := range p.conns {
+		pc.paused = false
+	}
+	p.cond.Broadcast()
+}
+
+func (p *keV3PGProxy) close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	conns := make([]*keV3PGProxyConn, 0, len(p.conns))
+	for pc := range p.conns {
+		conns = append(conns, pc)
+	}
+	p.mu.Unlock()
+	p.ln.Close()
+	p.cond.Broadcast()
+	for _, pc := range conns {
+		pc.client.Close()
+		pc.server.Close()
 	}
 }
 
