@@ -1,7 +1,9 @@
 """Receipt for a V3 copy. Every manifest key must be a regular file on the V3 volume, of exactly its manifest size,
 and with --md5, with an MD5 equal to its single-part R2 ETag.
 
-usage: v3verify.py MANIFEST.tsv (key<TAB>size[<TAB>etag]) OUTDIR --v3-uuid UUID [--md5]
+usage: v3verify.py MANIFEST.tsv (key<TAB>size[<TAB>etag]) OUTDIR --v3-uuid UUID [--md5] [--background]
+       (--background runs the Durham walk under nice -n 19: lowest CPU priority, normal disk priority; the macOS
+        utility and throttle I/O tiers starved it below 6 MB/s under copy-3's writes)
        v3verify.py --tree OUT.tsv --v3-uuid UUID      (path<TAB>size listing, only as a copier DONE list)
 
 Read-only, over nested SSH (Rolly -> Durham). It touches no other volume and does not sync.
@@ -42,13 +44,17 @@ def remote(cmd, stdin=None):
     return subprocess.run(SSH + [shlex.quote(head + cmd)], input=stdin, capture_output=True)
 
 def walk(keys, md5):
-    """[(status, size, md5, nfc key)] for keys, in order; raises on any malformed or incomplete answer."""
-    run = remote('python3 -c %s %s' % (shlex.quote(WALK), 'md5' if md5 else 'stat'),
+    """[(status, size, md5, nfc key)] for keys, in order; raises on any malformed or incomplete answer. Each raw walk
+    line also carries the leaf's stat tuple (v3walk.py), which only the gate reads."""
+    run = remote(('nice -n 19 ' if '--background' in sys.argv else '') + 'python3 -c %s %s' % (shlex.quote(WALK), 'md5' if md5 else 'stat'),
                  b''.join(unicodedata.normalize('NFD', k).encode() + b'\0' for k in keys))
     assert run.returncode == 0, 'remote walk failed (%d): %r' % (run.returncode, run.stderr[-300:])
     rows = [json.loads(line) for line in run.stdout.decode('utf-8', errors='strict').split('\n')[:-1]]
     assert [nfc(r[3]) for r in rows] == keys, 'remote walk answered %d lines for %d keys' % (len(rows), len(keys))
-    return run.stdout, [(s, n, d, nfc(k)) for s, n, d, k in rows]
+    assert all(len(r) == 6 and (len(r[4]) == 6 if r[0] == 'ok' else True) and
+               (re.fullmatch('[0-9a-f]{64}', r[5]) if r[0] == 'ok' and md5 else True) for r in rows), \
+        'walk lines lack the stat tuple or the sha256'
+    return run.stdout, [(s, n, d, nfc(k)) for s, n, d, k, _, _ in rows]
 
 def tree(out):
     run = remote(TREE)
@@ -93,7 +99,7 @@ def main():
         (out / f'{name}.tsv').write_text(''.join(r + '\n' for r in rs))
     receipt = {'manifest': str(manifest), 'manifest_sha256': sha(mbytes), 'manifest_keys': len(want),
                'manifest_bytes': sum(want.values()), 'v3_uuid': V3_UUID, 'mount': '/Volumes/V3', 'fs_type': 'hfs',
-               'md5': md5, 'verified_at': verified_at, 'walk_sha256': sha(raw), 'walker_sha256': sha(WALK.encode()),
+               'md5': md5, 'walk_format': 'stat-v3', 'verified_at': verified_at, 'walk_sha256': sha(raw), 'walker_sha256': sha(WALK.encode()),
                **{name: len(rs) for name, rs in res.items()},
                'match_sha256': sha((out / 'match.tsv').read_bytes()),
                'pass': len(res['match']) == len(want) and not clash}

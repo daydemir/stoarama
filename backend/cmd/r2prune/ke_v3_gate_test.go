@@ -141,7 +141,7 @@ func TestKEV3GateProvesEveryKey(t *testing.T) {
 		want string
 	}{
 		"not pass":          {edit: func(r map[string]any) { r["pass"] = false }, want: "not a passing"},
-		"no md5":            {edit: func(r map[string]any) { r["md5"] = false }, want: "not a passing"},
+		"no md5":            {edit: func(r map[string]any) { r["md5"] = false }, want: "not a stat-v3"},
 		"a differ":          {edit: func(r map[string]any) { r["differ"] = 1 }, want: "not a passing"},
 		"cancelling counts": {edit: func(r map[string]any) { r["differ"], r["missing"] = 1, -1 }, want: "not a passing"},
 		"other walker":      {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("5", 64) }, want: "pinned walker v5"},
@@ -314,7 +314,7 @@ func TestKEV3GateStatFreshness(t *testing.T) {
 		"stat-v1":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v1" }, want: "not walker v5's"},
 		"stat-v2":        {edit: func(r map[string]any) { r["walk_format"] = "stat-v2" }, want: "not walker v5's"},
 		"other walker":   {edit: func(r map[string]any) { r["walker_sha256"] = strings.Repeat("d", 64) }, want: "not walker v5's"},
-		"older than md5": {edit: func(r map[string]any) { r["verified_at"] = time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339) }, want: "older than the MD5 walk"},
+		"older than md5": {edit: func(r map[string]any) { r["verified_at"] = time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339) }, want: "older than the gate walk"},
 		"walk moved":     {edit: func(r map[string]any) { r["walk_sha256"] = strings.Repeat("0", 64) }, want: "bytes its receipt"},
 		"key count":      {edit: func(r map[string]any) { r["manifest_keys"] = 3 }, want: "its receipt 3"},
 		"malformed line": {walk: okA + keV3StatLine("ok", 20, "", rows[1][0], tb[:5]), want: "not a stat-v3 [status"},
