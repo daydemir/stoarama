@@ -758,7 +758,7 @@ func (f ruleFiles) loadWith(in *inputSet) (*rules, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := closure.eachTSV(2, func(c []string) error {
+	if err := closure.eachCopyTSV(2, func(c []string) error {
 		switch c[0] {
 		case "window_output_input":
 			r.ClosureInputs[c[1]] = true
@@ -973,7 +973,7 @@ func (r *rules) loadDBProtect(src sourceFile) error {
 	keys := map[string]bool{}
 	var sentinel string
 	var seenSentinel bool
-	err := src.eachTSV(2, func(c []string) error {
+	err := src.eachCopyTSV(2, func(c []string) error {
 		switch c[0] {
 		case "page_link", "stitch_input_hold", "nas_copy_pending", "nas_restore_pending", "nas_incident":
 			cl := protectNASPipeline
@@ -1023,6 +1023,8 @@ func (r *rules) loadDBProtect(src sourceFile) error {
 }
 
 func (r *rules) loadEvidence(src sourceFile) error {
+	// Not eachCopyTSV: nas-evidence.sql is run unescaped by hand/tools and has nullable columns (a NULL path splits
+	// into fields), and a \N would then hard-fail every plan. The three --db-protect readers are the COPY ones.
 	return src.eachTSV(6, func(c []string) error {
 		var e evidence
 		switch c[2] {
@@ -1075,6 +1077,8 @@ func (r *rules) loadIdentities(in *inputSet, catalog, derived string) error {
 }
 
 func (r *rules) loadIdentityFile(src sourceFile, derived bool) error {
+	// Not eachCopyTSV: identities.sql (nullable split_part over a NULL path) and derive_identities.py's unescaped
+	// --derived-identities output would meet \N and unknown escapes here, which is out of this change's scope.
 	return src.eachTSV(10, func(c []string) error {
 		id := identity{Derived: derived}
 		switch kind(c[0]) {

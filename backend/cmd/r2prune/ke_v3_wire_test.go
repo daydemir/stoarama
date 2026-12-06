@@ -17,17 +17,20 @@ import (
 )
 
 // keV3FakeR2 answers HEAD, ListMultipartUploads and DeleteObjects for the bucket. status overrides a key's HEAD;
-// onDelete runs before a DeleteObjects is answered.
+// onDelete runs before a DeleteObjects is answered; deleteStatus and deleteBody, when set, answer every DeleteObjects
+// with that HTTP status and body instead of a result.
 type keV3FakeR2 struct {
-	mu       sync.Mutex
-	objects  map[string]keV3FakeObject
-	status   map[string]int
-	deletes  int
-	uploads  int
-	errKeys  map[string]bool // answered as per-key errors although deleted
-	onDelete func(keys []string)
-	onHead   func()
-	reg      *keV3RegistryFake
+	mu           sync.Mutex
+	objects      map[string]keV3FakeObject
+	status       map[string]int
+	deletes      int
+	uploads      int
+	errKeys      map[string]bool // answered as per-key errors although deleted
+	deleteStatus int
+	deleteBody   string
+	onDelete     func(keys []string)
+	onHead       func()
+	reg          *keV3RegistryFake
 }
 
 type keV3FakeObject struct {
@@ -49,6 +52,17 @@ func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		f.deletes++
+		if f.deleteStatus != 0 {
+			// An SDK-level failure: the provider answers an S3 error, not a DeleteResult, so nothing is deleted.
+			if f.onDelete != nil {
+				f.onDelete(nil)
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(f.deleteStatus)
+			w.Write([]byte(f.deleteBody))
+			return
+		}
 		keys := make([]string, len(req.Objects))
 		body := "<DeleteResult>"
 		for i, o := range req.Objects {
@@ -60,7 +74,6 @@ func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			body += "<Deleted><Key>" + o.Key + "</Key></Deleted>"
 		}
-		f.deletes++
 		if f.onDelete != nil {
 			f.onDelete(keys)
 		}
@@ -91,6 +104,172 @@ func (f *keV3FakeR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-amz-version-id", o.version)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// keV3RetireHarness is one recorded custody key and the live store over it, with the fence, freeze and registry chain
+// a v3-custody wire run needs. run sends one batch through keV3Store exactly as retire --basis v3-custody does.
+type keV3RetireHarness struct {
+	ctx  context.Context
+	conn *pgx.Conn
+	live store
+	reg  keV3Registry
+	key  string
+	etag string
+	want map[string]keV3Custody
+	fake *keV3FakeR2
+}
+
+func newKEV3RetireHarness(t *testing.T, ctx context.Context, cfg *pgx.ConnConfig, exec func(string, ...any),
+	key string, fake *keV3FakeR2, srvURL string) *keV3RetireHarness {
+	t.Helper()
+	endpoint := r2.EndpointSHA256(srvURL)
+	keV3Fence(exec, endpoint)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close(context.Background()) })
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	keV3RegistryChain(t, fake.reg, pinned)
+	keV3Freeze(t, exec, fake.reg, pinned)
+	e := strings.Repeat("a", 32)
+	if err := keV3Record(ctx, conn, []keV3Member{{key, 10, e, 7, "2026-11-09", "2026-11-09"}}, func(r *keV3Receipt) {
+		r.EndpointSHA, r.ReceiptSHA, r.VerifiedAt = endpoint, strings.Repeat("5", 64), time.Now().Add(-time.Hour)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake.objects[key] = keV3FakeObject{size: 10, etag: e}
+	live, err := storeFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
+	reg, err := keV3ReadRegistry(ctx, live.s3, live.bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &keV3RetireHarness{ctx: ctx, conn: conn, live: live, reg: reg, key: key, etag: e, fake: fake,
+		want: map[string]keV3Custody{key: {Key: key, Size: 10, ETag: e}}}
+}
+
+// run sends the harness key through the live v3-custody wire as run runID.
+func (h *keV3RetireHarness) run(runID string) ([]string, map[string]string, error) {
+	return h.store("run"+runID).DeleteObjects(h.ctx, []string{h.key})
+}
+
+// store is the v3-custody store over the harness key's batch, as retire --basis v3-custody builds it.
+func (h *keV3RetireHarness) store(runID string) keV3Store {
+	fresh := keV3Gate{ReceiptSHA: strings.Repeat("5", 64), StatReceiptSHA: keV3TestStat, StatVerifiedAt: time.Now()}
+	return keV3Store{store: h.live, want: h.want, gate: fresh, maxAge: keV3GateMaxAge, run: runID,
+		list: strings.Repeat("7", 64), reg: h.reg}
+}
+
+// attempts and absent count the harness key's attempt and absence rows.
+func (h *keV3RetireHarness) count(q string) (n int) {
+	if err := h.conn.QueryRow(h.ctx, q+" WHERE c.object_key=$1", h.key).Scan(&n); err != nil {
+		return -1
+	}
+	return n
+}
+
+// keV3HarnessStore adapts a harness's v3-custody store to retireRows' objectStore.
+type keV3HarnessStore struct{ harness keV3Store }
+
+// Bucket, HeadObject and DeleteObjects delegate to the harness's store.
+func (s *keV3HarnessStore) Bucket() string { return s.harness.bucket }
+
+func (s *keV3HarnessStore) HeadObject(ctx context.Context, key string) (int64, string, error) {
+	return s.harness.HeadObject(ctx, key)
+}
+
+func (s *keV3HarnessStore) DeleteObjects(ctx context.Context, keys []string) ([]string, map[string]string, error) {
+	return s.harness.DeleteObjects(ctx, keys)
+}
+
+// TestKEV3DeleteObjectsReducesSDKErrorPostgres: a DeleteObjects the provider answers with an S3 error never puts the
+// SDK's text (here, a unique marker in the error message) into the returned refusal or the ledger's Detail. Only the
+// fixed parts survive: the operation, the HTTP status and the smithy code, and nothing is recorded deleted.
+func TestKEV3DeleteObjectsReducesSDKErrorPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	keV3PGEnv(t, cfg)
+	h := newKEV3RetireHarness(t, ctx, cfg, exec, "managed/k/eve.mp4", fake, srv.URL)
+	const marker = "secret-endpoint-marker-xyz"
+	fake.deleteStatus = http.StatusServiceUnavailable
+	fake.deleteBody = `<Error><Code>SlowDown</Code><Message>` + marker + ` https://account.r2.cloudflarestorage.com/stoarama</Message></Error>`
+	_, _, err := h.run("run-sdk-00001")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 503") || !strings.Contains(err.Error(), "SlowDown") ||
+		strings.Contains(err.Error(), marker) {
+		t.Fatalf("an SDK DeleteObjects error's refusal: %v", err)
+	}
+	// Nothing is recorded deleted: no attempt is resolved, and the readback still finds the object.
+	if n := h.count(`SELECT count(*) FROM ke_v3_retire_absent x JOIN ke_v3_retire_attempts a ON a.id=x.attempt_id
+ JOIN ke_v3_custody c ON c.id=a.custody_id`); n != 0 {
+		t.Fatalf("an SDK DeleteObjects error recorded %d keys absent", n)
+	}
+	if _, ok := fake.objects[h.key]; !ok {
+		t.Fatal("an SDK DeleteObjects error lost the object")
+	}
+	// The ledger row's Detail is reduced the same way: retireRows records err.Error() for every key of the batch. The
+	// first run's attempt row is dropped (as a fixture, with triggers off) so the second run reaches the wire again.
+	exec("ALTER TABLE ke_v3_retire_attempts DISABLE TRIGGER ALL")
+	exec("DELETE FROM ke_v3_retire_attempts")
+	exec("ALTER TABLE ke_v3_retire_attempts ENABLE TRIGGER ALL")
+	rows := []retireRow{{Key: h.key, Size: 10}}
+	st := &keV3HarnessStore{harness: h.store("run-sdk-ledger")}
+	var recorded []ledgerRow
+	err = retireRows(ctx, st, rows, map[string]int64{h.key: 10}, nil, nil, 0, 10, func(out []ledgerRow) error { recorded = out; return nil })
+	if err == nil {
+		t.Fatal("a batch whose DeleteObjects failed was reported as sent")
+	}
+	if len(recorded) != 1 || recorded[0].Outcome != outcomeFailed || !strings.Contains(recorded[0].Detail, "HTTP 503") ||
+		strings.Contains(recorded[0].Detail, marker) {
+		t.Fatalf("the retire ledger's detail for an SDK DeleteObjects error: %+v", recorded)
+	}
+}
+
+// TestKEV3AbsentRecordReducesCommitErrorPostgres: readback's absence record runs in one BeginTxFunc, so a failure at
+// COMMIT (a DEFERRABLE INITIALLY DEFERRED constraint trigger) is reduced too: the SQLSTATE reaches the ledger Detail and
+// the error, never the text the database raised.
+func TestKEV3AbsentRecordReducesCommitErrorPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	keV3PGEnv(t, cfg)
+	// eve.mp4 is a keep-everything key outside every live window, so it can enter custody and reach the wire.
+	h := newKEV3RetireHarness(t, ctx, cfg, exec, "managed/k/eve.mp4", fake, srv.URL)
+	// The DELETE succeeds and the readback answers an exact 404, so the absence record is the one statement left to
+	// run; its constraint trigger raises only when the transaction commits.
+	const marker = "commit-marker-xyz"
+	exec(`CREATE FUNCTION keV3_absent_commit_raises() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION '` + marker + `'; END $$`)
+	exec(`CREATE CONSTRAINT TRIGGER keV3_absent_commit_raises AFTER INSERT ON ke_v3_retire_absent
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION keV3_absent_commit_raises()`)
+	rows := []retireRow{{Key: h.key, Size: 10}}
+	var recorded []ledgerRow
+	err := retireRows(ctx, &keV3HarnessStore{harness: h.store("run-absent-ledger")}, rows, map[string]int64{h.key: 10}, nil, nil, 0, 10,
+		func(out []ledgerRow) error { recorded = out; return nil })
+	if err == nil || !strings.Contains(err.Error(), "SQLSTATE P0001") || strings.Contains(err.Error(), marker) {
+		t.Fatalf("an absence record whose commit raised: %v", err)
+	}
+	if len(recorded) != 1 || recorded[0].Outcome != outcomeFailed ||
+		!strings.Contains(recorded[0].Detail, "SQLSTATE P0001") || strings.Contains(recorded[0].Detail, marker) {
+		t.Fatalf("the retire ledger's detail for a raising absence record: %+v", recorded)
+	}
 }
 
 // TestKEV3RetireWirePostgres drives keV3Store through the real #797 guard on a migrated schema and a fake R2.
@@ -229,7 +408,7 @@ func TestKEV3RetireWirePostgres(t *testing.T) {
 	// An open multipart upload, or a gate that ages out while the HEADs run, refuses before any attempt.
 	fake.uploads = 1
 	_, _, err = run("run-0002", "managed/k/c.mp4")
-	wantErr("multipart", err, "refused before its attempt")
+	wantErr("multipart", err, "refused before its attempt: R2 multipart uploads have not drained")
 	fake.uploads = 0
 	fake.onHead = func() { clock = func() time.Time { return time.Now().Add(48 * time.Hour) } }
 	_, _, err = run("run-0002b", "managed/k/c.mp4")

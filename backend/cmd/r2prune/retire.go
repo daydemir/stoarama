@@ -195,17 +195,12 @@ func runRetire(ctx context.Context, args []string) error {
 		return err
 	}
 	var kRows map[string][]keV3KRow
-	holds := map[string][]string{}
+	var holds map[string][]string
 	if basis == basisV3Custody {
 		if kRows, err = keV3KRows(read, keepPaths); err != nil {
 			return err
 		}
-		if err := protect.eachTSV(2, func(c []string) error {
-			if retireKeyHolds[c[0]] || c[0] == "page_link" {
-				holds[c[1]] = append(holds[c[1]], c[0])
-			}
-			return nil
-		}); err != nil {
+		if holds, err = retireDBHolds(protect); err != nil {
 			return err
 		}
 	} else if err := retireOutsideKeep(read, rows, keepPaths, refusePaths, *servedPath, *releasePath, allowed, protect, r); err != nil {
@@ -396,7 +391,7 @@ func retireOutsideKeep(read func(string, string) (sourceFile, error), rows []ret
 	// lists it in: loadDBProtect keeps one reason per key (and lets a NAS
 	// cleanup hold pass for delete's window classes), so a page_link row could
 	// otherwise stand in for a stronger hold that the release would waive.
-	if err := protect.eachTSV(2, func(c []string) error {
+	if err := protect.eachCopyTSV(2, func(c []string) error {
 		if retireKeyHolds[c[0]] {
 			refuse[c[1]] = "db:" + c[0]
 		}
@@ -435,6 +430,20 @@ func keV3RetireRefusal(m keV3Custody, allowed []string, kRows map[string][]keV3K
 // v3-custody basis holds it too, unless not_live_served releases it).
 var retireKeyHolds = map[string]bool{"stitch_input_hold": true, "nas_copy_pending": true, "nas_restore_pending": true,
 	"nas_incident": true, "nas_cleanup_hold": true, "r2_survivor_key": true, "owner_keep_key": true}
+
+// retireDBHolds is the v3-custody basis's key → its offline retireKeyHolds and page_link sets, read from the
+// --db-protect COPY export. It is the same reader the wire's offline backstop compares against, so a key holding a
+// COPY escape (a backslash, tab, newline…) is looked up by its real bytes, not the escaped ones.
+func retireDBHolds(protect sourceFile) (map[string][]string, error) {
+	holds := map[string][]string{}
+	err := protect.eachCopyTSV(2, func(c []string) error {
+		if retireKeyHolds[c[0]] || c[0] == "page_link" {
+			holds[c[1]] = append(holds[c[1]], c[0])
+		}
+		return nil
+	})
+	return holds, err
+}
 
 // retireRefusal names why a key may not leave, or "" when no input holds it.
 func retireRefusal(key string, allowed []string, refuse map[string]string, served, roster, release map[string]bool, r *rules) string {

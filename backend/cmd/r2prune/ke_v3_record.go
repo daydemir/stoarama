@@ -18,7 +18,9 @@ import (
 )
 
 // keV3RecordMax bounds one recorded receipt: --apply takes every member's exact key lock in one transaction.
-const keV3RecordMax = 1000
+// 804c, Dec 6: held dense-stream keys cost ~31 ms each in the live hold check; 300 keeps a batch near 9 s inside the
+// 30 s wire budget.
+const keV3RecordMax = 300
 
 // keV3RecordLockedTest, set only by tests, runs inside the record's locked transaction before its evidence re-check.
 var keV3RecordLockedTest func(context.Context, pgx.Tx) error
@@ -145,9 +147,10 @@ func keV3ClassArgs(members []keV3Custody) []any {
 const keV3SkipFilter = `(class::text, reason::text) IN (('not_live_served', 'page_link'), ('owner_keep_prefix', 'owner_keep_prefix'),
  ('v3_transfer', 'survivor_reservation'))`
 
-// keV3RecordSkips is the record's skip judge: under ke_v3_wire_locks and the frozen tuple this run read, the holds the
-// record's own class candidates release (the waivers its statement will write, which the seal re-judges live).
-func keV3RecordSkips(members []keV3Custody, classes keV3Classes, endpoint string, reg keV3Registry) wireSkips {
+// keV3RecordSkips is the record's skip judge: under ke_v3_wire_locks and frozen (the apply's check that the freeze
+// names the tuple this run read), the holds the record's own class candidates release (the waivers its statement will
+// write, which the seal re-judges live).
+func keV3RecordSkips(members []keV3Custody, classes keV3Classes, endpoint string, frozen func(context.Context, pgx.Tx) error) wireSkips {
 	return func(ctx context.Context, tx pgx.Tx) (keV3Skip, error) {
 		keys := make([]string, len(members))
 		for i, m := range members {
@@ -156,14 +159,14 @@ func keV3RecordSkips(members []keV3Custody, classes keV3Classes, endpoint string
 		if err := keV3WireLocks(ctx, tx, keys); err != nil {
 			return keV3Skip{}, err
 		}
-		if err := keV3Frozen(ctx, tx, reg); err != nil {
+		if err := frozen(ctx, tx); err != nil {
 			return keV3Skip{}, err
 		}
 		rows, err := tx.Query(ctx, `SELECT DISTINCT k, class::text FROM ke_v3_class_candidates($1::ke_v3_waiver_class[], $2::text[],
  $3::bigint[], $4::text[]::date[], $5::text[]::date[], $6::bigint[], $7::text[], $8) WHERE `+keV3SkipFilter,
 			append(append([]any{classes.sql()}, keV3ClassArgs(members)...), endpoint)...)
 		if err != nil {
-			return keV3Skip{}, fmt.Errorf("KE V3 class candidates: %w", err)
+			return keV3Skip{}, wireRefusal("KE V3 class candidates unavailable", err)
 		}
 		return keV3SkipsOf(rows)
 	}
@@ -220,6 +223,14 @@ func keV3Evidence(ctx context.Context, q keV3Querier, members []keV3Custody, why
 		fmt.Fprintf(&h, "%s\t%d\t%d\t%s\n", key, size[key], unit, cause)
 	}
 	return w.String(), h.String(), waivedBy, rows.Err()
+}
+
+// keV3RecordCap refuses a gate of n keys that one receipt cannot record, before any database or wire call.
+func keV3RecordCap(n int) error {
+	if n > keV3RecordMax {
+		return fmt.Errorf("gate has %d keys: record at most %d per receipt", n, keV3RecordMax)
+	}
+	return nil
 }
 
 // runKEV3Record seals one verified V3 batch as custody. The gate must be within the reviewed --gate-max-age. The dry
@@ -280,8 +291,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err := keV3Fresh(gate, *maxAge); err != nil {
 		return err
 	}
-	if len(gate.Members) > keV3RecordMax {
-		return fmt.Errorf("gate has %d keys: record at most %d per receipt", len(gate.Members), keV3RecordMax)
+	if err := keV3RecordCap(len(gate.Members)); err != nil {
+		return err
 	}
 	ke, err := in.file(*kePath)
 	if err != nil {
@@ -366,17 +377,23 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if got := sha256Hex([]byte(waived + plan)); *apply && got != *expectEvidence {
 		return fmt.Errorf("waiver and transfer evidence %s is not the reviewed %s: nothing is recorded", got, *expectEvidence)
 	}
+	// The dry run runs the apply's wire fence too, in a transaction it always rolls back, so a dry run that passes means
+	// the apply's fence can pass once the freeze is in (on Dec 6 the dry run skipped it and the apply refused after
+	// 69 s). It takes the same NOWAIT locks as the apply, only for the fence's own statements. The freeze tuple is the
+	// one part it leaves to the apply: the runbook takes the dry run before freezing, so a refusal surfaces while GSS
+	// still publishes. A refusal still writes every report; summary.json names it and the run exits non-zero.
+	var dryFence error
+	if !*apply && len(eligible) > 0 {
+		dryFence = keV3DryFence(ctx, eligible, classes, endpointSHA, st.opened)
+	}
 	custody := []string(nil)
 	var sealed, transfers, covers, identities int64
 	var sealedSHA string
 	if *apply && len(eligible) > 0 {
 		err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-			keys := make([]string, len(eligible))
-			for i, m := range eligible {
-				keys[i] = m.Key
-			}
-			if err := r2PruneCheckWireFence(ctx, tx, "stoarama", endpointSHA, st.opened, keys,
-				keV3RecordSkips(eligible, classes, endpointSHA, reg)); err != nil {
+			if err := keV3RecordFence(ctx, tx, eligible, classes, endpointSHA, st.opened, func(ctx context.Context, tx pgx.Tx) error {
+				return keV3Frozen(ctx, tx, reg)
+			}); err != nil {
 				return err
 			}
 			if err := reg.unchanged(ctx, st.s3, st.bucket); err != nil {
@@ -507,9 +524,18 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"sealed_waivers": sealed, "sealed_waivers_sha256": sealedSHA, "custody_transfers": transfers,
 		"cover_transfers": covers, "sealed_identity_tuples": identities,
 		"registry_live": reg.Live, "registry_current_etag": reg.ETag, "registry_keys": len(reg.Keys)}
+	if !*apply && len(eligible) > 0 {
+		summary["dry_fence"] = keV3DryFenceVerdict(dryFence)
+	}
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
-	return os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444)
+	if err := os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444); err != nil {
+		return err
+	}
+	if dryFence != nil {
+		return fmt.Errorf("KE V3 dry run: the apply's wire fence refuses (reports are in %s): %w", *outDir, dryFence)
+	}
+	return nil
 }
 
 // keV3TransferPlan is transfers.tsv: every row the record statement would write into ke_v3_survivor_transfers (each
@@ -679,7 +705,11 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 				if err == nil && status == http.StatusNotFound {
 					absentKeys, absentRuns = append(absentKeys, a.Key), append(absentRuns, a.Run)
 				}
-				fmt.Fprintf(&report, "%s\t%d\t%v\n", a.line(), status, err)
+				var note string
+				if err != nil {
+					note = wireNote("head", err)
+				}
+				fmt.Fprintf(&report, "%s\t%d\t%s\n", a.line(), status, note)
 			}
 			found += len(absentKeys)
 			if !*apply || len(absentKeys) == 0 {
@@ -695,6 +725,176 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 	fmt.Printf("unresolved %d, exact 404 %d, recorded %v\n", len(unresolved), found, *apply && found > 0)
 	return os.WriteFile(filepath.Join(*outDir, "reconcile.tsv"), []byte(report.String()), 0o444)
 }
+
+// keV3RecordFence is record's wire fence over the eligible keys (at most keV3RecordMax), the same check for --apply
+// and the dry run, inside the wire's own clock.
+func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, classes keV3Classes, endpoint string,
+	opened time.Time, frozen func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(ctx, wireDeleteTimeout)
+	defer cancel()
+	// The server bounds each of the fence's statements by the wire's clock too, so a client that gives up can't leave
+	// a query holding the fence's locks. SET LOCAL reverts at commit or rollback, but on --apply it would also bound
+	// every later statement of the record transaction, so the run's own setting is restored as soon as the fence
+	// passes; a fence that refuses needs no restore (the transaction ends).
+	var saved string
+	if err := tx.QueryRow(ctx, "SELECT current_setting('statement_timeout')").Scan(&saved); err != nil {
+		return wireRefusal("KE V3 record fence: statement budget unavailable", err)
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", wireDeleteTimeout.Milliseconds())); err != nil {
+		return wireRefusal("KE V3 record fence: statement budget unavailable", err)
+	}
+	keys := make([]string, len(eligible))
+	for i, m := range eligible {
+		keys[i] = m.Key
+	}
+	if err := r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, opened, keys,
+		keV3RecordSkips(eligible, classes, endpoint, frozen)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", saved); err != nil {
+		return wireRefusal("KE V3 record fence: statement budget not restored", err)
+	}
+	return nil
+}
+
+// keV3DryFenceClock bounds the dry run's whole connection: connect, BEGIN, the fence and its rollback. It is the
+// wire's clock plus slack, so the client normally gives up only after the server's own bounds ended every wait.
+const keV3DryFenceClock = wireDeleteTimeout + 10*time.Second
+
+// keV3DryFenceRollbackTimeout bounds the dry run's rollback after the fence: the run's own clock may already be spent
+// when the fence ends, and the rollback is the proof that no lock outlives the call.
+const keV3DryFenceRollbackTimeout = 5 * time.Second
+
+// keV3DryFenceBrokenTest, set only by tests, runs right after the dry fence's own fence returns, before its rollback.
+var keV3DryFenceBrokenTest func(*pgx.Conn)
+
+// keV3DryFence runs keV3RecordFence, all but the freeze tuple (keV3FreezeAtApply), in a read-write transaction (FOR
+// SHARE needs one, whatever the session default) that is always rolled back: it writes nothing. It opens its own
+// connection, as runKEV3Record and r2PruneLiveWireWith do, so a client deadline (pgx closes its connection on one)
+// can't break the record run's main connection, and the run still writes its reports.
+//
+// It leaves no lock once it returns on any path. The server holds every bound worth holding (statement_timeout,
+// lock_timeout, transaction_timeout and idle_in_transaction_session_timeout on the connection's startup parameters),
+// so a lock wait it takes always ends server-side first. keV3RecordFence's own client clock is the same 30 s as the
+// server's statement_timeout, so a slow statement that is not a lock wait may end on the client clock first: that is
+// a normal end, not a rare backstop, and it takes the terminate path below. The rollback runs under its own bounded
+// clock; when it cannot be confirmed (a dropped transport) every lock may still be held, so the backend is terminated
+// and its disappearance from pg_stat_activity is proved before the refusal is returned.
+func keV3DryFence(ctx context.Context, eligible []keV3Custody, classes keV3Classes, endpoint string, opened time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, keV3DryFenceClock)
+	defer cancel()
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return wireRefusal("KE V3 dry-run fence: connection settings unavailable", err)
+	}
+	// No statement of the dry run may outlive its wait, so none can still hold a lock after it.
+	cfg.RuntimeParams["statement_timeout"] = strconv.FormatInt(wireDeleteTimeout.Milliseconds(), 10)
+	cfg.RuntimeParams["lock_timeout"] = "2000"
+	// transaction_timeout needs PostgreSQL 17+: an older server refuses every dry-run connect with 42704 (unrecognized
+	// configuration parameter), which fails closed: no dry run passes there at all.
+	cfg.RuntimeParams["transaction_timeout"] = strconv.FormatInt((wireDeleteTimeout + 5*time.Second).Milliseconds(), 10)
+	cfg.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt((wireDeleteTimeout + 5*time.Second).Milliseconds(), 10)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return wireRefusal("KE V3 dry-run fence: database unavailable", err)
+	}
+	pid := conn.PgConn().PID()
+	defer conn.Close(context.Background())
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
+	if err != nil {
+		return wireRefusal("KE V3 dry-run fence: transaction unavailable", err)
+	}
+	err = keV3RecordFence(ctx, tx, eligible, classes, endpoint, opened, keV3FreezeAtApply)
+	if hook := keV3DryFenceBrokenTest; hook != nil {
+		hook(conn)
+	}
+	rbCtx, rbCancel := context.WithTimeout(context.Background(), keV3DryFenceRollbackTimeout)
+	rbErr := tx.Rollback(rbCtx)
+	rbCancel()
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && rbErr == nil {
+		return err
+	}
+	// Either the fence ended on a context end (a wait may first have been cancelled client-side) or the rollback could
+	// not be confirmed (a dropped transport): no lock this run took may outlive it, so the backend goes and its
+	// absence is proved.
+	if err == nil {
+		err = wireRefusal("KE V3 dry-run fence: transaction rollback failed", rbErr)
+	} else if rbErr != nil {
+		// The original refusal stays first, so errors.Is still sees its context end.
+		err = fmt.Errorf("%w (%s)", err, wireNote("rollback", rbErr))
+	}
+	if cleanup := keV3TerminateBackend(pid); cleanup != nil {
+		err = fmt.Errorf("%w (backend %d: %s)", err, pid, wireRefusal("cleanup failed", cleanup))
+	}
+	return err
+}
+
+// wireCause reduces a driver or S3 error to the cause wireRefusal names, parenthesised ("(SQLSTATE x)",
+// "(deadline exceeded)" or ""), and never its text.
+func wireCause(err error) string {
+	return strings.TrimSpace(wireRefusal("", err).Error())
+}
+
+// wireNote names a cleanup error's reduced cause after label ("rollback: SQLSTATE x", "rollback: failed"), never the
+// driver's text.
+func wireNote(label string, err error) string {
+	msg := strings.Trim(wireCause(err), "()")
+	if msg == "" {
+		msg = "failed"
+	}
+	return label + ": " + msg
+}
+
+// wireRefusalOrPass names a refusal that may already be one: a deliberate wireBlocked passes through with msg in
+// front, and only anything else (a driver or S3 error) is reduced to its cause.
+func wireRefusalOrPass(msg string, err error) error {
+	var blocked wireBlocked
+	if errors.As(err, &blocked) {
+		return wireBlocked{msg: msg + ": " + blocked.msg, cause: blocked.cause}
+	}
+	return wireRefusal(msg, err)
+}
+
+// keV3TerminateBackend ends backend pid on a fresh short connection and waits until it is gone from pg_stat_activity:
+// only then is every lock it held released.
+func keV3TerminateBackend(pid uint32) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, "")
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "SELECT pg_terminate_backend($1)", pid); err != nil {
+		return err
+	}
+	for {
+		var gone bool
+		if err := conn.QueryRow(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)", pid).Scan(&gone); err != nil {
+			return err
+		}
+		if gone {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("the terminated backend is still in pg_stat_activity")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// keV3DryFenceVerdict is summary.json's dry_fence: "pass", or the refusal the apply would meet.
+func keV3DryFenceVerdict(err error) string {
+	if err != nil {
+		return "refused: " + err.Error()
+	}
+	return "pass"
+}
+
+// keV3FreezeAtApply is the dry run's freeze step: none. The apply checks the freeze tuple under its own locks
+// (keV3Frozen), and the dry run comes before the freeze.
+func keV3FreezeAtApply(context.Context, pgx.Tx) error { return nil }
 
 // keV3EligibleTSV is eligible.tsv: key, size and ETag of each eligible member, in gate order. --apply records only when
 // its SHA-256 is the reviewed --expect-eligible-sha256, so a key refused at apply time refuses the whole record.

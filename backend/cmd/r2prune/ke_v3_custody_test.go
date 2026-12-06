@@ -490,9 +490,18 @@ func TestKEV3CustodyPostgres(t *testing.T) {
 	wantErr("isolation", err, "READ COMMITTED")
 }
 
-// TestKEV3BoundedPostgres: no KE V3 NAS reason call takes more keys than one record receipt (Mooney, Dec 4: an
-// unbounded array restarted the prod DB). Every entry point refuses keV3RecordMax+1 keys with 54000 and takes keV3RecordMax.
+// keV3SQLBound is the largest key array one KE V3 NAS reason call takes (0334's ke_v3_bounded, 1,000). It is the
+// database's own bound, not the record cap: retire's whole-run judge reads live waivers keV3RetirePage (1,000) keys at
+// a time, and that path reaches ke_v3_nas_terminal_evidence. The record's keV3RecordMax (300) sits well inside it.
+const keV3SQLBound = 1000
+
+// TestKEV3BoundedPostgres: no KE V3 NAS reason call takes more keys than 0334's bound (Mooney, Dec 4: an unbounded
+// array restarted the prod DB). Every entry point refuses keV3SQLBound+1 keys with 54000 and takes keV3SQLBound, and
+// the record's own cap is the tighter one.
 func TestKEV3BoundedPostgres(t *testing.T) {
+	if keV3RecordMax > keV3SQLBound {
+		t.Fatalf("the record cap %d is above the database bound %d", keV3RecordMax, keV3SQLBound)
+	}
 	ctx, cfg, _ := keV3Schema(t)
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
@@ -513,12 +522,12 @@ func TestKEV3BoundedPostgres(t *testing.T) {
 		`SELECT count(*) FROM ke_v3_nas_terminal_evidence($1, $2, $3::text[]::date[], $4::text[]::date[], $5)`,
 	} {
 		var n int
-		if err := conn.QueryRow(ctx, q, args(keV3RecordMax)...).Scan(&n); err != nil {
-			t.Fatalf("%d keys refused: %v\n%s", keV3RecordMax, err, q)
+		if err := conn.QueryRow(ctx, q, args(keV3SQLBound)...).Scan(&n); err != nil {
+			t.Fatalf("%d keys refused: %v\n%s", keV3SQLBound, err, q)
 		}
 		var pe *pgconn.PgError
-		if err := conn.QueryRow(ctx, q, args(keV3RecordMax+1)...).Scan(&n); !errors.As(err, &pe) || pe.Code != "54000" {
-			t.Fatalf("%d keys not refused with 54000: %v\n%s", keV3RecordMax+1, err, q)
+		if err := conn.QueryRow(ctx, q, args(keV3SQLBound+1)...).Scan(&n); !errors.As(err, &pe) || pe.Code != "54000" {
+			t.Fatalf("%d keys not refused with 54000: %v\n%s", keV3SQLBound+1, err, q)
 		}
 	}
 	// Nested, as the seal and admit triggers call them (keys a parameter, not a folded constant), each bounded entry
