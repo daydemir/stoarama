@@ -50,14 +50,14 @@ func r2PruneLiveWireWith(ctx context.Context, bucket, endpointSHA string, opened
 	defer cancel()
 	conn, err := pgx.Connect(ctx, "")
 	if err != nil {
-		return errors.New("direct R2 delete survivor database unavailable")
+		return wireRefusal("direct R2 delete survivor database unavailable", err)
 	}
 	defer conn.Close(context.Background())
 	// Read-write only so the epoch row can be locked FOR SHARE; it writes
 	// nothing and is always rolled back, never committed.
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return errors.New("direct R2 delete survivor transaction unavailable")
+		return wireRefusal("direct R2 delete survivor transaction unavailable", err)
 	}
 	defer tx.Rollback(context.Background())
 	if err := r2PruneCheckWireFence(ctx, tx, bucket, endpointSHA, opened, keys, skips); err != nil {
@@ -92,20 +92,20 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	// requires: delivery holds and protection metadata lock it FOR UPDATE.
 	var one int
 	if err := tx.QueryRow(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR SHARE NOWAIT").Scan(&one); err != nil {
-		return errors.New("direct R2 delete blocked: R2 protection epoch busy or missing")
+		return wireRefusal("direct R2 delete blocked: R2 protection epoch busy or missing", err)
 	}
 	// Exclusive writer-transition lock: refuse while any writer admission or
 	// fence transition is in flight, and hold off new ones through the wire.
 	var locked bool
 	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(7343226011187)").Scan(&locked); err != nil || !locked {
-		return errors.New("direct R2 delete blocked: R2 writer transition in flight")
+		return wireRefusal("direct R2 delete blocked: R2 writer transition in flight", err)
 	}
 	// New holds (owner keep, recovery scope, delivery, retirement reservations)
 	// take these exclusively and the wire holds them shared (0220, 0262), so
 	// no hold can land between the live checks below and the DELETE.
 	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock_shared(7343226011103)
  AND pg_try_advisory_xact_lock_shared(7343226011101) AND pg_try_advisory_xact_lock_shared(7343226011220)`).Scan(&locked); err != nil || !locked {
-		return errors.New("direct R2 delete blocked: R2 protection admission in flight")
+		return wireRefusal("direct R2 delete blocked: R2 protection admission in flight", err)
 	}
 	// Under that lock the exact bucket+endpoint fence must be active and every
 	// writer drained (0298). No fence, another endpoint or a live writer refuses.
@@ -114,7 +114,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	var blocked bool
 	if err := tx.QueryRow(ctx, `SELECT r2_retirement_writes_blocked($1,$2) AND EXISTS(SELECT 1 FROM r2_retirement_writer_fences
  WHERE bucket=$1 AND endpoint_sha256=$2 AND activated_at<$3)`, bucket, endpointSHA, opened).Scan(&blocked); err != nil || !blocked {
-		return errors.New("direct R2 delete blocked: exact R2 writer fence missing, newer than this run, or writers not drained")
+		return wireRefusal("direct R2 delete blocked: exact R2 writer fence missing, newer than this run, or writers not drained", err)
 	}
 	// Confirm this database is the one with the exact, closed reviewed repair
 	// scope already required by the existing export. Do not accept an empty
@@ -126,7 +126,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
  AND NOT EXISTS(SELECT 1 FROM r2_retirement_writer_operations WHERE repair_recovery_scope_id IS NOT NULL AND completed_at IS NULL)
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='storage_survivor_reservations' AND column_name='nas_ke_raw'
  AND table_schema=ANY(current_schemas(false)))`, bucket, repairManifestSHA, repairScopeCount).Scan(&exact); err != nil || !exact {
-		return errors.New("direct R2 delete live reviewed protection scope unavailable")
+		return wireRefusal("direct R2 delete live reviewed protection scope unavailable", err)
 	}
 	var skip keV3Skip
 	if skips != nil {
@@ -141,7 +141,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	// live v3_transfer waiver moved its reservation's custody to V3 skips it.
 	if _, err := tx.Exec(ctx, `SELECT storage_survivor_guard_r2_write($1,k) FROM unnest($2::text[]) k`, bucket,
 		keysExcept(keys, skip.transferred)); err != nil {
-		return errors.New("direct R2 delete blocked by live survivor protection")
+		return wireRefusal("direct R2 delete blocked by live survivor protection", err)
 	}
 	var held string
 	err := tx.QueryRow(ctx, `SELECT k FROM unnest($2::text[]) k WHERE r2_owner_keep_held($1,k) LIMIT 1`, bucket,
@@ -149,7 +149,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	if err == nil {
 		return fmt.Errorf("direct R2 delete blocked by live owner keep: %s", held)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return errors.New("direct R2 delete live owner keep check unavailable")
+		return wireRefusal("direct R2 delete live owner keep check unavailable", err)
 	}
 	if len(skip.ownerKeepPrefix) > 0 {
 		err := tx.QueryRow(ctx, `SELECT k FROM unnest($1::text[]) k WHERE NOT ke_v3_owner_keep_prefix_ok(k) LIMIT 1`,
@@ -157,7 +157,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 		if err == nil {
 			return fmt.Errorf("direct R2 delete blocked by live owner keep (prefix, recovery, repair or writer): %s", held)
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return errors.New("direct R2 delete live owner keep check unavailable")
+			return wireRefusal("direct R2 delete live owner keep check unavailable", err)
 		}
 	}
 	sets, setKeys := liveHoldSkip(keys, skip)
@@ -166,9 +166,18 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	if err == nil {
 		return fmt.Errorf("direct R2 delete blocked by live %s hold: %s", set, held)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return errors.New("direct R2 delete live hold check unavailable")
+		return wireRefusal("direct R2 delete live hold check unavailable", err)
 	}
 	return nil
+}
+
+// wireRefusal keeps the database's cause (its SQLSTATE included) on a refusal: the refusal still stands, but an operator
+// can tell a cancelled or timed-out check (57014) from a missing row, a held lock (55P03) or a real hold.
+func wireRefusal(msg string, err error) error {
+	if err == nil {
+		return errors.New(msg)
+	}
+	return fmt.Errorf("%s: %w", msg, err)
 }
 
 //go:embed sql/protect.sql
@@ -216,6 +225,9 @@ func keysIn(keys []string, skip map[string]bool) []string {
 	return out
 }
 
+// liveHoldSetName is the literal set name every protect.sql set selects first.
+var liveHoldSetName = regexp.MustCompile(`^SELECT '([a-z0-9_]+)',`)
+
 // liveHoldQuery re-runs every protect.sql export set live, under the lock,
 // for the batch keys only, so the offline export and the wire share one source.
 var liveHoldQuery = mustLiveHoldQuery(protectSQL)
@@ -227,7 +239,19 @@ func mustLiveHoldQuery(src string) string {
 	}
 	parts := make([]string, len(sets))
 	for i, m := range sets {
-		parts[i] = "SELECT * FROM (" + m[1] + ") q"
+		name := liveHoldSetName.FindStringSubmatch(m[1])
+		if name == nil {
+			panic("r2prune: a protect.sql set has no leading set name the live hold check can filter by")
+		}
+		// Each set filters to the batch keys inside itself, so Postgres reaches them through the sets' key indexes
+		// instead of building every hold first (at prod scale that took 79 s for 80 keys, past every wire timeout).
+		// The outer match below needs x=k, or a prefix of x for owner_keep_prefix, so this drops only rows it could
+		// never match.
+		match := "k = ANY($1::text[])"
+		if name[1] == "owner_keep_prefix" {
+			match = "EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE starts_with(x, k))"
+		}
+		parts[i] = "SELECT * FROM (" + m[1] + ") q(s,k) WHERE " + match
 	}
 	return "SELECT s,k FROM (" + strings.Join(parts, "\nUNION ALL ") + `) h(s,k)
  WHERE EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE (x=k OR (s='owner_keep_prefix' AND starts_with(x,k)))

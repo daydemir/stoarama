@@ -485,6 +485,21 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if n := custody(); n != 0 {
 		t.Fatalf("dry run recorded %d", n)
 	}
+	// The dry run ran the wire fence and kept nothing: every lock it takes is free again, exclusively and at once.
+	free, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var one int
+	var locked bool
+	if err := free.QueryRow(ctx, "SELECT 1 FROM r2_inverse_ke_epoch FOR UPDATE NOWAIT").Scan(&one); err != nil {
+		t.Fatalf("the dry run left the protection epoch locked: %v", err)
+	}
+	if err := free.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(7343226011187) AND pg_try_advisory_xact_lock(7343226011103)
+ AND pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'),13) AND pg_try_advisory_xact_lock(nas_stitch_r2_hold_lock('stoarama','managed/k/eve.mp4'))`).Scan(&locked); err != nil || !locked {
+		t.Fatalf("the dry run left a wire lock held: %v", err)
+	}
+	free.Rollback(ctx)
 	wantRefused := "managed/k/b.mp4\t10\tin_k:ke-sole-copy\nmanaged/k/listed.mp4\t10\tserved_pinned_generation\n" +
 		"managed/k/live.mp4\t10\tlive_keep20_window\nmanaged/k/nonke.mp4\t10\tnot_keep_everything\n"
 	if got := mustRead(t, filepath.Join(d, "dry", "refused.tsv")); got != wantRefused {
@@ -545,6 +560,10 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if _, err := peer.Exec(ctx, "SELECT pg_advisory_lock(hashtext('nas_cleanup_day_lane'),13)"); err != nil {
 		t.Fatal(err)
 	}
+	// The dry run takes the apply's locks NOWAIT: a held day lane refuses it at once instead of queueing behind.
+	if err := runKEV3Record(ctx, append(args("drylocked"), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("dry run crossed a held day lane: %v", err)
+	}
 	if err := runKEV3Record(ctx, append(args("locked", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
 		t.Fatalf("record crossed a held day lane: %v", err)
 	}
@@ -558,6 +577,9 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	reg.current(pinned)
 	exec("DELETE FROM r2_retirement_writer_fences")
+	if err := runKEV3Record(ctx, append(args("dryunfenced"), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
+		t.Fatalf("dry run passed without the drained fence: %v", err)
+	}
 	if err := runKEV3Record(ctx, append(args("unfenced", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("record without the drained fence: %v", err)
 	}
