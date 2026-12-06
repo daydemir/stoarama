@@ -225,7 +225,7 @@ func (s *Server) handleAccountConnectionDeliveryCheck(w http.ResponseWriter, r *
 	var req nasDeliveryCheckRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || req.ClientVersion != nasServeCheckClientVersion {
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !nasServeCheckVersion(req.ClientVersion) {
 		util.WriteError(w, 400, "invalid delivery check report")
 		return
 	}

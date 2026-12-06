@@ -887,3 +887,34 @@ and keep an operating margin for the normal backup/cache growth and other
 owners. The 5 GB hard controller floor is unchanged; a near-floor alert
 requires owner-aware archival or workload relocation, never repeated
 manual deletion of protected session/project/source data.
+
+## Stall tracing (r2-copy-v8-stall-trace)
+
+`r2-copy-v8-stall-trace` is `r2-copy-v8-serve-check` with process-local step
+tracing only. The wire protocol, storage binding, lease capacity, day receipts
+and physical checks are exactly serve-check's; migration `0340` admits the new
+label to the same storage check, 64-lease copy cap, exact day receipt and
+partial-recovery readiness, and the physical-check evidence constraint accepts
+it beside serve-check. It grants no new authority and requeues nothing. The
+existing client worker settings (`connections.r2_fast_copy_workers`) stay
+independent of tracing.
+
+Each worker records the local step it is in, one typed phase per nested step
+(`docs`-level names only: `copy_get_first_byte`, `copy_publish`,
+`copy_sidecar`, `copy_hash`, `copy_fsync`, `inventory_lock_wait`/`_held`,
+`inventory_scan`, `heartbeat_storage`, ...). A nested step pauses its enclosing
+step's clock, so a long lock or disk wait never makes the parent look stalled,
+and the enclosing steps are reported as a compact parent chain. `Inventory.lock`
+stays its original `threading.RLock`; a tiny context manager marks only the wait
+and held spans around the real acquire/release, so recursion and error
+semantics are unchanged.
+
+A daemon watchdog logs one `WARN` `stall watchdog {json}` line per phase spell
+that has been continuously active for `STALL_PHASE_WATCH_SEC` (120 s), plus one
+`slow_phase` line for a step that finished after the bound, so a delay is still
+evident when the process resumes. Reports carry the numeric native thread id,
+up to three this-source function/line frames and safe `/proc/self` counters
+(RSS, peak RSS, one-letter process/thread state, available memory). No paths,
+arguments, tokens or locals are recorded. Broad whole-scan and whole-sync sweeps
+are tracing-only; a whole copy item is the watchable fallback. This is
+observation only: it changes no timing, lease, deadline or authority.

@@ -92,9 +92,19 @@ RANGE_RESUME_CLIENT_VERSION = "r2-copy-v8-range-resume"
 RECEIPT_RECOVERY_CLIENT_VERSION = "r2-copy-v8-receipt-recovery"
 DAY_ACCOUNTED_CLIENT_VERSION = "r2-copy-v8-day-accounted"
 SERVE_CHECK_CLIENT_VERSION = "r2-copy-v8-serve-check"
-DAY_ACCOUNTED_VERSIONS = frozenset((DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION))
+# The stall-trace release is the serve-check release whose client artifact adds
+# process-local step tracing (docs/NAS_R2_COPY.md). The wire protocol is exactly
+# serve-check's; every list, gate and equality that admitted serve-check admits
+# this exact label with identical behavior. Instrumentation only: no authority,
+# no timing, no worker setting.
+STALL_TRACE_CLIENT_VERSION = "r2-copy-v8-stall-trace"
+# The exact pair accepted wherever serve-check's accounting protocol is used.
+# Each set below names both labels literally: no label inherits another's
+# behaviour by a shared set, and a future release adds its own name.
+SERVE_CHECK_ACCOUNTED_VERSIONS = frozenset((SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION))
+DAY_ACCOUNTED_VERSIONS = frozenset((DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION))
 DAY_RECEIPT_RECOVERY_VERSIONS = DAY_ACCOUNTED_VERSIONS | {RECEIPT_RECOVERY_CLIENT_VERSION}
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION))
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION))
 NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
@@ -704,6 +714,455 @@ def client_log_upload_loop(cfg, runtime, inventory, stop_event):
             wait = CLIENT_LOG_UPLOAD_SEC
 
 
+# Process-local stall tracing. Each worker records which named local step it is
+# in; one watchdog thread names a phase stuck past the threshold. This is pure
+# diagnostics: it changes no timing, authority or work, reads no NAS path and
+# takes no inventory/runtime lock. Every tracker error is swallowed. The
+# threshold is observation only; the existing worker settings stay independent.
+STALL_PHASE_WATCH_SEC = 120
+STALL_PHASE_WATCHDOG_POLL_SEC = 15
+STALL_PHASE_COMPLETIONS_MAX = 16
+STALL_PHASE_FRAMES_MAX = 3
+STALL_PHASE_PARENTS_MAX = 4
+STALL_TRACE_MODULE = os.path.basename(__file__)
+# Frames of the tracker itself are never part of a reported stall.
+STALL_TRACE_SKIP = frozenset((
+    "phase_scope", "phase_begin", "phase_swap", "phase_end", "begin", "end",
+    "swap", "stuck", "claim", "drain_completed", "slow_entry", "chain",
+    "traced_inventory_lock", "__enter__", "__exit__", "acquire", "release",
+    "stall_watchdog_loop", "stall_trace_report", "stall_trace_frames",
+    "stall_trace_process_state",
+))
+
+
+class TraceLane(Enum):
+    COPY = "copy"
+    INVENTORY = "inventory"
+    HEARTBEAT = "heartbeat"
+
+
+class TraceStep(Enum):
+    COPY_ITEM = "copy_item"
+    COPY_GUARD_RESOURCES = "copy_guard_resources"
+    COPY_STORAGE_RESERVE = "copy_storage_reserve"
+    COPY_DISK_PRIORITY = "copy_disk_priority"
+    COPY_PARENT_OPEN = "copy_parent_open"
+    COPY_FILE_OPEN = "copy_file_open"
+    COPY_FILE_STAT = "copy_file_stat"
+    COPY_NAMESPACE = "copy_namespace"
+    COPY_GET_OPEN = "copy_get_open"
+    COPY_GET_FIRST_BYTE = "copy_get_first_byte"
+    COPY_GET_TRANSFER = "copy_get_transfer"
+    COPY_GET_HASH = "copy_get_hash"
+    COPY_WRITE = "copy_write"
+    COPY_HASH = "copy_hash"
+    COPY_RESUME_HASH = "copy_resume_hash"
+    COPY_REREAD_HASH = "copy_reread_hash"
+    COPY_PREFIX_FSYNC = "copy_prefix_fsync"
+    COPY_FSYNC = "copy_fsync"
+    COPY_DIRECTORY_FSYNC = "copy_directory_fsync"
+    COPY_PUBLISH = "copy_publish"
+    COPY_SIDECAR = "copy_sidecar"
+    COPY_INVENTORY_RECORD = "copy_inventory_record"
+    COPY_INVENTORY_COMMIT = "copy_inventory_commit"
+    COPY_LEASE = "copy_lease"
+    COPY_RESULT = "copy_result"
+    COPY_RESET = "copy_reset"
+    INVENTORY_LOCK_WAIT = "inventory_lock_wait"
+    INVENTORY_LOCK_HELD = "inventory_lock_held"
+    INVENTORY_COMMIT = "inventory_commit"
+    INVENTORY_UPLOAD = "inventory_upload"
+    INVENTORY_MOUNT_READ = "inventory_mount_read"
+    INVENTORY_DIGEST = "inventory_digest"
+    INVENTORY_SCAN = "inventory_scan"
+    INVENTORY_SYNC = "inventory_sync"
+    HEARTBEAT_PAYLOAD = "heartbeat_payload"
+    HEARTBEAT_INVENTORY = "heartbeat_inventory"
+    HEARTBEAT_QUARANTINE = "heartbeat_quarantine"
+    HEARTBEAT_COPY_STATUS = "heartbeat_copy_status"
+    HEARTBEAT_STORAGE = "heartbeat_storage"
+    HEARTBEAT_TRANSPORT = "heartbeat_transport"
+    HEARTBEAT_RESPONSE = "heartbeat_response"
+
+
+# A whole inventory scan or sync sweep is legitimately long and stays
+# tracing-only: a None step is never reported as stuck and never logged as a
+# completed slow phase. Every concrete nested step carries the tight bound; a
+# copy item is the watchable fallback now that nested steps pause its clock.
+STALL_PHASE_STEP_WATCH_SEC = {
+    TraceStep.INVENTORY_SCAN.value: None,
+    TraceStep.INVENTORY_SYNC.value: None,
+}
+
+
+class PhaseTracker:
+    """Bounded registry of each thread's current typed phase.
+
+    The per-thread stack is LIFO: a nested step (a lock or a disk wait) pauses
+    the broad step it runs inside, and its exit restores that parent with a
+    fresh continuous clock, so nested wall time never makes the parent look
+    stuck. A long parent span is recorded as a completed slow phase just before
+    a nested step begins, and a lock wait is recorded when it becomes held even
+    if the watchdog never polled. Frames are identified by a stable per-thread
+    scope token, never by a timestamp. The registry lock is only ever held for
+    dictionary work, never across I/O. At most one "stuck" report is claimed per
+    phase spell; restoring a parent starts a new spell, so a resumed parent can be
+    reported again, and completions are bounded.
+    """
+
+    def __init__(self, watch_sec=STALL_PHASE_WATCH_SEC):
+        self.lock = threading.Lock()
+        self.entries = {}
+        self.seq = 0
+        self.completed = collections.deque(maxlen=STALL_PHASE_COMPLETIONS_MAX)
+        self.watch_sec = watch_sec
+
+    @staticmethod
+    def now():
+        # A private monotonic clock: diagnostics never consume or disturb the
+        # clock values other code (and its tests) reads from time.monotonic.
+        return time.perf_counter()
+
+    def step_watch_sec(self, step, threshold=None):
+        """Per-step allowance; None means tracing-only for a broad step."""
+        if step in STALL_PHASE_STEP_WATCH_SEC:
+            return STALL_PHASE_STEP_WATCH_SEC[step]
+        return self.watch_sec if threshold is None else threshold
+
+    @staticmethod
+    def chain(frame):
+        """The compact typed parent chain (lane+step only, bounded)."""
+        return [{"lane": lane, "step": step} for lane, step in frame.get("parents", ())]
+
+    def slow_entry(self, entry, frame, elapsed, allowance):
+        return {"event": "slow_phase", "lane": frame["lane"], "step": frame["step"],
+                "elapsed_ms": int(elapsed * 1000), "threshold_ms": int(allowance * 1000),
+                "thread_id": entry["native"], "parent_phases": self.chain(frame)}
+
+    def begin(self, lane, step):
+        try:
+            ident = threading.get_ident()
+            native = threading.get_native_id()
+            now = self.now()
+            slow = None
+            with self.lock:
+                entry = self.entries.get(ident)
+                if entry is None or entry["native"] != native:
+                    # A recycled thread ident must never inherit a dead thread's
+                    # still-open stack; that would fabricate a stuck phase.
+                    entry = {"ident": ident, "native": native, "stack": []}
+                    self.entries[ident] = entry
+                stack = entry["stack"]
+                if stack:
+                    parent = stack[-1]
+                    elapsed = now - parent["since"]
+                    allowance = self.step_watch_sec(parent["step"])
+                    if allowance is not None and elapsed >= allowance:
+                        slow = self.slow_entry(entry, parent, elapsed, allowance)
+                    # The parent pauses here; its clock restarts when it is
+                    # restored, so nested wall time is never charged to it.
+                    parent["since"] = now
+                self.seq += 1
+                token = self.seq
+                parents = tuple((f["lane"], f["step"])
+                                for f in stack[-STALL_PHASE_PARENTS_MAX:])
+                stack.append({"token": token, "spell": token, "reported": False,
+                              "lane": lane.value, "step": step.value,
+                              "since": now, "parents": parents})
+            if slow is not None:
+                with self.lock:
+                    self.completed.append(slow)
+            return (ident, token)
+        except Exception:
+            return None
+
+    def swap(self, mark, lane, step):
+        """Replace the top phase (lock wait -> held), recording a long wait."""
+        if mark is None:
+            return None
+        try:
+            ident, token = mark
+            now = self.now()
+            slow = None
+            with self.lock:
+                entry = self.entries.get(ident)
+                if entry is None:
+                    return mark
+                stack = entry["stack"]
+                if not stack or stack[-1]["token"] != token:
+                    return mark
+                top = stack[-1]
+                elapsed = now - top["since"]
+                allowance = self.step_watch_sec(top["step"])
+                if allowance is not None and elapsed >= allowance:
+                    slow = self.slow_entry(entry, top, elapsed, allowance)
+                self.seq += 1
+                new_token = self.seq
+                stack[-1] = {"token": new_token, "spell": new_token, "reported": False,
+                             "lane": lane.value, "step": step.value,
+                             "since": now, "parents": top["parents"]}
+            if slow is not None:
+                with self.lock:
+                    self.completed.append(slow)
+            return (ident, new_token)
+        except Exception:
+            return mark
+
+    def end(self, mark):
+        if mark is None:
+            return
+        try:
+            ident, token = mark
+            now = self.now()
+            slow = None
+            with self.lock:
+                entry = self.entries.get(ident)
+                if entry is None:
+                    return
+                stack = entry["stack"]
+                if not stack or stack[-1]["token"] != token:
+                    return
+                frame = stack.pop()
+                if stack:
+                    # Restore the enclosing phase with a continuous clock. The
+                    # parent keeps its token for end(mark) but gets a new spell:
+                    # its resumed span is a distinct watchable span, so a stale
+                    # snapshot taken before the nested step cannot claim it.
+                    self.seq += 1
+                    stack[-1]["since"] = now
+                    stack[-1]["spell"] = self.seq
+                    stack[-1]["reported"] = False
+                else:
+                    del self.entries[ident]
+                elapsed = now - frame["since"]
+                allowance = self.step_watch_sec(frame["step"])
+                if allowance is not None and elapsed >= allowance:
+                    slow = self.slow_entry(entry, frame, elapsed, allowance)
+            if slow is not None:
+                with self.lock:
+                    self.completed.append(slow)
+        except Exception:
+            return
+
+    def stuck(self, now, threshold):
+        result = []
+        with self.lock:
+            for entry in self.entries.values():
+                stack = entry["stack"]
+                if not stack:
+                    continue
+                frame = stack[-1]
+                allowance = self.step_watch_sec(frame["step"], threshold)
+                if allowance is None:
+                    continue
+                elapsed = now - frame["since"]
+                if elapsed < allowance:
+                    continue
+                result.append({"ident": entry["ident"], "native": entry["native"],
+                               "lane": frame["lane"], "step": frame["step"],
+                               "token": frame["token"], "spell": frame["spell"],
+                               "parents": frame["parents"],
+                               "elapsed_ms": int(elapsed * 1000),
+                               "reported": frame["reported"],
+                               "threshold_ms": int(allowance * 1000)})
+        return result
+
+    def claim(self, ident, spell):
+        with self.lock:
+            entry = self.entries.get(ident)
+            if entry is None or not entry["stack"]:
+                return False
+            top = entry["stack"][-1]
+            if top["spell"] != spell or top["reported"]:
+                return False
+            top["reported"] = True
+            return True
+
+    def drain_completed(self):
+        with self.lock:
+            drained = list(self.completed)
+            self.completed.clear()
+        return drained
+
+
+TRACE = PhaseTracker()
+
+
+@contextmanager
+def phase_scope(lane, step, tracker=None):
+    """Enter one typed phase; always restore the enclosing phase on exit."""
+    tracker = TRACE if tracker is None else tracker
+    try:
+        mark = tracker.begin(lane, step)
+    except Exception:
+        mark = None
+    try:
+        yield
+    finally:
+        try:
+            tracker.end(mark)
+        except Exception:
+            pass
+
+
+def phase_begin(lane, step, tracker=None):
+    return (TRACE if tracker is None else tracker).begin(lane, step)
+
+
+def phase_swap(mark, lane, step, tracker=None):
+    return (TRACE if tracker is None else tracker).swap(mark, lane, step)
+
+
+def phase_end(mark, tracker=None):
+    (TRACE if tracker is None else tracker).end(mark)
+
+
+@contextmanager
+def traced_inventory_lock(inventory, lane=TraceLane.INVENTORY):
+    """The actual Inventory RLock, marked as wait then held.
+
+    Inventory.lock stays the original threading.RLock, so recursion, errors and
+    context semantics are exactly unchanged. The wait phase lasts until acquire
+    returns and the held phase until the same object is released; a reentrant
+    acquire is the RLock's own immediate recursion and only adds a nested frame.
+    """
+    tracker = TRACE
+    try:
+        mark = tracker.begin(lane, TraceStep.INVENTORY_LOCK_WAIT)
+    except Exception:
+        mark = None
+    try:
+        inventory.lock.acquire()
+    except BaseException:
+        try:
+            tracker.end(mark)
+        except Exception:
+            pass
+        raise
+    held = mark
+    try:
+        try:
+            held = tracker.swap(mark, lane, TraceStep.INVENTORY_LOCK_HELD)
+        except Exception:
+            held = mark
+        yield
+    finally:
+        try:
+            inventory.lock.release()
+        finally:
+            try:
+                tracker.end(held)
+            except Exception:
+                pass
+
+
+def stall_trace_frames(ident):
+    """Up to three this-source function symbols and line numbers, nothing else."""
+    frames = []
+    try:
+        frame = sys._current_frames().get(ident)
+    except Exception:
+        return frames
+    while frame is not None and len(frames) < STALL_PHASE_FRAMES_MAX:
+        try:
+            code = frame.f_code
+            if os.path.basename(code.co_filename) == STALL_TRACE_MODULE and code.co_name not in STALL_TRACE_SKIP:
+                frames.append({"function": re.sub(r"[^A-Za-z0-9_<>]", "", code.co_name)[:64],
+                               "line": int(frame.f_lineno)})
+        except Exception:
+            return frames
+        frame = frame.f_back
+    return frames
+
+
+def stall_trace_process_state(native_id):
+    """Safe /proc/self counters only: RSS/HWM/one-letter states, no args or paths."""
+    state = {}
+    if not os.path.isdir("/proc/self"):
+        return state
+    try:
+        text = _read_text("/proc/self/status", 8192) or ""
+        for line in text.splitlines():
+            name, _, value = line.partition(":")
+            parts = value.split()
+            if len(parts) != 2 or parts[1] != "kB" or not parts[0].isascii() or not parts[0].isdigit():
+                if name == "State" and parts and len(parts[0]) == 1 and parts[0].isalpha() and parts[0].isascii():
+                    state["process_state"] = parts[0]
+                continue
+            if name == "VmRSS":
+                state["rss_bytes"] = int(parts[0]) * 1024
+            elif name == "VmHWM":
+                state["peak_rss_bytes"] = int(parts[0]) * 1024
+        if isinstance(native_id, int) and native_id > 0:
+            task = _read_text("/proc/self/task/%d/stat" % native_id, 1024) or ""
+            tail = task.rpartition(")")[2].split()
+            if tail and len(tail[0]) == 1 and tail[0].isalpha() and tail[0].isascii():
+                state["thread_state"] = tail[0]
+        _, available = meminfo_bytes(_read_text("/proc/meminfo", PROC_DIAGNOSTIC_MAX_BYTES))
+        if available > 0:
+            state["mem_available_bytes"] = available
+    except Exception:
+        return state
+    return state
+
+
+def stall_trace_report(tracker=None, threshold=None, now=None):
+    """Bounded payloads for completed slow phases and newly stuck phases."""
+    tracker = TRACE if tracker is None else tracker
+    threshold = tracker.watch_sec if threshold is None else threshold
+    payloads = []
+    try:
+        now = tracker.now() if now is None else now
+        completed = tracker.drain_completed()
+        stuck = tracker.stuck(now, threshold)
+    except Exception:
+        return payloads
+    for item in completed:
+        payloads.append(item)
+    for item in stuck:
+        if item["reported"]:
+            continue
+        try:
+            if not tracker.claim(item["ident"], item["spell"]):
+                continue
+        except Exception:
+            continue
+        payload = {"event": "stuck_phase", "lane": item["lane"], "step": item["step"],
+                   "elapsed_ms": item["elapsed_ms"], "threshold_ms": item["threshold_ms"],
+                   "thread_id": item["native"],
+                   "parent_phases": [{"lane": lane, "step": step} for lane, step in item["parents"]],
+                   "frames": stall_trace_frames(item["ident"])}
+        process = stall_trace_process_state(item["native"])
+        if process:
+            payload["process"] = process
+        payloads.append(payload)
+    return payloads
+
+
+def stall_watchdog_loop(tracker=None, stop_event=None, interval=None, threshold=None):
+    """Daemon watchdog: one bounded typed line per newly stuck or slow phase."""
+    tracker = TRACE if tracker is None else tracker
+    interval = STALL_PHASE_WATCHDOG_POLL_SEC if interval is None else interval
+    last = tracker.now()
+    while not stop_event.wait(interval):
+        now = tracker.now()
+        delay = max(0, int((now - last - interval) * 1000))
+        last = now
+        try:
+            payloads = stall_trace_report(tracker, threshold, now)
+        except Exception:
+            continue
+        for payload in payloads:
+            try:
+                # The scheduling delay only describes a stuck report's lateness;
+                # a completed slow phase already carries its own elapsed time.
+                if payload.get("event") == "stuck_phase":
+                    payload["watchdog_delay_ms"] = delay
+                log("WARN", "stall watchdog " + json.dumps(payload, sort_keys=True, separators=(",", ":")))
+            except Exception:
+                continue
+
+
 def env_str(name, default):
     value = os.environ.get(name, "").strip()
     return value or default
@@ -984,7 +1443,8 @@ def post_inventory_scan_page(cfg, body, stop_event=None):
         if stop_event is not None and stop_event.is_set():
             return False
         try:
-            request_json(cfg, "POST", "/account/connections/inventory", body=body)
+            with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_UPLOAD):
+                request_json(cfg, "POST", "/account/connections/inventory", body=body)
             return True
         except urllib.error.HTTPError as exc:
             if stop_event is None or exc.code not in (408, 429, 500, 502, 503, 504):
@@ -1280,6 +1740,9 @@ class Inventory:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        # The original re-entrant lock: tracing marks wait/held around it via
+        # traced_inventory_lock, so this object's type and semantics never
+        # change. A heartbeat blocked here reports the wait.
         self.lock = threading.RLock()
         self.cleanup_claims = {}
         # Item id -> (partial identity, sha256 state) of prefixes this process kept.
@@ -1293,7 +1756,7 @@ class Inventory:
         # only takes it nonblocking at a main-loop delivery-idle boundary.
         self.activity_lock = threading.RLock()
         self.db = sqlite3.connect(str(cfg.inventory_file), timeout=30, check_same_thread=False)
-        with self.lock:
+        with traced_inventory_lock(self):
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA foreign_keys=ON")
@@ -1385,13 +1848,13 @@ class Inventory:
             cleanup_initialize(self)
 
     def close(self):
-        with self.lock:
+        with traced_inventory_lock(self):
             self.db.close()
 
     def _upsert(self, clip, state, verified_at, mtime_ns, generation="live", commit=True, scan_pass="", file_identity=(0, 0, 0), sidecar_evidence=("", 0, ""), pending=None, observation_cutoff=None):
         ctime_ns, inode, device = file_identity
         sidecar_path, sidecar_size, sidecar_sha = sidecar_evidence
-        with self.lock:
+        with traced_inventory_lock(self):
             updated_at = utc_now_precise()
             self._scan_write(pending,
                 """INSERT INTO files
@@ -1441,22 +1904,23 @@ class Inventory:
             pending.append((sql, params))
 
     def _commit_scan_batch(self, progress=None, pending=None):
-        with self.lock:
-            try:
-                for sql, params in pending or ():
-                    self.db.execute(sql, params)
-                if progress is not None:
-                    self.db.executemany(
-                        "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (("scan_rows_visited", str(progress[0])), ("scan_rows_skipped", str(progress[1])),
-                         ("scan_skip_reasons", json.dumps(progress[2], sort_keys=True, separators=(",", ":")))),
-                    )
-                self.db.commit()
-            except BaseException:
-                self.db.rollback()
-                raise
-            if pending is not None:
-                pending.clear()
+        with traced_inventory_lock(self):
+            with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_COMMIT):
+                try:
+                    for sql, params in pending or ():
+                        self.db.execute(sql, params)
+                    if progress is not None:
+                        self.db.executemany(
+                            "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (("scan_rows_visited", str(progress[0])), ("scan_rows_skipped", str(progress[1])),
+                             ("scan_skip_reasons", json.dumps(progress[2], sort_keys=True, separators=(",", ":")))),
+                        )
+                    self.db.commit()
+                except BaseException:
+                    self.db.rollback()
+                    raise
+                if pending is not None:
+                    pending.clear()
 
     def _publish_scan_batch(self, cfg, generation, started_at, progress, stop_event=None, pending=None):
         try:
@@ -1485,7 +1949,7 @@ class Inventory:
                 sidecar_evidence=(relative + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
 
     def _rows(self, where, params=(), limit=INVENTORY_SYNC_BATCH):
-        with self.lock:
+        with traced_inventory_lock(self):
             return self.db.execute(
                 """SELECT clip_id,recording_id,relative_path,size_bytes,sha256,state,
                           verified_at,file_mtime_ns,client_updated_at,file_ctime_ns,file_inode,file_device,
@@ -1512,7 +1976,7 @@ class Inventory:
         return reports
 
     def _mark_clean(self, rows):
-        with self.lock:
+        with traced_inventory_lock(self):
             self.db.executemany(
                 """UPDATE files SET dirty=0,scan_ack=CASE WHEN seen_generation GLOB 'scan-*'
                      THEN seen_generation||':'||client_updated_at ELSE '' END
@@ -1524,7 +1988,7 @@ class Inventory:
     def record_copy_proof(self, clip, info, payload):
         # Snapshot the actual live token in the same transaction as publication.
         # A later scan may retag it; the old live request cannot clear that G token.
-        with self.lock:
+        with traced_inventory_lock(self):
             self._upsert(clip, "present", utc_now_precise(), info.st_mtime_ns,
                          file_identity=(info.st_ctime_ns, info.st_ino, info.st_dev),
                          sidecar_evidence=(clip["relative_path"] + ".stoarama.json", len(payload), hashlib.sha256(payload).hexdigest()))
@@ -1568,7 +2032,7 @@ class Inventory:
         # Legacy ledgers can retain rows from roots that are outside the v2
         # dataset. Keep the evidence rows, but retire their dirty tokens so they
         # cannot poison every later upload before a scoped full scan starts.
-        with self.lock:
+        with traced_inventory_lock(self):
             excluded_dirty = self.db.execute(
                 """SELECT EXISTS(
                        SELECT 1 FROM files WHERE dirty=1 AND (
@@ -1616,7 +2080,7 @@ class Inventory:
         while last_path is not None:
             if stop_event is not None and stop_event.is_set():
                 return
-            with self.lock:
+            with traced_inventory_lock(self):
                 rows = self.db.execute(
                     f"""SELECT relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at,seen_generation
                        FROM unmatched_files
@@ -1638,7 +2102,7 @@ class Inventory:
                 "complete": False, "files": [], "unmatched_files": reports,
             }, stop_event):
                 return
-            with self.lock:
+            with traced_inventory_lock(self):
                 self.db.executemany(
                     """UPDATE unmatched_files SET dirty=0,scan_ack=CASE WHEN seen_generation GLOB 'scan-*'
                          THEN seen_generation||':'||client_updated_at ELSE '' END
@@ -1649,7 +2113,7 @@ class Inventory:
             after_path = rows[-1][0]
 
     def _meta_set(self, values):
-        with self.lock:
+        with traced_inventory_lock(self):
             self.db.executemany(
                 "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 list(values.items()),
@@ -1657,7 +2121,7 @@ class Inventory:
             self.db.commit()
 
     def _incomplete_scan(self):
-        with self.lock:
+        with traced_inventory_lock(self):
             values = dict(self.db.execute("SELECT key,value FROM meta").fetchall())
         generation = values.get("generation", "")
         started_at = values.get("scan_started_at", "")
@@ -1677,7 +2141,7 @@ class Inventory:
                           clip_start_us,clip_end_us,verified_at,client_updated_at
                    FROM files WHERE clip_id=?"""
         params = (int(clip["clip_id"]),)
-        with self.lock:
+        with traced_inventory_lock(self):
             row = self.db.execute(query, params).fetchone()
         if row is None or (observation_cutoff is not None and row[16] > observation_cutoff):
             return False
@@ -1717,7 +2181,7 @@ class Inventory:
                 and row[14] == optional_certification_timestamp_microseconds(clip.get("clip_end_at"), "clip_end_at")
             )
         if current:
-            with self.lock:
+            with traced_inventory_lock(self):
                 latest = self.db.execute(query, params).fetchone()
                 if latest != row:
                     return False
@@ -1759,7 +2223,7 @@ class Inventory:
         query = """SELECT size_bytes,state,file_mtime_ns,seen_generation,file_ctime_ns,file_inode,file_device,sha256,client_updated_at
                    FROM unmatched_files WHERE relative_path=?"""
         params = (relative_path,)
-        with self.lock:
+        with traced_inventory_lock(self):
             row = self.db.execute(query, params).fetchone()
         different_generation = row is not None and row[3] != generation
         if different_generation:
@@ -1774,7 +2238,7 @@ class Inventory:
             and row[6] != 0 and row[6] == stat.st_dev
         )
         if current:
-            with self.lock:
+            with traced_inventory_lock(self):
                 latest = self.db.execute(query, params).fetchone()
                 if latest != row:
                     return False
@@ -1789,7 +2253,7 @@ class Inventory:
 
     def _retire_unmatched_linked_path(self, relative_path, generation, scan_pass, pending=None, observation_cutoff=None):
         observed_at = utc_now_precise()
-        with self.lock:
+        with traced_inventory_lock(self):
             self._scan_write(pending,
                 """UPDATE unmatched_files SET state='missing',seen_generation=?,scan_pass=?,client_updated_at=?,dirty=1
                    WHERE relative_path=? AND state<>'missing' AND client_updated_at<=?""",
@@ -1797,7 +2261,7 @@ class Inventory:
             )
 
     def summary(self):
-        with self.lock:
+        with traced_inventory_lock(self):
             values = dict(self.db.execute("SELECT key,value FROM meta").fetchall())
         generation = values.get("generation", "")
         if not generation:
@@ -1832,9 +2296,13 @@ class Inventory:
         return summary
 
     def _digest_and_counts(self, generation):
+        with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_DIGEST):
+            return self._digest_and_counts_locked(generation)
+
+    def _digest_and_counts_locked(self, generation):
         digest = hashlib.sha256()
         clips = total_bytes = mismatches = unmatched = 0
-        with self.lock:
+        with traced_inventory_lock(self):
             rows = self.db.execute(
                 "SELECT clip_id,relative_path,size_bytes,sha256,state FROM files WHERE seen_generation=? AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*' AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*' ORDER BY clip_id", (generation,)
             )
@@ -1855,7 +2323,8 @@ class Inventory:
 
     def full_scan(self, cfg, stop_event):
         with self.activity_lock:
-            return self._full_scan_locked(cfg, stop_event)
+            with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_SCAN):
+                return self._full_scan_locked(cfg, stop_event)
 
     def _scan_directory_files(self, cfg, stop_event, generation, started_at, scan_pass,
                               paths, known_paths, progress, pending, require_visit, directory_fd, reuse_generation):
@@ -1978,7 +2447,7 @@ class Inventory:
                     continue
                 size_bytes, sha256, stat = sha256_file_throttled_stable(path, cfg.inventory_hash_mbps, stop_event, inventory_paced=True, directory_fd=directory_fd)
                 updated_at = utc_now_precise()
-                with self.lock:
+                with traced_inventory_lock(self):
                     self._scan_write(pending,
                         """INSERT INTO unmatched_files(relative_path,size_bytes,sha256,state,file_mtime_ns,file_ctime_ns,file_inode,file_device,seen_generation,scan_pass,client_updated_at,dirty)
                            VALUES(?,?,?,'present',?,?,?,?,?,?,?,1)
@@ -2024,7 +2493,7 @@ class Inventory:
         root_key = json.dumps(root[:2])
         resumed = self._incomplete_scan()
         pass_started_at = utc_now_precise()
-        with self.lock:
+        with traced_inventory_lock(self):
             values = dict(self.db.execute("SELECT key,value FROM meta"))
             root_changed = bool(values.get("scan_root_identity") and values["scan_root_identity"] != root_key)
             if resumed is None or root_changed:
@@ -2101,7 +2570,7 @@ class Inventory:
                 if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
                     return
                 require_root()
-                with self.lock:
+                with traced_inventory_lock(self):
                     row = self.db.execute(
                         "SELECT path,visit,fingerprint,live_revision,observed_revision FROM inventory_scan_dirs WHERE visit='' AND attempt<>? ORDER BY path LIMIT 1",
                         (attempt,),
@@ -2151,7 +2620,7 @@ class Inventory:
                         return
                     known_paths.checkpoint()
                     successful = progress[1] == before_skips
-                    with self.lock:
+                    with traced_inventory_lock(self):
                         for child in dirs:
                             self._scan_write(pending, """
                                 INSERT INTO inventory_scan_dirs(path) VALUES(?)
@@ -2191,13 +2660,13 @@ class Inventory:
             self.sync_dirty(cfg, generation, started_at, stop_event=stop_event)
             if stop_event.is_set():
                 return
-            with self.lock:
+            with traced_inventory_lock(self):
                 incomplete = self.db.execute("SELECT count(*) FROM inventory_scan_dirs WHERE visit='' OR checked=0").fetchone()[0]
             if incomplete or progress[1]:
                 raise RuntimeError("inventory scan incomplete: %d directory(s), %d skipped path(s)" % (incomplete, progress[1]))
             require_root()
             completed_at = utc_now_precise()
-            with self.lock:
+            with traced_inventory_lock(self):
                 try:
                     if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 LIMIT 1").fetchone():
                         raise InventoryProgressError("inventory scan incomplete: another directory was queued")
@@ -2228,7 +2697,7 @@ class Inventory:
                 return
             require_root()
             known_paths.checkpoint()
-            with self.lock:
+            with traced_inventory_lock(self):
                 # Do not certify or clear an incomplete structural queue.
                 # Later live receipts remain live, never scan-generation proof.
                 if self.db.execute("SELECT 1 FROM inventory_scan_dirs WHERE visit='' OR checked=0 LIMIT 1").fetchone():
@@ -2417,7 +2886,8 @@ def inventory_loop(cfg, inventory, stop_event):
             if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
                 return
             with inventory.activity_lock:
-                inventory.sync_dirty(cfg, stop_event=stop_event)
+                with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_SYNC):
+                    inventory.sync_dirty(cfg, stop_event=stop_event)
                 if stop_event.is_set():
                     return
                 inventory.full_scan(cfg, stop_event)
@@ -2775,13 +3245,16 @@ class Runtime:
         if joined_transfer is not None and payload["joined_protocol_version"] == JOINED_PROTOCOL_VERSION:
             payload["joined_transfer"] = joined_transfer
         if self.inventory is not None:
-            inventory = self.inventory.summary()
+            with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_INVENTORY):
+                inventory = self.inventory.summary()
             if inventory is not None:
                 payload["inventory"] = inventory
         cleanup, cleanup_error, cleanup_error_at = CLEANUP_STATUS.snapshot()
         if self.inventory is not None:
-            cleanup.update(cleanup_quarantine_status(self.inventory))
-            cleanup["r2_copy"] = r2_copy_status(self.inventory)
+            with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_QUARANTINE):
+                cleanup.update(cleanup_quarantine_status(self.inventory))
+            with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_COPY_STATUS):
+                cleanup["r2_copy"] = r2_copy_status(self.inventory)
         if self.joined_quarantine_status:
             cleanup["joined_quarantine"] = self.joined_quarantine_status
         if cleanup:
@@ -3086,7 +3559,7 @@ def cleanup_json_bytes(payload):
 
 
 def cleanup_journal(inventory, item_id=None, phase=None, body=None, owner=None, *, commit=True):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         try:
             if item_id is not None:
                 claim = inventory.cleanup_claims.get(item_id)
@@ -3133,20 +3606,20 @@ def cleanup_journal(inventory, item_id=None, phase=None, body=None, owner=None, 
 
 
 def cleanup_journal_contains(inventory, item_id):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         return inventory.db.execute("SELECT 1 FROM cleanup_receipts WHERE item_id=?", (item_id,)).fetchone() is not None
 
 
 def cleanup_blocked_items(inventory):
     # Release holds this same lock across the quarantine -> journal transaction.
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         rows = inventory.db.execute("SELECT item_id FROM cleanup_receipts UNION SELECT item_id FROM cleanup_quarantine").fetchall()
         inventory.db.commit()
         return {row[0] for row in rows} | set(inventory.cleanup_claims)
 
 
 def cleanup_reserve_item(inventory, item_id):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         if item_id in cleanup_blocked_items(inventory):
             CLEANUP_STATUS.add("skipped_blocked_items")
             log("WARN", "cleanup item=%d journal unresolved; left unprocessed" % item_id)
@@ -18229,7 +18702,7 @@ def cleanup_quarantine_tables(inventory):
 
 def cleanup_initialize(inventory):
     """Migrate once per startup; schema, initial totals and triggers are atomic."""
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         try:
             inventory.db.execute("BEGIN IMMEDIATE")
             inventory.db.execute("CREATE TABLE IF NOT EXISTS cleanup_receipts(item_id INTEGER PRIMARY KEY,phase TEXT NOT NULL,body TEXT NOT NULL)")
@@ -18253,7 +18726,7 @@ def cleanup_replay_failed(inventory, item_id, phase, encoded, exc):
         return False
     message = redact_diagnostics("%s: %s" % (type(exc).__name__, exc))[:500]
     now = time.time()
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         inventory.db.execute("INSERT INTO cleanup_replay_failures(item_id,failures,last_error,last_at,first_at) VALUES(?,1,?,?,?) ON CONFLICT(item_id) DO UPDATE SET failures=CASE WHEN first_at IS NULL THEN 1 ELSE failures+1 END,last_error=excluded.last_error,last_at=excluded.last_at,first_at=coalesce(first_at,excluded.first_at)",
                              (item_id, message, utc_now_precise(), now))
         failures, first_at = inventory.db.execute("SELECT failures,first_at FROM cleanup_replay_failures WHERE item_id=?", (item_id,)).fetchone()
@@ -18281,7 +18754,7 @@ def cleanup_release_quarantine(inventory, generation):
     """
     if type(generation) is not int or generation < 1:
         return
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         current = inventory.db.execute("SELECT value FROM cleanup_control WHERE key='release_generation'").fetchone()
         if current and current[0] >= generation:
             return
@@ -18302,7 +18775,7 @@ def cleanup_release_quarantine(inventory, generation):
 
 
 def cleanup_quarantine_status(inventory):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         count = inventory.db.execute("SELECT count(DISTINCT item_id) FROM cleanup_quarantine").fetchone()[0]
         ids = [r[0] for r in inventory.db.execute("SELECT DISTINCT item_id FROM cleanup_quarantine ORDER BY item_id LIMIT 100")]
         ack = inventory.db.execute("SELECT value FROM cleanup_control WHERE key='release_generation'").fetchone()
@@ -18312,7 +18785,7 @@ def cleanup_quarantine_status(inventory):
 
 
 def cleanup_quarantined_items(inventory):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         inventory.db.commit()
         return {row[0] for row in inventory.db.execute("SELECT DISTINCT item_id FROM cleanup_quarantine")}
 
@@ -18392,7 +18865,7 @@ def cleanup_replay_receipts(cfg, inventory, api=None, budget=None):
                 raise
             # Preserve rejected evidence, then unblock unrelated leases. A stale
             # observation/result must never be interpreted as a fresh permit.
-            with inventory.lock:
+            with traced_inventory_lock(inventory):
                 inventory.db.execute("INSERT INTO cleanup_rejected_receipts VALUES(?,?,?,?)", (item_id, phase, cleanup_json_bytes(body).decode(), utc_now_precise()))
                 cleanup_journal(inventory, item_id, owner=owner)
             log("WARN", "cleanup item=%d stale %s receipt archived; no destructive retry" % (item_id, phase))
@@ -18401,7 +18874,7 @@ def cleanup_replay_receipts(cfg, inventory, api=None, budget=None):
     def one(item_id, phase, encoded):
         # Own the exact snapshot until its replay finishes. A delayed replay
         # must never advance/archive/remove another worker's checkpoint.
-        with inventory.lock:
+        with traced_inventory_lock(inventory):
             current = inventory.db.execute("SELECT phase,body FROM cleanup_receipts WHERE item_id=?", (item_id,)).fetchone()
             quarantined = inventory.db.execute("SELECT 1 FROM cleanup_quarantine WHERE item_id=?", (item_id,)).fetchone()
             if item_id in inventory.cleanup_claims or current != (phase, encoded) or quarantined:
@@ -18411,7 +18884,7 @@ def cleanup_replay_receipts(cfg, inventory, api=None, budget=None):
         try:
             return replay_owned(item_id, phase, encoded, owner)
         finally:
-            with inventory.lock:
+            with traced_inventory_lock(inventory):
                 inventory.cleanup_claims.pop(item_id, None)
 
     def replay_owned(item_id, phase, encoded, owner):
@@ -18455,7 +18928,7 @@ def cleanup_replay_receipts(cfg, inventory, api=None, budget=None):
                 cleanup_validate_ack(item_id, "result", body, result)
         cleanup_journal(inventory, item_id, owner=owner)
 
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         entries = [row for row in cleanup_journal(inventory) if row[0] not in inventory.cleanup_claims]
     if budget is None:
         budget = CLEANUP_REPLAY_BUDGET_SEC
@@ -18466,7 +18939,7 @@ def cleanup_replay_receipts(cfg, inventory, api=None, budget=None):
     def guarded(item_id, phase, encoded):
         try:
             one(item_id, phase, encoded)
-            with inventory.lock:
+            with traced_inventory_lock(inventory):
                 inventory.db.execute("DELETE FROM cleanup_replay_failures WHERE item_id=?", (item_id,))
                 inventory.db.commit()
             with counts_lock:
@@ -18571,7 +19044,7 @@ def cleanup_execution_outcome(inventory, item_id, attempt, outcome):
 
 def cleanup_execution_outcomes(inventory, outcomes):
     # Diagnostics only. Authoritative per-file results are already durable.
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         try:
             inventory.db.executemany("INSERT INTO cleanup_execution_outcomes(item_id,attempt,at,body) VALUES(?,?,?,?)",
                 [(item_id, attempt, utc_now_precise(), cleanup_json_bytes(outcome).decode())
@@ -18664,7 +19137,7 @@ def cleanup_process_task(cfg, inventory, stop_event, task, api=None, lane=None):
     finally:
         if acquired:
             inventory.cleanup_execution_lock.release()
-        with inventory.lock:
+        with traced_inventory_lock(inventory):
             inventory.cleanup_claims.pop(task["item_id"], None)
 
 
@@ -19343,7 +19816,7 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
                             preflight.start()
                         cleanup_process_group(cfg, inventory, stop_event, group, lane=lane, owned=owned)
                     finally:
-                        with inventory.lock:
+                        with traced_inventory_lock(inventory):
                             for task, owner in owned:
                                 inventory.cleanup_claims.pop(task["item_id"], None)
                     leased += len(group)
@@ -19416,7 +19889,7 @@ def cleanup_batch_v2(cfg, inventory, stop_event, executor, api, verified_event=N
 
 def cleanup_journal_group(inventory, entries):
     """Commit owned checkpoints together; publish no in-memory CAS before durability."""
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         claims = dict(inventory.cleanup_claims)
         try:
             for task, owner, phase, body in entries:
@@ -19442,7 +19915,7 @@ def cleanup_group_response(response, tasks):
 def cleanup_own_group(inventory, tasks):
     """Journal every unused member atomically before any drain or proof."""
     owned = []
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         try:
             if (CLIENT_VERSION not in CLEANUP_GROUP_VERSIONS or not 1 <= len(tasks) <= cleanup_execution_group_size()
                     or len({t["item_id"] for t in tasks}) != len(tasks)
@@ -19825,7 +20298,7 @@ def cleanup_process_group(cfg, inventory, stop_event, tasks, lane=None, owned=No
                     log("INFO", "cleanup execution " + cleanup_json_bytes(outcome).decode())
             finally:
                 if release_owned:
-                    with inventory.lock:
+                    with traced_inventory_lock(inventory):
                         for task, owner in owned:
                             inventory.cleanup_claims.pop(task["item_id"], None)
 
@@ -20195,7 +20668,7 @@ def cleanup_day_receipt(descriptor, intent, outcome=None, refusal=""):
 
 
 def cleanup_day_journal(inventory, unit_id, phase=None, body=None):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         try:
             inventory.db.execute("CREATE TABLE IF NOT EXISTS cleanup_day_receipts(unit_id INTEGER PRIMARY KEY,phase TEXT NOT NULL,body TEXT NOT NULL)")
             if unit_id is None:
@@ -20903,12 +21376,14 @@ def inventory_yield_after_read(stop_event, started):
 
 def inventory_paced_read(stop_event, read, *args):
     started = time.monotonic()
-    result = read(*args)
+    with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_MOUNT_READ):
+        result = read(*args)
     inventory_yield_after_read(stop_event, started)
     return result
 
 
 def sha256_file_throttled(path, megabytes_per_sec, stop_event, *, inventory_paced=False, source_fd=None):
+    """Throttled inventory hash; the per-read descriptor phase is nested inside."""
     digest = hashlib.sha256()
     size = 0
     target_bytes_per_sec = megabytes_per_sec * 1024 * 1024
@@ -20919,7 +21394,8 @@ def sha256_file_throttled(path, megabytes_per_sec, stop_event, *, inventory_pace
             if not NAS_MEDIA_FENCE.wait_maintenance(stop_event):
                 raise InventoryScanStopped("inventory scan stopped")
             started = time.monotonic()
-            chunk = source.read(1024 * 1024)
+            with phase_scope(TraceLane.INVENTORY, TraceStep.INVENTORY_MOUNT_READ):
+                chunk = source.read(1024 * 1024)
             if not chunk:
                 break
             digest.update(chunk)
@@ -27452,7 +27928,8 @@ def heartbeat_request_json(cfg, payload, challenge=None):
     # Spend before sampling or sending: failures/retries never reuse a nonce.
     nonce = challenge.take() if challenge is not None else None
     age = HeartbeatStorageAge(heartbeat_monotonic())
-    storage = storage_status(cfg)
+    with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_STORAGE):
+        storage = storage_status(cfg)
     if storage.get("available") is not True:
         raise HeartbeatStorageUnavailable("heartbeat fresh storage read unavailable; skipped")
     if nonce is not None:
@@ -27461,16 +27938,18 @@ def heartbeat_request_json(cfg, payload, challenge=None):
     age.check()
     # This bounds wasted work, not buffered ingress delivery. Budget freshness
     # comes only from the server issuance time of the matched nonce.
-    status, _, raw = r2_copy_http(cfg.api_base + "/account/connections/heartbeat", "POST",
-        {"User-Agent": USER_AGENT, "Authorization": "Bearer " + cfg.api_key, "Content-Type": "application/json"},
-        body=data, limit=1024*1024, timeout=HEARTBEAT_TIMEOUT_SEC, guard=age, input_limit=2*1024*1024, socket_timeout=HEARTBEAT_TIMEOUT_SEC,
-        send_deadline=age.observed_at + STORAGE_TELEMETRY_MAX_AGE_SEC)
+    with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_TRANSPORT):
+        status, _, raw = r2_copy_http(cfg.api_base + "/account/connections/heartbeat", "POST",
+            {"User-Agent": USER_AGENT, "Authorization": "Bearer " + cfg.api_key, "Content-Type": "application/json"},
+            body=data, limit=1024*1024, timeout=HEARTBEAT_TIMEOUT_SEC, guard=age, input_limit=2*1024*1024, socket_timeout=HEARTBEAT_TIMEOUT_SEC,
+            send_deadline=age.observed_at + STORAGE_TELEMETRY_MAX_AGE_SEC)
     if status != 200:
         error = urllib.error.HTTPError("/account/connections/heartbeat", status, "heartbeat refused", {}, None)
         if error.fp is not None:
             error.close()
         raise error
-    result = json.loads(raw.decode("utf-8")) if raw else {}
+    with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_RESPONSE):
+        result = json.loads(raw.decode("utf-8")) if raw else {}
     if not isinstance(result, dict):
         raise RuntimeError("invalid heartbeat response")
     # Keep this private transport token out of generic response diagnostics.
@@ -27479,7 +27958,6 @@ def heartbeat_request_json(cfg, payload, challenge=None):
         challenge.receive(next_nonce)
     CLIENT_LOG_RING.add_secrets(diagnostic_secret_values(result, response=True))
     return result
-
 
 def send_heartbeat_payload(cfg, payload, challenge):
     try:
@@ -27493,7 +27971,8 @@ def send_heartbeat_payload(cfg, payload, challenge):
 
 
 def send_heartbeat(cfg, runtime, outage):
-    payload = runtime.heartbeat_payload(outage)
+    with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_PAYLOAD):
+        payload = runtime.heartbeat_payload(outage)
     challenge = runtime.storage_challenge
     try:
         return heartbeat_request_json(cfg, payload, challenge)
@@ -27517,20 +27996,22 @@ def heartbeat_loop(cfg, runtime, stop_event):
     while not stop_event.is_set():
         try:
             response = send_heartbeat(cfg, runtime, outage)
-            cfg.stitch_switches.apply(response)
-            cfg.listing_enabled.set() if response.get("listing_enabled") is True else cfg.listing_enabled.clear()
-            runtime.stitch_enabled = cfg.stitch_enabled or cfg.stitch_proof_enabled
-            runtime.apply_joined_protocol_response(response)
-            if runtime.inventory is not None:
-                cleanup_release_quarantine(runtime.inventory, response.get("cleanup_release_generation"))
-            runtime.heartbeat_succeeded = True
-            if outage:
-                outage["recovered_at"] = utc_now()
-                response = send_heartbeat(cfg, runtime, outage)
+            with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_RESPONSE):
                 cfg.stitch_switches.apply(response)
                 cfg.listing_enabled.set() if response.get("listing_enabled") is True else cfg.listing_enabled.clear()
                 runtime.stitch_enabled = cfg.stitch_enabled or cfg.stitch_proof_enabled
                 runtime.apply_joined_protocol_response(response)
+                if runtime.inventory is not None:
+                    cleanup_release_quarantine(runtime.inventory, response.get("cleanup_release_generation"))
+                runtime.heartbeat_succeeded = True
+            if outage:
+                outage["recovered_at"] = utc_now()
+                response = send_heartbeat(cfg, runtime, outage)
+                with phase_scope(TraceLane.HEARTBEAT, TraceStep.HEARTBEAT_RESPONSE):
+                    cfg.stitch_switches.apply(response)
+                    cfg.listing_enabled.set() if response.get("listing_enabled") is True else cfg.listing_enabled.clear()
+                    runtime.stitch_enabled = cfg.stitch_enabled or cfg.stitch_proof_enabled
+                    runtime.apply_joined_protocol_response(response)
                 outage = None
                 try:
                     cfg.outage_file.unlink()
@@ -49975,7 +50456,7 @@ def stitch_run(args, deadline, stop, stdout=None):
 
 
 def stitch_journal(inventory, task_id, sha, result=None, registered=False):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         inventory.db.execute("CREATE TABLE IF NOT EXISTS stitch_jobs(task_id INTEGER PRIMARY KEY,plan_sha TEXT NOT NULL,result TEXT,registered INTEGER NOT NULL DEFAULT 0)")
         old = inventory.db.execute("SELECT plan_sha,result FROM stitch_jobs WHERE task_id=?", (task_id,)).fetchone()
         if old and old[0] != sha:
@@ -50066,7 +50547,7 @@ def stitch_frozen(inventory, previous, clip, stop):
             database.close()
         stitch_check(stop)
     else:
-        with inventory.lock:
+        with traced_inventory_lock(inventory):
             row = inventory.db.execute(query, params).fetchone()
     return json.loads(row[0]) if row else None
 
@@ -53173,7 +53654,7 @@ def stitch_once(cfg, inventory, stop_event):
     # Registration reconciliation needs no growing media allocation. A crash
     # after server commit but before local receipt must complete this gate.
     stitch_journal(inventory, 0, "")
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         pending = inventory.db.execute("SELECT task_id,result FROM stitch_jobs WHERE registered=0 AND result IS NOT NULL ORDER BY task_id LIMIT 1").fetchone()
     if pending:
         try:
@@ -55029,7 +55510,7 @@ def delivery_serve_loop(cfg, stop_event):
                     body = fetch_delivery_map(cfg)
                     generation, serve.state.files, report, results = delivery_map_checked(cfg.output_dir, body)
                     mapped_at = time.monotonic()
-                    if (CLIENT_VERSION == SERVE_CHECK_CLIENT_VERSION and "map_sha256" in body
+                    if (CLIENT_VERSION in SERVE_CHECK_ACCOUNTED_VERSIONS and "map_sha256" in body
                             and "observed_at" in body):
                         pending_report = dict(generation=generation, map_sha256=body["map_sha256"],
                                               observed_at=body["observed_at"], client_version=CLIENT_VERSION,
@@ -55100,6 +55581,9 @@ def run(cfg):
     signal.signal(signal.SIGINT, stop)
     heartbeat = threading.Thread(target=heartbeat_loop, args=(cfg, runtime, stop_event), daemon=True)
     heartbeat.start()
+    # Diagnostic only: shares stop_event, never touches NAS paths or locks.
+    threading.Thread(target=stall_watchdog_loop, args=(TRACE, stop_event), daemon=True,
+                     name="nas-stall-watchdog").start()
     threading.Thread(target=client_log_upload_loop, args=(cfg, runtime, inventory, stop_event), daemon=True).start()
     storage_probe = threading.Thread(target=storage_probe_loop, args=(cfg, runtime, stop_event), daemon=True)
     storage_probe.start()
@@ -55856,7 +56340,7 @@ R2_COPY_TELEMETRY = R2CopyTelemetry()
 
 
 def r2_copy_status(inventory):
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         mismatches = inventory.db.execute("SELECT count(*) FROM r2_copy_blocks WHERE reason IN ('checksum_mismatch','final_conflict')").fetchone()[0]
     with R2_COPY_TELEMETRY.lock:
         return dict(holds_by_reason=dict(R2_COPY_TELEMETRY.holds), mismatch_latched=mismatches,
@@ -55869,7 +56353,7 @@ def r2_copy_status(inventory):
 def r2_copy_report_block(inventory, control, task, reason):
     # Persist before the network. A timeout or restart cannot erase evidence;
     # every subsequent lease of this item reports the latch instead of copying.
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         inserted = inventory.db.execute("INSERT OR IGNORE INTO r2_copy_blocks VALUES(?,?,?)", (task["id"], task["token"], reason.value)).rowcount
         inventory.db.commit()
     if inserted:
@@ -56298,6 +56782,12 @@ class R2CopyControl:
                  sent, first - sent if first >= 0 and sent >= 0 else -1, elapsed, status))
 
 
+def phase_timed(timings, stage, lane, step, fn, *args, **kwargs):
+    """cleanup_timed with the same stage name, plus one typed tracing phase."""
+    with phase_scope(lane, step):
+        return cleanup_timed(timings, stage, fn, *args, **kwargs)
+
+
 def r2_copy_resources(cfg, runtime, needed=R2_COPY_RANGE, *, subtract_reservations=True):
     if not os.path.ismount(str(cfg.output_dir)):
         raise R2CopyHold("NAS output root is not mounted")
@@ -56357,24 +56847,26 @@ class R2CopyGuard:
         # Download transport may continue, but disk work gives the entire cleanup bulk
         # permit/durability interval first use of the NAS.
         # An already-started chunk/fsync is bounded work, never a held fence.
-        while True:
-            self.check()
-            with NAS_COPY_PATHS.condition:
-                if not NAS_COPY_PATHS.priority:
-                    return
-            self.stop.wait(.05)
+        with phase_scope(TraceLane.COPY, TraceStep.COPY_DISK_PRIORITY):
+            while True:
+                self.check()
+                with NAS_COPY_PATHS.condition:
+                    if not NAS_COPY_PATHS.priority:
+                        return
+                self.stop.wait(.05)
 
 
 def r2_copy_namespace(parent, guard, mutate):
-    guard.disk()
-    info = os.fstat(parent)
-    # Cleanup registers before taking its first namespace snapshot and stays
-    # registered through unlink/durability. Never add/remove a name meanwhile.
-    # No network, hashing or fsync runs with this short registry lock held.
-    with CLEANUP_DIRECTORIES.lock:
-        if (info.st_dev, info.st_ino) in CLEANUP_DIRECTORIES.dirs:
-            raise R2CopyHold("copy namespace yields to cleanup")
-        return mutate()
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_NAMESPACE):
+        guard.disk()
+        info = os.fstat(parent)
+        # Cleanup registers before taking its first namespace snapshot and stays
+        # registered through unlink/durability. Never add/remove a name meanwhile.
+        # No network, hashing or fsync runs with this short registry lock held.
+        with CLEANUP_DIRECTORIES.lock:
+            if (info.st_dev, info.st_ino) in CLEANUP_DIRECTORIES.dirs:
+                raise R2CopyHold("copy namespace yields to cleanup")
+            return mutate()
 
 
 def r2_copy_remove_private(parent, private, final, guard, *, sync_parent=True):
@@ -56469,31 +56961,33 @@ def valid_r2_copy_task(task):
 
 def r2_copy_parent(cfg, relative, guard, create=True):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(str(cfg.output_dir), flags)
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_PARENT_OPEN):
+        fd = os.open(str(cfg.output_dir), flags)
     try:
         root_device = os.fstat(fd).st_dev
         for part in relative.split("/")[:-1]:
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise R2CopyBlocked(R2CopyBlockReason.VERIFY_MISSING)
-                def mkdir():
-                    try:
-                        os.mkdir(part, 0o755, dir_fd=fd)
-                    except FileExistsError:
-                        pass  # Another copy created this same directory.
-                r2_copy_namespace(fd, guard, mkdir)
-                guard.disk()
-                os.fsync(fd)
-                child = os.open(part, flags, dir_fd=fd)
-            except OSError as exc:
-                if exc.errno in (errno.ENOTDIR, errno.ELOOP):
-                    raise R2CopyBlocked(R2CopyBlockReason.PATH) from None
-                raise
-            if os.fstat(child).st_dev != root_device:
-                os.close(child)
-                raise R2CopyBlocked(R2CopyBlockReason.PATH)
+            with phase_scope(TraceLane.COPY, TraceStep.COPY_PARENT_OPEN):
+                try:
+                    child = os.open(part, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise R2CopyBlocked(R2CopyBlockReason.VERIFY_MISSING)
+                    def mkdir():
+                        try:
+                            os.mkdir(part, 0o755, dir_fd=fd)
+                        except FileExistsError:
+                            pass  # Another copy created this same directory.
+                    r2_copy_namespace(fd, guard, mkdir)
+                    guard.disk()
+                    os.fsync(fd)
+                    child = os.open(part, flags, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                        raise R2CopyBlocked(R2CopyBlockReason.PATH) from None
+                    raise
+                if os.fstat(child).st_dev != root_device:
+                    os.close(child)
+                    raise R2CopyBlocked(R2CopyBlockReason.PATH)
             os.close(fd)
             fd = child
         return fd
@@ -56608,7 +57102,7 @@ def r2_copy_sidecar(parent, name, clip, guard, *, sync_parent=True):
 def execute_r2_copy(cfg, runtime, inventory, stop, task, control):
     task = valid_r2_copy_task(task)
     with CLIENT_LOG_RING.scoped_secrets([task["token"]]):
-        with inventory.lock:
+        with traced_inventory_lock(inventory):
             latch = inventory.db.execute("SELECT reason FROM r2_copy_blocks WHERE item_id=?", (task["id"],)).fetchone()
         if latch:
             r2_copy_report_block(inventory, control, task, R2CopyBlockReason(latch[0]))
@@ -56651,7 +57145,8 @@ def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
                 opened = os.fstat(fd)
                 if not stat_module.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > item["size_bytes"]:
                     raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
-                offset, digest, _ = r2_copy_hash(fd, guard)
+                with phase_scope(TraceLane.COPY, TraceStep.COPY_HASH):
+                    offset, digest, _ = r2_copy_hash(fd, guard)
                 while offset < item["size_bytes"]:
                     length = min(R2_COPY_RANGE, item["size_bytes"] - offset)
                     # Coordinate with all existing downloads, then enforce
@@ -56692,7 +57187,8 @@ def _execute_r2_copy(cfg, runtime, inventory, stop, task, control):
         try:
             if not verify_only:
                 r2_copy_remove_private(parent, partial, name, guard)
-            size, digest, info = r2_copy_hash(final_fd, guard)
+            with phase_scope(TraceLane.COPY, TraceStep.COPY_HASH):
+                size, digest, info = r2_copy_hash(final_fd, guard)
             if size != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
                 raise R2CopyBlocked(R2CopyBlockReason.FINAL)
             stitch_output = item["kind"] == "stitch_output"
@@ -56818,17 +57314,19 @@ class R2FastCopyGuard(R2CopyGuard):
         if now - self.checked >= 2:
             # The object already owns its reservation. Check actual disk and
             # memory headroom without charging its unwritten bytes again.
-            r2_copy_resources(self.cfg, self.runtime, subtract_reservations=False)
+            with phase_scope(TraceLane.COPY, TraceStep.COPY_GUARD_RESOURCES):
+                r2_copy_resources(self.cfg, self.runtime, subtract_reservations=False)
             self.checked = now
 
     def cleanup_first(self):
         """Cleanup's disk priority without copy admission: saving a prefix after a hold."""
-        while True:
-            with NAS_COPY_PATHS.condition:
-                if not NAS_COPY_PATHS.priority:
-                    return
-            if self.stop.wait(.05):
-                raise R2CopyHold("copy stopped")
+        with phase_scope(TraceLane.COPY, TraceStep.COPY_DISK_PRIORITY):
+            while True:
+                with NAS_COPY_PATHS.condition:
+                    if not NAS_COPY_PATHS.priority:
+                        return
+                if self.stop.wait(.05):
+                    raise R2CopyHold("copy stopped")
 
 
 class R2FastCopyNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -56837,7 +57335,7 @@ class R2FastCopyNoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def r2_fast_copy_recovery_prefix(item, task):
-    if (CLIENT_VERSION != SERVE_CHECK_CLIENT_VERSION or item["kind"] != "served"
+    if (CLIENT_VERSION not in SERVE_CHECK_ACCOUNTED_VERSIONS or item["kind"] != "served"
             or type(task["id"]) is not int or task["id"] <= 0
             or r2_copy_work_mode(task) is not R2CopyWorkMode.COPY):
         raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
@@ -56856,50 +57354,55 @@ def r2_fast_copy_partial_name(item, task=None):
 
 def r2_fast_copy_recovery_latch(inventory, task):
     """Archive exactly the old partial-conflict latch once; later latches stay terminal."""
-    with inventory.lock:
-        row = inventory.db.execute("SELECT token,reason FROM r2_copy_blocks WHERE item_id=?", (task["id"],)).fetchone()
-        if task.get("partial_recovery") is not True:
-            return row[1] if row else None
-        r2_fast_copy_recovery_prefix(task["item"], task)  # validate typed recovery first
-        recovered = inventory.db.execute("SELECT 1 FROM r2_copy_partial_recovered WHERE item_id=?", (task["id"],)).fetchone()
-        if recovered is not None:
-            return row[1] if row else None
-        if row is not None and row[1] != R2CopyBlockReason.PARTIAL.value:
-            return row[1]
-        with inventory.db:
-            inventory.db.execute("INSERT INTO r2_copy_partial_recovered VALUES(?,?,?)",
-                                 (task["id"], hashlib.sha256(row[0].encode()).hexdigest() if row else "", row[1] if row else ""))
-            if row is not None:
-                inventory.db.execute("DELETE FROM r2_copy_blocks WHERE item_id=?", (task["id"],))
-        return None
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_INVENTORY_RECORD):
+        with traced_inventory_lock(inventory):
+            row = inventory.db.execute("SELECT token,reason FROM r2_copy_blocks WHERE item_id=?", (task["id"],)).fetchone()
+            if task.get("partial_recovery") is not True:
+                return row[1] if row else None
+            r2_fast_copy_recovery_prefix(task["item"], task)  # validate typed recovery first
+            recovered = inventory.db.execute("SELECT 1 FROM r2_copy_partial_recovered WHERE item_id=?", (task["id"],)).fetchone()
+            if recovered is not None:
+                return row[1] if row else None
+            if row is not None and row[1] != R2CopyBlockReason.PARTIAL.value:
+                return row[1]
+            with inventory.db:
+                inventory.db.execute("INSERT INTO r2_copy_partial_recovered VALUES(?,?,?)",
+                                     (task["id"], hashlib.sha256(row[0].encode()).hexdigest() if row else "", row[1] if row else ""))
+                if row is not None:
+                    inventory.db.execute("DELETE FROM r2_copy_blocks WHERE item_id=?", (task["id"],))
+            return None
 
 
 def r2_fast_copy_row(inventory, item_id):
-    with inventory.lock:
-        return inventory.db.execute("SELECT object_key,etag,sha256,size_bytes,partial_bytes,partial_sha256,partial_identity,"
-                                    "relative_path,partial_name FROM r2_fast_copy_resume WHERE item_id=?", (item_id,)).fetchone()
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_INVENTORY_RECORD):
+        with traced_inventory_lock(inventory):
+            return inventory.db.execute("SELECT object_key,etag,sha256,size_bytes,partial_bytes,partial_sha256,partial_identity,"
+                                        "relative_path,partial_name FROM r2_fast_copy_resume WHERE item_id=?", (item_id,)).fetchone()
 
 
 def r2_fast_copy_forget(inventory, item_id):
     """Forget the item's kept prefix and its digest state; no write when there is none."""
-    with inventory.lock:
-        inventory.fast_copy_digests.pop(item_id, None)
-        if inventory.db.execute("SELECT 1 FROM r2_fast_copy_resume WHERE item_id=?", (item_id,)).fetchone() is not None:
-            inventory.db.execute("DELETE FROM r2_fast_copy_resume WHERE item_id=?", (item_id,))
-            inventory.db.commit()
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_INVENTORY_RECORD):
+        with traced_inventory_lock(inventory):
+            inventory.fast_copy_digests.pop(item_id, None)
+            if inventory.db.execute("SELECT 1 FROM r2_fast_copy_resume WHERE item_id=?", (item_id,)).fetchone() is not None:
+                inventory.db.execute("DELETE FROM r2_fast_copy_resume WHERE item_id=?", (item_id,))
+                inventory.db.commit()
 
 
 def r2_fast_copy_reset(inventory, task, fd, guard):
     """Forget an owned descriptor only after its empty state is durable."""
-    guard.cleanup_first()
-    os.ftruncate(fd, 0)
-    guard.cleanup_first()
-    os.fsync(fd)
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_RESET):
+        guard.cleanup_first()
+        os.ftruncate(fd, 0)
+        guard.cleanup_first()
+        os.fsync(fd)
     if task.get("partial_recovery") is True:
         # Preserve the durable inode claim even at zero bytes: normal retry
         # opens this exact owned private file rather than consuming recovery.
-        with inventory.lock:
-            r2_fast_copy_bind(inventory, task, cleanup_identity(os.fstat(fd)), 0, hashlib.sha256())
+        with phase_scope(TraceLane.COPY, TraceStep.COPY_INVENTORY_RECORD):
+            with traced_inventory_lock(inventory):
+                r2_fast_copy_bind(inventory, task, cleanup_identity(os.fstat(fd)), 0, hashlib.sha256())
     else:
         r2_fast_copy_forget(inventory, task["id"])
 
@@ -56925,24 +57428,26 @@ def r2_fast_copy_keep(inventory, task, fd, offset, digest, guard):
     disk priority, trim any unhashed tail of a failed write, yield again, fsync,
     then bind the row to that file's identity and digest. Returns whether kept."""
     guard.cleanup_first()
-    os.ftruncate(fd, offset)
-    guard.cleanup_first()
-    os.fsync(fd)
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_PREFIX_FSYNC):
+        os.ftruncate(fd, offset)
+        guard.cleanup_first()
+        os.fsync(fd)
     return r2_fast_copy_record_durable(inventory, task, cleanup_identity(os.fstat(fd)), offset, digest)
 
 
 def r2_fast_copy_record_durable(inventory, task, identity, offset, digest):
     """Bind an already-fsynced exact prefix without another media write."""
-    with inventory.lock:
-        retained = inventory.db.execute("SELECT coalesce(sum(partial_bytes),0) FROM r2_fast_copy_resume WHERE item_id!=?",
-                                        (task["id"],)).fetchone()[0]
-        if retained + offset > R2_FAST_COPY_RESUME_MAX_BYTES:
-            # No resumable prefix, but this still owns the file. The caller
-            # must not forget that claim before an actual reset or publish.
-            r2_fast_copy_bind(inventory, task, identity, 0, hashlib.sha256())
-            return False
-        r2_fast_copy_bind(inventory, task, identity, offset, digest)
-    return True
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_INVENTORY_RECORD):
+        with traced_inventory_lock(inventory):
+            retained = inventory.db.execute("SELECT coalesce(sum(partial_bytes),0) FROM r2_fast_copy_resume WHERE item_id!=?",
+                                            (task["id"],)).fetchone()[0]
+            if retained + offset > R2_FAST_COPY_RESUME_MAX_BYTES:
+                # No resumable prefix, but this still owns the file. The caller
+                # must not forget that claim before an actual reset or publish.
+                r2_fast_copy_bind(inventory, task, identity, 0, hashlib.sha256())
+                return False
+            r2_fast_copy_bind(inventory, task, identity, offset, digest)
+        return True
 
 
 def r2_fast_copy_saved_identity(raw):
@@ -56979,7 +57484,7 @@ def r2_fast_copy_discard(parent, partial, identity, guard):
 def r2_fast_copy_expire(cfg, runtime, inventory, stop):
     """Forget rows older than R2_FAST_COPY_RESUME_DAYS, discarding each partial
     that is still exactly ours. A busy path waits for the next lease."""
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         rows = inventory.db.execute("SELECT item_id,relative_path,partial_name,partial_identity FROM r2_fast_copy_resume "
                                     "WHERE kept_at<?", (time.time() - R2_FAST_COPY_RESUME_DAYS * 86400,)).fetchall()
     guard = R2FastCopyGuard(cfg, runtime, stop, math.inf, threading.Event())
@@ -56999,7 +57504,7 @@ def r2_fast_copy_expire(cfg, runtime, inventory, stop):
                         # Same owned inode, but no exact resumable prefix.
                         # Preserve the claim for a later safe reset; its stale
                         # byte count must not occupy the shared prefix budget.
-                        with inventory.lock:
+                        with traced_inventory_lock(inventory):
                             inventory.fast_copy_digests.pop(item_id, None)
                             changed = inventory.db.execute(
                                 "UPDATE r2_fast_copy_resume SET partial_bytes=0,partial_sha256=? WHERE item_id=? AND partial_bytes<>0",
@@ -57041,7 +57546,7 @@ def r2_fast_copy_resume_point(inventory, task, fd, guard):
         raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
     if (owns and row[:4] == (item["object_key"], normalized_etag(task["etag"]), item["sha256"], item["size_bytes"])
             and saved == identity and 0 < row[4] == identity[0] <= item["size_bytes"]):
-        with inventory.lock:
+        with traced_inventory_lock(inventory):
             cached = inventory.fast_copy_digests.get(task["id"])
         if cached is not None and cached[0] == identity:
             digest = cached[1].copy()
@@ -57054,7 +57559,7 @@ def r2_fast_copy_resume_point(inventory, task, fd, guard):
     digest = hashlib.sha256()
     # Keep any old claim until the reset succeeds, then durably claim the
     # empty file for the new lease before writing the first block.
-    with inventory.lock:
+    with traced_inventory_lock(inventory):
         r2_fast_copy_bind(inventory, task, cleanup_identity(os.fstat(fd)), 0, digest)
     return 0, digest
 
@@ -57101,7 +57606,11 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
             # Open exactly once. The coordinator returns failures by lease token
             # so the next attempt always receives a fresh signed capability.
             opener = urllib.request.build_opener(R2FastCopyNoRedirect())
-            with opener.open(request, timeout=10) as response:
+            with phase_scope(TraceLane.COPY, TraceStep.COPY_GET_OPEN):
+                opened = opener.open(request, timeout=10)
+            # Same context-manager semantics as the original with-statement: the
+            # response's own __enter__ result is what the block uses.
+            with opened as response:
                 if resumed:
                     if (response.status != 206 or r2_fast_copy_etag(response.headers) != etag
                             or response.headers.get("Content-Range") != "bytes %d-%d/%d" % (offset, size - 1, size)
@@ -57123,7 +57632,9 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
                         # A cut with no durable prefix is not progress; finish
                         # this GET instead of repeatedly restarting it.
                         cut_unavailable = True
-                    block = response.read1(R2_COPY_RANGE)
+                    step = TraceStep.COPY_GET_FIRST_BYTE if first_byte is None else TraceStep.COPY_GET_TRANSFER
+                    with phase_scope(TraceLane.COPY, step):
+                        block = response.read1(R2_COPY_RANGE)
                     if first_byte is None:
                         first_byte = time.monotonic()
                     if not block:
@@ -57131,12 +57642,14 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
                     if offset + len(block) > size:
                         raise wrong_bytes
                     guard.disk()
-                    remaining, at = memoryview(block), offset
-                    while remaining:
-                        count = os.pwrite(fd, remaining, at)
-                        remaining, at = remaining[count:], at + count
+                    with phase_scope(TraceLane.COPY, TraceStep.COPY_WRITE):
+                        remaining, at = memoryview(block), offset
+                        while remaining:
+                            count = os.pwrite(fd, remaining, at)
+                            remaining, at = remaining[count:], at + count
                     hash_started = time.monotonic()
-                    digest.update(block)
+                    with phase_scope(TraceLane.COPY, TraceStep.COPY_GET_HASH):
+                        digest.update(block)
                     hash_sec += time.monotonic() - hash_started
                     # Only written and hashed bytes count as the kept prefix.
                     offset += len(block)
@@ -57177,6 +57690,11 @@ def r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest):
 
 
 def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, reread):
+    with phase_scope(TraceLane.COPY, TraceStep.COPY_ITEM):
+        return r2_fast_copy_item(cfg, runtime, inventory, stop, cut, deadline, task, reread)
+
+
+def r2_fast_copy_item(cfg, runtime, inventory, stop, cut, deadline, task, reread):
     item = task["item"]
     verify_only = r2_copy_work_mode(task) is R2CopyWorkMode.VERIFY_EXISTING
     guard = R2FastCopyGuard(cfg, runtime, stop, deadline, cut)
@@ -57202,7 +57720,8 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
             committed = 0
             from_partial = False
             try:
-                fd = os.open(name, os.O_RDONLY | flags, dir_fd=parent)
+                with phase_scope(TraceLane.COPY, TraceStep.COPY_FILE_OPEN):
+                    fd = os.open(name, os.O_RDONLY | flags, dir_fd=parent)
             except FileNotFoundError:
                 if verify_only:
                     raise R2CopyBlocked(R2CopyBlockReason.VERIFY_MISSING)
@@ -57223,16 +57742,20 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                     fd = r2_copy_namespace(parent, guard, lambda: os.open(
                         partial, os.O_RDWR | os.O_CREAT | flags, 0o644, dir_fd=parent))
                 resources.callback(os.close, fd)
-                opened = os.fstat(fd)
+                with phase_scope(TraceLane.COPY, TraceStep.COPY_FILE_STAT):
+                    opened = os.fstat(fd)
                 if not stat_module.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > item["size_bytes"]:
                     raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
-                offset, digest = cleanup_timed(timings, "resume_hash_ms", r2_fast_copy_resume_point, inventory, task, fd, guard)
+                offset, digest = phase_timed(timings, "resume_hash_ms", TraceLane.COPY,
+                                             TraceStep.COPY_RESUME_HASH,
+                                             r2_fast_copy_resume_point, inventory, task, fd, guard)
                 needed = item["size_bytes"] - offset
-                with copy_storage_locked(cfg, runtime) as storage:
-                    if (not storage.get("available") or int(storage["free_bytes"]) - runtime.capacity_reserved_bytes
-                            < R2_COPY_FLOOR + needed + R2_COPY_SPACE_GUARD):
-                        raise R2CopyHold("copy free-space reserve")
-                    runtime.capacity_reserved_bytes += needed
+                with phase_scope(TraceLane.COPY, TraceStep.COPY_STORAGE_RESERVE):
+                    with copy_storage_locked(cfg, runtime) as storage:
+                        if (not storage.get("available") or int(storage["free_bytes"]) - runtime.capacity_reserved_bytes
+                                < R2_COPY_FLOOR + needed + R2_COPY_SPACE_GUARD):
+                            raise R2CopyHold("copy free-space reserve")
+                        runtime.capacity_reserved_bytes += needed
                 resources.callback(runtime.release_storage_reservation, needed)
                 if offset < item["size_bytes"]:
                     info = r2_fast_copy_stream(inventory, task, fd, guard, timings, offset, digest)
@@ -57242,13 +57765,15 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                     if offset < item["size_bytes"]:
                         # An interrupted read-back verifies locally next lease.
                         r2_fast_copy_keep(inventory, task, fd, item["size_bytes"], digest, guard)
-                    size, digest, info = cleanup_timed(timings, "reread_ms", r2_copy_hash, fd, guard)
+                    size, digest, info = phase_timed(timings, "reread_ms", TraceLane.COPY,
+                                                     TraceStep.COPY_REREAD_HASH, r2_copy_hash, fd, guard)
                     if size != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
                         r2_fast_copy_reset(inventory, task, fd, guard)
                         raise R2FastCopyRestart("copy resumed bytes mismatch") if offset else R2CopyBlocked(R2CopyBlockReason.CHECKSUM)
             else:
                 resources.callback(os.close, fd)
-                size, digest, info = cleanup_timed(timings, "hash_ms", r2_copy_hash, fd, guard)
+                size, digest, info = phase_timed(timings, "hash_ms", TraceLane.COPY,
+                                                 TraceStep.COPY_HASH, r2_copy_hash, fd, guard)
                 if size != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
                     raise R2CopyBlocked(R2CopyBlockReason.FINAL)
                 if not verify_only:
@@ -57258,7 +57783,7 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                         r2_fast_copy_forget(inventory, task["id"])
                     r2_copy_remove_private(parent, partial, name, guard, sync_parent=False)
             guard.disk()
-            cleanup_timed(timings, "file_fsync_ms", os.fsync, fd)
+            phase_timed(timings, "file_fsync_ms", TraceLane.COPY, TraceStep.COPY_FSYNC, os.fsync, fd)
             if from_partial:
                 if not reread and item["kind"] == "raw" and not offset and cleanup_identity(os.fstat(fd)) == cleanup_identity(info):
                     # The ordinary raw download already verified its complete
@@ -57271,21 +57796,24 @@ def r2_fast_copy_local(cfg, runtime, inventory, stop, cut, deadline, task, rerea
                         raise R2CopyBlocked(R2CopyBlockReason.PARTIAL)
                     os.link(partial, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
                     os.unlink(partial, dir_fd=parent)
-                cleanup_timed(timings, "publish_ms", r2_copy_namespace, parent, guard, publish)
+                phase_timed(timings, "publish_ms", TraceLane.COPY, TraceStep.COPY_PUBLISH,
+                            r2_copy_namespace, parent, guard, publish)
                 committed = item["size_bytes"]
                 with R2_COPY_TELEMETRY.lock:
                     R2_COPY_TELEMETRY.committed += committed
             payload = None
             if item["kind"] == "raw":
-                payload = cleanup_timed(timings, "sidecar_ms", r2_copy_sidecar,
-                                        parent, name, task["clip"], guard, sync_parent=False)
+                payload = phase_timed(timings, "sidecar_ms", TraceLane.COPY, TraceStep.COPY_SIDECAR,
+                                      r2_copy_sidecar, parent, name, task["clip"], guard, sync_parent=False)
             guard.disk()
-            cleanup_timed(timings, "directory_fsync_ms", os.fsync, parent)
+            phase_timed(timings, "directory_fsync_ms", TraceLane.COPY,
+                        TraceStep.COPY_DIRECTORY_FSYNC, os.fsync, parent)
             if not verify_only:
                 r2_fast_copy_forget(inventory, task["id"])
             # Link/unlink can change ctime. Size, mtime and inode must remain
             # those of the verified descriptor across publication.
-            current = os.fstat(fd)
+            with phase_scope(TraceLane.COPY, TraceStep.COPY_FILE_STAT):
+                current = os.fstat(fd)
             if (current.st_size, current.st_mtime_ns, current.st_ino, current.st_dev) != (
                     info.st_size, info.st_mtime_ns, info.st_ino, info.st_dev):
                 raise R2CopyBlocked(R2CopyBlockReason.PATH)
@@ -57370,7 +57898,8 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
                     if cleanup_identity(current) != cleanup_identity(info):
                         raise R2CopyBlocked(R2CopyBlockReason.PATH)
                     if item["kind"] == "raw":
-                        raw_proofs.append(inventory.record_copy_proof(task["clip"], info, payload))
+                        with phase_scope(TraceLane.COPY, TraceStep.COPY_INVENTORY_RECORD):
+                            raw_proofs.append(inventory.record_copy_proof(task["clip"], info, payload))
                     else:
                         result["delivery_receipt"] = dict(relative_path=item["relative_path"], sha256=item["sha256"],
                             size_bytes=item["size_bytes"], identity=list(cleanup_identity(info)), fsynced=True)
@@ -57396,14 +57925,16 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
             free = 0
             if completed:
                 try:
-                    free = r2_copy_resources(cfg, runtime, needed=16 * R2_COPY_RANGE)
+                    with phase_scope(TraceLane.COPY, TraceStep.COPY_GUARD_RESOURCES):
+                        free = r2_copy_resources(cfg, runtime, needed=16 * R2_COPY_RANGE)
                     if raw_proofs:
                         rows = raw_proofs
-                        cleanup_timed(stats, "inventory_ms", control.request_json,
-                                      R2CopyControlOperation.INVENTORY, "/account/connections/inventory",
-                                      body={"generation": "live", "dataset_schema": INVENTORY_DATASET_SCHEMA,
-                                            "root_exclusions": list(INVENTORY_ROOT_EXCLUSIONS), "complete": False,
-                                            "files": inventory._reports(rows)})
+                        phase_timed(stats, "inventory_ms", TraceLane.COPY,
+                                    TraceStep.COPY_INVENTORY_COMMIT, control.request_json,
+                                    R2CopyControlOperation.INVENTORY, "/account/connections/inventory",
+                                    body={"generation": "live", "dataset_schema": INVENTORY_DATASET_SCHEMA,
+                                          "root_exclusions": list(INVENTORY_ROOT_EXCLUSIONS), "complete": False,
+                                          "files": inventory._reports(rows)})
                         inventory._mark_clean(rows)
                 except Exception:
                     # The durable files can be verified in place under the next
@@ -57414,9 +57945,10 @@ def r2_fast_copy_batch(cfg, runtime, inventory, stop, control, response, reread)
             if results:
                 for attempt in range(3):
                     try:
-                        reply = cleanup_timed(stats, "result_ms", control.request_json,
-                                              R2CopyControlOperation.RESULT_BATCH, "/account/connections/r2-copy/result-batch",
-                                              body={"free_bytes": free, "results": results})
+                        reply = phase_timed(stats, "result_ms", TraceLane.COPY, TraceStep.COPY_RESULT,
+                                            control.request_json,
+                                            R2CopyControlOperation.RESULT_BATCH, "/account/connections/r2-copy/result-batch",
+                                            body={"free_bytes": free, "results": results})
                         break
                     except (R2CopyHold, OSError):
                         if attempt == 2 or stop.wait(r2_fast_copy_backoff(attempt + 1)):
@@ -57451,12 +57983,14 @@ def r2_fast_copy_worker(cfg, runtime, inventory, stop):
         while not stop.wait(wait):
             try:
                 r2_fast_copy_expire(cfg, runtime, inventory, stop)
-                free = r2_copy_resources(cfg, runtime)
+                with phase_scope(TraceLane.COPY, TraceStep.COPY_GUARD_RESOURCES):
+                    free = r2_copy_resources(cfg, runtime)
                 timing = {}
                 try:
-                    response = cleanup_timed(timing, "lease_ms", control.request_json,
-                                             R2CopyControlOperation.LEASE, "/account/connections/r2-copy/lease",
-                                             body={"free_bytes": free, "verify_existing": True})
+                    response = phase_timed(timing, "lease_ms", TraceLane.COPY, TraceStep.COPY_LEASE,
+                                           control.request_json,
+                                           R2CopyControlOperation.LEASE, "/account/connections/r2-copy/lease",
+                                           body={"free_bytes": free, "verify_existing": True})
                 finally:
                     log("INFO", "R2 fast copy lease " + json.dumps(timing, sort_keys=True))
                 if response["tasks"]:
