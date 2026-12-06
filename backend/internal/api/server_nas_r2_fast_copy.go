@@ -135,7 +135,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 	}
 	version, _ := nasRequestWorkVersion(r, nasConnectionCopy)
 	eligible := nasR2FastCopyEligible
-	if version != nasServeCheckClientVersion {
+	if !nasServeCheckVersion(version) {
 		eligible += " AND NOT q.partial_recovery"
 	}
 	sourceJoin := "LEFT JOIN recording_clips c ON c.id=q.source_id"
@@ -168,7 +168,7 @@ func (s *Server) handleNASR2FastCopyLease(w http.ResponseWriter, r *http.Request
 		query = ""
 		for _, kind := range kinds {
 			query += `(` + cols + ` WHERE q.connection_id=$1 AND q.kind='` + string(kind) + `' AND q.work_mode='copy' AND q.state IN ('pending','leased')
- AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` AND (NOT q.partial_recovery OR ` + strconv.FormatBool(version == nasServeCheckClientVersion) + `) ORDER BY q.attempts,q.id LIMIT $3) UNION ALL `
+ AND (q.item->>'size_bytes')::bigint <= ` + strconv.FormatInt(nasR2FastCopyMaxFile, 10) + ` AND (NOT q.partial_recovery OR ` + strconv.FormatBool(nasServeCheckVersion(version)) + `) ORDER BY q.attempts,q.id LIMIT $3) UNION ALL `
 		}
 		query += `(` + cols + ` WHERE ` + nasR2FastCopyEligible + rawOrder + `) LIMIT $3`
 	}
