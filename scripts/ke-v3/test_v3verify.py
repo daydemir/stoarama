@@ -12,6 +12,11 @@ import v3verify
 TUPLE = [301775370, 3, 1_796_584_465_915_059_002, 1_796_584_465_915_059_002, 1_796_584_465, 2]
 
 def walker_tests():
+    # The production walker runs on Durham HFS+. Linux CI can exercise the
+    # real path/type/size/read checks with a fixture for HFS-only metadata;
+    # macOS keeps the actual tuple implementation and pinned walker bytes.
+    if sys.platform != 'darwin':
+        walk_ns['tuple_of'] = lambda st, fd: [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, int(st.st_ctime), 1]
     with tempfile.TemporaryDirectory() as d:
         root, other = Path(d, 'root'), Path(d, 'other')
         (root / 'a/b').mkdir(parents=True); (other / 'b').mkdir(parents=True)
