@@ -374,7 +374,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	// still publishes. A refusal still writes every report; summary.json names it and the run exits non-zero.
 	var dryFence error
 	if !*apply && len(eligible) > 0 {
-		dryFence = keV3DryFence(ctx, conn, eligible, classes, endpointSHA, st.opened)
+		dryFence = keV3DryFence(ctx, eligible, classes, endpointSHA, st.opened)
 	}
 	custody := []string(nil)
 	var sealed, transfers, covers, identities int64
@@ -718,6 +718,13 @@ func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, cla
 	opened time.Time, frozen func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, wireDeleteTimeout)
 	defer cancel()
+	// The server bounds each of the fence's statements by the wire's clock too, so a client that gives up can't leave
+	// a query holding the fence's locks. SET LOCAL reverts by itself at commit or rollback, so there is no restore path
+	// to miss; on --apply it also bounds each of the record transaction's later statements by the same per-statement
+	// budget, which is intended.
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", wireDeleteTimeout.Milliseconds())); err != nil {
+		return wireRefusal("KE V3 record fence: statement budget unavailable", err)
+	}
 	keys := make([]string, len(eligible))
 	for i, m := range eligible {
 		keys[i] = m.Key
@@ -726,18 +733,21 @@ func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, cla
 }
 
 // keV3DryFence runs keV3RecordFence, all but the freeze tuple (keV3FreezeAtApply), in a read-write transaction (FOR
-// SHARE needs one, whatever the session default) that is always rolled back: it writes nothing. The server bounds each
-// statement by the wire's clock too, so a client that gives up can't leave a query holding the fence's locks.
-func keV3DryFence(ctx context.Context, conn *pgx.Conn, eligible []keV3Custody, classes keV3Classes, endpoint string,
-	opened time.Time) error {
+// SHARE needs one, whatever the session default) that is always rolled back: it writes nothing. It opens its own
+// connection, as runKEV3Record and r2PruneLiveWireWith do, so a client deadline (pgx closes its connection on one)
+// can't break the record run's main connection, and the run still writes its reports. The server bounds each statement
+// by the wire's clock (keV3RecordFence), so a client that gives up can't leave a query holding the fence's locks.
+func keV3DryFence(ctx context.Context, eligible []keV3Custody, classes keV3Classes, endpoint string, opened time.Time) error {
+	conn, err := pgx.Connect(ctx, "")
+	if err != nil {
+		return wireRefusal("KE V3 dry-run fence: database unavailable", err)
+	}
+	defer conn.Close(context.Background())
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
 		return wireRefusal("KE V3 dry-run fence: transaction unavailable", err)
 	}
 	defer tx.Rollback(context.Background())
-	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", wireDeleteTimeout.Milliseconds())); err != nil {
-		return wireRefusal("KE V3 dry-run fence: statement budget unavailable", err)
-	}
 	return keV3RecordFence(ctx, tx, eligible, classes, endpoint, opened, keV3FreezeAtApply)
 }
 

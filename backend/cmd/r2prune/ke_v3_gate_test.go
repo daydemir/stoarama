@@ -485,18 +485,13 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if n := custody(); n != 0 {
 		t.Fatalf("dry run recorded %d", n)
 	}
-	// The dry fence, on a connection that stays open, holds nothing once it returns: every lock it takes is free again,
+	// The dry fence, on its own connection, holds nothing once it returns: every lock it takes is free again,
 	// exclusively and at once.
-	dry, err := pgx.ConnectConfig(ctx, cfg.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dry.Close(context.Background())
 	var fenced string
 	if err := conn.QueryRow(ctx, "SELECT endpoint_sha256 FROM r2_retirement_writer_fences").Scan(&fenced); err != nil {
 		t.Fatal(err)
 	}
-	if err := keV3DryFence(ctx, dry, []keV3Custody{{Key: "managed/k/eve.mp4", Size: 10, ETag: e}}, nil, fenced, time.Now()); err != nil {
+	if err := keV3DryFence(ctx, []keV3Custody{{Key: "managed/k/eve.mp4", Size: 10, ETag: e}}, nil, fenced, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	free, err := conn.Begin(ctx)
@@ -597,6 +592,30 @@ func TestKEV3RecordPostgres(t *testing.T) {
 		t.Fatalf("record under a registry the freeze does not name: %v", err)
 	}
 	reg.current(pinned)
+	// The fence's statement budget covers every statement it runs, not only its first: a peer holds an ACCESS EXCLUSIVE
+	// lock on a table only the wire's live hold check reads (protect.sql's page_exempt set), and the dry run's later
+	// statement still meets the wire's clock instead of waiting forever. r2_delivery_exemptions is read by no report
+	// query before the fence (keV3Refusals, keV3Evidence, keV3TransferPlan), so the run reaches the fence and blocks
+	// there. This takes about 30 s: that is the statement budget.
+	block, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := block.Exec(ctx, "LOCK TABLE r2_delivery_exemptions IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runKEV3Record(ctx, append(args("dryblocked"), keV3GateArgs(gate3)...)); err == nil ||
+		(!strings.Contains(err.Error(), "deadline exceeded") && !strings.Contains(err.Error(), "SQLSTATE 57014")) {
+		t.Fatalf("dry run crossed a locked page_exempt table: %v", err)
+	}
+	// A refused dry run still writes its reports, and its summary names the refusal.
+	if got := mustRead(t, filepath.Join(d, "dryblocked", "summary.json")); !strings.Contains(got, `"dry_fence": "refused:`) ||
+		mustRead(t, filepath.Join(d, "dryblocked", "eligible.tsv")) != "managed/k/b.mp4\t10\t"+e+"\n" {
+		t.Fatalf("dry run reports after a blocked fence statement: %s", got)
+	}
+	if err := block.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	exec("DELETE FROM r2_retirement_writer_fences")
 	if err := runKEV3Record(ctx, append(args("dryunfenced"), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "fence") {
 		t.Fatalf("dry run passed without the drained fence: %v", err)

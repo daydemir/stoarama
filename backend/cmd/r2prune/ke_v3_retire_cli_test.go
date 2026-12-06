@@ -113,3 +113,176 @@ func TestKEV3RetireCLISendsPostgres(t *testing.T) {
 		t.Fatalf("absent %d (%v)", absent, err)
 	}
 }
+
+// TestKEV3RetireCLIRefusesEveryDBKeyHoldPostgres is the offline export's backstop through runRetire itself: a recorded
+// custody key whose --db-protect export carries a retireKeyHolds row refuses the whole run before any attempt or send,
+// whatever typed class released the key's other holds.
+func TestKEV3RetireCLIRefusesEveryDBKeyHoldPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	keV3PGEnv(t, cfg)
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	endpoint := r2.EndpointSHA256(srv.URL)
+	keV3Fence(exec, endpoint)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	keV3RegistryChain(t, fake.reg, pinned)
+	keV3Freeze(t, exec, fake.reg, pinned)
+
+	// plain enters custody with no waiver at all; waived gets a delivery page link and a permanent R2 reservation that
+	// its not_live_served and v3_transfer waivers release live.
+	e := strings.Repeat("a", 32)
+	plain, waived := "managed/k/a.mp4", "managed/k/eve.mp4"
+	rows := [][3]string{{plain, "10", e}, {waived, "10", e}}
+	fake.objects[plain] = keV3FakeObject{size: 10, etag: e}
+	fake.objects[waived] = keV3FakeObject{size: 10, etag: e}
+	exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,recording_id,kind) VALUES('stoarama',$1,$2,10,70,'timeline')`,
+		waived, e)
+	// The reservation guard needs the real keep-20 view and day loaders, which this fixture replaces; every other
+	// guard stays live.
+	exec(`ALTER TABLE storage_survivor_reservations DISABLE TRIGGER ALL`)
+	exec(`INSERT INTO storage_survivor_reservations(store,bucket,endpoint_sha256,location,source_kind,source_id,size_bytes,sha256,
+ etag,manifest_sha256) SELECT 'r2','stoarama',$1,$2,'raw',c.id,10,$3,$4,$3 FROM recording_clips c WHERE c.object_key=$2`,
+		endpoint, waived, strings.Repeat("c", 64), e)
+	d := t.TempDir()
+	in, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`)
+	classes := "not_live_served,v3_transfer"
+	if err := runKEV3Record(ctx, args("dry", "--supersede", classes)); err != nil {
+		t.Fatal(err)
+	}
+	evidence := sha256Hex([]byte(mustRead(t, filepath.Join(d, "dry", "waived.tsv")) +
+		mustRead(t, filepath.Join(d, "dry", "transfers.tsv"))))
+	if err := runKEV3Record(ctx, args("rec", "--supersede", classes, "--apply",
+		"--expect-eligible-sha256", sha256Hex([]byte(mustRead(t, filepath.Join(d, "dry", "eligible.tsv")))),
+		"--expect-evidence-sha256", evidence)); err != nil {
+		t.Fatal(err)
+	}
+	live := func(key string) string {
+		t.Helper()
+		var got *string
+		if err := conn.QueryRow(ctx, `SELECT string_agg(DISTINCT class::text, ',' ORDER BY class::text)
+ FROM ke_v3_live_waivers(ARRAY[$1])`, key).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			return ""
+		}
+		return *got
+	}
+	if got := live(waived); got != "not_live_served,v3_transfer" || live(plain) != "" {
+		t.Fatalf("waivers: waived %q, plain %q", got, live(plain))
+	}
+
+	stat2 := filepath.Join(d, "stat2")
+	writeKEV3Receipt(t, stat2, rows, keV3TestWalk(rows, false), false, time.Now().Add(time.Second), nil)
+	liveStore, err := storeFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveStore.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
+	prev := newObjectStore
+	newObjectStore = func(_ repairScopeProof) (objectStore, error) { return liveStore, nil }
+	t.Cleanup(func() { newObjectStore = prev })
+	// protect writes the export's rows for one key: the reviewed owner prefix, then each set before nas_cleanup_hold.
+	protect := filepath.Join(d, "protect.tsv")
+	retire := func(key string, sets ...string) error {
+		body := "owner_keep_prefix\tx/held/\n"
+		for _, set := range sets {
+			body += set + "\t" + key + "\n"
+		}
+		writeRetireFile(t, protect, body)
+		list := key + "\t10\n"
+		listPath := writeRetireFile(t, filepath.Join(d, "list.tsv"), list)
+		return runRetire(ctx, []string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
+			"--fresh-listing", in.freshPath, "--keep", in.kPath, "--db-protect", protect, "--allowed-prefix", "managed/",
+			"--ledger", filepath.Join(d, "ledger.jsonl"), "--gate", in.gate, "--stat-gate", stat2, "--run-id", "run-hold-00001",
+			"--copier-root", in.root, "--gate-max-age", "24h"})
+	}
+	// One case per retireKeyHolds set, nas_cleanup_hold first: each refuses plain by name and sends nothing.
+	refused := func(key, set string) {
+		t.Helper()
+		var attempts int
+		if err := retire(key, set); err == nil || !strings.Contains(err.Error(), "db:"+set) {
+			t.Fatalf("a %s hold admitted the run: %v", set, err)
+		}
+		if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts`).Scan(&attempts); err != nil ||
+			attempts != 0 || fake.deletes != 0 {
+			t.Fatalf("a refused %s run attempted %d / sent %d (%v)", set, attempts, fake.deletes, err)
+		}
+	}
+	for _, set := range []string{"nas_cleanup_hold", "stitch_input_hold", "nas_copy_pending", "nas_restore_pending",
+		"nas_incident", "r2_survivor_key"} {
+		if !retireKeyHolds[set] {
+			t.Fatalf("%s is no longer a retireKeyHolds set", set)
+		}
+		refused(plain, set)
+	}
+	// owner_keep_key holds only repaired/ keys and needs the complete 5037-key repair proof, which no synthetic
+	// fixture can satisfy; TestKEV3RetireRefusalKeepsCleanupHoldThroughSkips covers its refusal at the judge.
+	if !retireKeyHolds["owner_keep_key"] {
+		t.Fatal("owner_keep_key is no longer a retireKeyHolds set")
+	}
+	// The waived key's live classes release its page_link and its reservation, but nas_cleanup_hold is never skipped:
+	// each case still refuses by its own name, beside the set the waiver releases.
+	for _, c := range []struct{ set, releases string }{
+		{"nas_cleanup_hold", "page_link"},
+		{"nas_cleanup_hold", "r2_survivor_key"},
+	} {
+		if err := retire(waived, c.set, c.releases); err == nil || !strings.Contains(err.Error(), "db:"+c.set) {
+			t.Fatalf("a %s hold beside a waived %s: %v", c.set, c.releases, err)
+		}
+		var attempts int
+		if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts`).Scan(&attempts); err != nil ||
+			attempts != 0 || fake.deletes != 0 {
+			t.Fatalf("a refused cleanup-hold run attempted %d / sent %d (%v)", attempts, fake.deletes, err)
+		}
+	}
+	// Last, the proof those refusals are the backstop and not the waiver failing: each waived set alone passes the
+	// offline gate, and the not_live_served one goes on to delete the key.
+	if err := retire(waived, "page_link"); err != nil {
+		t.Fatalf("the not_live_served waiver did not release its page_link hold: %v", err)
+	}
+	if fake.deletes != 1 {
+		t.Fatalf("the released key was not deleted: %d DeleteObjects", fake.deletes)
+	}
+	if _, ok := fake.objects[waived]; ok {
+		t.Fatal("the released key is still in R2")
+	}
+}
+
+// TestKEV3RetireRefusalKeepsCleanupHoldThroughSkips: the offline export's backstop at retire's own gate. A
+// nas_cleanup_hold row survives a live not_live_served (page_link) and a live v3_transfer (survivor_reservation) waiver
+// that releases the key's other hold, so keV3RetireRefusal still refuses it by name. The run-level cases record those
+// waivers live in TestKEV3RetireCLIRefusesEveryDBKeyHoldPostgres; this pins the judge itself, for each skip the
+// predicates set.
+func TestKEV3RetireRefusalKeepsCleanupHoldThroughSkips(t *testing.T) {
+	key := "managed/a.mp4"
+	m := keV3Custody{Key: key, Size: 10, ETag: strings.Repeat("a", 32)}
+	r := &rules{}
+	for name, c := range map[string]struct {
+		skip  keV3Skip
+		holds []string
+	}{
+		"not_live_served releases page_link":   {keV3Skip{pageLink: map[string]bool{key: true}}, []string{"page_link", "nas_cleanup_hold"}},
+		"v3_transfer releases the reservation": {keV3Skip{transferred: map[string]bool{key: true}}, []string{"r2_survivor_key", "nas_cleanup_hold"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			holds := map[string][]string{key: c.holds}
+			if got := keV3RetireRefusal(m, []string{"managed/"}, nil, holds, r, c.skip); got != "db:nas_cleanup_hold" {
+				t.Fatalf("a cleanup hold a typed waiver released the key's other hold under: %q", got)
+			}
+		})
+	}
+}

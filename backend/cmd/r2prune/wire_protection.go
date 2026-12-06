@@ -233,29 +233,58 @@ func keysIn(keys []string, skip map[string]bool) []string {
 	return out
 }
 
-// liveHoldSetName is the literal set name every protect.sql set selects first.
-var liveHoldSetName = regexp.MustCompile(`^SELECT '([a-z0-9_]+)',`)
+// liveHoldSetName is the literal set name a protect.sql set selects first: its leading SELECT (a set may open with a
+// WITH, whose own inner SELECTs are never at a line start).
+var liveHoldSetName = regexp.MustCompile(`(?m)^\s*SELECT '([a-z0-9_]+)',`)
 
-// liveHoldArmName is the set name each UNION arm of a set selects.
+// liveHoldSetOf is a set body's name (liveHoldSetName's first match), or "" when it has none.
+func liveHoldSetOf(body string) string {
+	if name := liveHoldSetName.FindStringSubmatch(body); name != nil {
+		return name[1]
+	}
+	return ""
+}
+
+// liveHoldArmName is the set name each UNION arm of a set selects (the same literal, wherever it appears).
 var liveHoldArmName = regexp.MustCompile(`SELECT '([a-z0-9_]+)',`)
 
 // liveHoldQuery re-runs every protect.sql export set live, under the lock,
 // for the batch keys only, so the offline export and the wire share one source.
 var liveHoldQuery = mustLiveHoldQuery(protectSQL)
 
+// liveHoldTwinPrefix marks protect.sql's wire twins: SQL comment lines psql never runs, holding the key-driven form of
+// an export set whose held-first form is fast for the whole export but not for a batch of keys.
+const liveHoldTwinPrefix = "-- wire: "
+
 func mustLiveHoldQuery(src string) string {
 	sets := regexp.MustCompile(`(?s)COPY \((.*?)\) TO STDOUT;`).FindAllStringSubmatch(src, -1)
 	if len(sets) == 0 || len(sets) != strings.Count(src, "COPY (") {
 		panic("r2prune: protect.sql holds a statement the live hold check cannot run")
 	}
+	names := map[string]bool{}
+	for _, m := range sets {
+		if name := liveHoldSetOf(m[1]); name != "" {
+			names[name] = true
+		}
+	}
+	twins := liveHoldTwins(src)
+	for name := range twins {
+		if !names[name] {
+			panic("r2prune: a protect.sql -- wire: twin names " + name + ", but no COPY set selects it")
+		}
+	}
 	parts := make([]string, len(sets))
 	for i, m := range sets {
-		name := liveHoldSetName.FindStringSubmatch(m[1])
-		if name == nil {
+		name := liveHoldSetOf(m[1])
+		if name == "" {
 			panic("r2prune: a protect.sql set has no leading set name the live hold check can filter by")
 		}
-		for _, arm := range liveHoldArmName.FindAllStringSubmatch(m[1], -1) {
-			if arm[1] != name[1] {
+		body := m[1]
+		if twin, ok := twins[name]; ok {
+			body = twin
+		}
+		for _, arm := range liveHoldArmName.FindAllStringSubmatch(body, -1) {
+			if arm[1] != name {
 				panic("r2prune: a protect.sql set unions arms of two names; the live hold filter is per set")
 			}
 		}
@@ -264,12 +293,48 @@ func mustLiveHoldQuery(src string) string {
 		// The outer match below needs x=k, or a prefix of x for owner_keep_prefix, so this drops only rows it could
 		// never match.
 		match := "k = ANY($1::text[])"
-		if name[1] == "owner_keep_prefix" {
+		if name == "owner_keep_prefix" {
 			match = "EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE starts_with(x, k))"
 		}
-		parts[i] = "SELECT * FROM (" + m[1] + ") q(s,k) WHERE " + match
+		parts[i] = "SELECT * FROM (" + body + ") q(s,k) WHERE " + match
 	}
 	return "SELECT s,k FROM (" + strings.Join(parts, "\nUNION ALL ") + `) h(s,k)
  WHERE EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE (x=k OR (s='owner_keep_prefix' AND starts_with(x,k)))
   AND NOT EXISTS(SELECT 1 FROM unnest($2::text[],$3::text[]) p(ps,pk) WHERE p.ps=h.s AND p.pk=x)) LIMIT 1`
+}
+
+// liveHoldTwins is each set's key-driven form in protect.sql's "-- wire: " comment lines, by set name: one twin per
+// set, each a run of consecutive lines with the prefix stripped and joined by newlines.
+func liveHoldTwins(src string) map[string]string {
+	twins := map[string]string{}
+	var body []string
+	flush := func() {
+		if len(body) == 0 {
+			return
+		}
+		text := strings.Join(body, "\n")
+		body = body[:0]
+		name := liveHoldSetName.FindStringSubmatch(text)
+		if name == nil {
+			panic("r2prune: a protect.sql -- wire: twin has no leading set name the live hold check can filter by")
+		}
+		for _, arm := range liveHoldArmName.FindAllStringSubmatch(text, -1) {
+			if arm[1] != name[1] {
+				panic("r2prune: a protect.sql -- wire: twin unions arms of two names (" + arm[1] + ", " + name[1] + ")")
+			}
+		}
+		if _, ok := twins[name[1]]; ok {
+			panic("r2prune: two protect.sql -- wire: twins name the set " + name[1])
+		}
+		twins[name[1]] = text
+	}
+	for _, line := range strings.Split(src, "\n") {
+		if rest, ok := strings.CutPrefix(line, liveHoldTwinPrefix); ok {
+			body = append(body, rest)
+			continue
+		}
+		flush()
+	}
+	flush()
+	return twins
 }

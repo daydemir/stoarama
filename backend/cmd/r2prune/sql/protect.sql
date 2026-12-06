@@ -9,16 +9,25 @@ COPY (SELECT 'nas_incident',object_key FROM nas_cleanup_incident_roster WHERE bu
 COPY (SELECT 'nas_incident',c.object_key FROM nas_cleanup_incident_sources i JOIN recording_clips c ON c.id=i.clip_id WHERE c.bucket='stoarama') TO STDOUT;
 COPY (SELECT 'nas_incident',c.object_key FROM nas_cleanup_incident_files i JOIN recording_clips c ON i.kind='raw' AND c.id=i.source_id WHERE c.bucket='stoarama') TO STDOUT;
 COPY (SELECT 'nas_incident',o.object_key FROM nas_cleanup_incident_files i JOIN recording_collation_outputs o ON i.kind='collated' AND o.id=i.source_id) TO STDOUT;
--- Cleanup holds start from the file, so the wire's key filter reaches the object_key indexes. A raw file is held when a
--- plan reserves it (nas_cleanup_file_reserved, the GIN-probed nas_cleanup_reserved_files rule), when an unretired plan
--- holds its clip, or when a plan holding its clip has an issued delete; a collated output when a plan reserves it. No
--- arm has an OR, so Postgres can probe per key for a batch and join whole for the export. Same rows as the held-first form.
-COPY (SELECT 'nas_cleanup_hold',c.object_key FROM recording_clips c WHERE c.bucket='stoarama' AND nas_cleanup_file_reserved('raw',c.id)
- UNION SELECT 'nas_cleanup_hold',c.object_key FROM recording_clips c WHERE c.bucket='stoarama' AND EXISTS(SELECT 1 FROM nas_cleanup_source_holds h
- JOIN nas_cleanup_plans p ON p.id=h.plan_id WHERE h.clip_id=c.id AND p.mode<>'retired')
- UNION SELECT 'nas_cleanup_hold',c.object_key FROM recording_clips c WHERE c.bucket='stoarama' AND EXISTS(SELECT 1 FROM nas_cleanup_source_holds h
- JOIN nas_cleanup_items i ON i.plan_id=h.plan_id WHERE h.clip_id=c.id AND (i.delete_ever_issued OR i.state IN ('delete_issued','unverified','media_deleted_sidecar_failed')))
- UNION SELECT 'nas_cleanup_hold',o.object_key FROM recording_collation_outputs o WHERE nas_cleanup_file_reserved('collated',o.id)) TO STDOUT;
+-- Cleanup holds, held-first: the export's twin. It builds every held file once from the reserved files and the source
+-- holds, which is fast for the full export (70 s at prod scale) but cannot reach the object_key indexes per key. The
+-- wire's live check runs the key-driven twin below instead, and both must return the same rows.
+COPY (WITH held AS (SELECT kind,source_id FROM nas_cleanup_reserved_files
+ UNION SELECT 'raw',h.clip_id FROM nas_cleanup_source_holds h JOIN nas_cleanup_plans p ON p.id=h.plan_id
+ WHERE p.mode<>'retired' OR EXISTS(SELECT 1 FROM nas_cleanup_items i WHERE i.plan_id=p.id AND (i.delete_ever_issued OR i.state IN ('delete_issued','unverified','media_deleted_sidecar_failed'))))
+ SELECT 'nas_cleanup_hold',c.object_key FROM held h JOIN recording_clips c ON h.kind='raw' AND c.id=h.source_id WHERE c.bucket='stoarama'
+ UNION SELECT 'nas_cleanup_hold',o.object_key FROM held h JOIN recording_collation_outputs o ON h.kind='collated' AND o.id=h.source_id) TO STDOUT;
+-- The held-first twin's key-driven form: each arm starts from the file, so the wire's key filter reaches the object_key
+-- indexes. A raw file is held when a plan reserves it (nas_cleanup_file_reserved, the GIN-probed manifest lookup), when
+-- an unretired plan holds its clip, or when a plan holding its clip has an issued delete; a collated output when a plan
+-- reserves it. No arm has an OR, so Postgres probes per key for a batch. Both forms must return the same rows
+-- (TestCleanupHoldTwinsPostgres); only the wire's live check runs this one, psql never sees it.
+-- wire: SELECT 'nas_cleanup_hold',c.object_key FROM recording_clips c WHERE c.bucket='stoarama' AND nas_cleanup_file_reserved('raw',c.id)
+-- wire:  UNION SELECT 'nas_cleanup_hold',c.object_key FROM recording_clips c WHERE c.bucket='stoarama' AND EXISTS(SELECT 1 FROM nas_cleanup_source_holds h
+-- wire:  JOIN nas_cleanup_plans p ON p.id=h.plan_id WHERE h.clip_id=c.id AND p.mode<>'retired')
+-- wire:  UNION SELECT 'nas_cleanup_hold',c.object_key FROM recording_clips c WHERE c.bucket='stoarama' AND EXISTS(SELECT 1 FROM nas_cleanup_source_holds h
+-- wire:  JOIN nas_cleanup_items i ON i.plan_id=h.plan_id WHERE h.clip_id=c.id AND (i.delete_ever_issued OR i.state IN ('delete_issued','unverified','media_deleted_sidecar_failed')))
+-- wire:  UNION SELECT 'nas_cleanup_hold',o.object_key FROM recording_collation_outputs o WHERE nas_cleanup_file_reserved('collated',o.id)
 COPY (SELECT 'owner_keep_prefix',prefix FROM r2_owner_keep_prefixes WHERE bucket='stoarama') TO STDOUT;
 COPY (SELECT 'page_exempt',x.object_key FROM r2_delivery_exemptions x WHERE x.bucket='stoarama' AND r2_delivery_exempt(x.bucket,x.object_key)) TO STDOUT;
 

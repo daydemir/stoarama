@@ -361,3 +361,33 @@ func TestLiveHoldQueryCoversEveryExportSet(t *testing.T) {
 	}()
 	mustLiveHoldQuery(protectSQL + "\nCOPY (SELECT 1) TO STDOUT WITH CSV;")
 }
+
+// TestMustLiveHoldQueryRefusesBadSources: an export source whose -- wire: twins or COPY sets the live hold check cannot
+// run one set per key must stop r2prune at start-up, naming the problem, rather than run a check that admits held keys.
+func TestMustLiveHoldQueryRefusesBadSources(t *testing.T) {
+	for name, c := range map[string]struct{ src, want string }{
+		"orphan twin": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'y',k FROM u\n", "no COPY set selects it"},
+		"two twins name one set": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t\n\n-- wire: SELECT 'x',k FROM t2\n",
+			"twins name the set x"},
+		"twin arms differ": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t UNION SELECT 'y',k FROM u\n",
+			"unions arms of two names"},
+		"copy arms differ": {"COPY (SELECT 'x',k FROM t UNION SELECT 'y',k FROM u) TO STDOUT;\n", "unions arms of two names"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				got, _ := recover().(string)
+				if !strings.Contains(got, c.want) {
+					t.Fatalf("want a panic naming %q, got %q", c.want, got)
+				}
+			}()
+			mustLiveHoldQuery(c.src)
+			t.Fatalf("mustLiveHoldQuery accepted a source it cannot run")
+		})
+	}
+	// A valid twin replaces its set's COPY body: the live check runs the key-driven form, never the held-first one.
+	valid := "COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t WHERE k = ANY($1::text[])\n"
+	q := mustLiveHoldQuery(valid)
+	if !strings.Contains(q, "(SELECT 'x',k FROM t WHERE k = ANY($1::text[]))") || strings.Contains(q, "(SELECT 'x',k FROM t) q(s,k)") {
+		t.Fatalf("the twin did not replace its COPY body: %s", q)
+	}
+}
