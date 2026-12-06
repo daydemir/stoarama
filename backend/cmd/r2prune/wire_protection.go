@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // wireDeleteGuard is the single live admission at the remaining provider
@@ -171,13 +172,20 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	return nil
 }
 
-// wireRefusal keeps the database's cause (its SQLSTATE included) on a refusal: the refusal still stands, but an operator
-// can tell a cancelled or timed-out check (57014) from a missing row, a held lock (55P03) or a real hold.
+// wireRefusal names a refusal's cause by its SQLSTATE, or as a deadline or cancel, so an operator can tell a timed-out
+// check (57014) from a held lock (55P03) or a real hold. It never carries the driver's text, which can hold a
+// connection path into every ledger row of the batch.
 func wireRefusal(msg string, err error) error {
-	if err == nil {
-		return errors.New(msg)
+	var pe *pgconn.PgError
+	switch {
+	case errors.As(err, &pe):
+		return fmt.Errorf("%s (SQLSTATE %s)", msg, pe.Code)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s (deadline exceeded)", msg)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s (canceled)", msg)
 	}
-	return fmt.Errorf("%s: %w", msg, err)
+	return errors.New(msg)
 }
 
 //go:embed sql/protect.sql
@@ -228,6 +236,9 @@ func keysIn(keys []string, skip map[string]bool) []string {
 // liveHoldSetName is the literal set name every protect.sql set selects first.
 var liveHoldSetName = regexp.MustCompile(`^SELECT '([a-z0-9_]+)',`)
 
+// liveHoldArmName is the set name each UNION arm of a set selects.
+var liveHoldArmName = regexp.MustCompile(`SELECT '([a-z0-9_]+)',`)
+
 // liveHoldQuery re-runs every protect.sql export set live, under the lock,
 // for the batch keys only, so the offline export and the wire share one source.
 var liveHoldQuery = mustLiveHoldQuery(protectSQL)
@@ -242,6 +253,11 @@ func mustLiveHoldQuery(src string) string {
 		name := liveHoldSetName.FindStringSubmatch(m[1])
 		if name == nil {
 			panic("r2prune: a protect.sql set has no leading set name the live hold check can filter by")
+		}
+		for _, arm := range liveHoldArmName.FindAllStringSubmatch(m[1], -1) {
+			if arm[1] != name[1] {
+				panic("r2prune: a protect.sql set unions arms of two names; the live hold filter is per set")
+			}
 		}
 		// Each set filters to the batch keys inside itself, so Postgres reaches them through the sets' key indexes
 		// instead of building every hold first (at prod scale that took 79 s for 80 keys, past every wire timeout).

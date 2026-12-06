@@ -107,9 +107,8 @@ func TestLiveHoldQueryIsKeyDrivenPostgres(t *testing.T) {
 		t.Fatalf("held keys in the batch were not refused: %q %q", s, k)
 	}
 
-	// The plan: at every wire batch size clips and outputs are reached through their object_key indexes, and no
-	// manifest is decoded whole. Postgres may still hash the live source holds once per check; that cost doesn't grow
-	// with the batch and is timed in the prod proof.
+	// The plan, with the wire's own skip pairs: at every wire batch size clips and outputs are reached through their
+	// object_key indexes, and no file or cleanup table is read whole nor any manifest decoded.
 	for _, n := range []int{80, keV3BatchSize, keV3RecordMax} {
 		plan := liveHoldPlan(t, ctx, conn, liveHoldQuery, free[:n])
 		if bad := liveHoldScans(plan); len(bad) > 0 {
@@ -123,22 +122,24 @@ func TestLiveHoldQueryIsKeyDrivenPostgres(t *testing.T) {
 	}
 	// The same check refuses the held-first shape even with the key filter, so it would have caught the defect.
 	oldLive := "SELECT * FROM (" + heldFirstCleanupHold + ") q(s,k) WHERE k = ANY($1::text[])"
-	if bad := liveHoldScans(liveHoldPlan(t, ctx, conn, oldLive, free[:80])); !slices.Contains(bad, "manifests") {
+	if bad := liveHoldScans(liveHoldPlan(t, ctx, conn, oldLive, free[:keV3RecordMax])); !slices.Contains(bad, "manifests") {
 		t.Fatalf("the held-first nas_cleanup_hold set passed the plan check: %v", bad)
 	}
 }
 
-// A refusal keeps the database's cause: a cancelled check reads as 57014, not as a bare "unavailable".
+// A refusal names its cause by SQLSTATE (a cancelled check reads 57014, not a bare "unavailable"), or as a deadline,
+// and never carries the driver's text.
 func TestWireRefusalKeepsSQLState(t *testing.T) {
-	err := wireRefusal("direct R2 delete live hold check unavailable",
-		fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}))
-	var pe *pgconn.PgError
-	if !errors.As(err, &pe) || pe.Code != "57014" || !strings.Contains(err.Error(), "SQLSTATE 57014") ||
-		!strings.HasPrefix(err.Error(), "direct R2 delete live hold check unavailable: ") {
-		t.Fatalf("refusal lost its cause: %v", err)
-	}
-	if got := wireRefusal("refused", nil).Error(); got != "refused" {
-		t.Fatalf("a refusal without a cause reads %q", got)
+	const msg = "direct R2 delete live hold check unavailable"
+	for cause, want := range map[error]string{
+		fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}): msg + " (SQLSTATE 57014)",
+		fmt.Errorf("query: %w", context.DeadlineExceeded):                                                                  msg + " (deadline exceeded)",
+		errors.New("failed to connect: open /Users/x/.postgresql/root.crt: no such file"):                                  msg,
+		nil: msg,
+	} {
+		if got := wireRefusal(msg, cause).Error(); got != want {
+			t.Fatalf("refusal for %v reads %q, want %q", cause, got, want)
+		}
 	}
 }
 
@@ -170,8 +171,9 @@ func liveHoldRows(t *testing.T, ctx context.Context, conn *pgx.Conn, set string)
 // liveHold runs the wire's live hold query for keys with no skips: the first hold found, or "" when none.
 func liveHold(t *testing.T, ctx context.Context, conn *pgx.Conn, keys []string) (string, string) {
 	t.Helper()
+	sets, setKeys := liveHoldSkip(keys, keV3Skip{})
 	var s, k string
-	err := conn.QueryRow(ctx, liveHoldQuery, keys, []string{}, []string{}).Scan(&s, &k)
+	err := conn.QueryRow(ctx, liveHoldQuery, keys, sets, setKeys).Scan(&s, &k)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
 	}
@@ -180,12 +182,13 @@ func liveHold(t *testing.T, ctx context.Context, conn *pgx.Conn, keys []string) 
 
 type liveHoldNode struct{ Type, Relation, Index, Function string }
 
-// liveHoldPlan is every node of query's plan for keys (no skips).
+// liveHoldPlan is every node of query's plan for keys, with the wire's own skip pairs when query takes them.
 func liveHoldPlan(t *testing.T, ctx context.Context, conn *pgx.Conn, query string, keys []string) []liveHoldNode {
 	t.Helper()
 	args := []any{keys}
 	if strings.Contains(query, "$2") {
-		args = append(args, []string{}, []string{})
+		sets, setKeys := liveHoldSkip(keys, keV3Skip{})
+		args = append(args, sets, setKeys)
 	}
 	var raw []byte
 	if err := conn.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&raw); err != nil {
@@ -214,12 +217,13 @@ func liveHoldPlan(t *testing.T, ctx context.Context, conn *pgx.Conn, query strin
 	return out
 }
 
-// liveHoldScans names what the plan builds whole: a file table read end to end, or plan manifests decoded (the
-// held-first form's reserved-files build).
+// liveHoldScans names what the plan builds whole: a file or cleanup table read end to end, or plan manifests decoded
+// (the held-first form's reserved-files build).
 func liveHoldScans(plan []liveHoldNode) []string {
 	var bad []string
 	for _, p := range plan {
-		if p.Type == "Seq Scan" && (p.Relation == "recording_clips" || p.Relation == "recording_collation_outputs") {
+		if p.Type == "Seq Scan" && slices.Contains([]string{"recording_clips", "recording_collation_outputs",
+			"nas_cleanup_source_holds", "nas_cleanup_items", "nas_cleanup_plans"}, p.Relation) {
 			bad = append(bad, p.Relation)
 		} else if p.Type == "Function Scan" && strings.HasPrefix(p.Function, "jsonb_array_elements") {
 			bad = append(bad, "manifests")

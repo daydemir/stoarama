@@ -485,7 +485,20 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if n := custody(); n != 0 {
 		t.Fatalf("dry run recorded %d", n)
 	}
-	// The dry run ran the wire fence and kept nothing: every lock it takes is free again, exclusively and at once.
+	// The dry fence, on a connection that stays open, holds nothing once it returns: every lock it takes is free again,
+	// exclusively and at once.
+	dry, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dry.Close(context.Background())
+	var fenced string
+	if err := conn.QueryRow(ctx, "SELECT endpoint_sha256 FROM r2_retirement_writer_fences").Scan(&fenced); err != nil {
+		t.Fatal(err)
+	}
+	if err := keV3DryFence(ctx, dry, []keV3Custody{{Key: "managed/k/eve.mp4", Size: 10, ETag: e}}, nil, fenced, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	free, err := conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -507,6 +520,9 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	}
 	if got := mustRead(t, filepath.Join(d, "dry", "eligible.tsv")); got != "managed/k/a.mp4\t10\t"+e+"\nmanaged/k/eve.mp4\t10\t"+e+"\n" {
 		t.Fatalf("eligible list %q", got)
+	}
+	if got := mustRead(t, filepath.Join(d, "dry", "summary.json")); !strings.Contains(got, `"dry_fence": "pass"`) {
+		t.Fatalf("passing dry run summary: %s", got)
 	}
 	if got := mustRead(t, filepath.Join(d, "dry", "rehash.tsv")); got != "" {
 		t.Fatalf("an unchanged stat refresh dropped keys: %q", got)
@@ -563,6 +579,11 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	// The dry run takes the apply's locks NOWAIT: a held day lane refuses it at once instead of queueing behind.
 	if err := runKEV3Record(ctx, append(args("drylocked"), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
 		t.Fatalf("dry run crossed a held day lane: %v", err)
+	}
+	// A refused dry run still writes its reports, and its summary names the refusal.
+	if got := mustRead(t, filepath.Join(d, "drylocked", "summary.json")); !strings.Contains(got, `"dry_fence": "refused: KE V3 wire blocked`) ||
+		mustRead(t, filepath.Join(d, "drylocked", "eligible.tsv")) != "managed/k/b.mp4\t10\t"+e+"\n" {
+		t.Fatalf("refused dry run reports: %s", got)
 	}
 	if err := runKEV3Record(ctx, append(args("locked", "--apply", "--expect-eligible-sha256", sha256Hex([]byte("managed/k/b.mp4\t10\t"+e+"\n")), "--expect-evidence-sha256", sha256Hex(nil)), keV3GateArgs(gate3)...)); err == nil || !strings.Contains(err.Error(), "busy") {
 		t.Fatalf("record crossed a held day lane: %v", err)

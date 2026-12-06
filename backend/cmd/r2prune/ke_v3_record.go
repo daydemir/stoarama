@@ -371,11 +371,10 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	// the apply's fence can pass once the freeze is in (on Dec 6 the dry run skipped it and the apply refused after
 	// 69 s). It takes the same NOWAIT locks as the apply, only for the fence's own statements. The freeze tuple is the
 	// one part it leaves to the apply: the runbook takes the dry run before freezing, so a refusal surfaces while GSS
-	// still publishes.
+	// still publishes. A refusal still writes every report; summary.json names it and the run exits non-zero.
+	var dryFence error
 	if !*apply && len(eligible) > 0 {
-		if err := keV3DryFence(ctx, conn, eligible, classes, endpointSHA, st.opened); err != nil {
-			return err
-		}
+		dryFence = keV3DryFence(ctx, conn, eligible, classes, endpointSHA, st.opened)
 	}
 	custody := []string(nil)
 	var sealed, transfers, covers, identities int64
@@ -515,9 +514,18 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"sealed_waivers": sealed, "sealed_waivers_sha256": sealedSHA, "custody_transfers": transfers,
 		"cover_transfers": covers, "sealed_identity_tuples": identities,
 		"registry_live": reg.Live, "registry_current_etag": reg.ETag, "registry_keys": len(reg.Keys)}
+	if !*apply && len(eligible) > 0 {
+		summary["dry_fence"] = keV3DryFenceVerdict(dryFence)
+	}
 	b, _ := json.MarshalIndent(summary, "", " ")
 	fmt.Println(string(b))
-	return os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444)
+	if err := os.WriteFile(filepath.Join(*outDir, "summary.json"), append(b, '\n'), 0o444); err != nil {
+		return err
+	}
+	if dryFence != nil {
+		return fmt.Errorf("KE V3 dry run: the apply's wire fence refuses (reports are in %s): %w", *outDir, dryFence)
+	}
+	return nil
 }
 
 // keV3TransferPlan is transfers.tsv: every row the record statement would write into ke_v3_survivor_transfers (each
@@ -704,9 +712,12 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 	return os.WriteFile(filepath.Join(*outDir, "reconcile.tsv"), []byte(report.String()), 0o444)
 }
 
-// keV3RecordFence is record's wire fence over the eligible keys, the same check for --apply and the dry run.
+// keV3RecordFence is record's wire fence over the eligible keys (at most keV3RecordMax), the same check for --apply
+// and the dry run, inside the wire's own clock.
 func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, classes keV3Classes, endpoint string,
 	opened time.Time, frozen func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(ctx, wireDeleteTimeout)
+	defer cancel()
 	keys := make([]string, len(eligible))
 	for i, m := range eligible {
 		keys[i] = m.Key
@@ -715,15 +726,27 @@ func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, cla
 }
 
 // keV3DryFence runs keV3RecordFence, all but the freeze tuple (keV3FreezeAtApply), in a read-write transaction (FOR
-// SHARE needs one, whatever the session default) that is always rolled back: it writes nothing.
+// SHARE needs one, whatever the session default) that is always rolled back: it writes nothing. The server bounds each
+// statement by the wire's clock too, so a client that gives up can't leave a query holding the fence's locks.
 func keV3DryFence(ctx context.Context, conn *pgx.Conn, eligible []keV3Custody, classes keV3Classes, endpoint string,
 	opened time.Time) error {
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
-		return fmt.Errorf("KE V3 dry-run fence: %w", err)
+		return wireRefusal("KE V3 dry-run fence: transaction unavailable", err)
 	}
 	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", wireDeleteTimeout.Milliseconds())); err != nil {
+		return wireRefusal("KE V3 dry-run fence: statement budget unavailable", err)
+	}
 	return keV3RecordFence(ctx, tx, eligible, classes, endpoint, opened, keV3FreezeAtApply)
+}
+
+// keV3DryFenceVerdict is summary.json's dry_fence: "pass", or the refusal the apply would meet.
+func keV3DryFenceVerdict(err error) string {
+	if err != nil {
+		return "refused: " + err.Error()
+	}
+	return "pass"
 }
 
 // keV3FreezeAtApply is the dry run's freeze step: none. The apply checks the freeze tuple under its own locks
