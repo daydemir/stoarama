@@ -18,7 +18,9 @@ import (
 )
 
 // keV3RecordMax bounds one recorded receipt: --apply takes every member's exact key lock in one transaction.
-const keV3RecordMax = 1000
+// 804c, Dec 6: held dense-stream keys cost ~31 ms each in the live hold check; 300 keeps a batch near 9 s inside the
+// 30 s wire budget.
+const keV3RecordMax = 300
 
 // keV3RecordLockedTest, set only by tests, runs inside the record's locked transaction before its evidence re-check.
 var keV3RecordLockedTest func(context.Context, pgx.Tx) error
@@ -164,7 +166,7 @@ func keV3RecordSkips(members []keV3Custody, classes keV3Classes, endpoint string
  $3::bigint[], $4::text[]::date[], $5::text[]::date[], $6::bigint[], $7::text[], $8) WHERE `+keV3SkipFilter,
 			append(append([]any{classes.sql()}, keV3ClassArgs(members)...), endpoint)...)
 		if err != nil {
-			return keV3Skip{}, fmt.Errorf("KE V3 class candidates: %w", err)
+			return keV3Skip{}, wireRefusal("KE V3 class candidates unavailable", err)
 		}
 		return keV3SkipsOf(rows)
 	}
@@ -221,6 +223,14 @@ func keV3Evidence(ctx context.Context, q keV3Querier, members []keV3Custody, why
 		fmt.Fprintf(&h, "%s\t%d\t%d\t%s\n", key, size[key], unit, cause)
 	}
 	return w.String(), h.String(), waivedBy, rows.Err()
+}
+
+// keV3RecordCap refuses a gate of n keys that one receipt cannot record, before any database or wire call.
+func keV3RecordCap(n int) error {
+	if n > keV3RecordMax {
+		return fmt.Errorf("gate has %d keys: record at most %d per receipt", n, keV3RecordMax)
+	}
+	return nil
 }
 
 // runKEV3Record seals one verified V3 batch as custody. The gate must be within the reviewed --gate-max-age. The dry
@@ -281,8 +291,8 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	if err := keV3Fresh(gate, *maxAge); err != nil {
 		return err
 	}
-	if len(gate.Members) > keV3RecordMax {
-		return fmt.Errorf("gate has %d keys: record at most %d per receipt", len(gate.Members), keV3RecordMax)
+	if err := keV3RecordCap(len(gate.Members)); err != nil {
+		return err
 	}
 	ke, err := in.file(*kePath)
 	if err != nil {
@@ -719,9 +729,13 @@ func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, cla
 	ctx, cancel := context.WithTimeout(ctx, wireDeleteTimeout)
 	defer cancel()
 	// The server bounds each of the fence's statements by the wire's clock too, so a client that gives up can't leave
-	// a query holding the fence's locks. SET LOCAL reverts by itself at commit or rollback, so there is no restore path
-	// to miss; on --apply it also bounds each of the record transaction's later statements by the same per-statement
-	// budget, which is intended.
+	// a query holding the fence's locks. SET LOCAL reverts at commit or rollback, but on --apply it would also bound
+	// every later statement of the record transaction, so the run's own setting is restored as soon as the fence
+	// passes; a fence that refuses needs no restore (the transaction ends).
+	var saved string
+	if err := tx.QueryRow(ctx, "SELECT current_setting('statement_timeout')").Scan(&saved); err != nil {
+		return wireRefusal("KE V3 record fence: statement budget unavailable", err)
+	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", wireDeleteTimeout.Milliseconds())); err != nil {
 		return wireRefusal("KE V3 record fence: statement budget unavailable", err)
 	}
@@ -729,26 +743,94 @@ func keV3RecordFence(ctx context.Context, tx pgx.Tx, eligible []keV3Custody, cla
 	for i, m := range eligible {
 		keys[i] = m.Key
 	}
-	return r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, opened, keys, keV3RecordSkips(eligible, classes, endpoint, frozen))
+	if err := r2PruneCheckWireFence(ctx, tx, "stoarama", endpoint, opened, keys,
+		keV3RecordSkips(eligible, classes, endpoint, frozen)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", saved); err != nil {
+		return wireRefusal("KE V3 record fence: statement budget not restored", err)
+	}
+	return nil
 }
+
+// keV3DryFenceClock bounds the dry run's whole connection: connect, BEGIN and the fence. It is the wire's clock plus
+// the slack its cleanup needs, so the client gives up only after the server's own bounds have ended every wait.
+const keV3DryFenceClock = wireDeleteTimeout + 10*time.Second
 
 // keV3DryFence runs keV3RecordFence, all but the freeze tuple (keV3FreezeAtApply), in a read-write transaction (FOR
 // SHARE needs one, whatever the session default) that is always rolled back: it writes nothing. It opens its own
 // connection, as runKEV3Record and r2PruneLiveWireWith do, so a client deadline (pgx closes its connection on one)
-// can't break the record run's main connection, and the run still writes its reports. The server bounds each statement
-// by the wire's clock (keV3RecordFence), so a client that gives up can't leave a query holding the fence's locks.
+// can't break the record run's main connection, and the run still writes its reports.
+//
+// It holds no lock once it returns, even when its context ends while a statement waits on one. pgx v5.7.6 cancels
+// asynchronously, so the client's deadline alone would let a peer fail pg_try_advisory_xact_lock(7343226011187) just
+// after the return; instead the server holds every bound (statement_timeout, lock_timeout, transaction_timeout and
+// idle_in_transaction_session_timeout on the connection's startup parameters), so it always ends a wait first and
+// Rollback completes normally. Should the fence still end on a context error, the backend is terminated and its
+// disappearance from pg_stat_activity is proved before the refusal is returned.
 func keV3DryFence(ctx context.Context, eligible []keV3Custody, classes keV3Classes, endpoint string, opened time.Time) error {
-	conn, err := pgx.Connect(ctx, "")
+	ctx, cancel := context.WithTimeout(ctx, keV3DryFenceClock)
+	defer cancel()
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return wireRefusal("KE V3 dry-run fence: connection settings unavailable", err)
+	}
+	// No statement of the dry run may outlive its wait, so none can still hold a lock after it.
+	cfg.RuntimeParams["statement_timeout"] = strconv.FormatInt(wireDeleteTimeout.Milliseconds(), 10)
+	cfg.RuntimeParams["lock_timeout"] = "2000"
+	cfg.RuntimeParams["transaction_timeout"] = strconv.FormatInt((wireDeleteTimeout + 5*time.Second).Milliseconds(), 10)
+	cfg.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt((wireDeleteTimeout + 5*time.Second).Milliseconds(), 10)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return wireRefusal("KE V3 dry-run fence: database unavailable", err)
 	}
+	pid := conn.PgConn().PID()
 	defer conn.Close(context.Background())
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
 		return wireRefusal("KE V3 dry-run fence: transaction unavailable", err)
 	}
-	defer tx.Rollback(context.Background())
-	return keV3RecordFence(ctx, tx, eligible, classes, endpoint, opened, keV3FreezeAtApply)
+	err = keV3RecordFence(ctx, tx, eligible, classes, endpoint, opened, keV3FreezeAtApply)
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		// The server's bounds should have ended the wait already; if they did not, no lock this run took may outlive
+		// it, so the backend goes and its absence is proved (without the driver's text, as every refusal is).
+		if cleanup := keV3TerminateBackend(pid); cleanup != nil {
+			err = fmt.Errorf("%w (backend %d: %s)", err, pid, wireRefusal("cleanup failed", cleanup))
+		}
+	}
+	if rbErr := tx.Rollback(context.Background()); rbErr != nil && err == nil {
+		return wireRefusal("KE V3 dry-run fence: transaction rollback failed", rbErr)
+	}
+	return err
+}
+
+// keV3TerminateBackend ends backend pid on a fresh short connection and waits until it is gone from pg_stat_activity:
+// only then is every lock it held released.
+func keV3TerminateBackend(pid uint32) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, "")
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "SELECT pg_terminate_backend($1)", pid); err != nil {
+		return err
+	}
+	for {
+		var gone bool
+		if err := conn.QueryRow(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)", pid).Scan(&gone); err != nil {
+			return err
+		}
+		if gone {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("the terminated backend is still in pg_stat_activity")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // keV3DryFenceVerdict is summary.json's dry_fence: "pass", or the refusal the apply would meet.

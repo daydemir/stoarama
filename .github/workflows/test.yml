@@ -204,7 +204,7 @@ jobs:
       - name: Test permanent KE raw survivor, KE V3 custody and live R2 wire refusal with PostgreSQL
         env:
           STOARAMA_TEST_DATABASE_URL: postgres://stoarama@localhost:5432/stoarama_test?sslmode=disable
-        run: go test -p 1 -timeout 15m ./cmd/r2prune ./cmd/stoaramactl ./internal/api -run '^Test(R2PruneLiveWireFencePostgres|KEV3|ProviderDeleteRequiresLiveFence|PermanentSurvivorExport|KERaw|NASCleanupDayKE|NASKE[Ss]urvivor|NASKEExact)' -count=1 -v
+        run: go test -p 1 -timeout 30m ./cmd/r2prune ./cmd/stoaramactl ./internal/api -run '^Test(R2PruneLiveWireFencePostgres|KEV3|ProviderDeleteRequiresLiveFence|PermanentSurvivorExport|KERaw|NASCleanupDayKE|NASKE[Ss]urvivor|NASKEExact|LiveHoldQueryIsKeyDriven|CleanupHoldTwins|CleanupReservedGenericPlan)' -count=1 -v
       - name: Test the KE V3 copier's private parts and no-replace finalizer
         working-directory: .
         run: python3 -B scripts/ke-v3/test_v3verify.py

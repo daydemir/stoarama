@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -594,9 +595,9 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	reg.current(pinned)
 	// The fence's statement budget covers every statement it runs, not only its first: a peer holds an ACCESS EXCLUSIVE
 	// lock on a table only the wire's live hold check reads (protect.sql's page_exempt set), and the dry run's later
-	// statement still meets the wire's clock instead of waiting forever. r2_delivery_exemptions is read by no report
-	// query before the fence (keV3Refusals, keV3Evidence, keV3TransferPlan), so the run reaches the fence and blocks
-	// there. This takes about 30 s: that is the statement budget.
+	// statement still meets the connection's own bounds instead of waiting forever. r2_delivery_exemptions is read by
+	// no report query before the fence (keV3Refusals, keV3Evidence, keV3TransferPlan), so the run reaches the fence and
+	// blocks there; its lock_timeout ends the wait as 55P03.
 	block, err := peer.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -604,8 +605,11 @@ func TestKEV3RecordPostgres(t *testing.T) {
 	if _, err := block.Exec(ctx, "LOCK TABLE r2_delivery_exemptions IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
+	// The fence's statements now also carry the connection's 2 s lock_timeout, so a wait on another session's lock
+	// ends as 55P03 rather than burning the whole statement budget.
 	if err := runKEV3Record(ctx, append(args("dryblocked"), keV3GateArgs(gate3)...)); err == nil ||
-		(!strings.Contains(err.Error(), "deadline exceeded") && !strings.Contains(err.Error(), "SQLSTATE 57014")) {
+		(!strings.Contains(err.Error(), "deadline exceeded") && !strings.Contains(err.Error(), "SQLSTATE 57014") &&
+			!strings.Contains(err.Error(), "SQLSTATE 55P03")) {
 		t.Fatalf("dry run crossed a locked page_exempt table: %v", err)
 	}
 	// A refused dry run still writes its reports, and its summary names the refusal.
@@ -614,6 +618,175 @@ func TestKEV3RecordPostgres(t *testing.T) {
 		t.Fatalf("dry run reports after a blocked fence statement: %s", got)
 	}
 	if err := block.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The fence's statement budget is the fence's own: the run's setting comes back once it passes, so the unmeasured
+	// apply after it is not silently bounded by 30 s.
+	holds := []keV3Custody{{Key: "managed/k/b.mp4", Size: 10, ETag: e}}
+	fenceTx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fenceTx.Rollback(context.Background())
+	if _, err := fenceTx.Exec(ctx, "SET LOCAL statement_timeout = '2s'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := keV3RecordFence(ctx, fenceTx, holds, nil, fenced, time.Now(), keV3FreezeAtApply); err != nil {
+		t.Fatalf("an eligible batch the fence passes: %v", err)
+	}
+	var budget string
+	if err := fenceTx.QueryRow(ctx, "SELECT current_setting('statement_timeout')").Scan(&budget); err != nil || budget != "2s" {
+		t.Fatalf("the fence left its statement budget in force: %q (%v)", budget, err)
+	}
+	if err := fenceTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The dry fence takes no tuple lock on the freeze or the pin (the fence owner's condition): a batch whose classes
+	// evaluate ke_v3_frozen_pin() runs it under only ACCESS SHARE, so while that transaction is open a peer still locks
+	// both rows FOR UPDATE NOWAIT.
+	fenceConn, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fenceConn.Close(context.Background())
+	tx, err := fenceConn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if err := keV3RecordFence(ctx, tx, holds, keV3Classes{keV3NotLiveServed}, fenced, time.Now(), keV3FreezeAtApply); err != nil {
+		t.Fatalf("a not_live_served batch the fence passes: %v", err)
+	}
+	watcher, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close(context.Background())
+	watchTx, err := watcher.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watchTx.Rollback(context.Background())
+	var watched int
+	if err := watchTx.QueryRow(ctx, "SELECT 1 FROM publication_freeze FOR UPDATE NOWAIT").Scan(&watched); err != nil {
+		t.Fatalf("the dry fence took a tuple lock on the freeze: %v", err)
+	}
+	if err := watchTx.QueryRow(ctx, "SELECT 1 FROM gss_public_generation_pin FOR UPDATE NOWAIT").Scan(&watched); err != nil {
+		t.Fatalf("the dry fence took a tuple lock on the pin: %v", err)
+	}
+	if err := watchTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A DDL peer refuses the dry fence quickly: with publication_freeze under ACCESS EXCLUSIVE, the fence's frozen pin
+	// check waits on the peer's lock, the connection's 2 s lock_timeout ends it as 55P03, and the refusal is not a
+	// context end (so the terminate path is not what bounded it).
+	ddl, err := peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ddl.Exec(ctx, "LOCK TABLE publication_freeze IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = keV3DryFence(ctx, holds, keV3Classes{keV3NotLiveServed}, fenced, time.Now())
+	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "SQLSTATE 55P03") ||
+		errors.Is(err, context.DeadlineExceeded) || took > 10*time.Second {
+		t.Fatalf("the dry fence against a DDL peer: %v in %s", err, took)
+	}
+	if err := ddl.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Driver text never reaches a refusal: a fence whose skip statement raises carries its SQLSTATE only, in the
+	// returned refusal and in summary.json's dry_fence, never the message the database raised.
+	var locksFunc string
+	if err := conn.QueryRow(ctx, `SELECT pg_get_functiondef('ke_v3_wire_locks(text[])'::regprocedure)`).Scan(&locksFunc); err != nil {
+		t.Fatal(err)
+	}
+	exec(`CREATE OR REPLACE FUNCTION ke_v3_wire_locks(keys text[]) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+ RAISE EXCEPTION 'secret-detail-xyz';
+END $$`)
+	if err := runKEV3Record(ctx, append(args("drysecret"), keV3GateArgs(gate3)...)); err == nil ||
+		!strings.Contains(err.Error(), "SQLSTATE P0001") || strings.Contains(err.Error(), "secret-detail-xyz") {
+		t.Fatalf("a raising skip statement's refusal: %v", err)
+	}
+	if got := mustRead(t, filepath.Join(d, "drysecret", "summary.json")); !strings.Contains(got, "SQLSTATE P0001") ||
+		strings.Contains(got, "secret-detail-xyz") {
+		t.Fatalf("a raising skip statement's dry_fence: %s", got)
+	}
+	exec(locksFunc)
+	// The dry fence holds no lock once it returns, even when its context ends while a statement waits on one: the
+	// server's own bounds end the wait, and a stray backend is terminated and proved gone.
+	block, err = peer.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := block.Exec(ctx, "LOCK TABLE r2_delivery_exemptions IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	fctx, cancelFence := context.WithCancel(ctx)
+	waited := make(chan bool, 1)
+	go func() {
+		seen := false
+		// pg_locks names the wait exactly: a lock on the blocked table that is not yet granted belongs to the fence.
+		const q = `SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+ WHERE c.relname='r2_delivery_exemptions' AND NOT l.granted`
+		for i := 0; i < 300 && !seen; i++ {
+			var n int
+			if err := conn.QueryRow(ctx, q).Scan(&n); err == nil && n > 0 {
+				seen = true
+				break
+			}
+			select {
+			case <-time.After(5 * time.Millisecond):
+			case <-ctx.Done():
+			}
+		}
+		if seen {
+			cancelFence()
+		}
+		waited <- seen
+	}()
+	if err := keV3DryFence(fctx, holds, nil, fenced, time.Now()); err == nil {
+		t.Fatal("the dry fence crossed a locked page_exempt table")
+	} else if !errors.Is(err, context.Canceled) {
+		// The refusal must still be the context end after wrapping: that is what proves the terminate path ran,
+		// rather than the fence winning a timing race with the peer's lock.
+		t.Fatalf("the cancelled fence's refusal is not its context end: %v", err)
+	}
+	if saw := <-waited; !saw || !errors.Is(fctx.Err(), context.Canceled) {
+		t.Fatalf("the fence never waited on the peer's lock (saw %v, ctx %v)", saw, fctx.Err())
+	}
+	// The refusal names the wait by SQLSTATE or as a deadline, never the driver's text.
+	if err := block.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing the fence took may still be held: every wire lock, and the protection epoch row.
+	after, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Close(context.Background())
+	afterTx, err := after.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer afterTx.Rollback(context.Background())
+	var reacquired bool
+	if err := afterTx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(7343226011187) AND pg_try_advisory_xact_lock(7343226011103)
+ AND pg_try_advisory_xact_lock(7343226011101) AND pg_try_advisory_xact_lock(7343226011220)
+ AND pg_try_advisory_xact_lock(hashtext('nas_cleanup_day_lane'),13)
+ AND pg_try_advisory_xact_lock(nas_stitch_r2_hold_lock('stoarama','managed/k/b.mp4'))`).Scan(&reacquired); err != nil || !reacquired {
+		t.Fatalf("the cancelled dry fence still holds a wire lock: %v", err)
+	}
+	var epochFree int
+	if err := afterTx.QueryRow(ctx, `SELECT 1 FROM r2_inverse_ke_epoch FOR UPDATE NOWAIT`).Scan(&epochFree); err != nil {
+		t.Fatalf("the cancelled dry fence still holds the protection epoch: %v", err)
+	}
+	if err := afterTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	exec("DELETE FROM r2_retirement_writer_fences")
@@ -780,14 +953,21 @@ func keV3RetireArgs(args []string) []string {
 	return out
 }
 
-// TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4).
+// TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4), and a
+// gate of exactly keV3RecordMax is not (the cap's other edge; 804c lowered it to 300 for the 30 s wire budget).
 func TestKEV3RecordBounded(t *testing.T) {
+	if err := keV3RecordCap(keV3RecordMax); err != nil {
+		t.Fatalf("%d keys refused: %v", keV3RecordMax, err)
+	}
+	want := fmt.Sprintf("gate has %d keys: record at most %d per receipt", keV3RecordMax+1, keV3RecordMax)
+	if err := keV3RecordCap(keV3RecordMax + 1); err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
+	}
 	rows := make([][3]string, keV3RecordMax+1)
 	for i := range rows {
 		rows[i] = [3]string{fmt.Sprintf("managed/k/%05d.mp4", i), "10", strings.Repeat("a", 32)}
 	}
 	_, args := keV3RecordInputs(t, t.TempDir(), rows, `{"key":"managed/k/none.mp4","source":"ke-sole-copy"}`)
-	want := fmt.Sprintf("gate has %d keys: record at most %d per receipt", keV3RecordMax+1, keV3RecordMax)
 	if err := runKEV3Record(context.Background(), args("out")); err == nil || err.Error() != want {
 		t.Fatalf("got %v, want %s", err, want)
 	}

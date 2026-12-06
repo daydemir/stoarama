@@ -261,6 +261,37 @@ func TestCleanupHoldTwinsPostgres(t *testing.T) {
 			exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) SELECT 1+(i%200),1+(i*11)%950
  FROM generate_series(1,30000) i ON CONFLICT DO NOTHING`)
 		}},
+		{"retired without an issued delete", func(exec func(string, ...any)) {
+			// Arm 3's post-delete states without delete_ever_issued: a retired plan whose items are in delete_issued,
+			// unverified or media_deleted_sidecar_failed but never issued a delete, and a retired plan with no issued
+			// state at all, each with source holds on both. The held-first form holds both; an arm keyed on
+			// delete_ever_issued alone would drop the first.
+			exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) SELECT 70,1,'e',CASE WHEN i%131=0 THEN 'other' ELSE 'stoarama' END,
+ 'managed/tw/noissue/'||i||'.mp4',10,now(),now(),now()+interval '1 minute','S7/tw/noissue/'||i||'.mp4'
+ FROM generate_series(1,$1::int) i`, 4000)
+			exec(`INSERT INTO recording_collation_hours(id,hour_id,batch_id,generation,recording_id,local_date,delivery_hour,
+ status,manifest_object_key,manifest_sha256,manifest,source_clip_count,included_clip_count,excluded_clip_count,join_count,split_count)
+ VALUES(904,'tw__recording-70__date-2026-10-11__hour-10__generation-2','tw',2,70,'2026-10-11',10,'collated',
+ 'joined/tw/manifest4.json',repeat('a',64),'{}',1,1,0,0,0)`)
+			exec(`INSERT INTO recording_collation_outputs(collation_hour_id,part,parts,object_key,nas_relative_path,size_bytes,
+ sha256,start_at,end_at,source_clip_ids,r2_verified_at) SELECT 904,i,$1::int,
+ 'joined/tw/objects/'||encode(sha256(('noissue-'||i)::bytea),'hex')||'.mp4','tw/noissue/'||i||'.mp4',10,repeat('c',64),now(),
+ now()+interval '1 minute',ARRAY[1+(i%300)]::bigint[],now() FROM generate_series(1,$1::int) i`, 500)
+			// Half the plans carry an arm 3 state and never issued; the other half carry no issued state. Both are
+			// retired, so only arm 3 (and only its state list) can hold their files.
+			exec(`INSERT INTO nas_cleanup_plans(id,account_id,connection_id,label,report_sha256,manifest,plan_sha256,mode)
+ SELECT p,1,13,'tw-noissue-'||p,repeat('a',64),(SELECT jsonb_agg(CASE WHEN e%10=0
+   THEN jsonb_build_object('kind','collated','source_id',1+(e*11+p)%600)
+   ELSE jsonb_build_object('kind','raw','source_id',1+(e*29+p*7)%900) END ORDER BY e)
+  FROM generate_series(1,120) e),repeat('b',64),'retired' FROM generate_series(1,80) p`)
+			exec(`INSERT INTO nas_cleanup_items(plan_id,ordinal,item,state,delete_ever_issued)
+ SELECT p,e,'{}'::jsonb,
+ CASE WHEN p%2=0 THEN (ARRAY['delete_issued','unverified','media_deleted_sidecar_failed'])[1+e%3] ELSE 'deleted' END,false
+ FROM generate_series(1,80) p, generate_series(1,120) e WHERE e%7<>0`)
+			exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) SELECT 1+(i%80),1+(i*13)%950
+ FROM generate_series(1,8000) i ON CONFLICT DO NOTHING`)
+		}},
 	} {
 		t.Run(shape.name, func(t *testing.T) {
 			ctx, cfg, exec := keV3Schema(t)
@@ -278,7 +309,7 @@ func TestCleanupHoldTwinsPostgres(t *testing.T) {
 			}
 			raw, collated := 0, 0
 			for _, k := range cur {
-				if strings.Contains(k, "/raw/") || strings.Contains(k, "/share/") || strings.Contains(k, "/ret/") {
+				if strings.HasPrefix(k, "managed/tw/") {
 					raw++
 				} else if strings.HasPrefix(k, "joined/tw/") {
 					collated++
@@ -368,7 +399,7 @@ func liveHold(t *testing.T, ctx context.Context, conn *pgx.Conn, keys []string) 
 	return s, k
 }
 
-type liveHoldNode struct{ Type, Relation, Index, Function string }
+type liveHoldNode struct{ Type, Relation, Index, Function, IndexCond, RecheckCond string }
 
 // liveHoldPlan is every node of query's plan for keys, with the wire's own skip pairs when query takes them.
 func liveHoldPlan(t *testing.T, ctx context.Context, conn *pgx.Conn, query string, keys []string) []liveHoldNode {
@@ -389,11 +420,13 @@ func liveHoldPlan(t *testing.T, ctx context.Context, conn *pgx.Conn, query strin
 func liveHoldPlanJSON(t *testing.T, raw []byte) []liveHoldNode {
 	t.Helper()
 	type node struct {
-		Type     string `json:"Node Type"`
-		Relation string `json:"Relation Name"`
-		Index    string `json:"Index Name"`
-		Function string `json:"Function Name"`
-		Plans    []node `json:"Plans"`
+		Type        string `json:"Node Type"`
+		Relation    string `json:"Relation Name"`
+		Index       string `json:"Index Name"`
+		Function    string `json:"Function Name"`
+		IndexCond   string `json:"Index Cond"`
+		RecheckCond string `json:"Recheck Cond"`
+		Plans       []node `json:"Plans"`
 	}
 	var top []struct{ Plan node }
 	if err := json.Unmarshal(raw, &top); err != nil || len(top) != 1 {
@@ -402,7 +435,7 @@ func liveHoldPlanJSON(t *testing.T, raw []byte) []liveHoldNode {
 	var out []liveHoldNode
 	var walk func(node)
 	walk = func(n node) {
-		out = append(out, liveHoldNode{n.Type, n.Relation, n.Index, n.Function})
+		out = append(out, liveHoldNode{n.Type, n.Relation, n.Index, n.Function, n.IndexCond, n.RecheckCond})
 		for _, c := range n.Plans {
 			walk(c)
 		}
@@ -411,15 +444,20 @@ func liveHoldPlanJSON(t *testing.T, raw []byte) []liveHoldNode {
 	return out
 }
 
-// liveHoldScans names what the plan builds whole: a file or cleanup table read end to end, or plan manifests decoded
-// (the held-first form's reserved-files build).
+// liveHoldScans names what the plan builds whole: a file or cleanup table read end to end, an index read with no
+// condition (a full Index Scan, an Index Only Scan or the Bitmap Index Scan under a Bitmap Heap Scan, which a
+// conditioned-only Seq Scan rule would let through), or plan manifests decoded (the held-first form's
+// reserved-files build).
 func liveHoldScans(plan []liveHoldNode) []string {
 	var bad []string
 	for _, p := range plan {
-		if p.Type == "Seq Scan" && slices.Contains([]string{"recording_clips", "recording_collation_outputs",
-			"nas_cleanup_source_holds", "nas_cleanup_items", "nas_cleanup_plans"}, p.Relation) {
+		switch {
+		case p.Type == "Seq Scan" && slices.Contains([]string{"recording_clips", "recording_collation_outputs",
+			"nas_cleanup_source_holds", "nas_cleanup_items", "nas_cleanup_plans"}, p.Relation):
 			bad = append(bad, p.Relation)
-		} else if p.Type == "Function Scan" && strings.HasPrefix(p.Function, "jsonb_array_elements") {
+		case (p.Type == "Index Scan" || p.Type == "Index Only Scan" || p.Type == "Bitmap Index Scan") && p.IndexCond == "":
+			bad = append(bad, p.Index+" whole")
+		case p.Type == "Function Scan" && strings.HasPrefix(p.Function, "jsonb_array_elements"):
 			bad = append(bad, "manifests")
 		}
 	}

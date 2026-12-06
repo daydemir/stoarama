@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // keV3RegistryPrefix is the public GSS delivery registry. current.json is the live generation; generations/<id>.json
@@ -162,10 +164,16 @@ func (r keV3Registry) unchanged(ctx context.Context, c *s3.Client, bucket string
 func keV3Frozen(ctx context.Context, tx pgx.Tx, reg keV3Registry) error {
 	var gen, etag string
 	if err := tx.QueryRow(ctx, "SELECT generation, current_etag FROM ke_v3_freeze_lock()").Scan(&gen, &etag); err != nil {
-		return fmt.Errorf("KE V3 refused: publication freeze unproven: %w", err)
+		// The row, its locks or the pin could not be read: the function's own text stays out of a refusal that can
+		// reach a ledger row, so only its SQLSTATE does.
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "42P01" {
+			return wireBlocked{msg: "KE V3 refused: publication_freeze is unreadable (SQLSTATE 42P01)"}
+		}
+		return wireRefusal("KE V3 refused: publication freeze unproven", err)
 	}
 	if gen != reg.Live || etag != reg.ETag {
-		return fmt.Errorf("KE V3 refused: the freeze names generation %s at current.json %s, the registry read %s at %s", gen, etag, reg.Live, reg.ETag)
+		return wireBlocked{msg: fmt.Sprintf("KE V3 refused: the freeze names generation %s at current.json %s, the registry read %s at %s", gen, etag, reg.Live, reg.ETag)}
 	}
 	return nil
 }

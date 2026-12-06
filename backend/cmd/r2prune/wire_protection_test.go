@@ -350,6 +350,16 @@ func TestR2PruneLiveWireFencePostgres(t *testing.T) {
 	}
 }
 
+// TestLiveHoldQueryPinnedSHAPins the live hold query byte for byte: it is the one statement that runs protect.sql's
+// sets at the wire, so a change to it must be a reviewed change with its test pins moved.
+func TestLiveHoldQueryPinnedSHA(t *testing.T) {
+	const pinned = "1bc1e32ba237d2140a0c817df539763220fa08a0c2dc0a8f07b140fee6465942"
+	if got := sha256Hex([]byte(liveHoldQuery)); got != pinned {
+		t.Fatalf("the live hold query changed (SHA-256 %s): rerun TestLiveHoldQueryIsKeyDrivenPostgres and "+
+			"TestCleanupHoldTwinsPostgres, then set pinned to %s", got, got)
+	}
+}
+
 func TestLiveHoldQueryCoversEveryExportSet(t *testing.T) {
 	if got, want := strings.Count(liveHoldQuery, "SELECT * FROM ("), strings.Count(protectSQL, "COPY ("); got != want || want == 0 {
 		t.Fatalf("live hold query runs %d of %d export sets", got, want)
@@ -372,6 +382,15 @@ func TestMustLiveHoldQueryRefusesBadSources(t *testing.T) {
 		"twin arms differ": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n-- wire: SELECT 'x',k FROM t UNION SELECT 'y',k FROM u\n",
 			"unions arms of two names"},
 		"copy arms differ": {"COPY (SELECT 'x',k FROM t UNION SELECT 'y',k FROM u) TO STDOUT;\n", "unions arms of two names"},
+		// Two COPY sets carry one name: a twin for it could replace only one, so the other would run held-first.
+		"twin for a name two sets carry": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\nCOPY (SELECT 'x',k FROM u) TO STDOUT;\n" +
+			"-- wire: SELECT 'x',k FROM t WHERE k = ANY($1::text[])\n", "which 2 COPY sets select"},
+		// The original body's arms must carry its set's name whatever the twin does.
+		"copy body arm of another name beside a twin": {"COPY (SELECT 'x',k FROM t UNION SELECT 'y',k FROM u) TO STDOUT;\n" +
+			"-- wire: SELECT 'x',k FROM t WHERE k = ANY($1::text[])\n", "unions arms of two names"},
+		// A comment line that means to be a twin but misses the prefix silently drops an arm.
+		"mistyped twin prefix":         {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n--wire: SELECT 'x',k FROM t\n", "exact prefix"},
+		"mistyped twin prefix spacing": {"COPY (SELECT 'x',k FROM t) TO STDOUT;\n  --  wire: SELECT 'x',k FROM t\n", "exact prefix"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

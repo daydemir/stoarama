@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -259,6 +261,179 @@ func TestKEV3RetireCLIRefusesEveryDBKeyHoldPostgres(t *testing.T) {
 	}
 	if _, ok := fake.objects[waived]; ok {
 		t.Fatal("the released key is still in R2")
+	}
+}
+
+// TestKEV3RetireCLIRefusesCopyEscapedDBKeyHoldPostgres is the same backstop over a real psql export: --db-protect is
+// the output of protect.sql's own COPY statements, so a key holding a literal backslash arrives escaped (`\\`) and a
+// reader that does not decode it looks up the real key and misses the nas_cleanup_hold over it. The test writes the
+// export through pgx's CopyTo, which emits exactly psql's COPY text, and asserts the run refuses by that hold with no
+// attempt and no send.
+func TestKEV3RetireCLIRefusesCopyEscapedDBKeyHoldPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	keV3PGEnv(t, cfg)
+	fake := &keV3FakeR2{objects: map[string]keV3FakeObject{}, status: map[string]int{}, reg: newKEV3RegistryFake()}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("R2_ENDPOINT", srv.URL)
+	t.Setenv("R2_ACCESS_KEY_ID", "k")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "s")
+	t.Setenv("R2_BUCKET", "stoarama")
+	endpoint := r2.EndpointSHA256(srv.URL)
+	keV3Fence(exec, endpoint)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var pinned string
+	if err := conn.QueryRow(ctx, "SELECT generation FROM gss_public_generation_pin WHERE singleton").Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	keV3RegistryChain(t, fake.reg, pinned)
+	keV3Freeze(t, exec, fake.reg, pinned)
+
+	// One literal backslash in the object key, the shape COPY escapes.
+	e := strings.Repeat("a", 32)
+	escaped := `managed/k/back\slash.mp4`
+	rows := [][3]string{{escaped, "10", e}}
+	fake.objects[escaped] = keV3FakeObject{size: 10, etag: e}
+	exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES(70,1,'e','stoarama',$1,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z',$2)`, escaped, `S7/October/06/back\slash.mp4`)
+	exec(`INSERT INTO nas_cleanup_plans(id,account_id,connection_id,label,report_sha256,manifest,plan_sha256,mode)
+ VALUES(2,1,13,'cp-escape',repeat('a',64),'[]',repeat('b',64),'dry_run')`)
+	exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) SELECT 2,id FROM recording_clips WHERE object_key=$1`, escaped)
+
+	d := t.TempDir()
+	in, args := keV3RecordInputs(t, d, rows, `{"key":"x/other","source":"served"}`)
+	_ = args
+	// The export is what psql -XqAt writes: every COPY statement of protect.sql, through the protocol's CopyTo. The
+	// reviewed repair scope cannot exist in a scratch database (its 5037 keys are pinned by digest), so the fixture
+	// empties it and those two sets export no rows: the pre-install export a plan may still read.
+	exec("DELETE FROM repair_recovery_scope")
+	exec("DELETE FROM repair_recovery_closed")
+	protect := filepath.Join(d, "protect.tsv")
+	out, err := os.Create(protect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range regexp.MustCompile(`(?s)COPY \((.*?)\) TO STDOUT;`).FindAllStringSubmatch(protectSQL, -1) {
+		if _, err := conn.PgConn().CopyTo(ctx, out, "COPY ("+m[1]+") TO STDOUT;"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if body := mustRead(t, protect); !strings.Contains(body, `managed/k/back\\slash.mp4`) {
+		t.Fatalf("the export does not carry the escaped key, so it proves nothing: %q", body)
+	}
+
+	liveStore, err := storeFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveStore.repairProof = repairScopeProof{verified: true, keys: map[string]bool{}}
+	prev := newObjectStore
+	newObjectStore = func(_ repairScopeProof) (objectStore, error) { return liveStore, nil }
+	t.Cleanup(func() { newObjectStore = prev })
+
+	list := escaped + "\t10\n"
+	listPath := writeRetireFile(t, filepath.Join(d, "list.tsv"), list)
+	err = runRetire(ctx, []string{"--basis", "v3-custody", "--list", listPath, "--expected-sha256", sha256Hex([]byte(list)),
+		"--fresh-listing", in.freshPath, "--keep", in.kPath, "--db-protect", protect, "--allowed-prefix", "managed/",
+		"--ledger", filepath.Join(d, "ledger.jsonl"), "--gate", in.gate, "--stat-gate", keV3StatDir(in.gate),
+		"--run-id", "run-copy-00001", "--copier-root", in.root, "--gate-max-age", "24h"})
+	if err == nil || !strings.Contains(err.Error(), "db:nas_cleanup_hold") {
+		t.Fatalf("a copy-escaped cleanup hold admitted the run: %v", err)
+	}
+	var attempts int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM ke_v3_retire_attempts`).Scan(&attempts); err != nil ||
+		attempts != 0 || fake.deletes != 0 {
+		t.Fatalf("a refused run attempted %d / sent %d (%v)", attempts, fake.deletes, err)
+	}
+	if _, ok := fake.objects[escaped]; !ok {
+		t.Fatal("the held key left R2")
+	}
+}
+
+// TestKEV3CopyEscapedHoldsPostgres pins every COPY escape through the real --db-protect reader exactly as retire's
+// v3-custody basis builds its holds (retireDBHolds). Each of the seven escapes COPY writes appears in protect.sql's
+// export of a real nas_cleanup_hold key, the export still carries one row per line (a newline key cannot split one),
+// and the decoded key matches its hold. The name keeps the KEV3 prefix so the CI step's regex runs it.
+func TestKEV3CopyEscapedHoldsPostgres(t *testing.T) {
+	ctx, cfg, exec := keV3Schema(t)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	// The literal byte, and the two characters COPY writes for it.
+	escapes := []struct {
+		name string
+		b    byte
+		copy string
+	}{
+		{"backslash", '\\', `\\`}, {"tab", '\t', `\t`}, {"newline", '\n', `\n`}, {"carriage", '\r', `\r`},
+		{"backspace", '\b', `\b`}, {"formfeed", '\f', `\f`}, {"verticaltab", '\v', `\v`},
+	}
+	exec(`INSERT INTO nas_cleanup_plans(id,account_id,connection_id,label,report_sha256,manifest,plan_sha256,mode)
+ VALUES(2,1,13,'cp-escapes',repeat('a',64),'[]',repeat('b',64),'dry_run')`)
+	var keys []string
+	for _, c := range escapes {
+		key := "managed/k/esc-" + c.name + "-" + string(c.b) + ".mp4"
+		keys = append(keys, key)
+		exec(`INSERT INTO recording_clips(recording_id,storage_destination_id,endpoint,bucket,object_key,size_bytes,fire_at,
+ clip_start_at,clip_end_at,display_path) VALUES(70,1,'e','stoarama',$1,10,'2026-10-06T14:00:00Z','2026-10-06T14:00:00Z',
+ '2026-10-06T14:01:00Z',$2)`, key, "S7/October/06/esc-"+c.name+".mp4")
+		exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) SELECT 2,id FROM recording_clips WHERE object_key=$1`, key)
+	}
+	// The reviewed repair scope cannot exist in a scratch database (its 5037 keys are pinned by digest), so the
+	// fixture empties it and those two sets export no rows: the pre-install export a plan may still read.
+	exec("DELETE FROM repair_recovery_scope")
+	exec("DELETE FROM repair_recovery_closed")
+	protect := filepath.Join(t.TempDir(), "protect.tsv")
+	out, err := os.Create(protect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range regexp.MustCompile(`(?s)COPY \((.*?)\) TO STDOUT;`).FindAllStringSubmatch(protectSQL, -1) {
+		if _, err := conn.PgConn().CopyTo(ctx, out, "COPY ("+m[1]+") TO STDOUT;"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body := mustRead(t, protect)
+	// Every escape reached the file as COPY writes it, and the newline key stayed on one line.
+	for _, c := range escapes {
+		if want := "nas_cleanup_hold\tmanaged/k/esc-" + c.name + "-" + c.copy + ".mp4\n"; !strings.Contains(body, want) {
+			t.Fatalf("the export does not carry %s as %q", c.name, want)
+		}
+	}
+	lines := 0
+	for _, line := range strings.Split(strings.TrimSuffix(body, "\n"), "\n") {
+		if strings.HasPrefix(line, "nas_cleanup_hold\t") {
+			lines++
+		}
+	}
+	if lines != len(escapes) {
+		t.Fatalf("the export carries %d nas_cleanup_hold lines, want %d: a key split one", lines, len(escapes))
+	}
+	holds, err := retireDBHolds(mustFile(t, protect))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &rules{Keys: map[string]keyRule{}}
+	if err := r.loadDBProtect(mustFile(t, protect)); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if got := keV3OfflineHold(key, holds, r, keV3Skip{}); got != "db:nas_cleanup_hold" {
+			t.Fatalf("%q decodes to no cleanup hold: %q", key, got)
+		}
 	}
 }
 

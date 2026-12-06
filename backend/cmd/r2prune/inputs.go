@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -86,6 +87,62 @@ func (f sourceFile) eachTSV(cols int, fn func([]string) error) error {
 		}
 		return fn(c)
 	})
+}
+
+// eachCopyTSV is eachTSV over a psql `COPY ... TO STDOUT` text-format export (sql/*.sql run by psql -XqAt): it splits
+// on tab, then decodes every field. psql escapes the bytes, so a key holding one literal backslash arrives as two and
+// a reader that matched it undecoded would look up the real key and miss its hold.
+func (f sourceFile) eachCopyTSV(cols int, fn func([]string) error) error {
+	return f.eachTSV(cols, func(c []string) error {
+		for i, v := range c {
+			d, err := copyTextField(v)
+			if err != nil {
+				return err
+			}
+			c[i] = d
+		}
+		return fn(c)
+	})
+}
+
+// copyTextField decodes one field of a COPY text-format export: the seven escapes COPY writes, and nothing else. A
+// trailing backslash, an unknown escape or a NULL (\N) is an error: this reader has no value to guess for it.
+func copyTextField(s string) (string, error) {
+	if !strings.Contains(s, `\`) {
+		return s, nil
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i++; i == len(s) {
+			return "", errors.New("COPY text field ends in a bare backslash")
+		}
+		switch c := s[i]; c {
+		case '\\':
+			b.WriteByte('\\')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case 'N':
+			return "", errors.New("COPY text field is NULL (\\N): the export names no key")
+		default:
+			return "", fmt.Errorf("COPY text field has the unknown escape %q", s[i-1:i+1])
+		}
+	}
+	return b.String(), nil
 }
 
 // eachTSVData splits the bytes of one in-memory file into exactly cols fields.

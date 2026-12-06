@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -133,7 +134,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	if skips != nil {
 		var err error
 		if skip, err = skips(ctx, tx); err != nil {
-			return err
+			return wireSkipRefusal(err)
 		}
 	}
 	// This is the existing exact-key survivor write guard shared by all
@@ -148,7 +149,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	err := tx.QueryRow(ctx, `SELECT k FROM unnest($2::text[]) k WHERE r2_owner_keep_held($1,k) LIMIT 1`, bucket,
 		keysExcept(keys, skip.ownerKeepPrefix)).Scan(&held)
 	if err == nil {
-		return fmt.Errorf("direct R2 delete blocked by live owner keep: %s", held)
+		return wireBlocked{msg: fmt.Sprintf("direct R2 delete blocked by live owner keep: %s", held)}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return wireRefusal("direct R2 delete live owner keep check unavailable", err)
 	}
@@ -156,7 +157,7 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 		err := tx.QueryRow(ctx, `SELECT k FROM unnest($1::text[]) k WHERE NOT ke_v3_owner_keep_prefix_ok(k) LIMIT 1`,
 			keysIn(keys, skip.ownerKeepPrefix)).Scan(&held)
 		if err == nil {
-			return fmt.Errorf("direct R2 delete blocked by live owner keep (prefix, recovery, repair or writer): %s", held)
+			return wireBlocked{msg: fmt.Sprintf("direct R2 delete blocked by live owner keep (prefix, recovery, repair or writer): %s", held)}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return wireRefusal("direct R2 delete live owner keep check unavailable", err)
 		}
@@ -165,11 +166,34 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 	var set string
 	err = tx.QueryRow(ctx, liveHoldQuery, keys, sets, setKeys).Scan(&set, &held)
 	if err == nil {
-		return fmt.Errorf("direct R2 delete blocked by live %s hold: %s", set, held)
+		return wireBlocked{msg: fmt.Sprintf("direct R2 delete blocked by live %s hold: %s", set, held)}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return wireRefusal("direct R2 delete live hold check unavailable", err)
 	}
 	return nil
+}
+
+// wireBlocked is a deliberate refusal: our own text, naming the cause and never the driver's. The wire's skip and
+// freeze path returns one, so an outer refusal can pass it through unchanged and only reduce anything else. cause is
+// the context sentinel (deadline or cancel) a refusal ended on, never the driver's error, so an outer fence can still
+// tell a context end after wrapping without Unwrap reaching the driver's text.
+type wireBlocked struct {
+	msg   string
+	cause error
+}
+
+func (b wireBlocked) Error() string { return b.msg }
+
+func (b wireBlocked) Unwrap() error { return b.cause }
+
+// wireSkipRefusal passes a deliberate refusal through unchanged. Any other error comes from the driver and may carry a
+// connection path into every ledger row of the batch, so it is reduced to its SQLSTATE.
+func wireSkipRefusal(err error) error {
+	var blocked wireBlocked
+	if errors.As(err, &blocked) {
+		return err
+	}
+	return wireRefusal("direct R2 delete live waiver check unavailable", err)
 }
 
 // wireRefusal names a refusal's cause by its SQLSTATE, or as a deadline or cancel, so an operator can tell a timed-out
@@ -178,14 +202,17 @@ func r2PruneCheckWireFence(ctx context.Context, tx pgx.Tx, bucket, endpointSHA s
 func wireRefusal(msg string, err error) error {
 	var pe *pgconn.PgError
 	switch {
-	case errors.As(err, &pe):
-		return fmt.Errorf("%s (SQLSTATE %s)", msg, pe.Code)
+	// A context end comes first: when the run's own clock ends a statement, the driver may still hand back the
+	// server's cancel or a timeout, and the refusal must stay recognisable as that context end after any wrapping
+	// so the dry fence still terminates its backend. cause carries only the sentinel, never the driver's error.
 	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%s (deadline exceeded)", msg)
+		return wireBlocked{msg: msg + " (deadline exceeded)", cause: context.DeadlineExceeded}
 	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("%s (canceled)", msg)
+		return wireBlocked{msg: msg + " (canceled)", cause: context.Canceled}
+	case errors.As(err, &pe):
+		return wireBlocked{msg: msg + " (SQLSTATE " + pe.Code + ")"}
 	}
-	return errors.New(msg)
+	return wireBlocked{msg: msg}
 }
 
 //go:embed sql/protect.sql
@@ -261,28 +288,36 @@ func mustLiveHoldQuery(src string) string {
 	if len(sets) == 0 || len(sets) != strings.Count(src, "COPY (") {
 		panic("r2prune: protect.sql holds a statement the live hold check cannot run")
 	}
-	names := map[string]bool{}
-	for _, m := range sets {
-		if name := liveHoldSetOf(m[1]); name != "" {
-			names[name] = true
+	// One name per set, and how many sets select it: a twin replaces one COPY set, so a twin for a name two sets
+	// carry (nas_incident has four, nas_restore_pending two) would silently replace all of them.
+	names, seen := map[string]int{}, make([]string, len(sets))
+	for i, m := range sets {
+		if seen[i] = liveHoldSetOf(m[1]); seen[i] == "" {
+			panic("r2prune: a protect.sql set has no leading set name the live hold check can filter by")
 		}
+		names[seen[i]]++
 	}
 	twins := liveHoldTwins(src)
 	for name := range twins {
-		if !names[name] {
+		switch n := names[name]; {
+		case n == 0:
 			panic("r2prune: a protect.sql -- wire: twin names " + name + ", but no COPY set selects it")
+		case n > 1:
+			panic(fmt.Sprintf("r2prune: a protect.sql -- wire: twin names the set %s, which %d COPY sets select: it could replace only one", name, n))
 		}
 	}
 	parts := make([]string, len(sets))
 	for i, m := range sets {
-		name := liveHoldSetOf(m[1])
-		if name == "" {
-			panic("r2prune: a protect.sql set has no leading set name the live hold check can filter by")
-		}
+		name := seen[i]
 		body := m[1]
 		if twin, ok := twins[name]; ok {
+			// The original set's WITH legitimately selects 'raw'/'collated' for its reserved files build; only its
+			// depth-0 arms are the set's own.
+			liveHoldArmsOf(body, name)
 			body = twin
 		}
+		// This is the check the live hold query has always had at 2c9f4a14: every arm name anywhere in the body that
+		// actually runs must be the set's.
 		for _, arm := range liveHoldArmName.FindAllStringSubmatch(body, -1) {
 			if arm[1] != name {
 				panic("r2prune: a protect.sql set unions arms of two names; the live hold filter is per set")
@@ -302,6 +337,38 @@ func mustLiveHoldQuery(src string) string {
  WHERE EXISTS(SELECT 1 FROM unnest($1::text[]) x WHERE (x=k OR (s='owner_keep_prefix' AND starts_with(x,k)))
   AND NOT EXISTS(SELECT 1 FROM unnest($2::text[],$3::text[]) p(ps,pk) WHERE p.ps=h.s AND p.pk=x)) LIMIT 1`
 }
+
+// liveHoldArmsOf requires every arm of body to select name: the live hold filter is per set, so a set unioning two
+// names would hold the wrong rows. Only the body's top-level SELECTs are arms; the ones inside a WITH (the
+// held-first form's reserved-files build selects 'raw'/'collated' there) never reach the set's output.
+func liveHoldArmsOf(body, name string) {
+	const arm = "SELECT '"
+	depth := 0
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth != 0 || !strings.HasPrefix(body[i:], arm) {
+			continue
+		}
+		rest := body[i+len(arm):]
+		end := strings.IndexByte(rest, '\'')
+		if end < 0 {
+			continue
+		}
+		if rest[:end] != name {
+			panic("r2prune: a protect.sql set unions arms of two names; the live hold filter is per set")
+		}
+	}
+}
+
+// liveHoldTwinLine is a comment line that means to be a twin: a "-- wire:" that is not the exact prefix (a missing
+// space, extra spacing) silently drops an arm. The colon is required, so protect.sql's prose about "the wire's live
+// check" stays a comment.
+var liveHoldTwinLine = regexp.MustCompile(`^\s*--\s*wire\s*:`)
 
 // liveHoldTwins is each set's key-driven form in protect.sql's "-- wire: " comment lines, by set name: one twin per
 // set, each a run of consecutive lines with the prefix stripped and joined by newlines.
@@ -332,6 +399,10 @@ func liveHoldTwins(src string) map[string]string {
 		if rest, ok := strings.CutPrefix(line, liveHoldTwinPrefix); ok {
 			body = append(body, rest)
 			continue
+		}
+		if liveHoldTwinLine.MatchString(line) {
+			panic("r2prune: a protect.sql -- wire comment line does not start with the exact prefix " +
+				strconv.Quote(liveHoldTwinPrefix) + ": " + line)
 		}
 		flush()
 	}
