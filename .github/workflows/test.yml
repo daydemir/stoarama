@@ -91,6 +91,10 @@ jobs:
           python -I ops/jelly/r2-select/test_coverage_db.py -q
       - name: Test finish tick wrapper without production access
         run: python -m unittest discover -s ops/jelly/finish -p 'test_*.py' -q
+      - name: Test hardened r2copy autoqueue and pause proof without production access
+        run: |
+          python -B ops/jelly/r2copy-autoqueue/test_autoqueue.py -q
+          python -B ops/jelly/r2copy-autoqueue/test_feeder_quiet.py -q
       - name: Test Rolly finish dead-man without production access
         run: python -m unittest discover -s ops/rolly/finish-deadman -p 'test_*.py' -q
       - name: Test Mooney GSS uptime probe against a local server

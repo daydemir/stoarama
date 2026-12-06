@@ -8,8 +8,12 @@ They do not depend on Muavin.
 | `com.stoarama.seam-review` | Seam/repair review UI on 127.0.0.1:8476 (tailnet: `https://jellys-mac-mini.taildfdcc0.ts.net:8476`) | `ops/jelly/seam-review/*.py` (snapshot of `~/.stoarama/seam-review/app/stoarama-proof/review/`) | review data stays in `~/.stoarama/seam-review/` (~19 GB, not in git) |
 | `com.stoarama.r2-select` | R2 keep picks page + deletion preview on 127.0.0.1:8787 (tailnet: `:8443`) | `ops/jelly/r2-select/server.py` (runs from `~/stoarama-r2-select/`) | `~/stoarama-r2-select/r2-picks.json`, `history/`, `public/` |
 | `com.stoarama.repair` | Batch repair of truncated relay MP4s (no moov): R2 original -> Annex B remux -> full decode check -> upload to `repaired/<original key>`; originals never modified | `ops/jelly/repair/` (installed at `~/stoarama-repair/bin/`) | `~/stoarama-repair/ledger.sqlite` (+ `ledger.jsonl`, `run.log`, `candidates.tsv`, `selection.json`, `work/`) |
+| `com.stoarama.r2copy-autoqueue` | Keeps the NAS R2→NAS raw copy queue ~1.5 h deep inside the live keep-20 window; exact-80 canary keys excluded, #803 guard armed | `ops/jelly/r2copy-autoqueue/autoqueue.py` (installed at `~/stoarama-r2copy-autoqueue/`) | `~/stoarama-r2copy-autoqueue/` (`feeder-epoch.json`, `canary-801-keys-80.txt`, `runs.jsonl`, `skip-source-ids.txt`, `manifests/`) |
+| `com.stoarama.served-autoqueue` | Existing served-file copy feeder: `stoaramactl nas-r2-copy queue-served --apply` every hour; stays OFF after the B2/B3 safety timeouts could not judge served work | flow unchanged; see `ops/jelly/r2copy-autoqueue/README.md` | `~/stoarama-served-autoqueue/` |
 
-The plists in `ops/jelly/launchd/` are the installed definitions.
+The plists in `ops/jelly/launchd/` are byte copies of the installed definitions.
+The install steps swap only the exact raw script/binary bytes and never replace an
+existing plist.
 
 Install or restart a job:
 

@@ -1,0 +1,313 @@
+# r2copy autoqueue: live keep-20 raw feeder and its pause proof
+
+Two Jelly launchd jobs feed the NAS R2→NAS copy queue. This directory holds the
+reviewed raw feeder (`autoqueue.py`), the read-only pause checker
+(`feeder_quiet.py`) and the exact installed plist definitions. Nothing here
+starts, stops, enables or reconfigures a service; the operator does that manually
+inside a reviewed window.
+
+| Job | Installed source | Runtime dir | Interval |
+| --- | --- | --- | --- |
+| `com.stoarama.r2copy-autoqueue` | `autoqueue.py` | `/Users/jelly/stoarama-r2copy-autoqueue` | 300 s |
+| `com.stoarama.served-autoqueue` | unchanged `stoaramactl nas-r2-copy queue-served --apply` | `/Users/jelly/stoarama-served-autoqueue` | 3600 s |
+
+The raw job keeps ~1.5 h (target 81 GB) of in-window raw that exists only in R2.
+The served job is the existing direct command through the existing `with-env`
+shim; this change does not modify it.
+
+## What the feeder is allowed to do
+
+Each tick is a bounded, mostly read-only operation:
+
+1. Read `DIR/feeder-epoch.json` and the installed `DIR/canary-801-keys-80.txt`;
+   verify the canary file is the exact reviewed 80-key digest `5dcc7d42…8f02`
+   and every key is a safe relative object key. The real key list lives only in
+   the sealed records file and on the host; the repo ships no production keys.
+2. Verify the helper (`prep_common.py`, sha
+   `50287e5d…12bb8`), the runtime CLI (`DIR/stoaramactl`) against the binding's
+   `cli_sha256`, and the public `GET /healthz` commit against the binding.
+3. One read-only guard read: a single `SELECT` inside the installed helper's own
+   identity-guarded READ COMMITTED `READ ONLY` transaction (the helper supplies
+   `BEGIN`/`ROLLBACK`; this SQL adds neither, so no nested transaction). One
+   statement is one consistent snapshot even under READ COMMITTED. It proves
+   full sorted migrations, PG start, generation pin, the exact frozen row,
+   the writer fence and its exact drained value, all six V3 counters at zero,
+   no open cleanup plan/batch/issued delete/permit/restore/writer/selected/
+   day-plan/inventory row, the #803 blocked digest+count, no blocked row past
+   537795, `r2_fast_copy_workers=6`, the NAS boot, `client_version` and the
+   exact `storage_version` equal to it, every age in 0…179 s computed as
+   `floor(extract(epoch …))` (never a rounded cast, so a future `-0.2` is not 0),
+   `mismatch_latched=0`, the queue depth, the free-space floor, and the exact-80
+   veto as `bucket='stoarama' AND object_key IN (…) AND state<>'verified'`
+   (an indexed check that tolerates verified history).
+4. Per chunk: select candidates, then re-run that **whole** guard read once
+   immediately before writing the manifest and once immediately before the
+   send, including every safe retry. No cached or partial fact is trusted.
+5. Write one immutable manifest and call the installed CLI
+   `nas-r2-copy queue --input … --sha256 … --apply`. Retry only a typed `55P03`
+   lock contention inside the tick budget, and only after the fresh full guard
+   and capacity for the full, exact manifest pass again. The statement refused,
+   but earlier items may have committed; the next tick re-reads state and never
+   assumes nothing was written. A transport
+   `database_unavailable` is ambiguous — the CLI may have committed part of the
+   manifest — so it holds instead of resending, and a timeout is never resent.
+
+Any other fact — missing/stale/future age, guard drift, worker change, V3 or
+authority row, free null, capacity shrink, canary already queued — writes one
+typed `{"tick":"hold","code":…}` record and queues nothing: no manifest is
+written and no partial state remains. A successful chunk writes one typed
+`{"tick":"queued_chunk","items":…,"bytes":…,"budget_at":…,"host_at":…,
+"reported_at":…,"local_at":…,"budget_age":…,…}` record — only counts, bytes and
+the timestamps/ages the pre-send guard actually proved, never a path, URL or
+secret. No free-form error text, URL, path or credential is logged.
+
+Each tick keeps the existing bounds: `MAX_ITEMS=1000`, `MAX_CHUNKS=8`, a 270 s
+deadline under the 300 s `StartInterval`, one `fcntl.flock` on
+`DIR/autoqueue.lock`, and the existing target of 81 GB (`15 MB/s × 5400 s`).
+Selection order, the old skip file, `target81GB` and the stitched-hour keep list
+are unchanged. There is no new scope, no requeue, and no deadline, worker or
+floor change.
+
+A raw item is selected only when the clip intersects **both** the immutable
+`nas_media_keep20_windows` pin **and** the live `nas_media_keep20_effective_windows`
+view (in one SQL statement), is not in the sealed 80-key canary set, has not left
+R2 for V3 custody, is not already present in NAS inventory, has no queue row, and
+passes the unchanged stitched-hour exemption with the existing keep-raw-hours
+list. Order (`first_end`, `c.id`) and the old skip file are unchanged.
+Timestamps are UTC microseconds (`SS.US`), matching Go equality.
+
+## Install (manual, reviewed, one shot)
+
+Nothing here replaces an existing plist. The installed launchd definitions under
+`~/Library/LaunchAgents` stay exactly as they are; this directory's copies are
+only the reference shapes. `AutoQueue` first checks that each installed plist is
+byte-identical to the recorded reference before the window, and the job swaps
+only the exact raw script/binary bytes while both jobs are off.
+
+Preserve, do not overwrite, the current artifacts before touching anything:
+
+```sh
+D=/Users/jelly/stoarama-r2copy-autoqueue
+S=/Users/jelly/stoarama-served-autoqueue
+L=~/Library/LaunchAgents
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+set -e
+mkdir "$D/preserve-$stamp"
+cp -p "$D/autoqueue.py" "$D/stoaramactl" "$D/preserve-$stamp/"
+for file in autoqueue.py stoaramactl; do
+  cmp "$D/$file" "$D/preserve-$stamp/$file"
+done
+if [ -e "$D/feeder-epoch.json" ]; then
+  cp -p "$D/feeder-epoch.json" "$D/preserve-$stamp/"
+  cmp "$D/feeder-epoch.json" "$D/preserve-$stamp/feeder-epoch.json"
+fi
+shasum -a 256 "$D"/preserve-$stamp/* > "$D/preserve-$stamp/SHA256SUMS"
+```
+
+Then, inside the reviewed window with both jobs off and the checker proof
+current, swap only the exact raw bytes:
+
+```sh
+# Both jobs must stay off, and the served binary/plist must stay untouched
+# until a separate capacity proof covers it.
+mkdir "$D/stage-$stamp"
+install -m 600 ops/jelly/r2copy-autoqueue/autoqueue.py    "$D/stage-$stamp/autoqueue.py"
+install -m 600 ops/jelly/r2copy-autoqueue/feeder_quiet.py "$D/stage-$stamp/feeder_quiet.py"
+# Stage the reviewed current CLI, runtime binding, and exact-80 file from
+# the sealed records separately. Check ALL staged and preserved digests
+# against the independent review and re-prove both jobs paused before
+# atomic same-volume renames. Never overwrite an unpreserved file.
+```
+
+Do **not** run `install` over either installed plist, and do not touch
+`$S/stoaramactl` or the served launchd job. Serve stays off after the B2 and B3
+safety timeouts could not judge it; the served capacity proof and any served
+restart are a separate follow-up (an index/count read), not part of this
+install.
+
+The staged CLI swap keeps its own artifact preserving the old bytes first, then
+atomically renames the exact current clean CLI to `$D/stoaramactl` and the other
+reviewed files into place. Stop on backup, hash, or rename failure. Both the raw and
+served `with-env` path stay `/Users/jelly/stoarama-finish-eae77803-v5-v3/install/with-env`
+(sha `ccd487e7…0275807`). Because the launchd arguments are unchanged, no plist
+edit is needed for the swap; the plists are never reinstalled.
+
+## Binding file: `DIR/feeder-epoch.json`
+
+Written once at enable time from actual live values; never fabricated and never
+edited by the script. Required keys:
+
+```json
+{
+  "schema": "stoarama.feeder-epoch.v1",
+  "commit": "103e829e30860996fcacac0d811bc36a3f5c7f60",
+  "cli_sha256": "<64-hex DIR/stoaramactl>",
+  "canary_sha256": "5dcc7d42452b91b519e337837946228ef69dd73cc083b2fadc5d4e646a3c8f02",
+  "guard_digest": "<64-hex #803 blocked digest>",
+  "guard_count": 0,
+  "boot": "<connections.client_boot_id>",
+  "client_version": "<connections.client_version>",
+  "workers": 6,
+  "pg_start": "<pg_postmaster_start_time()>",
+  "migrations": ["0001_init.sql", "…", "0338_nas_r2_fast_copy_guard.sql"],
+  "freeze": [{"singleton": true, "frozen": true, "frozen_at": "<ts>", "current_etag": "<32-hex>", "generation": "<pin>"}],
+  "fence_rows": [{"singleton": true, "bucket": "stoarama", "endpoint_sha256": "<64-hex>", "activated_at": "<ts>", "drain_not_before": "<ts>"}],
+  "fence_drained": "<endpoint_sha256 first 12>:true",
+  "local_mismatch": 0,
+  "pin": "<32-hex gss_public_generation_pin.generation>"
+}
+```
+
+`freeze` and `fence_rows` are each exactly one actual row (never `[]`), the
+freeze row must carry the pinned generation, and `fence_drained` must be that
+fence's `<first 12 hex>:true` — the exact drained value, never an empty or
+unknown string. `pin`, `script_sha256` and `storage_version` are pinned at
+enable time; the runtime script digest is checked against `script_sha256`.
+
+Optional keys, checked when present: `storage_version` (must equal
+`nas_storage_client_version`, which must itself equal `client_version`),
+`script_sha256`, `prep_common_sha256` (must equal the helper sha above),
+`with_env_sha256` (must equal the shim sha above), `raw_plist_sha256`,
+`served_plist_sha256`. The healthz URL is the canonical constant, not a binding
+override. The actual production script/CLI/helper digests are pinned in the
+activation record.
+
+`migrations` is the full sorted list; `freeze`/`fence_rows`/`fence_drained` are
+the exact typed shape returned by the guard read. Any missing, malformed or
+drifting value fails closed before a manifest is written.
+
+Enable is a separate, reviewed step. Before enabling, the operator confirms the
+live Render service actually carries `NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256`
+with exactly the `guard_digest` in the binding (`#803`), and records that fact in
+the activation record. No Render credential, API token or environment dump is
+read by these scripts: the script only compares the digest it is given with the
+blocked-row digest it computes. A missing or different Render guard value means
+the enable is not performed.
+
+### One-shot narrow reads to fill the binding
+
+These are the same statements the feeder runs; keep them read-only, one
+connection, and copy only the typed values. Do not widen them.
+
+```sh
+# guard read: exactly one statement, no BEGIN/ROLLBACK of its own — the helper
+# wraps it in its identity-guarded READ ONLY transaction. Copy it from
+# autoqueue.GUARD_SQL and replace {watermark} 537795, {connection} 13 and
+# {canary} with the sealed quoted key list.
+SELECT json_build_object(…)   -- the GUARD_SQL body
+```
+
+The read-only helper already sets `statement_timeout=120000` and
+`lock_timeout=2000` in PGOPTIONS. The guard tightens its statement limit
+to 5 s with `SET LOCAL` inside that transaction; it adds no transaction of its own.
+
+The served capacity proof is the pinned `served-candidate-B2.sql` result, but
+that proof did **not** complete: B2 and B3 both timed out and cannot judge
+served work. Served therefore stays OFF after this restart. A follow-up
+index/count read is required before any served decision; do not invent a
+capacity number from a timed-out run.
+
+## Manual natural pause and the checker
+
+The operator stops the jobs by hand at a reviewed natural boundary (after the
+current tick finishes, no manifest mid-flight). This directory deliberately
+contains no enable/disable/bootout code.
+
+```sh
+launchctl bootout gui/$(id -u)/com.stoarama.r2copy-autoqueue
+launchctl bootout gui/$(id -u)/com.stoarama.served-autoqueue
+launchctl disable gui/$(id -u)/com.stoarama.r2copy-autoqueue
+launchctl disable gui/$(id -u)/com.stoarama.served-autoqueue
+```
+
+Then record and later re-verify the pause with the read-only checker:
+
+```sh
+/usr/bin/python3 -B ops/jelly/r2copy-autoqueue/feeder_quiet.py \
+  --check-paused --binding pause-binding.json --output pause-proof.json
+# prints {"binding_sha256":"…","paused":true,"proof_sha256":"…"}
+
+/usr/bin/python3 -B ops/jelly/r2copy-autoqueue/feeder_quiet.py \
+  --verify-proof pause-proof.json --sha256 <proof_sha256> --binding pause-binding.json
+# prints {"paused":true,"verified":true,…}
+```
+
+The proof is created exclusively (never overwritten) and fsynced with its
+directory. `--verify-proof` re-reads the live state and refuses on any drift.
+
+`pause-binding.json` (operator-supplied, same reviewed shape as
+`test_feeder_quiet.py` builds):
+
+```json
+{
+  "schema": "stoarama.feeder-pause.v1",
+  "domain": "gui/501",
+  "labels": [
+    {"label": "com.stoarama.r2copy-autoqueue", "plist": "/Users/jelly/Library/LaunchAgents/com.stoarama.r2copy-autoqueue.plist",
+     "plist_sha256": "<64-hex>", "interval": 300, "run_at_load": false,
+     "program_arguments": ["/Users/jelly/stoarama-finish-eae77803-v5-v3/install/with-env", "/usr/bin/python3", "-I", "-B", "/Users/jelly/stoarama-r2copy-autoqueue/autoqueue.py", "/Users/jelly/stoarama-r2copy-autoqueue"],
+     "artifacts": [{"path": "/Users/jelly/stoarama-finish-eae77803-v5-v3/install/with-env", "sha256": "ccd487e7…0275807"},
+                   {"path": "/Users/jelly/stoarama-r2copy-autoqueue/autoqueue.py", "sha256": "<64-hex>"},
+                   {"path": "/Users/jelly/stoarama-r2copy-autoqueue/stoaramactl", "sha256": "<64-hex>"}]},
+    {"label": "com.stoarama.served-autoqueue", "plist": "…/com.stoarama.served-autoqueue.plist",
+     "plist_sha256": "<64-hex>", "interval": 3600, "run_at_load": false,
+     "program_arguments": ["/Users/jelly/stoarama-finish-eae77803-v5-v3/install/with-env", "/Users/jelly/stoarama-served-autoqueue/stoaramactl", "nas-r2-copy", "queue-served", "--apply"],
+     "artifacts": [{"path": "…/install/with-env", "sha256": "ccd487e7…0275807"},
+                   {"path": "/Users/jelly/stoarama-served-autoqueue/stoaramactl", "sha256": "<64-hex>"}]}
+  ],
+  "lock": {"path": "/Users/jelly/stoarama-r2copy-autoqueue/autoqueue.lock"},
+  "finish_state": {
+    "path": "/Users/jelly/stoarama-finish-eae77803-v5-v3/state",
+    "files": [{"name": "admission.json", "sha256": "<64-hex>", "mtime_ns": 0},
+              {"name": "recovery.json", "sha256": "<64-hex>", "mtime_ns": 0},
+              {"name": "status.json", "sha256": "<64-hex>", "mtime_ns": 0}],
+    "recovery_log": {"path": "…/state/recovery.log", "last_line": "finish admission_latched"}
+  }
+}
+```
+
+The checker refuses unless, all at once:
+
+- `pgrep -x stoaramactl` exits 1 with empty stdout (never `-f`, `-l` or process
+  command lines);
+- `launchctl print gui/<uid>/<label>` exits exactly 113 with empty stdout and
+  exactly one of two stderr byte strings, ending in one newline:
+  `Could not find service "<label>" in domain for user gui: <uid>\n`, or that
+  line preceded by launchctl's own `Bad request.\n`. Any other prefix, blank
+  line, missing/extra newline, permission error or exit code refuses;
+- `launchctl print-disabled gui/<uid>` lists each exact label on exactly one
+  line reading `disabled`; a duplicate enabled/disabled line refuses rather than
+  letting the last line win;
+- both installed plists hash to the binding and carry the exact `Label`,
+  `ProgramArguments`, `StartInterval` (raw 300 / served 3600, pinned by label,
+  never by list order) and no `RunAtLoad`; any duplicate/renamed label refuses;
+- every installed artifact (shim, script, both CLIs) hashes to the binding;
+- `lsof -t autoqueue.lock` finds no holder and `flock(LOCK_EX|LOCK_NB)` is
+  available, held only for the readback;
+- the finish lane is latched and left exactly as found: `admission.json` matches
+  its pinned sha and mtime, has `failed=true`, `recovery_required=false`, and
+  `active` is either `{}` or exactly one `recovery` nonempty marker string (the
+  real Jelly shape; its digest/count is reported, the marker text never is).
+  Nothing is cleared, rewritten or repaired. All three state files match their
+  recorded sha+mtime and the last `recovery.log` line is exactly
+  `finish admission_latched`.
+
+The proof file and its parent directory are fsynced; a parent open or fsync
+failure refuses instead of reporting an unproven publication.
+
+## Tests (offline, Python 3.9, no production)
+
+```sh
+/usr/bin/python3 -B ops/jelly/r2copy-autoqueue/test_autoqueue.py
+/usr/bin/python3 -B ops/jelly/r2copy-autoqueue/test_feeder_quiet.py
+```
+
+They mock the DB read, subprocesses, network and the finish lane. They prove the
+old-AND-effective intersection, the canary veto in SQL and in the manifest,
+microsecond timestamps, the 11 item fields, every typed hold (null/stale/future/
+drift/workers/migrations/authority/V3/day-plans/inventory), the single-statement
+guard with no nested transaction, floor-based ages, per-send re-proof including
+retries, per-chunk headroom and no overshoot, the typed `queued_chunk` record,
+timeout and skip behaviour, exact CLI/helper digests, and the checker's exact
+113 bytes, duplicate/disabled handling, exact label/interval pairing, the real
+recovery-marker admission shape, no `pgrep -f`/args, lock and proof durability.

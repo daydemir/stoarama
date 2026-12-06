@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.stoarama.r2copy-autoqueue</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/jelly/stoarama-finish-eae77803-v5-v3/install/with-env</string>
+		<string>/usr/bin/python3</string>
+		<string>-I</string>
+		<string>-B</string>
+		<string>/Users/jelly/stoarama-r2copy-autoqueue/autoqueue.py</string>
+		<string>/Users/jelly/stoarama-r2copy-autoqueue</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/Users/jelly/stoarama-r2copy-autoqueue/launchd.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/jelly/stoarama-r2copy-autoqueue/launchd.log</string>
+	<key>StartInterval</key>
+	<integer>300</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/jelly/stoarama-r2copy-autoqueue</string>
+</dict>
+</plist>
