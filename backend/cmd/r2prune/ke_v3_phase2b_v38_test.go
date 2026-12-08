@@ -245,6 +245,23 @@ func TestKEV3Phase2bV38CoverTransferPostgres(t *testing.T) {
 		})
 		wantKEV3Err(t, "orphan", err, "is not the exact same-statement transfer of every cover")
 	})
+	t.Run("blank survivor etag", func(t *testing.T) {
+		// 0342: legacy nas_cleanup_ke_survivors rows loaded with etag='' qualify when size and lineage match;
+		// wrong size or non-empty wrong ETag still fail closed.
+		src2 := p.clip("managed/c/src2.mp4", 7)
+		blankKey := "joined/c/objects/" + strings.Repeat("b1", 32) + ".mp4"
+		outID := p.output(blankKey, 650, 70, "2026-10-06", src2.key)
+		loadID := p.id(`INSERT INTO nas_cleanup_ke_survivor_loads(survivors_sha256,outputs,clips,covers) VALUES (repeat('7',64),1,1,1) RETURNING id`)
+		p.exec(`INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+ VALUES ($1,$2,$3,10,repeat('c',64),'',$4,'ke-cover')`, loadID, outID, blankKey, p.clipID(src2.key))
+		wantKEV3Err(t, "wrong size", p.record([]keV3Member{{blankKey, 99, src2.etag, 7, "2026-10-06", "2026-10-06"}}, keV3KECoverTransfer), "ke_survivor")
+		okKEV3(t, "blank etag matching size", p.record([]keV3Member{{blankKey, 10, src2.etag, 7, "2026-10-06", "2026-10-06"}}, keV3KECoverTransfer))
+		badKey := "joined/c/objects/" + strings.Repeat("b2", 32) + ".mp4"
+		outID2 := p.output(badKey, 651, 70, "2026-10-06", src2.key)
+		p.exec(`INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+ VALUES ($1,$2,$3,10,repeat('c',64),repeat('f',32),$4,'ke-cover')`, loadID, outID2, badKey, p.clipID(src2.key))
+		wantKEV3Err(t, "non-empty wrong etag", p.record([]keV3Member{{badKey, 10, src2.etag, 7, "2026-10-06", "2026-10-06"}}, keV3KECoverTransfer), "ke_survivor")
+	})
 	t.Run("refusals", func(t *testing.T) {
 		member := func(k string) keV3Member {
 			return keV3Member{k, 10, strings.Repeat("a", 32), 7, "2026-10-09", "2026-10-09"}
