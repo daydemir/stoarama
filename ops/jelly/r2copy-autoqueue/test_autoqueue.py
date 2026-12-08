@@ -29,6 +29,10 @@ BINDING = {
     'commit': 'a' * 40,
     'cli_sha256': 'b' * 64,
     'canary_sha256': aq.CANARY_SHA256,
+    'canary_terminal': {'custody_keys_sha256': aq.CANARY_SHA256,
+                        'custody_identity_sha256': aq.CANARY_IDENTITY_SHA256,
+                        'retirement_provenance_sha256': aq.CANARY_RETIREMENT_SHA256,
+                        'receipts': [aq.CANARY_RECEIPT_SHA256]},
     'guard_digest': 'c' * 64,
     'guard_count': 3,
     'boot': 'boot-1',
@@ -69,7 +73,13 @@ def guard(**over):
         'freeze': list(BINDING['freeze']),
         'fence_rows': list(BINDING['fence_rows']),
         'fence_drained': BINDING['fence_drained'],
-        'v3': dict(receipts=0, custody=0, attempts=0, absent=0, waivers=0, unresolved=0),
+        'v3': dict(aq.V3_TERMINAL),
+        'v3_evidence': {'custody_keys_sha256': aq.CANARY_SHA256,
+                        'custody_identity_sha256': aq.CANARY_IDENTITY_SHA256,
+                        'retirement_provenance_sha256': aq.CANARY_RETIREMENT_SHA256,
+                        'receipts': [aq.CANARY_RECEIPT_SHA256]},
+        'canary_left_r2': aq.CANARY_COUNT,
+        'canary_reservations': 0,
         'open': dict(plans=0, batches=0, issued=0, permits=0, restore=0, writers=0,
                      selected=0, day_plans=0, inventory=0),
         'blocked': {'count': 3, 'digest': 'c' * 64},
@@ -235,14 +245,100 @@ class Guard(Base):
     def test_clean_guard_passes(self):
         aq.check_guard(guard(), self.binding())
 
-    def test_each_required_v3_counter_blocks(self):
-        for name in ('receipts', 'custody', 'attempts', 'absent', 'waivers', 'unresolved'):
+    def test_each_terminal_v3_counter_is_exact_and_typed(self):
+        for name, expected in aq.V3_TERMINAL.items():
+            for bad in (expected - 1, expected + 1, True, str(expected), float(expected),
+                        None):
+                with self.subTest(name=name, bad=bad):
+                    body = guard()
+                    body['v3'] = dict(aq.V3_TERMINAL)
+                    body['v3'][name] = bad
+                    with self.assertRaises(aq.Halt) as caught:
+                        aq.check_guard(body, self.binding())
+                    self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_extra_or_missing_v3_counter_blocks(self):
+        body = guard()
+        body['v3'] = dict(aq.V3_TERMINAL, extra=0)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_state_drift')
+        body = guard()
+        del body['v3']['unresolved']
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_sum_preserving_count_substitution_blocks(self):
+        # The sealed terminal set is 80 absent rows and no waiver. A swap that
+        # keeps the resolved total at 80 still names a different terminal state.
+        body = guard()
+        body['v3'] = dict(aq.V3_TERMINAL, absent=79, waivers=1)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_extra_global_retirement_blocks_even_with_matching_receipt_count(self):
+        for name in ('custody', 'attempts', 'absent'):
             with self.subTest(name=name):
                 body = guard()
-                body['v3'][name] = 1
+                body['v3'] = dict(aq.V3_TERMINAL, **{name: aq.CANARY_COUNT + 1})
                 with self.assertRaises(aq.Halt) as caught:
                     aq.check_guard(body, self.binding())
-                self.assertEqual(caught.exception.code, 'v3_not_empty')
+                self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_same_count_identity_or_provenance_drift_blocks(self):
+        for name in ('custody_keys_sha256', 'custody_identity_sha256',
+                     'retirement_provenance_sha256'):
+            with self.subTest(name=name):
+                body = guard()
+                body['v3_evidence'][name] = '0' * 64
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(body, self.binding())
+                self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+
+    def test_same_count_receipt_set_drift_blocks(self):
+        for receipts in ([], ['0' * 64], [aq.CANARY_RECEIPT_SHA256, '0' * 64],
+                         aq.CANARY_RECEIPT_SHA256, [1], [aq.CANARY_RECEIPT_SHA256, 1]):
+            with self.subTest(receipts=receipts):
+                body = guard()
+                body['v3_evidence']['receipts'] = receipts
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(body, self.binding())
+                self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+
+    def test_missing_or_extra_evidence_field_blocks(self):
+        body = guard()
+        del body['v3_evidence']['receipts']
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+        body = guard()
+        body['v3_evidence']['extra'] = '0' * 64
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+        for bad in (None, [], 'x', 0):
+            with self.subTest(bad=bad):
+                body = guard()
+                body['v3_evidence'] = bad
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(body, self.binding())
+                self.assertIn(caught.exception.code, ('guard_incomplete', 'v3_evidence_drift'))
+
+    def test_left_r2_must_be_the_exact_sealed_count(self):
+        for bad in (aq.CANARY_COUNT - 1, aq.CANARY_COUNT + 1, 0, True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(guard(canary_left_r2=bad), self.binding())
+                self.assertEqual(caught.exception.code, 'canary_left_r2')
+
+    def test_r2_survivor_reservation_on_a_canary_key_blocks(self):
+        for bad in (1, 2, True, '0', None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(guard(canary_reservations=bad), self.binding())
+                self.assertEqual(caught.exception.code, 'canary_reserved')
 
     def test_each_open_authority_blocks(self):
         for name in ('plans', 'batches', 'issued', 'permits', 'restore', 'writers', 'selected'):
@@ -363,6 +459,45 @@ class Binding(Base):
             with self.subTest(bad=bad), self.assertRaises(aq.Halt) as caught:
                 aq.validate_binding(dict(self.binding_source(), window_authority=bad))
             self.assertEqual(caught.exception.code, 'window_authority_binding')
+
+    def test_canary_terminal_is_required_and_exactly_the_four_fields(self):
+        data = self.binding_source()
+        del data['canary_terminal']
+        with self.assertRaises(aq.Halt) as caught:
+            aq.validate_binding(data)
+        self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+        for bad in (None, [], 'x', 0, True,
+                    {k: v for k, v in BINDING['canary_terminal'].items()
+                     if k != 'receipts'},
+                    dict(BINDING['canary_terminal'], extra='0' * 64),
+                    dict(BINDING['canary_terminal'], custody_keys_sha256=None),
+                    dict(BINDING['canary_terminal'], custody_keys_sha256='A' * 64),
+                    dict(BINDING['canary_terminal'], custody_keys_sha256=1),
+                    dict(BINDING['canary_terminal'], custody_identity_sha256=''),
+                    dict(BINDING['canary_terminal'], receipts=aq.CANARY_RECEIPT_SHA256),
+                    dict(BINDING['canary_terminal'], receipts=None),
+                    dict(BINDING['canary_terminal'], receipts=[aq.CANARY_RECEIPT_SHA256, 1]),
+                    dict(BINDING['canary_terminal'], receipts=['not-a-digest'])):
+            with self.subTest(bad=bad):
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.validate_binding(dict(self.binding_source(), canary_terminal=bad))
+                self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+
+    def test_old_binding_without_canary_terminal_fails_closed(self):
+        # The pre-terminal runtime bindings carry no canary_terminal: they are
+        # unknown authority, never a learned baseline.
+        data = self.binding_source()
+        data.pop('canary_terminal')
+        (self.dir / aq.BINDING_NAME).write_text(json.dumps(data))
+        with self.assertRaises(aq.Halt) as caught:
+            aq.load_binding()
+        self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+
+    def test_a_different_terminal_pin_cannot_be_learned_from_live_state(self):
+        other = dict(BINDING['canary_terminal'], retirement_provenance_sha256='0' * 64)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.validate_binding(dict(self.binding_source(), canary_terminal=other))
+        self.assertEqual(caught.exception.code, 'canary_terminal_binding')
 
     def test_valid_binding_loads(self):
         loaded = self.binding_file()
@@ -1129,6 +1264,79 @@ class Helpers(Base):
         for table in ('ke_v3_receipts', 'ke_v3_custody', 'ke_v3_retire_attempts',
                       'ke_v3_retire_absent', 'ke_v3_waivers'):
             self.assertIn(table, sql)
+
+    def test_guard_sql_proves_the_sealed_terminal_evidence_over_global_tables(self):
+        sql = aq.GUARD_SQL
+        self.assertIn("'v3_evidence'", sql)
+        self.assertIn("'canary_left_r2'", sql)
+        self.assertIn("'canary_reservations'", sql)
+        # The three evidence formulas are the existing 0333 seal and ledger
+        # shapes, byte for byte, over the whole tables (no key filter).
+        self.assertIn("coalesce(string_agg(object_key||chr(10),'' ORDER BY object_key "
+                      "COLLATE \"C\"),'') FROM ke_v3_custody", sql)
+        self.assertIn("coalesce(string_agg(object_key||chr(9)||size_bytes::text||chr(9)||etag"
+                      "||chr(10),'' ORDER BY object_key COLLATE \"C\"),'') FROM ke_v3_custody", sql)
+        self.assertIn("string_agg(c.object_key||chr(9)||c.id::text||chr(9)||x.receipt_sha256"
+                      "||chr(9)||t.run_id||chr(9)||t.list_sha256||chr(9)||t.gate_receipt_sha256"
+                      "||chr(9)||coalesce(a.head_status::text,'')||chr(10),'' "
+                      "ORDER BY c.object_key COLLATE \"C\")", sql)
+        self.assertIn("FROM ke_v3_retire_attempts t JOIN ke_v3_custody c ON c.id=t.custody_id "
+                      "JOIN ke_v3_receipts x ON x.id=c.receipt_id", sql)
+        self.assertIn("LEFT JOIN ke_v3_retire_absent a ON a.attempt_id=t.id", sql)
+        self.assertIn("jsonb_agg(receipt_sha256 ORDER BY receipt_sha256)", sql)
+        # Counts are plain global counts: one scoped count would hide an extra
+        # retirement outside the sealed set.
+        for table in ('ke_v3_receipts', 'ke_v3_custody', 'ke_v3_retire_attempts',
+                      'ke_v3_retire_absent', 'ke_v3_waivers'):
+            self.assertIn('count(*) FROM ' + table + ')', sql)
+        # Exactly the 80 sealed keys must have left R2, and none may still be
+        # named by an R2 survivor reservation.
+        self.assertIn("unnest(ARRAY[{canary}]::text[]) AS k(object_key) "
+                      "WHERE ke_v3_key_left_r2(k.object_key) IS TRUE", sql)
+        self.assertIn("s.store='r2' AND s.bucket='stoarama' AND s.location IN ({canary})", sql)
+        # Both new checks consume the one sealed set, byte-identically, and the
+        # pre-existing global queue veto keeps its own exact key set too.
+        self.assertEqual(sql.count('unnest(ARRAY[{canary}]::text[]) AS k(object_key)'), 1)
+        self.assertEqual(sql.count('IN ({canary})'), 2)
+        canary_queue = next(line for line in sql.splitlines() if "'canary_queued'" in line)
+        self.assertNotIn('connection_id', canary_queue)
+        # Empty aggregates are always coalesced, never NULL-typed evidence.
+        self.assertEqual(sql.count('coalesce(string_agg('), 4)
+        self.assertIn("coalesce(jsonb_agg(receipt_sha256 ORDER BY receipt_sha256),"
+                      "'[]'::jsonb)", sql)
+
+    def test_survivor_reservation_overlapping_a_left_r2_key_blocks(self):
+        # The same sealed key can be both retired (left R2) and still named by
+        # an R2 survivor reservation. The left check alone would pass; the
+        # reservation fact must fail the tick on its own.
+        body = guard()
+        body['canary_left_r2'] = aq.CANARY_COUNT
+        body['canary_reservations'] = 1
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'canary_reserved')
+        self.assertEqual(caught.exception.record(),
+                         {'tick': 'hold', 'code': 'canary_reserved',
+                          'canary_reservations': 1})
+
+    def test_left_r2_and_reservation_checks_are_independent_of_the_queue_veto(self):
+        # A key that left R2 but is still named by an R2 survivor reservation
+        # passes the left check and fails only the reservation check; the
+        # unverified queue veto stays a third, separate fact.
+        self.assertEqual(len(set(aq.V3_TERMINAL)), 6)
+        self.assertEqual(sum(aq.V3_TERMINAL.values()), 1 + 3 * aq.CANARY_COUNT)
+        body = guard()
+        body['canary_left_r2'] = aq.CANARY_COUNT
+        body['canary_reservations'] = 1
+        body['canary_queued'] = 0
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'canary_reserved')
+        body['canary_reservations'] = 0
+        body['canary_queued'] = 1
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'canary_queued')
 
     def test_guard_statement_has_no_nested_transaction(self):
         # read_script owns BEGIN (identity guard) and ROLLBACK; a nested BEGIN in

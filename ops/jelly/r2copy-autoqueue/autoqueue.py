@@ -70,6 +70,25 @@ CANARY_FILE = 'canary-801-keys-80.txt'
 CANARY_COUNT = 80
 BINDING_NAME = 'feeder-epoch.json'
 
+# The sealed V3 terminal state for that exact 80-key set (Deniz, 2026-12-08:
+# "keep everything is on v3 (durham mac mini)"). Every count is the plain global
+# table count, never a scoped subset that could hide an extra retirement: one
+# receipt, all 80 keys in custody, retired and observed absent, no waiver and no
+# unresolved attempt.
+V3_TERMINAL = {'receipts': 1, 'custody': CANARY_COUNT, 'attempts': CANARY_COUNT,
+               'absent': CANARY_COUNT, 'waivers': 0, 'unresolved': 0}
+# The exact evidence those global rows must hash to, using the formulas 0333's
+# seal and the retirement ledger already define: sorted key lines, sorted
+# key/size/etag identity lines, and the full retirement provenance line per
+# attempt. The custody key digest is the sealed canary file digest itself.
+CANARY_IDENTITY_SHA256 = '6ebcc8f8c1509b9dfa5fef16c139e682b7bceefe708178fbefdacd638c7b7147'
+CANARY_RETIREMENT_SHA256 = '3f2c76b4c50a341d935463bafa9cb69b501f7a772acf9a256141fc8d2fcb5cb6'
+CANARY_RECEIPT_SHA256 = 'ca88c3d433da9906f4849e5ea70c15e2b9aa7b2a574266415a712d50408016e7'
+CANARY_TERMINAL = {'custody_keys_sha256': CANARY_SHA256,
+                   'custody_identity_sha256': CANARY_IDENTITY_SHA256,
+                   'retirement_provenance_sha256': CANARY_RETIREMENT_SHA256,
+                   'receipts': [CANARY_RECEIPT_SHA256]}
+
 KEEP_RAW_HOURS = '/Users/jelly/stoarama-cleanup-runner/defer-stitched-raw-20261202/keep-raw-hours.tsv'
 
 ITEM_FIELDS = ('bucket', 'end_at', 'kind', 'object_key', 'recording_id',
@@ -466,6 +485,9 @@ def validate_binding(data):
              and type(authority['count']) is int and authority['count'] > 0
              and isinstance(authority['sha256'], str) and bool(HEX64.fullmatch(authority['sha256'])),
              'window_authority_binding')
+    # The binding must name the reviewed terminal state, independently of
+    # what the live guard returns.
+    _require(data.get('canary_terminal') == CANARY_TERMINAL, 'canary_terminal_binding')
     binding = {
         'schema': data['schema'],
         'window_authority': dict(authority),
@@ -571,6 +593,15 @@ GUARD_SQL = """SELECT json_build_object(
    'absent',(SELECT count(*) FROM ke_v3_retire_absent),
    'waivers',(SELECT count(*) FROM ke_v3_waivers),
    'unresolved',(SELECT count(*) FROM ke_v3_retire_attempts a WHERE NOT EXISTS(SELECT 1 FROM ke_v3_retire_absent z WHERE z.attempt_id=a.id)))),
+ 'v3_evidence',(SELECT json_build_object(
+   'custody_keys_sha256',encode(sha256(convert_to((SELECT coalesce(string_agg(object_key||chr(10),'' ORDER BY object_key COLLATE "C"),'') FROM ke_v3_custody),'UTF8')),'hex'),
+   'custody_identity_sha256',encode(sha256(convert_to((SELECT coalesce(string_agg(object_key||chr(9)||size_bytes::text||chr(9)||etag||chr(10),'' ORDER BY object_key COLLATE "C"),'') FROM ke_v3_custody),'UTF8')),'hex'),
+   'retirement_provenance_sha256',encode(sha256(convert_to((SELECT coalesce(string_agg(c.object_key||chr(9)||c.id::text||chr(9)||x.receipt_sha256||chr(9)||t.run_id||chr(9)||t.list_sha256||chr(9)||t.gate_receipt_sha256||chr(9)||coalesce(a.head_status::text,'')||chr(10),'' ORDER BY c.object_key COLLATE "C"),'')
+     FROM ke_v3_retire_attempts t JOIN ke_v3_custody c ON c.id=t.custody_id JOIN ke_v3_receipts x ON x.id=c.receipt_id
+     LEFT JOIN ke_v3_retire_absent a ON a.attempt_id=t.id),'UTF8')),'hex'),
+   'receipts',(SELECT coalesce(jsonb_agg(receipt_sha256 ORDER BY receipt_sha256),'[]'::jsonb) FROM ke_v3_receipts))),
+ 'canary_left_r2',(SELECT count(*) FROM unnest(ARRAY[{canary}]::text[]) AS k(object_key) WHERE ke_v3_key_left_r2(k.object_key) IS TRUE),
+ 'canary_reservations',(SELECT count(*) FROM storage_survivor_reservations s WHERE s.store='r2' AND s.bucket='stoarama' AND s.location IN ({canary})),
  'open',(SELECT json_build_object(
    'plans',(SELECT count(*) FROM nas_cleanup_plans WHERE mode='enabled'),
    'batches',(SELECT count(*) FROM nas_cleanup_batches WHERE mode='enabled'),
@@ -584,7 +615,7 @@ GUARD_SQL = """SELECT json_build_object(
  'blocked',(SELECT json_build_object('count',count(*),'digest',encode(sha256(convert_to(coalesce(string_agg(id::text||chr(9)||blocked_reason||chr(9)||((extract(epoch FROM updated_at)*1000000)::bigint)::text||chr(10),'' ORDER BY id),''),'UTF8')),'hex')) FROM nas_r2_copy_items WHERE connection_id={connection} AND state='blocked' AND blocked_reason NOT IN ('source_changed','verify_missing')),
  'new_blocked',(SELECT count(*) FROM nas_r2_copy_items WHERE connection_id={connection} AND id>{watermark} AND state='blocked'),
  'queue_active',(SELECT json_build_object('count',count(*),'bytes',coalesce(sum((item->>'size_bytes')::bigint),0)) FROM nas_r2_copy_items WHERE connection_id={connection} AND state IN ('pending','leased','refresh_pending','refresh_leased')),
- 'canary_queued',(SELECT count(*) FROM nas_r2_copy_items WHERE connection_id={connection} AND item->>'bucket'='stoarama' AND item->>'object_key' IN ({canary}) AND state<>'verified'),
+ 'canary_queued',(SELECT count(*) FROM nas_r2_copy_items WHERE item->>'bucket'='stoarama' AND item->>'object_key' IN ({canary}) AND state<>'verified'),
  'workers',(SELECT r2_fast_copy_workers FROM connections WHERE id={connection}),
  'storage',(SELECT json_build_object(
    'boot',client_boot_id,'version',client_version,'storage_version',nas_storage_client_version,
@@ -613,13 +644,15 @@ def check_guard(guard, binding):
 
     Every pre-send check re-runs this against a fresh single-statement read, so
     the epoch, the whole authority set, the boot/storage identity, the 0..179 s
-    ages, the exact-80 veto, the queue and the floor are proven together at the
-    instant of that read. There is no cached or per-chunk subset.
+    ages, the exact-80 veto, the sealed V3 terminal state and its evidence, the
+    left-R2 and survivor-reservation facts, the queue and the floor are proven
+    together at the instant of that read. There is no cached or per-chunk subset.
     """
     if not isinstance(guard, dict):
         raise Halt('guard_unavailable', alert=True)
     for name in ('pg_start', 'migrations', 'pin', 'freeze', 'fence_rows', 'fence_drained',
-                 'window_authority', 'v3', 'open', 'blocked', 'new_blocked', 'queue_active', 'canary_queued',
+                 'window_authority', 'v3', 'v3_evidence', 'canary_left_r2', 'canary_reservations',
+                 'open', 'blocked', 'new_blocked', 'queue_active', 'canary_queued',
                  'workers', 'storage'):
         if name not in guard:
             raise Halt('guard_incomplete', alert=True)
@@ -639,11 +672,28 @@ def check_guard(guard, binding):
         raise Halt('fence_drift', alert=True)
     if guard['fence_drained'] != binding['fence_drained']:
         raise Halt('fence_drift', alert=True)
-    v3 = guard['v3'] if isinstance(guard['v3'], dict) else {}
-    for name in ('receipts', 'custody', 'attempts', 'absent', 'waivers', 'unresolved'):
-        count = _int(v3.get(name))
-        if count != 0:
-            raise Halt('v3_not_empty', {'v3_' + name: count}, alert=True)
+    # The sealed V3 terminal state is one exact dictionary over the global
+    # tables, never a per-counter zero: the 80 keys must be the only retired
+    # set. A substituted count, a JSON boolean or any extra/missing counter
+    # fails closed.
+    v3 = guard['v3']
+    if not isinstance(v3, dict) or set(v3) != set(V3_TERMINAL):
+        raise Halt('v3_state_drift', alert=True)
+    for name, expected in V3_TERMINAL.items():
+        count = v3[name]
+        if type(count) is not int or count != expected:
+            raise Halt('v3_state_drift', {'v3_' + name: _int(count)}, alert=True)
+    # The same global rows must hash to the sealed runtime evidence. Counts
+    # alone cannot prove identity or provenance: one substituted receipt, size,
+    # etag, run/gate digest or a resolved extra key changes one of these.
+    if guard['v3_evidence'] != CANARY_TERMINAL:
+        raise Halt('v3_evidence_drift', alert=True)
+    left = guard['canary_left_r2']
+    if type(left) is not int or left != CANARY_COUNT:
+        raise Halt('canary_left_r2', {'canary_left_r2': _int(left)}, alert=True)
+    reserved = guard['canary_reservations']
+    if type(reserved) is not int or reserved != 0:
+        raise Halt('canary_reserved', {'canary_reservations': _int(reserved)}, alert=True)
     opened = guard['open'] if isinstance(guard['open'], dict) else {}
     for name in ('plans', 'batches', 'issued', 'permits', 'restore', 'writers', 'selected',
                  'day_plans', 'inventory'):

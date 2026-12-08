@@ -46,8 +46,8 @@ Each tick is a bounded, mostly read-only operation:
    the helper itself. It proves
    full sorted migrations, PG start, generation pin, the exact effective
    Best-14 ledger load and window digest, the exact frozen row,
-   the writer fence and its exact drained value, all six V3 counters at zero,
-   no open cleanup plan/batch/issued delete/permit/restore/writer/selected/
+   the writer fence and its exact drained value, the sealed V3 terminal state
+   (see below), no open cleanup plan/batch/issued delete/permit/restore/writer/selected/
    day-plan/inventory row, the #803 blocked digest+count, no blocked row past
    537795, `r2_fast_copy_workers=6`, the NAS boot, `client_version` and the
    exact `storage_version` equal to it, every age in 0…179 s computed as
@@ -68,6 +68,49 @@ Each tick is a bounded, mostly read-only operation:
    `database_unavailable` is ambiguous — the CLI may have committed part of the
    manifest — so it holds instead of resending, and a timeout is never resent.
 
+### Sealed V3 terminal state
+
+Deniz, 2026-12-08: "best 14 is on r2 and serving gss page / best 14 +- 3 days (ie
+keep 20) is on nas / keep everything is on v3 (durham mac mini) / nothing except
+above is on any of r2, nas, v3". The guard therefore proves one exact terminal
+state over the **global** V3 tables, never a scoped subset that could hide an
+extra retirement:
+
+| Guard fact | Required value |
+| --- | --- |
+| `v3.receipts` | `1` |
+| `v3.custody` | `80` |
+| `v3.attempts` | `80` |
+| `v3.absent` | `80` |
+| `v3.waivers` | `0` |
+| `v3.unresolved` | `0` |
+| `canary_left_r2` | `80` (every sealed key has `ke_v3_key_left_r2(key) IS TRUE`) |
+| `canary_reservations` | `0` (no `store='r2'` survivor reservation names a sealed key) |
+
+Counters must be typed JSON integers: a JSON boolean, a string, a missing key, an
+extra key or any substituted value is `v3_state_drift`. Counts alone cannot prove
+identity or provenance, so the guard also returns one grouped `v3_evidence`
+object computed with the existing 0333/ledger shapes over the whole tables, and
+the binding pins it as `canary_terminal`:
+
+- `custody_keys_sha256` — `sha256` of the UTF-8 of
+  `string_agg(object_key||chr(10),'' ORDER BY object_key COLLATE "C")` from
+  `ke_v3_custody`; equals the sealed canary file digest `5dcc7d42…8f02`.
+- `custody_identity_sha256` — the same lines as `object_key`, `size_bytes`,
+  `etag` (tab separated, newline terminated), digest `6ebcc8f8…b7147`.
+- `retirement_provenance_sha256` — one line per attempt:
+  `object_key`, `custody.id`, `receipt_sha256`, `run_id`, `list_sha256`,
+  `gate_receipt_sha256`, `coalesce(head_status,'')`, digest `3f2c76b4…cb6`.
+- `receipts` — `jsonb_agg(receipt_sha256 ORDER BY receipt_sha256)`, which must be
+  exactly `["ca88c3d4…16e7"]`.
+
+Empty aggregates are always coalesced, so a missing row can never compare as
+NULL. Any same-count drift — one different key, size, etag, receipt, run or gate
+digest — is `v3_evidence_drift`. The unverified-queue veto
+(`canary_queued = 0`) applies across all NAS connections. There is no runtime baseline
+learning: an old binding without `canary_terminal` refuses with
+`canary_terminal_binding`.
+
 Only the reads go through the reviewed read-only helper; every send stays the
 exact existing native CLI. A failed read is one typed hold with the phase
 (`guard`, `candidate` or `depth`), elapsed milliseconds, exit code and, when
@@ -82,9 +125,11 @@ earlier chunks committed. The final depth read is telemetry only; on failure
 the successful tick records `depth_now=-1`. The read path never logs the host,
 login, URL, password or psql text.
 
-Any other fact — missing/stale/future age, guard drift, worker change, V3 or
-authority row, free null, capacity shrink, canary already queued — writes one
-typed `{"tick":"hold","code":…}` record and prevents further sends in the tick;
+Any other fact — missing/stale/future age, guard drift, worker change, any V3
+terminal-state/evidence drift, a canary key still on R2 or behind an R2
+reservation, any other authority row, free null, capacity shrink, canary already
+queued — writes one typed `{"tick":"hold","code":…}` record and prevents further
+sends in the tick;
 it does not undo earlier commits or remove a manifest already written. A successful chunk writes one typed
 `{"tick":"queued_chunk","items":…,"bytes":…,"budget_at":…,"host_at":…,
 "reported_at":…,"local_at":…,"budget_age":…,…}` record — only counts, bytes and
@@ -178,6 +223,12 @@ edited by the script. Required keys:
   "commit": "103e829e30860996fcacac0d811bc36a3f5c7f60",
   "cli_sha256": "<64-hex DIR/stoaramactl>",
   "canary_sha256": "5dcc7d42452b91b519e337837946228ef69dd73cc083b2fadc5d4e646a3c8f02",
+  "canary_terminal": {
+    "custody_keys_sha256": "<approved custody key digest>",
+    "custody_identity_sha256": "<approved custody identity digest>",
+    "retirement_provenance_sha256": "<approved retirement provenance digest>",
+    "receipts": ["<approved receipt digest>"]
+  },
   "guard_digest": "<64-hex #803 blocked digest>",
   "guard_count": 0,
   "boot": "<connections.client_boot_id>",
@@ -234,6 +285,12 @@ digests are pinned in the activation record.
 `migrations` is the full sorted list; `freeze`/`fence_rows`/`fence_drained` are
 the exact typed shape returned by the guard read. Any missing, malformed or
 drifting value fails closed before a manifest is written.
+The mandatory `canary_terminal` object (`custody_keys_sha256`,
+`custody_identity_sha256`, `retirement_provenance_sha256` and the `receipts`
+array) must match the reviewed canary proof above. The pre-send guard independently
+compares the database evidence to that same proof. A missing or changed
+binding refuses before any send.
+
 The mandatory `window_authority` object is copied from the same guard result,
 not synthesized from the historical policy. It contains the positive current
 ledger load ID, nonempty effective row count and digest of ordered
@@ -391,7 +448,10 @@ tightening, a `P0001`/`57014`/`55P03` SQLSTATE is reported typed with phase and
 elapsed ms and nothing free-form, a read failure never sends, and the
 old-AND-effective intersection, the canary veto in SQL and in the manifest,
 microsecond timestamps, the 11 item fields, every typed hold (null/stale/future/
-drift/workers/migrations/authority/V3/day-plans/inventory), the single-statement
+drift/workers/migrations/authority/V3/day-plans/inventory), the sealed V3
+terminal state and its same-count identity/provenance evidence, the exact
+left-R2 count and the zero R2 survivor reservation over the sealed keys, the
+single-statement
 guard with no nested transaction, floor-based ages, per-send re-proof including
 retries, per-chunk headroom and no overshoot, the typed `queued_chunk` record,
 timeout and skip behaviour, exact CLI/helper digests, and the checker's exact
