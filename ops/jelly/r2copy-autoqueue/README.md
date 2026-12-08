@@ -44,7 +44,8 @@ Each tick is a bounded, mostly read-only operation:
    `stoarama` and `current_database()` is `stoarama`. The statement and pins are
    handed to `q-durable.sh` (`/dev/stdin`), never argv; the config is read by
    the helper itself. It proves
-   full sorted migrations, PG start, generation pin, the exact frozen row,
+   full sorted migrations, PG start, generation pin, the exact effective
+   Best-14 ledger load and window digest, the exact frozen row,
    the writer fence and its exact drained value, all six V3 counters at zero,
    no open cleanup plan/batch/issued delete/permit/restore/writer/selected/
    day-plan/inventory row, the #803 blocked digest+count, no blocked row past
@@ -93,16 +94,21 @@ secret. No free-form error text, URL, path or credential is logged.
 Each tick keeps the existing bounds: `MAX_ITEMS=1000`, `MAX_CHUNKS=8`, a 270 s
 deadline under the 300 s `StartInterval`, one `fcntl.flock` on
 `DIR/autoqueue.lock`, and the existing target of 81 GB (`15 MB/s × 5400 s`).
-Selection order, the old skip file, `target81GB` and the stitched-hour keep list
-are unchanged. There is no new scope, no requeue, and no deadline, worker or
-floor change.
+The old skip file, `target81GB` and the stitched-hour keep list are unchanged.
+There is no requeue and no deadline, worker or floor change.
 
-A raw item is selected only when the clip intersects **both** the immutable
-`nas_media_keep20_windows` pin **and** the live `nas_media_keep20_effective_windows`
-view (in one SQL statement), is not in the sealed 80-key canary set, has not left
-R2 for V3 custody, is not already present in NAS inventory, has no queue row, and
-passes the unchanged stitched-hour exemption with the existing keep-raw-hours
-list. Order (`first_end`, `c.id`) and the old skip file are unchanged.
+A raw item is selected only when its positive-duration source interval
+intersects the **live** `nas_media_keep20_effective_windows` view (0290,
+Best-14 ± three local days of the current served generation). The immutable
+`nas_media_keep20_windows` provides historical evidence and stream identity,
+not window edges. Missing effective rows never fall back to the historical
+pin. The candidate still must be outside the sealed 80-key canary set, not
+have left R2 for V3 custody, not already present in NAS inventory, have no
+queue row, and pass the unchanged stitched-hour exemption with the existing
+keep-raw-hours list and the effective row's canonical timezone. Ordering
+uses the effective end then `c.id`; native CLI source, hold, exact identity
+and path-alias refusals remain authoritative.
+No new general KE delivery or stitch admission is opened.
 Timestamps are UTC microseconds (`SS.US`), matching Go equality.
 
 ## Install (manual, reviewed, one shot)
@@ -184,6 +190,7 @@ edited by the script. Required keys:
   "fence_drained": "<endpoint_sha256 first 12>:true",
   "local_mismatch": 0,
   "pin": "<32-hex gss_public_generation_pin.generation>",
+  "window_authority": {"load_id": 2, "count": 60, "sha256": "<64-hex effective-window digest>"},
   "q_durable_sha256": "007e6b5599b0867f8fdd0c7d7840f5a71e4f4c5bf707d78ffcdd8f37d0883362",
   "q_readonly_env_sha256": "3f4d0d840f2767d58a7f174d3134a8a667a1435b83c039a1e068c2aad6aaa032",
   "db_identity_sha256": "<64-hex current [host,port,db,login] pin — operator copied from local current-db-identity-pin.json>",
@@ -227,6 +234,15 @@ digests are pinned in the activation record.
 `migrations` is the full sorted list; `freeze`/`fence_rows`/`fence_drained` are
 the exact typed shape returned by the guard read. Any missing, malformed or
 drifting value fails closed before a manifest is written.
+The mandatory `window_authority` object is copied from the same guard result,
+not synthesized from the historical policy. It contains the positive current
+ledger load ID, nonempty effective row count and digest of ordered
+`[stream_id, timezone, keep_everything, UTC start epoch, UTC end epoch]`
+rows. A same-generation reload or changed effective edges holds even when the
+frozen public pin is unchanged. Old bindings without this field refuse;
+rebind only in a separately reviewed activation window. The existing V3 and
+all other authority gates are unchanged; this source delta is not an enable
+authorization for a post-canary epoch.
 
 Enable is a separate, reviewed step. Before enabling, the operator confirms the
 live Render service actually carries `NAS_R2_FAST_COPY_GUARD_BASELINE_SHA256`

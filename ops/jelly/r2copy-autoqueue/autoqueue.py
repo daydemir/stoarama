@@ -457,8 +457,18 @@ def validate_binding(data):
     _require(data['fence_drained'].split(':')[0]
              == fences[0]['endpoint_sha256'][:12], 'fence_binding')
     _require(type(data.get('local_mismatch')) is int and data['local_mismatch'] == 0)
+    # A frozen public pin does not make a same-generation ledger reload
+    # impossible. Bind the actual load and the exact effective edges, never a
+    # historical window. An empty or unbound authority cannot enable the tick.
+    authority = data.get('window_authority')
+    _require(isinstance(authority, dict) and set(authority) == {'load_id', 'count', 'sha256'}
+             and type(authority['load_id']) is int and authority['load_id'] > 0
+             and type(authority['count']) is int and authority['count'] > 0
+             and isinstance(authority['sha256'], str) and bool(HEX64.fullmatch(authority['sha256'])),
+             'window_authority_binding')
     binding = {
         'schema': data['schema'],
+        'window_authority': dict(authority),
         'commit': data['commit'],
         'cli_sha256': data['cli_sha256'],
         'canary_sha256': data['canary_sha256'],
@@ -533,11 +543,24 @@ def canary_sql(keys):
 # transaction (read_script supplies BEGIN, the identity DO block and ROLLBACK;
 # this SQL must never add its own). One snapshot proves every value below
 # belongs to the same instant 'at'.
+# The view is unique by stream and tied to the pin's latest ledger (0290).
+# Hash the actual UTC edges and stream identity in a stable order so even a
+# same-load edge change fails closed. Epoch seconds avoid session timezone
+# dependence; the historical edges are deliberately not part of the authority.
+WINDOW_AUTHORITY_SQL = """SELECT json_build_object(
+ 'load_id',nas_cleanup_best14_current(),'count',count(*),
+ 'sha256',encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_array(
+   stream_id,timezone,keep_everything,extract(epoch FROM start_at_effective),
+   extract(epoch FROM end_at_effective)) ORDER BY stream_id)::text,'[]'),'UTF8')),'hex'))
+ FROM nas_media_keep20_effective_windows
+"""
+
 GUARD_SQL = """SELECT json_build_object(
  'at',clock_timestamp(),
  'pg_start',pg_postmaster_start_time(),
  'migrations',(SELECT json_agg(version ORDER BY version) FROM schema_migrations),
  'pin',(SELECT generation FROM gss_public_generation_pin),
+ 'window_authority',({window_authority}),
  'freeze',(SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY f.singleton),'[]'::jsonb) FROM publication_freeze f),
  'fence_rows',(SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY f.bucket,f.endpoint_sha256),'[]'::jsonb) FROM r2_retirement_writer_fences f),
  'fence_drained',(SELECT string_agg(left(endpoint_sha256,12)||':'||r2_retirement_writes_blocked(bucket,endpoint_sha256),',' ORDER BY bucket,endpoint_sha256) FROM r2_retirement_writer_fences),
@@ -574,7 +597,7 @@ GUARD_SQL = """SELECT json_build_object(
    'local_mismatch',(nas_cleanup_status->'r2_copy'->>'mismatch_latched')::bigint,
    'local_age',floor(extract(epoch FROM clock_timestamp()-nas_cleanup_status_at))) FROM connections WHERE id={connection})
 )
-"""
+""".replace('{window_authority}', WINDOW_AUTHORITY_SQL)
 
 
 def guard_read(canary, binding):
@@ -596,7 +619,7 @@ def check_guard(guard, binding):
     if not isinstance(guard, dict):
         raise Halt('guard_unavailable', alert=True)
     for name in ('pg_start', 'migrations', 'pin', 'freeze', 'fence_rows', 'fence_drained',
-                 'v3', 'open', 'blocked', 'new_blocked', 'queue_active', 'canary_queued',
+                 'window_authority', 'v3', 'open', 'blocked', 'new_blocked', 'queue_active', 'canary_queued',
                  'workers', 'storage'):
         if name not in guard:
             raise Halt('guard_incomplete', alert=True)
@@ -606,6 +629,10 @@ def check_guard(guard, binding):
         raise Halt('pg_start_drift', alert=True)
     if guard['pin'] != binding['pin']:
         raise Halt('pin_drift', alert=True)
+    authority = guard['window_authority']
+    if (not isinstance(authority, dict) or type(authority.get('load_id')) is not int
+            or type(authority.get('count')) is not int or authority != binding['window_authority']):
+        raise Halt('window_authority_drift', alert=True)
     if _canon(guard['freeze']) != binding['freeze']:
         raise Halt('freeze_drift', alert=True)
     if _canon(guard['fence_rows']) != binding['fence_rows']:
@@ -721,10 +748,9 @@ def keep_raw_hours():
 def candidates_sql(limit, canary):
     keep = keep_raw_hours()
     skip = ','.join(str(s) for s in sorted(skipped())) or '0'
-    # One row per clip overlapping its stream's pinned 20-day window (the
-    # immutable RAW intersection) AND its live effective view. KE included
-    # (Deniz: "the nas keeps all keep 20 footage"). The served generation's
-    # sealed canary keys never enter this lane.
+    # One row per clip overlapping its stream's current ledger window (0290).
+    # KE included only in the existing native copy lane, not general delivery
+    # or stitch admission. The sealed canary keys never enter this lane.
     return f"""SELECT coalesce(jsonb_agg(jsonb_build_object(
       'kind',x.kind,'source_id',x.source_id,'recording_id',x.recording_id,'stream_id',x.stream_id,
       'bucket',x.bucket,'object_key',x.object_key,'relative_path',x.relative_path,
@@ -734,29 +760,26 @@ def candidates_sql(limit, canary):
             c.size_bytes, lower(c.sha256) sha256,
             to_char(c.clip_start_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') start_at,
             to_char(c.clip_end_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') end_at,
-            (SELECT min(w.end_at) FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id
-              AND c.clip_start_at<w.end_at AND c.clip_end_at>w.start_at) first_end
+            w.end_at_effective first_end
      FROM recordings r JOIN recording_clips c ON c.recording_id=r.id AND c.bucket='stoarama' AND c.purged_at IS NULL
+     JOIN nas_media_keep20_effective_windows w ON w.stream_id=r.stream_id
+       AND w.start_at_effective<w.end_at_effective AND c.clip_end_at>c.clip_start_at
+       AND c.clip_start_at<w.end_at_effective AND c.clip_end_at>w.start_at_effective
      WHERE r.account_id=47 AND c.size_bytes>0 AND c.size_bytes<=2147483648 AND coalesce(c.sha256,'')<>''
        AND c.id NOT IN ({skip})
        AND c.object_key NOT IN ({canary})
-       AND EXISTS(SELECT 1 FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id
-                  AND c.clip_start_at<w.end_at AND c.clip_end_at>w.start_at)
-       AND EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w WHERE w.stream_id=r.stream_id
-                  AND c.clip_start_at<w.end_at_effective AND c.clip_end_at>w.start_at_effective)
        -- A key V3 custody says has left R2 never re-enters raw copy; an
        -- unknown answer is treated as left, never as a bypass.
        AND coalesce(ke_v3_key_left_r2(c.object_key),true)=false
        AND NOT EXISTS(SELECT 1 FROM nas_inventory_files f WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present')
        -- No raw for keep-20 hours stitching covers (collation hours local 08:00-19:59): their stitched
        -- output exists or is planned (Mooney 2026-12-02; Deniz Nov 26 "we dont need both").
-       AND NOT EXISTS(SELECT 1 FROM nas_media_keep20_windows z WHERE z.stream_id=r.stream_id
-                  AND extract(hour FROM c.clip_start_at AT TIME ZONE z.timezone) BETWEEN 8 AND 19
-                  AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE z.timezone) BETWEEN 8 AND 19
+       AND NOT (extract(hour FROM c.clip_start_at AT TIME ZONE w.timezone) BETWEEN 8 AND 19
+                  AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE w.timezone) BETWEEN 8 AND 19
                   AND NOT EXISTS(SELECT 1 FROM (VALUES {keep}) k(sid,day,h) WHERE k.sid=r.stream_id
-                    AND ((c.clip_start_at AT TIME ZONE z.timezone)::date=k.day AND extract(hour FROM c.clip_start_at AT TIME ZONE z.timezone)=k.h
-                       OR ((c.clip_end_at - interval '1 millisecond') AT TIME ZONE z.timezone)::date=k.day
-                          AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE z.timezone)=k.h)))
+                    AND ((c.clip_start_at AT TIME ZONE w.timezone)::date=k.day AND extract(hour FROM c.clip_start_at AT TIME ZONE w.timezone)=k.h
+                       OR ((c.clip_end_at - interval '1 millisecond') AT TIME ZONE w.timezone)::date=k.day
+                          AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE w.timezone)=k.h)))
        AND NOT EXISTS(SELECT 1 FROM nas_r2_copy_items q WHERE q.connection_id=13 AND q.kind='raw' AND q.source_id=c.id)
      ORDER BY first_end, c.id LIMIT {limit}) x"""
 
