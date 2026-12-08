@@ -1,6 +1,8 @@
 """Offline tests for v3walk v5 (real temp tree on a local volume) and v3verify (fake Durham answers).
 No V3 read or write. run: python3 test_v3verify.py"""
-import hashlib, json, os, subprocess, sys, tempfile, time
+import datetime, hashlib, json, os, subprocess, sys, tempfile, time, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -120,11 +122,11 @@ def finalize_tests():
     file is never replaced, a link on the path refuses, and an interrupted earlier run's alias is never reopened."""
     import v3copy
     def finalize(root, parts, rows):
-        out = subprocess.run([sys.executable, '-c', v3copy.FINALIZE, str(root), str(parts)], check=True, capture_output=True,
+        out = subprocess.run([sys.executable, '-c', v3copy.FINALIZE, parts.name], cwd=root.parent, check=True, capture_output=True,
                              input=b''.join(('%s\t%d\t%s' % r).encode() + b'\0' for r in rows)).stdout
         return json.loads(out)
     with tempfile.TemporaryDirectory() as d:
-        root, old, run = Path(d, 'stoarama'), Path(d, 'parts/ledger-1'), Path(d, 'parts/ledger-2')
+        root, old, run = Path(d, 'stoarama'), Path(d, '.ke-v3-parts/ledger-1'), Path(d, '.ke-v3-parts/ledger-2')
         for p in (root / 'a', old, run, Path(d, 'outside')):
             p.mkdir(parents=True)
         (root / 'evil').symlink_to(Path(d, 'outside'))
@@ -159,3 +161,117 @@ def finalize_tests():
     print('ok finalize')
 
 finalize_tests()
+
+def copy_guard_tests():
+    import v3copy
+    from types import SimpleNamespace
+    E1, E2 = 'a'*32, 'b'*32
+    now = datetime.datetime(2026, 12, 8, tzinfo=datetime.timezone.utc)
+    # No real credential: a changed ETag must change the signature, and the
+    # header itself must be in the signed-headers list.
+    with patch.object(v3copy, 'env', return_value={'R2_BUCKET': 'test', 'R2_ACCOUNT_ID': 'example',
+                      'R2_ACCESS_KEY_ID': 'fake', 'R2_SECRET_ACCESS_KEY': 'fake'}):
+        a = urllib.parse.parse_qs(urllib.parse.urlsplit(v3copy.presign('a/x', E1, now)).query)
+        b = urllib.parse.parse_qs(urllib.parse.urlsplit(v3copy.presign('a/x', E2, now)).query)
+        assert a['X-Amz-SignedHeaders'] == b['X-Amz-SignedHeaders'] == ['host;if-match']
+        assert a['X-Amz-Signature'] != b['X-Amz-Signature']
+
+    # Real curl parses the actual config: each conditional belongs only to
+    # its own request, and an HTTP 412 makes the entire chunk nonzero.
+    seen = []
+    class R(BaseHTTPRequestHandler):
+        def do_GET(self):
+            etags = self.headers.get_all('If-Match')
+            seen.append((self.path, etags))
+            expected = {'/one': E1, '/two': E2}[self.path]
+            if etags != ['"%s"' % expected]:
+                self.send_response(412); self.end_headers()
+                return
+            self.send_response(200); self.send_header('Content-Length','3'); self.end_headers()
+            self.wfile.write(b'abc')
+        def log_message(self, *args):
+            pass
+    server = ThreadingHTTPServer(('127.0.0.1',0),R)
+    t = threading.Thread(target=server.serve_forever, daemon=True); t.start()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(v3copy,'presign',side_effect=lambda k,e,now: 'http://127.0.0.1:%d/%s' % (server.server_port,k)):
+                def get(identities):
+                    cfg = v3copy.curl_config(0,[('one',3),('two',3)],identities,now)
+                    return subprocess.run(['curl','-q','--parallel','--parallel-max','32','--fail-early','--remove-on-error','-K','-'],
+                                          input=cfg.encode(),capture_output=True,cwd=d,timeout=10)
+                assert get({'one':E1,'two':E2}).returncode == 0
+                assert sorted(seen) == [('/one',['"%s"' % E1]),('/two',['"%s"' % E2])]
+                assert (Path(d)/'00000-00000.part').read_bytes() == b'abc'
+                assert (Path(d)/'00000-00001.part').read_bytes() == b'abc'
+                assert get({'one':E1,'two':E1}).returncode != 0
+                assert get({'one':E2,'two':E2}).returncode != 0
+    finally:
+        server.shutdown(); server.server_close(); t.join()
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)/'identity.tsv'
+        p.write_text('one\t3\t'+E1+'\n')
+        assert v3copy.source_identities(p,[[('one',3)]]) == ({'one':E1},hashlib.sha256(p.read_bytes()).hexdigest())
+        for chunks in [[[('one',4)]], [[('missing',3)]]]:
+            try:
+                v3copy.source_identities(p,chunks)
+                raise AssertionError('accepted missing or wrong size')
+            except SystemExit:
+                pass
+
+    # Device confinement: simulate a mounted ancestor without mounting
+    # anything. No link or mkdir may occur below that device.
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)/'stoarama'
+        run = Path(d)/'.ke-v3-parts'/'ledger-test'
+        (root/'external').mkdir(parents=True); run.mkdir(parents=True)
+        (run/'00000-00000.part').write_bytes(b'abc')
+        injected = """
+import os
+from types import SimpleNamespace
+real_open, real_fstat = os.open, os.fstat
+external_fds = set()
+def opened(path,*args,**kwargs):
+    fd = real_open(path,*args,**kwargs)
+    if path == 'external':
+        external_fds.add(fd)
+    return fd
+def fstat(fd):
+    st = real_fstat(fd)
+    return SimpleNamespace(st_dev=st.st_dev+1) if fd in external_fds else st
+os.open, os.fstat = opened, fstat
+"""
+        got = subprocess.run([sys.executable,'-c',injected+v3copy.FINALIZE,run.name],cwd=d,
+            input=b'external/new/file\t3\t00000-00000.part\0',capture_output=True,check=True)
+        assert json.loads(got.stdout)['unsafe_path']==1
+        assert not (root/'external/new').exists()
+        # Reject a mismatched private parts device before even reading a part.
+        injected = injected.replace("path == 'external'","path == '.ke-v3-parts'")
+        (run/'00000-00000.part').write_bytes(b'abc')
+        bad = subprocess.run([sys.executable,'-c',injected+v3copy.FINALIZE,run.name],cwd=d,
+            input=b'new/file\t3\t00000-00000.part\0',capture_output=True)
+        assert bad.returncode != 0 and not (root/'new').exists()
+        assert (run/'00000-00000.part').read_bytes()==b'abc'
+
+    # Transport refusal skips the finalizer entirely; a zero-exit finalizer
+    # that reports missing is nevertheless an incomplete chunk.
+    for response in [
+        [SimpleNamespace(returncode=22,stdout=b'',stderr=b'FAKE_SECRET_URL')],
+        [SimpleNamespace(returncode=0,stdout=b'',stderr=b''),
+         SimpleNamespace(returncode=0,stderr=b'',stdout=json.dumps(
+             dict(linked=0,existed=0,wrong_size=0,missing=1,unsafe_path=0,link_error=0)).encode())]
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            ledger=Path(d)/'ledger-test'; ledger.mkdir()
+            with patch.object(v3copy,'presign',return_value='https://example.test/one'), \
+                 patch.object(v3copy.subprocess,'run',side_effect=response) as send:
+                assert not v3copy.run_chunk(0,[('one',3)],threading.Lock(),ledger,{'one':E1})
+                assert send.call_count==len(response)
+            assert not (ledger/'chunks.jsonl').exists()
+            raw=(ledger/'failures.jsonl').read_text()
+            assert not json.loads(raw)['complete'] and 'FAKE_SECRET_URL' not in raw
+    assert '--remove-on-error' in v3copy.REMOTE
+    print('ok conditional copy, device confinement, failed-chunk ledger')
+
+copy_guard_tests()
