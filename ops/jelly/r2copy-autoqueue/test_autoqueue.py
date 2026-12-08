@@ -43,6 +43,7 @@ BINDING = {
     'fence_drained': '71784a873220:true',
     'local_mismatch': 0,
     'pin': 'd' * 32,
+    'window_authority': {'load_id': 2, 'count': 60, 'sha256': 'a' * 64},
     'db_identity_sha256': DB_TUPLE_SHA256,
     'session_user_sha256': DB_LOGIN_SHA256,
 }
@@ -64,6 +65,7 @@ def guard(**over):
         'pg_start': BINDING['pg_start'],
         'migrations': BINDING['migrations'],
         'pin': BINDING['pin'],
+        'window_authority': dict(BINDING['window_authority']),
         'freeze': list(BINDING['freeze']),
         'fence_rows': list(BINDING['fence_rows']),
         'fence_drained': BINDING['fence_drained'],
@@ -148,16 +150,13 @@ class SqlContract(Base):
                                         return_value="(7,date '2026-07-23',14)"):
             return aq.candidates_sql(limit, aq.canary_sql(self.keys))
 
-    def test_intersection_requires_old_and_effective_window(self):
+    def test_effective_window_is_the_sole_authority(self):
         sql = self.sql()
-        old = "EXISTS(SELECT 1 FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id"
-        new = "EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w WHERE w.stream_id=r.stream_id"
-        self.assertIn(old, sql)
-        self.assertIn(new, sql)
-        self.assertIn("c.clip_start_at<w.end_at AND c.clip_end_at>w.start_at", sql)
+        self.assertNotIn('nas_media_keep20_windows', sql)
+        self.assertIn('JOIN nas_media_keep20_effective_windows w ON w.stream_id=r.stream_id', sql)
         self.assertIn("c.clip_start_at<w.end_at_effective AND c.clip_end_at>w.start_at_effective", sql)
-        # Two separate EXISTS feet: the live view alone never selects a row.
-        self.assertLess(sql.index(old), sql.index(new))
+        self.assertIn('c.clip_end_at>c.clip_start_at', sql)
+        self.assertIn('w.end_at_effective first_end', sql)
 
     def test_canary_keys_are_an_explicit_not_in_veto(self):
         sql = self.sql()
@@ -190,7 +189,7 @@ class SqlContract(Base):
 
     def test_local_timezone_stitched_exemption_and_keep_list_untouched(self):
         sql = self.sql()
-        self.assertIn("AT TIME ZONE z.timezone", sql)
+        self.assertIn("AT TIME ZONE w.timezone", sql)
         self.assertIn('BETWEEN 8 AND 19', sql)
         self.assertIn("interval '1 millisecond'", sql)
         self.assertIn("NOT EXISTS(SELECT 1 FROM (VALUES (7,date '2026-07-23',14))", sql)
@@ -198,9 +197,9 @@ class SqlContract(Base):
     def test_left_r2_keys_never_requeue_and_null_is_not_a_bypass(self):
         self.assertIn('coalesce(ke_v3_key_left_r2(c.object_key),true)=false', self.sql())
 
-    def test_no_scope_beyond_old_policy_plus_required_conditions(self):
-        # Old-policy predicates stay; the only additions are the live effective
-        # window, the sealed canary veto and the existing left-R2 exclusion.
+    def test_native_copy_scope_does_not_change_ke_or_retirement_vetoes(self):
+        # Effective windows govern edges only; native copy (not general
+        # delivery or stitching) still includes KE and retains left-R2.
         sql = self.sql()
         self.assertNotIn('keep_everything', sql)
         self.assertNotIn('blocked_reason', sql)
@@ -344,8 +343,27 @@ class Guard(Base):
                     aq.check_guard(guard(**change), self.binding())
                 self.assertEqual(caught.exception.code, code)
 
+    def test_window_authority_drift_blocks_even_with_same_pin(self):
+        for bad in (None, {}, {'load_id': True, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': 3, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 59, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 60, 'sha256': 'b' * 64}):
+            with self.subTest(bad=bad), self.assertRaises(aq.Halt) as caught:
+                aq.check_guard(guard(window_authority=bad), self.binding())
+            self.assertEqual(caught.exception.code, 'window_authority_drift')
+
 
 class Binding(Base):
+    def test_window_authority_binding_is_required_and_typed(self):
+        for bad in (None, {}, {'load_id': 0, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': True, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 0, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': True, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 60, 'sha256': ''}):
+            with self.subTest(bad=bad), self.assertRaises(aq.Halt) as caught:
+                aq.validate_binding(dict(self.binding_source(), window_authority=bad))
+            self.assertEqual(caught.exception.code, 'window_authority_binding')
+
     def test_valid_binding_loads(self):
         loaded = self.binding_file()
         self.assertEqual(loaded['commit'], BINDING['commit'])
@@ -665,6 +683,18 @@ class QueueChunk(Base):
         self.assertEqual(caught.exception.code, 'local_age')
         self.assertEqual(calls, [])
         self.assertFalse((self.dir / 'manifests').exists())
+
+    def test_reloaded_same_pin_after_manifest_never_reaches_cli(self):
+        reloaded = guard(window_authority={'load_id': 3, 'count': 60, 'sha256': 'a' * 64})
+        with unittest.mock.patch.object(aq, 'guard_read', side_effect=[guard(), reloaded]), \
+             unittest.mock.patch.object(aq, 'verify_cli'), \
+             unittest.mock.patch.object(aq, 'healthz'), \
+             unittest.mock.patch.object(aq, 'subprocess') as proc:
+            with self.assertRaises(aq.Halt) as caught:
+                aq.queue_chunk([item(1, 'managed/acct-47/cam/ok.mp4', 100)], self.keys,
+                               time.monotonic() + 60, self.binding_data, self.state)
+        self.assertEqual(caught.exception.code, 'window_authority_drift')
+        proc.run.assert_not_called()
 
     def test_unavailability_is_not_retried_only_typed_contention_is(self):
         unavailable = unittest.mock.Mock(returncode=1, stdout='',
