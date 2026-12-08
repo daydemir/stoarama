@@ -1,7 +1,7 @@
 """Copy an exact R2 key list onto Durham's V3, keeping the R2 key layout as the path.
 
 usage: v3copy.py MANIFEST.tsv (key<TAB>size, in copy order) DONE.tsv --v3-uuid UUID --exclude CUSTODY.txt --ledger NAME
-                  [--streams N] [--chunk-gb G]
+                  --source-identity IDENTITY.tsv (key<TAB>size<TAB>etag) [--streams N] [--chunk-gb G]
        v3copy.py ... --adopt     (same inputs: write the plan of an older copier run whose chunks are already in NAME)
        v3copy.py --close NAME    (after a killed run: no copier, curl or finalizer process here or on Durham, then
                                   mark NAME closed)
@@ -29,7 +29,7 @@ already present at their size, so a rerun resumes.
 No credential leaves this machine: each object gets a GET-only SigV4 presigned URL (stdlib, the read-only key in
 ~/.credentials/stoarama-r2-readonly.env, 30 min expiry) and the URL list is piped over SSH (Rolly -> Durham) into
 `curl --parallel -K -` on Durham, inside /Volumes/V3/stoarama, guarded by the copy marker and the volume UUID. URLs live
-only in pipes. The authoritative check is `v3verify.py --md5` afterwards."""
+only in pipes. Each GET is conditional on the sealed source ETag; a failed chunk stays unclosed. The authoritative check is `v3verify.py` afterwards."""
 import collections, concurrent.futures, datetime, functools, hashlib, hmac, json, os, re, shlex, subprocess, sys, threading, unicodedata, urllib.parse
 from pathlib import Path
 
@@ -39,21 +39,37 @@ V3_UUID = sys.argv[sys.argv.index('--v3-uuid') + 1] if '--v3-uuid' in sys.argv e
 REGISTRY = Path.home() / 'Build/stoarama/records/finish-plan-20261117/ke-v3-copy-20261204'
 LEDGER_NAME = re.compile(r'^ledger-[A-Za-z0-9._-]{1,64}$')
 ROOT, PARTS = '/Volumes/V3/stoarama', '/Volumes/V3/.ke-v3-parts'
-BASE = ("cd /Volumes/V3 && [ -d stoarama ] && [ ! -L stoarama ] && [ -f .v3-copy-marker ] && [ ! -L .v3-copy-marker ] && "
-        "[ \"$(diskutil info /Volumes/V3 | awk '/Volume UUID/{print $3}')\" = %s ] && ")
-GUARD = BASE + "[ -d .ke-v3-parts ] && [ ! -L .ke-v3-parts ] && "
-# The run's part directory: created once, refused if it exists, so no run ever reopens another run's part.
-MKPARTS = BASE + "mkdir -p -m 700 .ke-v3-parts && [ ! -L .ke-v3-parts ] && mkdir -m 700 .ke-v3-parts/%s"
-REMOTE = GUARD + ("[ -d .ke-v3-parts/%s ] && [ ! -L .ke-v3-parts/%s ] && curl --parallel --parallel-max 32 --fail "
-                  "--remove-on-error -sS --retry 4 --retry-all-errors --connect-timeout 20 -K -")
-# Runs on Durham: argv[1] the V3 copy root, argv[2] this run's part directory; stdin NUL-separated
+# Bind every write to the verified mount and the same device; curl holds the
+# verified private directory as cwd and writes relative, generated part names.
+BASE = ("[ ! -L /Volumes/V3 ] && cd /Volumes/V3 && [ -d stoarama ] && [ ! -L stoarama ] && "
+        "[ -f .v3-copy-marker ] && [ ! -L .v3-copy-marker ] && "
+        "[ \"$(diskutil info /Volumes/V3 | awk '/Volume UUID/{print $3}')\" = %s ] && "
+        "[ \"$(diskutil info /Volumes/V3 | awk '/Type \\(Bundle\\)/{print $3}')\" = hfs ] && "
+        "v3_dev=$(stat -f %%d .) && [ -n \"$v3_dev\" ] && [ \"$v3_dev\" = \"$(stat -f %%d /Volumes/V3)\" ] && "
+        "[ \"$v3_dev\" = \"$(stat -f %%d stoarama)\" ] && ")
+PART_GUARD = ("[ -d .ke-v3-parts ] && [ ! -L .ke-v3-parts ] && "
+              "[ \"$v3_dev\" = \"$(stat -f %%d .ke-v3-parts)\" ] && ")
+GUARD = BASE + PART_GUARD
+# Fresh private part directory, never reopen another run's part.
+MKPARTS = (BASE + "( [ -e .ke-v3-parts ] || [ -L .ke-v3-parts ] || mkdir -m 700 .ke-v3-parts ) && "
+           + PART_GUARD + "cd .ke-v3-parts && [ \"$v3_dev\" = \"$(stat -f %%d .)\" ] && "
+           "mkdir -m 700 %s")
+REMOTE = (GUARD + "[ -d .ke-v3-parts/%s ] && [ ! -L .ke-v3-parts/%s ] && "
+          "cd .ke-v3-parts/%s && [ \"$v3_dev\" = \"$(stat -f %%d .)\" ] && "
+          "curl -q --parallel --parallel-max 32 --fail-early --remove-on-error -K -")
+# Runs on Durham in the guarded V3 mount cwd: argv[1] this run's ledger name; stdin NUL-separated
 # "key<TAB>size<TAB>part" (NFC keys; HFS+ accepts either form). Every directory is opened relative to its parent with
 # O_NOFOLLOW, so a link anywhere on the path refuses the key; link(2) refuses an existing target, so a proven file is
 # never replaced. The part is removed either way. Marker for process counts: ke-v3-finalize.
 FINALIZE = r"""# ke-v3-finalize
 import json, os, stat, sys
 D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-root, parts = os.open(sys.argv[1], D), os.open(sys.argv[2], D)
+volume = os.open('.', D)
+dev = os.fstat(volume).st_dev
+root = os.open('stoarama', D, dir_fd=volume)
+parts_parent = os.open('.ke-v3-parts', D, dir_fd=volume)
+parts = os.open(sys.argv[1], D, dir_fd=parts_parent)
+assert all(os.fstat(fd).st_dev == dev for fd in (root, parts_parent, parts)), 'not on V3 device'
 n = {'linked': 0, 'existed': 0, 'wrong_size': 0, 'missing': 0, 'unsafe_path': 0, 'link_error': 0}
 for rec in sys.stdin.buffer.read().split(b'\0'):
     if not rec:
@@ -63,6 +79,9 @@ for rec in sys.stdin.buffer.read().split(b'\0'):
         st = os.lstat(part, dir_fd=parts)
     except FileNotFoundError:
         n['missing'] += 1
+        continue
+    if st.st_dev != dev:
+        n['unsafe_path'] += 1
         continue
     if not stat.S_ISREG(st.st_mode) or st.st_size != int(size):
         n['wrong_size'] += 1
@@ -76,6 +95,9 @@ for rec in sys.stdin.buffer.read().split(b'\0'):
                 except FileExistsError:
                     pass
                 fds.append(os.open(seg, D, dir_fd=fds[-1]))
+                if os.fstat(fds[-1]).st_dev != dev:
+                    ok = False
+                    break
         except OSError:
             ok = False
         if not ok:
@@ -103,18 +125,24 @@ def env():
     out = subprocess.run(['/bin/sh', '-c', 'set -a; . "$0"; set +a; env -0',
                           os.path.expanduser('~/.credentials/stoarama-r2-readonly.env')], capture_output=True, check=True).stdout.decode()
     e = dict(x.split('=', 1) for x in out.split('\0') if '=' in x)
-    assert e['R2_BUCKET'] == 'stoarama'
+    endpoint = 'https://%s.r2.cloudflarestorage.com' % e['R2_ACCOUNT_ID']
+    if e['R2_BUCKET'] != 'stoarama' or hashlib.sha256(endpoint.encode()).hexdigest() != '71784a8732202f0ea12d46023f1635d8a4c030cb7a6fd47be3bf524ec20bd606':
+        raise SystemExit('unexpected R2 source endpoint or bucket')
     return e
 
-def presign(key, now):
+ETAG = re.compile(r'^[a-f0-9]{32}$')
+
+def presign(key, etag, now):
     E = env(); BUCKET = E['R2_BUCKET']; HOST = '%s.r2.cloudflarestorage.com' % E['R2_ACCOUNT_ID']
     amz = now.strftime('%Y%m%dT%H%M%SZ'); day = amz[:8]
     scope = '%s/auto/s3/aws4_request' % day
     path = '/%s/%s' % (BUCKET, urllib.parse.quote(key, safe='/~'))
     q = {'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': '%s/%s' % (E['R2_ACCESS_KEY_ID'], scope),
-         'X-Amz-Date': amz, 'X-Amz-Expires': str(EXPIRES), 'X-Amz-SignedHeaders': 'host'}
+         'X-Amz-Date': amz, 'X-Amz-Expires': str(EXPIRES), 'X-Amz-SignedHeaders': 'host;if-match'}
     cq = '&'.join('%s=%s' % (urllib.parse.quote(k, safe='~'), urllib.parse.quote(v, safe='~')) for k, v in sorted(q.items()))
-    creq = '\n'.join(['GET', path, cq, 'host:%s\n' % HOST, 'host', 'UNSIGNED-PAYLOAD'])
+    assert ETAG.fullmatch(etag)
+    headers = 'host:%s\nif-match:"%s"\n' % (HOST, etag)
+    creq = '\n'.join(['GET', path, cq, headers, 'host;if-match', 'UNSIGNED-PAYLOAD'])
     sts = '\n'.join(['AWS4-HMAC-SHA256', amz, scope, hashlib.sha256(creq.encode()).hexdigest()])
     k = ('AWS4' + E['R2_SECRET_ACCESS_KEY']).encode()
     for part in (day, 'auto', 's3', 'aws4_request'):
@@ -159,37 +187,68 @@ def preflight(keys):
         for x in as_folder[:20]: print('KEY_IS_FOLDER', x)
         raise SystemExit('preflight refused: %d bad, %d clash groups, %d key-as-folder' % (len(bad), len(clash), len(as_folder)))
 
-FAILED = []
-
 def members_of(chunk):
     return ''.join('%s\t%d\n' % kn for kn in chunk).encode()
 
 def part_name(i, j):
     return '%05d-%05d.part' % (i, j)
 
-def run_chunk(i, chunk, log, ledger):
+def source_identities(path, chunks):
+    raw = Path(path).read_bytes()
+    rows = {}
+    for line in raw.decode().splitlines():
+        key, size, etag = line.split('\t')
+        if key in rows or not ETAG.fullmatch(etag) or int(size) <= 0:
+            raise SystemExit('invalid source identity row')
+        rows[key] = (int(size), etag)
+    identities = {}
+    for chunk in chunks:
+        for key, size in chunk:
+            if key not in rows or rows[key][0] != size:
+                raise SystemExit('source identity absent or size mismatch')
+            identities[key] = rows[key][1]
+    return identities, hashlib.sha256(raw).hexdigest()
+
+# --next keeps the conditional header local to exactly one request. Global
+# --fail-early makes an HTTP or transport failure refuse the entire chunk.
+def curl_config(i, chunk, identities, now):
+    return '\nnext\n'.join(
+        'url = %s\noutput = %s\nheader = %s\nfail\nremove-on-error\nsilent\nshow-error\nretry = 4\nconnect-timeout = 20'
+        % (qs(presign(key, identities[key], now)), qs(part_name(i, j)), qs('If-Match: "%s"' % identities[key]))
+        for j, (key, _) in enumerate(chunk)) + '\n'
+
+def run_chunk(i, chunk, log, ledger, identities):
     now = datetime.datetime.now(datetime.timezone.utc)
     run = ledger.name
-    parts = '%s/%s' % (PARTS, run)
-    cfg = ''.join('url = %s\noutput = %s\n' % (qs(presign(k, now)), qs('%s/%s' % (parts, part_name(i, j))))
-                  for j, (k, _) in enumerate(chunk))
-    p = subprocess.run(SSH + [shlex.quote(REMOTE % (shlex.quote(V3_UUID), run, run))], input=cfg.encode(), capture_output=True)
-    fin = subprocess.run(SSH + [shlex.quote(GUARD % shlex.quote(V3_UUID) + 'python3 -c %s %s %s' % (
-        shlex.quote(FINALIZE), ROOT, shlex.quote(parts)))],
-        input=b''.join(('%s\t%d\t%s' % (k, n, part_name(i, j))).encode() + b'\0' for j, (k, n) in enumerate(chunk)),
-        capture_output=True)
-    counts = json.loads(fin.stdout) if fin.returncode == 0 else {'finalize_exit': fin.returncode}
-    if p.returncode or fin.returncode:
-        FAILED.append(len(chunk))
+    cfg = curl_config(i, chunk, identities, now)
+    p = subprocess.run(SSH + [shlex.quote(REMOTE % (shlex.quote(V3_UUID), run, run, run))],
+                       input=cfg.encode(), capture_output=True)
+    # Never link any part from a failed conditional GET batch. Keep the ledger
+    # open for reconciliation; never print curl error text (presigned URLs).
+    counts = {'finalize_skipped': True}
+    fin_exit = None
+    if p.returncode == 0:
+        fin = subprocess.run(SSH + [shlex.quote(GUARD % shlex.quote(V3_UUID) + 'python3 -c %s %s' % (
+            shlex.quote(FINALIZE), run))],
+            input=b''.join(('%s\t%d\t%s' % (k, n, part_name(i, j))).encode() + b'\0' for j, (k, n) in enumerate(chunk)),
+            capture_output=True)
+        fin_exit = fin.returncode
+        counts = json.loads(fin.stdout) if fin_exit == 0 else {'finalize_exit': fin_exit}
+    expected = {'linked', 'existed', 'wrong_size', 'missing', 'unsafe_path', 'link_error'}
+    complete = (p.returncode == 0 and fin_exit == 0 and isinstance(counts, dict) and counts.keys() == expected
+                and all(type(n) is int and n >= 0 for n in counts.values())
+                and counts['linked'] == len(chunk)
+                and all(counts[k] == 0 for k in expected - {'linked'}))
     with log:
-        with (ledger / 'chunks.jsonl').open('a') as f:
+        # Existing custody readers treat every chunks.jsonl row as finished.
+        # Never mark an uncertain/failed chunk finished.
+        with (ledger / ('chunks.jsonl' if complete else 'failures.jsonl')).open('a') as f:
             f.write(json.dumps({'chunk': i, 'keys': len(chunk), 'bytes': sum(n for _, n in chunk),
                                 'members_sha256': hashlib.sha256(members_of(chunk)).hexdigest(), 'exit': p.returncode,
-                                'finalize': counts, 'started': now.isoformat(),
+                                'finalize': counts, 'complete': complete, 'started': now.isoformat(),
                                 'finished': datetime.datetime.now(datetime.timezone.utc).isoformat()}) + '\n')
-        sys.stdout.write('%s chunk %d keys %.2f GB exit %d %s %s\n' % (datetime.datetime.now().isoformat(timespec='seconds'),
-              len(chunk), sum(n for _, n in chunk) / 1e9, p.returncode, counts, p.stderr.decode()[-300:].replace('\n', ' | ')))
-        sys.stdout.flush()
+        print('chunk %d keys %d curl_exit %d complete %s' % (i, len(chunk), p.returncode, complete), flush=True)
+    return complete
 
 def sha_file(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -275,6 +334,10 @@ def main():
             if i >= len(chunks) or p.read_bytes() != members_of(chunks[i]):
                 raise SystemExit('%s is not chunk %d of this plan' % (p, i))
         return write_plan(ledger, chunks, inputs, True)
+    if '--source-identity' not in sys.argv:
+        raise SystemExit('--source-identity is required for a new copy')
+    identities, identity_sha = source_identities(sys.argv[sys.argv.index('--source-identity') + 1], chunks)
+    inputs['source_identity_sha256'] = identity_sha
     ledger.mkdir(exist_ok=False)
     write_plan(ledger, chunks, inputs, False)
     mk = subprocess.run(SSH + [shlex.quote(MKPARTS % (shlex.quote(V3_UUID), ledger.name))], capture_output=True)
@@ -282,10 +345,20 @@ def main():
         close(ledger, 'refused: no fresh private part directory on V3')
         raise SystemExit('cannot create a fresh part directory %s/%s on V3' % (PARTS, ledger.name))
     log = threading.Lock()
+    stop = threading.Event()
+    def run(ic):
+        if stop.is_set():
+            return False
+        ok = run_chunk(*ic, log, ledger, identities)
+        if not ok:
+            stop.set()
+        return ok
     with concurrent.futures.ThreadPoolExecutor(streams) as ex:
-        list(ex.map(lambda ic: run_chunk(*ic, log, ledger), enumerate(chunks)))
+        complete = list(ex.map(run, enumerate(chunks)))
+    if not all(complete):
+        raise SystemExit('copy stopped: incomplete chunk; ledger remains open for reconciliation')
     close(ledger, 'exited')
-    print('done chunks=%d failed_chunks=%d failed_keys=%d' % (len(chunks), len(FAILED), sum(FAILED)), flush=True)
+    print('done chunks=%d failed_chunks=0 failed_keys=0' % len(chunks), flush=True)
 
 if __name__ == '__main__':
     main()
