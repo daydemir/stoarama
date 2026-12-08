@@ -120,6 +120,73 @@ func TestConnectionHeartbeatStorageBudgetBindsActualSample(t *testing.T) {
 	}
 }
 
+// Exercise the deployed stall-trace label on the real migrated schema. Cleanup
+// status is still recorded separately from the storage proof: omitting it is
+// NOT a safe way for the client to keep sending fresh admission heartbeats.
+func TestConnectionHeartbeatStallTraceStorageProofAndOmittedCleanup(t *testing.T) {
+	pool, exec, _ := dayFixture(t)
+	ctx := context.Background()
+	s := &Server{pool: pool}
+	send := func(sample *connectionStorageStatus, status json.RawMessage, code int) string {
+		t.Helper()
+		w := cleanupCall(t, s.handleAccountConnectionHeartbeat, 47, 47, "", "", connectionHeartbeatRequest{
+			ClientVersion: nasStallTraceClientVersion, ClientPhase: "idle",
+			ClientPreviousExit: "unknown", ClientBootID: "fixture", Storage: sample, Cleanup: status,
+		})
+		if w.Code != code {
+			t.Fatalf("heartbeat: got %d want %d", w.Code, code)
+		}
+		if code != http.StatusOK {
+			return ""
+		}
+		var response connectionHeartbeatResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if decoded, err := hex.DecodeString(response.StorageChallengeNonce); err != nil || len(decoded) != 32 {
+			t.Fatal("invalid challenge shape")
+		}
+		return response.StorageChallengeNonce
+	}
+	noBudget := func() {
+		t.Helper()
+		if o := storageObservation(t, pool); o.budget != nil || o.version != "" {
+			t.Fatal("unproven sample earned budget")
+		}
+	}
+	send(storageSample(""), nil, http.StatusOK)
+	noBudget()
+	nonce := send(storageSample("malformed"), nil, http.StatusOK)
+	noBudget()
+	exec(`UPDATE connections SET nas_storage_challenge_issued_at=now()-interval '181 seconds' WHERE id=13`)
+	nonce = send(storageSample(nonce), nil, http.StatusOK)
+	noBudget()
+	send(&connectionStorageStatus{Available: true, TotalBytes: 1, FreeBytes: 2, ChallengeNonce: nonce}, nil, http.StatusBadRequest)
+	noBudget()
+	issued := storageObservation(t, pool).issued
+	nonce = send(storageSample(nonce), json.RawMessage(`{"r2_copy":{"mismatch_latched":0}}`), http.StatusOK)
+	o := storageObservation(t, pool)
+	if issued == nil || o.budget == nil || !o.budget.Equal(*issued) || o.version != nasStallTraceClientVersion {
+		t.Fatal("valid stall-trace sample did not earn the preceding issuance")
+	}
+	cleanupStatus := func() time.Time {
+		t.Helper()
+		var at time.Time
+		var latch int
+		if err := pool.QueryRow(ctx, `SELECT nas_cleanup_status_at,(nas_cleanup_status->'r2_copy'->>'mismatch_latched')::int FROM connections WHERE id=13`).Scan(&at, &latch); err != nil || latch != 0 {
+			t.Fatal("expected prior clear latch evidence", err)
+		}
+		return at
+	}
+	prior := cleanupStatus()
+	issued = o.issued
+	send(storageSample(nonce), nil, http.StatusOK)
+	o = storageObservation(t, pool)
+	if issued == nil || o.budget == nil || !o.budget.Equal(*issued) || !cleanupStatus().Equal(prior) {
+		t.Fatal("omitted cleanup no longer preserves prior status alongside fresh storage proof; reassess heartbeat lock dependency")
+	}
+}
+
 func TestConnectionHeartbeatStorageNonceLostResponseAndReplay(t *testing.T) {
 	s, pool := storageHeartbeatFixture(t)
 	nonce := storageHeartbeat(t, s, NASStorageBudgetClientVersion, nil)
