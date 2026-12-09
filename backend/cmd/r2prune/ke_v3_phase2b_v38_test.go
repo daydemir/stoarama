@@ -48,7 +48,7 @@ func TestKEV3Phase2bV38ShapePostgres(t *testing.T) {
 		{"'retired_plan_ref','plan_manifest',0,0,'retired_plan_set'", true},
 		{"'retired_plan_ref','cleanup_item',0,0,'retired_plan_set'", true},
 		{"'retired_plan_ref','plan_manifest',0,NULL,NULL", false},
-		{"'retired_plan_ref','clip_source_hold',0,0,'retired_plan_set'", false},
+		{"'retired_plan_ref','clip_source_hold',0,0,'retired_plan_set'", true},
 		{"'ke_cover_transfer','ke_survivor',0,0,'cover_transfer'", true},
 		{"'ke_cover_transfer','ke_receipt',0,0,'cover_transfer'", true},
 		{"'ke_cover_transfer','ke_receipt',7,0,'cover_transfer'", false},
@@ -146,6 +146,20 @@ func TestKEV3Phase2bV38RetiredPlanRefPostgres(t *testing.T) {
 	if ok {
 		t.Fatal("an empty plan set waived")
 	}
+	// 0343: a clip held solely by a retired, complete, resolved plan's nas_cleanup_source_holds waives clip_source_hold;
+	// an enabled plan holding the clip still refuses.
+	srcHeld := p.clip("managed/r/srcheld.mp4", 12)
+	rpID := plan("managed/r/other-in-plan.mp4", "retired", "keep")
+	p.exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) VALUES ($1,$2)`, rpID, p.clipID(srcHeld.key))
+	wantKEV3Err(t, "source hold no class", p.record([]keV3Member{srcHeld}), "may not enter V3 custody: clip_source_hold")
+	okKEV3(t, "source hold retired plan", p.record([]keV3Member{srcHeld}, keV3RetiredPlanRef))
+	wantKEV3Err(t, "source hold enabled plan", p.record([]keV3Member{held}, keV3RetiredPlanRef), "may not enter V3 custody: cleanup_item")
+	// A retired plan that ever issued a delete (even a certified 'deleted' item) must still refuse the waiver.
+	delHeld := p.clip("managed/r/delheld.mp4", 13)
+	dpID := plan("managed/r/deleted-in-plan.mp4", "retired", "deleted")
+	p.exec(`UPDATE nas_cleanup_items SET delete_ever_issued=true WHERE plan_id=$1`, dpID)
+	p.exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) VALUES ($1,$2)`, dpID, p.clipID(delHeld.key))
+	wantKEV3Err(t, "source hold issued-delete retired plan", p.record([]keV3Member{delHeld}, keV3RetiredPlanRef), "clip_source_hold")
 }
 
 // keV3Cover seeds key's collated output (from clip src), a survivor row in a new load, and an exact present stitched
