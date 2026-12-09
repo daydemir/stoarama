@@ -4,6 +4,25 @@
 -- all such plans to be retired, complete, and resolved with no issued deletes.
 SET LOCAL lock_timeout = '5s';
 
+CREATE OR REPLACE FUNCTION ke_v3_retired_plan_set(k text) RETURNS TABLE (ok boolean, sha text) LANGUAGE sql STABLE AS $$
+ WITH clips AS MATERIALIZED (SELECT c.id FROM recording_clips c WHERE c.bucket = 'stoarama' AND c.object_key = $1
+   UNION SELECT unnest(o.source_clip_ids) FROM recording_collation_outputs o WHERE o.object_key = $1),
+ ps AS MATERIALIZED (SELECT p.* FROM nas_cleanup_plans p WHERE nas_cleanup_manifest_object_keys(p.manifest) && ARRAY[$1]
+   UNION SELECT p.* FROM nas_cleanup_plans p JOIN nas_cleanup_items i ON i.plan_id = p.id WHERE i.item ->> 'object_key' = $1
+   UNION SELECT p.* FROM nas_cleanup_plans p JOIN nas_cleanup_source_holds h ON h.plan_id = p.id WHERE h.clip_id IN (SELECT id FROM clips)),
+ judged AS (SELECT p.id, p.mode,
+   coalesce((SELECT jsonb_agg(jsonb_build_array(i.ordinal, i.state, i.attempt, i.delete_ever_issued) ORDER BY i.ordinal)
+    FROM nas_cleanup_items i WHERE i.plan_id = p.id), '[]'::jsonb) items,
+   p.mode = 'retired'
+    AND (SELECT count(*) = jsonb_array_length(p.manifest) AND coalesce(max(i.ordinal), 0) = count(*) FROM nas_cleanup_items i WHERE i.plan_id = p.id)
+    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_items i WHERE i.plan_id = p.id
+     AND (NOT nas_cleanup_item_resolved(i, p) OR i.delete_ever_issued OR i.state IN ('delete_issued', 'unverified', 'media_deleted_sidecar_failed'))) ok
+  FROM ps p)
+ SELECT count(*) > 0 AND coalesce(bool_and(ok), false),
+  ke_v3_class_sha(jsonb_build_array('retired_plan_ref', $1, coalesce(jsonb_agg(jsonb_build_array(id, mode, items) ORDER BY id), '[]'::jsonb)))
+ FROM judged
+$$;
+
 CREATE OR REPLACE FUNCTION ke_v3_class_waives(c ke_v3_waiver_class, r ke_v3_reason) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
  SELECT CASE c::text
   WHEN 'nas_terminal' THEN r::text = 'day_unit'
