@@ -160,6 +160,28 @@ func TestKEV3Phase2bV38RetiredPlanRefPostgres(t *testing.T) {
 	p.exec(`UPDATE nas_cleanup_items SET delete_ever_issued=true WHERE plan_id=$1`, dpID)
 	p.exec(`INSERT INTO nas_cleanup_source_holds(plan_id,clip_id) VALUES ($1,$2)`, dpID, p.clipID(delHeld.key))
 	wantKEV3Err(t, "source hold issued-delete retired plan", p.record([]keV3Member{delHeld}, keV3RetiredPlanRef), "clip_source_hold")
+
+	// 0344: batched ke_v3_retired_plan_sets(ks) matches scalar ke_v3_retired_plan_set(k) byte-for-byte across every case.
+	batchKeys := []string{m.key, open.key, unverified.key, incomplete.key, issued.key, held.key, srcHeld.key, delHeld.key, "managed/r/none.mp4"}
+	var mismatches, total int64
+	okKEV3(t, "batch equivalence", p.conn.QueryRow(p.ctx, `
+		WITH b AS (SELECT k, ok, sha FROM ke_v3_retired_plan_sets($1::text[]))
+		SELECT count(*), count(*) FILTER (WHERE b.ok IS DISTINCT FROM s.ok OR b.sha IS DISTINCT FROM s.sha)
+		FROM b CROSS JOIN LATERAL ke_v3_retired_plan_set(b.k) s`, batchKeys).Scan(&total, &mismatches))
+	if total != int64(len(batchKeys)) || mismatches != 0 {
+		t.Fatalf("ke_v3_retired_plan_sets: total=%d want=%d mismatches=%d", total, len(batchKeys), mismatches)
+	}
+	if n := p.count(`SELECT count(*) FROM ke_v3_retired_plan_sets(ARRAY[]::text[])`); n != 0 {
+		t.Fatalf("empty batch returned %d rows, want 0", n)
+	}
+	var nullMatch bool
+	okKEV3(t, "null element equivalence", p.conn.QueryRow(p.ctx, `
+		SELECT count(*) = 1 AND bool_and(b.k IS NULL AND b.ok IS NOT DISTINCT FROM s.ok AND b.sha IS NOT DISTINCT FROM s.sha)
+		FROM ke_v3_retired_plan_sets(ARRAY[NULL]::text[]) b
+		CROSS JOIN LATERAL ke_v3_retired_plan_set(NULL::text) s`).Scan(&nullMatch))
+	if !nullMatch {
+		t.Fatal("ke_v3_retired_plan_sets(ARRAY[NULL]) diverged from ke_v3_retired_plan_set(NULL)")
+	}
 }
 
 // keV3Cover seeds key's collated output (from clip src), a survivor row in a new load, and an exact present stitched
