@@ -14,7 +14,7 @@ CREATE OR REPLACE FUNCTION ke_v3_retired_plan_sets(ks text[])
  LANGUAGE sql
  STABLE
 AS $function$
- WITH u AS MATERIALIZED (SELECT DISTINCT x AS k FROM unnest($1) x WHERE x IS NOT NULL),
+ WITH u AS MATERIALIZED (SELECT DISTINCT x AS k FROM unnest($1) x),
  clips AS MATERIALIZED (
   SELECT c.object_key AS k, c.id FROM recording_clips c
    WHERE c.bucket = 'stoarama' AND c.object_key = ANY($1)

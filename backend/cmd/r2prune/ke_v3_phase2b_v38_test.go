@@ -174,6 +174,14 @@ func TestKEV3Phase2bV38RetiredPlanRefPostgres(t *testing.T) {
 	if n := p.count(`SELECT count(*) FROM ke_v3_retired_plan_sets(ARRAY[]::text[])`); n != 0 {
 		t.Fatalf("empty batch returned %d rows, want 0", n)
 	}
+	var nullMatch bool
+	okKEV3(t, "null element equivalence", p.conn.QueryRow(p.ctx, `
+		SELECT count(*) = 1 AND bool_and(b.k IS NULL AND b.ok IS NOT DISTINCT FROM s.ok AND b.sha IS NOT DISTINCT FROM s.sha)
+		FROM ke_v3_retired_plan_sets(ARRAY[NULL]::text[]) b
+		CROSS JOIN LATERAL ke_v3_retired_plan_set(NULL::text) s`).Scan(&nullMatch))
+	if !nullMatch {
+		t.Fatal("ke_v3_retired_plan_sets(ARRAY[NULL]) diverged from ke_v3_retired_plan_set(NULL)")
+	}
 }
 
 // keV3Cover seeds key's collated output (from clip src), a survivor row in a new load, and an exact present stitched
