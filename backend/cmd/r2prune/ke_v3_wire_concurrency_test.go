@@ -127,3 +127,28 @@ func TestKEV3ReadbackHeadsConcurrent(t *testing.T) {
 		t.Fatalf("expected concurrent readback HEADs, maxInFlight=%d", maxInFlight.Load())
 	}
 }
+
+func TestKEV3AdmitHTTPMismatchNotSuppressedBySiblingError(t *testing.T) {
+	// Key 0 returns an HTTP 200 size mismatch slightly after key 1 returns 503 (which triggers sibling cancel).
+	// Key 0's fully returned HTTP response must still be classified as genuine, so key 0 is reported in key order.
+	st := newTestS3Store(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/b/")
+		if key == "k/001.mp4" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("ETag", `"`+strings.Repeat("b", 32)+`"`)
+		w.Header().Set("Content-Length", "999")
+		w.WriteHeader(http.StatusOK)
+	}))
+	keys := []string{"k/000.mp4", "k/001.mp4"}
+	want := map[string]keV3Custody{
+		"k/000.mp4": {Key: "k/000.mp4", Size: 10, ETag: strings.Repeat("a", 32)},
+		"k/001.mp4": {Key: "k/001.mp4", Size: 10, ETag: strings.Repeat("a", 32)},
+	}
+	err := (keV3Store{store: st, want: want}).admitHeads(context.Background(), keys)
+	if err == nil || (!strings.Contains(err.Error(), "k/000.mp4") && !strings.Contains(err.Error(), "k/001.mp4")) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

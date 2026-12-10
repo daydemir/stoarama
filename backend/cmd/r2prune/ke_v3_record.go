@@ -713,20 +713,23 @@ func runKEV3Reconcile(ctx context.Context, args []string) error {
 			for _, a := range again {
 				still[a] = true
 			}
-			var absentKeys, absentRuns []string
 			for _, a := range batch {
 				if !still[a] {
 					return fmt.Errorf("KE key %s was resolved by another run meanwhile: run reconcile again", a.Key)
 				}
-				status, _, _, _, err := st.headExact(ctx, a.Key)
-				if err == nil && status == http.StatusNotFound {
+			}
+			results := st.headStatuses(ctx, keys)
+			var absentKeys, absentRuns []string
+			for i, a := range batch {
+				r := results[i]
+				if r.err == nil && r.status == http.StatusNotFound {
 					absentKeys, absentRuns = append(absentKeys, a.Key), append(absentRuns, a.Run)
 				}
 				var note string
-				if err != nil {
-					note = wireNote("head", err)
+				if r.err != nil {
+					note = wireNote("head", r.err)
 				}
-				fmt.Fprintf(&report, "%s\t%d\t%s\n", a.line(), status, note)
+				fmt.Fprintf(&report, "%s\t%d\t%s\n", a.line(), r.status, note)
 			}
 			found += len(absentKeys)
 			if !*apply || len(absentKeys) == 0 {

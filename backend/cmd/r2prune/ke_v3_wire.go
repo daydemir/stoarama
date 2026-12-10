@@ -230,7 +230,7 @@ func (s keV3Store) admitHeads(ctx context.Context, keys []string) error {
 			}
 			status, size, etag, version, err := s.headExact(headCtx, k)
 			bad := err != nil || status != http.StatusOK || size != want.Size || etag != want.ETag || version != ""
-			genuine := bad && headCtx.Err() == nil
+			genuine := bad && ((err == nil && status > 0) || headCtx.Err() == nil)
 			results[i] = headResult{status: status, size: size, etag: etag, version: version, err: err, bad: bad, genuine: genuine}
 			if bad {
 				cancel()
@@ -260,12 +260,14 @@ func (s keV3Store) admitHeads(ctx context.Context, keys []string) error {
 	return nil
 }
 
-func (s keV3Store) readbackHeads(ctx context.Context, keys []string) ([]string, map[string]string) {
-	type rbResult struct {
-		status int
-		err    error
-	}
-	results := make([]rbResult, len(keys))
+type headStatusResult struct {
+	status int
+	err    error
+}
+
+// headStatuses runs no-retry HEADs for every key in keys with bounded concurrency and returns results in keys order.
+func (s store) headStatuses(ctx context.Context, keys []string) []headStatusResult {
+	results := make([]headStatusResult, len(keys))
 	sem := make(chan struct{}, keV3HeadConcurrency)
 	var wg sync.WaitGroup
 	for i, k := range keys {
@@ -275,10 +277,15 @@ func (s keV3Store) readbackHeads(ctx context.Context, keys []string) ([]string, 
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			status, _, _, _, err := s.headExact(ctx, k)
-			results[i] = rbResult{status: status, err: err}
+			results[i] = headStatusResult{status: status, err: err}
 		}(i, k)
 	}
 	wg.Wait()
+	return results
+}
+
+func (s keV3Store) readbackHeads(ctx context.Context, keys []string) ([]string, map[string]string) {
+	results := s.headStatuses(ctx, keys)
 	held := map[string]string{}
 	var absent []string
 	for i, k := range keys {
