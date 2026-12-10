@@ -5,6 +5,9 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import shutil
+import sys
+from contextlib import ExitStack
 import unittest
 from unittest.mock import patch
 
@@ -79,6 +82,90 @@ class Cycle(unittest.TestCase):
     def test_unrelated_rename(self):
         self.new["files"]["3"]=dict(self.old["files"]["3"],path="rec/hour_02_part_03.mp4")
         with self.assertRaisesRegex(ValueError,"unrelated retained file"):pub.check_candidate(self.request())
+
+class Additive(unittest.TestCase):
+    def setUp(self):
+        stack=ExitStack();self.addCleanup(stack.close)
+        base=Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        source=Path(__file__).resolve().parents[3]/"backend/scripts/gss"
+        sys.path.insert(0,str(source))
+        from test_additive_roster import AdditiveFixture
+        self.build=base/"candidates/unit";self.build.mkdir(parents=True)
+        self.fx=AdditiveFixture(self.build,1);self.fx.build()
+        (self.build/"in").mkdir()
+        shutil.copytree(self.fx.assets,self.build/"in/assets")
+        gss=base/"records";gss.mkdir()
+        for src,name in ((self.fx.days,"best14-days.tsv"),(self.fx.oldgrades,"best14-grades.tsv"),
+                         (self.fx.coverage/"best14-ledger.tsv","best14-ledger.tsv"),
+                         (self.fx.coverage/"best14-ledger-streams.tsv","best14-ledger-streams.tsv")):
+            shutil.copyfile(src,gss/name)
+        for k,v in dict(BASE=base,GSS=gss,GSS_SOURCE=source).items():
+            stack.enter_context(patch.object(pub,k,v))
+        self.raw=stack.enter_context(patch.object(pub,"current_bytes",return_value=self.fx.registry.read_bytes()))
+        stack.enter_context(patch.object(pub,"verify_live"))
+        self.pin=stack.enter_context(patch.object(pub,"pin_state",return_value={
+            "generation":self.fx.parent["generation"],"served_ledger_sha256":self.fx.req["parent_ledger_sha256"]}))
+        self.sql=stack.enter_context(patch.object(pub,"sql_bool",return_value=True))
+
+    def request(self):
+        g=self.build/"generation"
+        return pub.bound_additive_request(self.build,sha_file(g/"registry.json.gz"),sha_file(g/"additions.json"),
+            sha_file(g/"best14-days.tsv"),sha_file(g/"best14-grades.tsv"))
+
+    def test_exact_additive_and_gate(self):
+        r=self.request()
+        self.assertEqual(pub.check_candidate(r),1)
+        self.sql.side_effect=lambda q:"to_regprocedure" not in q
+        with self.assertRaisesRegex(ValueError,"transition-hold gate is not installed"):
+            pub.check_candidate(r)
+
+    def test_catalog_name_timezone_and_cycle_binding(self):
+        r=self.request()
+        self.assertEqual(pub.check_candidate(r),1)
+        query=next(c.args[0] for c in self.sql.call_args_list if "expected.metadata_name" in c.args[0])
+        self.assertIn("r.cron_timezone=expected.tz",query)
+        self.assertIn(self.fx.req["additions"][0]["metadata"]["timezone"].encode().hex(),query)
+        self.sql.side_effect=lambda q:"expected.metadata_name" not in q
+        with self.assertRaisesRegex(ValueError,"name or timezone"):
+            pub.check_candidate(r)
+        pub.check_cycle_claim(r,str(self.build),r["generation"],r["parent"],r["ledger_sha256"],"1")
+        for args in ((str(self.build/"generation"),r["generation"],r["parent"],r["ledger_sha256"],"1"),
+                     (str(self.build),"0"*32,r["parent"],r["ledger_sha256"],"1"),
+                     (str(self.build),r["generation"],"0"*32,r["ledger_sha256"],"1"),
+                     (str(self.build),r["generation"],r["parent"],"0"*64,"1")):
+            with self.assertRaises(ValueError):
+                pub.check_cycle_claim(r,*args)
+
+    def test_stale_parent_and_ledger(self):
+        r=self.request()
+        self.raw.return_value=b"changed"
+        with self.assertRaisesRegex(ValueError,"parent registry is no longer live"):
+            pub.check_candidate(r)
+        self.raw.return_value=self.fx.registry.read_bytes()
+        self.pin.return_value["served_ledger_sha256"]="f"*64
+        with self.assertRaisesRegex(ValueError,"pin/ledger differs"):
+            pub.check_candidate(r)
+
+    def test_changed_retained_file_refused_even_with_new_registry_sha(self):
+        g=self.build/"generation/registry.json.gz"
+        reg=pub.registry(g);first=next(iter(self.fx.parent["files"]))
+        reg["files"][first]["size_bytes"]+=1
+        g.write_bytes(gzip.compress(json.dumps(reg).encode()))
+        with self.assertRaisesRegex(ValueError,"parent file"):
+            pub.check_candidate(self.request())
+
+    def test_mutated_parent_coverage_slot_refused(self):
+        req=self.request();p=self.build/"ledger/best14-ledger.tsv"
+        raw=p.read_text()
+        p.write_text(raw.replace("\ty\t", "\tn\t", 1))
+        with self.assertRaisesRegex(ValueError,"parent coverage slots"):
+            pub.check_candidate(req)
+
+    def test_mutated_candidate_ledger_refused(self):
+        req=self.request();p=self.build/"generation/best14-days.tsv"
+        p.write_bytes(p.read_bytes()+b"\n")
+        with self.assertRaisesRegex(ValueError,"reviewed bytes changed"):
+            pub.check_candidate(req)
 
 class Pin(unittest.TestCase):
     def test_state_query_is_one_select_over_the_pin(self):
