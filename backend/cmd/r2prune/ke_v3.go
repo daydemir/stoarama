@@ -44,8 +44,8 @@ var keV3ProofNames = [...]string{"md5", "name_size"}
 func (p keV3Proof) String() string { return keV3ProofNames[p] }
 
 // keV3BatchSize bounds one v3-custody wire batch: its exact HEADs, two refusal passes and the DELETE all run inside
-// the guard's wireDeleteTimeout.
-const keV3BatchSize = 100
+// the guard's wireDeleteTimeout. With concurrent HEADs (keV3HeadConcurrency), 250 HEADs complete in ~1-2 s.
+const keV3BatchSize = 250
 
 // keV3GateMaxAge is the oldest a retire gate may be, at the start and at every batch: the V3 bytes were proven
 // within it.
