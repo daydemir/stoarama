@@ -44,12 +44,13 @@ var (
 )
 
 type FleetLease struct {
-	Work      HourWork  `json:"work"`
-	Host      string    `json:"host"`
-	Bucket    string    `json:"bucket"`
-	ExpiresAt time.Time `json:"expires_at"`
-	Net       int       `json:"net"`
-	MediaTool string    `json:"media_tool,omitempty"`
+	Work          HourWork  `json:"work"`
+	Host          string    `json:"host"`
+	Bucket        string    `json:"bucket"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	Net           int       `json:"net"`
+	MediaTool     string    `json:"media_tool,omitempty"`
+	ReadBenchmark bool      `json:"read_benchmark,omitempty"`
 }
 
 // FleetLeaseClips must run on Jelly. Only a per-hour ordinal leaves it.
@@ -186,10 +187,11 @@ func (c FleetClass) transient() bool {
 type fleetMessageKind string
 
 const (
-	fleetRequest fleetMessageKind = "get"
-	fleetFinish  fleetMessageKind = "finish"
-	fleetBuilt   fleetMessageKind = "built"
-	fleetAbort   fleetMessageKind = "abort"
+	fleetRequest  fleetMessageKind = "get"
+	fleetFinish   fleetMessageKind = "finish"
+	fleetBuilt    fleetMessageKind = "built"
+	fleetMeasured fleetMessageKind = "measured"
+	fleetAbort    fleetMessageKind = "abort"
 )
 
 type fleetMessage struct {
@@ -198,6 +200,9 @@ type fleetMessage struct {
 	Attempt     int              `json:"attempt,omitempty"`
 	Class       FleetClass       `json:"class,omitempty"`
 	ManifestSHA string           `json:"manifest_sha256,omitempty"`
+	Bytes       int64            `json:"bytes,omitempty"`
+	StartedNS   int64            `json:"started_ns,omitempty"`
+	ElapsedNS   int64            `json:"elapsed_ns,omitempty"`
 }
 
 type fleetReply struct {
@@ -205,9 +210,17 @@ type fleetReply struct {
 	Grant *r2.PresignedRequest `json:"grant,omitempty"`
 }
 
+type FleetReadMeasurement struct {
+	Bytes     int64 `json:"bytes"`
+	ElapsedNS int64 `json:"elapsed_ns"`
+	Net       int   `json:"net"`
+	Clips     int   `json:"clips"`
+}
+
 type FleetBuildResult struct {
-	ManifestSHA     string  `json:"manifest_sha256"`
-	VerifiedClipIDs []int64 `json:"verified_clip_ids"`
+	ManifestSHA     string                `json:"manifest_sha256"`
+	VerifiedClipIDs []int64               `json:"verified_clip_ids"`
+	ReadMeasurement *FleetReadMeasurement `json:"read_measurement,omitempty"`
 }
 
 type FleetAuditEvent struct {
@@ -215,6 +228,9 @@ type FleetAuditEvent struct {
 	Attempt   int        `json:"attempt"`
 	Class     FleetClass `json:"class"`
 	ExpiresAt time.Time  `json:"expires_at,omitzero"`
+	Bytes     int64      `json:"bytes,omitempty"`
+	StartedNS int64      `json:"started_ns,omitempty"`
+	ElapsedNS int64      `json:"elapsed_ns,omitempty"`
 }
 
 type FleetMint func(context.Context, Clip, time.Duration) (r2.PresignedRequest, error)
@@ -256,6 +272,7 @@ func ServeFleetSources(ctx context.Context, rd io.Reader, wr io.Writer, lease Fl
 			s := states[m.ClipID]
 			if !ok || m.Attempt != s.count+1 || m.Attempt > 2 ||
 				s.outstanding || outstanding >= lease.Net || m.Class != "" || m.ManifestSHA != "" ||
+				m.Bytes != 0 || m.StartedNS != 0 || m.ElapsedNS != 0 ||
 				(s.count > 0 && !s.last.transient()) {
 				return FleetBuildResult{}, errors.New("fleet grant request refused")
 			}
@@ -295,10 +312,19 @@ func ServeFleetSources(ctx context.Context, rd io.Reader, wr io.Writer, lease Fl
 			if !s.outstanding || m.Attempt != s.count || m.ManifestSHA != "" || !m.Class.valid() {
 				return FleetBuildResult{}, errors.New("fleet result refused")
 			}
+			if lease.ReadBenchmark {
+				c := clips[m.ClipID]
+				if m.StartedNS <= 0 || m.ElapsedNS <= 0 || m.ElapsedNS > int64(FleetLeaseTTL) ||
+					(m.Class == FleetOK && m.Bytes != c.SizeBytes) || (m.Class != FleetOK && m.Bytes != 0) {
+					return FleetBuildResult{}, errors.New("fleet benchmark attempt refused")
+				}
+			} else if m.Bytes != 0 || m.StartedNS != 0 || m.ElapsedNS != 0 {
+				return FleetBuildResult{}, errors.New("fleet build attempt timing refused")
+			}
 			s.outstanding, s.last = false, m.Class
 			states[m.ClipID] = s
 			outstanding--
-			audit(FleetAuditEvent{ClipID: m.ClipID, Attempt: m.Attempt, Class: m.Class})
+			audit(FleetAuditEvent{ClipID: m.ClipID, Attempt: m.Attempt, Class: m.Class, Bytes: m.Bytes, StartedNS: m.StartedNS, ElapsedNS: m.ElapsedNS})
 			if m.Class != FleetOK && (!m.Class.transient() || s.count >= 2) {
 				return FleetBuildResult{}, fmt.Errorf("fleet source failed clip=%d attempt=%d", m.ClipID, s.count)
 			}
@@ -306,8 +332,9 @@ func ServeFleetSources(ctx context.Context, rd io.Reader, wr io.Writer, lease Fl
 				return FleetBuildResult{}, err
 			}
 		case fleetBuilt:
-			if outstanding != 0 || !fleetSHA.MatchString(m.ManifestSHA) ||
-				m.ClipID != 0 || m.Attempt != 0 || m.Class != "" {
+			if lease.ReadBenchmark || outstanding != 0 || !fleetSHA.MatchString(m.ManifestSHA) ||
+				m.ClipID != 0 || m.Attempt != 0 || m.Class != "" ||
+				m.Bytes != 0 || m.StartedNS != 0 || m.ElapsedNS != 0 {
 				return FleetBuildResult{}, errors.New("fleet build result refused")
 			}
 			for _, s := range states {
@@ -323,6 +350,30 @@ func ServeFleetSources(ctx context.Context, rd io.Reader, wr io.Writer, lease Fl
 				result.VerifiedClipIDs = append(result.VerifiedClipIDs, id)
 			}
 			sort.Slice(result.VerifiedClipIDs, func(i, j int) bool { return result.VerifiedClipIDs[i] < result.VerifiedClipIDs[j] })
+			return result, nil
+		case fleetMeasured:
+			if !lease.ReadBenchmark || outstanding != 0 || m.ManifestSHA != "" || m.ClipID != 0 ||
+				m.Attempt != 0 || m.Class != "" || m.StartedNS != 0 || m.ElapsedNS <= 0 ||
+				m.ElapsedNS > int64(FleetLeaseTTL) || len(states) != len(clips) {
+				return FleetBuildResult{}, errors.New("fleet read benchmark result refused")
+			}
+			var bytes int64
+			result := FleetBuildResult{}
+			for id, c := range clips {
+				if states[id].last != FleetOK {
+					return FleetBuildResult{}, errors.New("fleet benchmark incomplete")
+				}
+				bytes += c.SizeBytes
+				result.VerifiedClipIDs = append(result.VerifiedClipIDs, id)
+			}
+			if bytes != m.Bytes {
+				return FleetBuildResult{}, errors.New("fleet benchmark byte count refused")
+			}
+			sort.Slice(result.VerifiedClipIDs, func(i, j int) bool { return result.VerifiedClipIDs[i] < result.VerifiedClipIDs[j] })
+			result.ReadMeasurement = &FleetReadMeasurement{Bytes: bytes, ElapsedNS: m.ElapsedNS, Net: lease.Net, Clips: len(clips)}
+			if err := WriteFleetFrame(wr, fleetReply{OK: true}); err != nil {
+				return FleetBuildResult{}, err
+			}
 			return result, nil
 		case fleetAbort:
 			return FleetBuildResult{}, errors.New("fleet worker stopped")
@@ -439,7 +490,21 @@ func (s *FleetSourceStore) Built(sha string) error {
 	return nil
 }
 
+func (s *FleetSourceStore) Measured(bytes int64, elapsed time.Duration) error {
+	if !s.lease.ReadBenchmark {
+		return errors.New("fleet benchmark mode required")
+	}
+	r, err := s.exchange(fleetMessage{Kind: fleetMeasured, Bytes: bytes, ElapsedNS: int64(elapsed)})
+	if err != nil || r.Grant != nil {
+		return errors.New("fleet read benchmark acknowledgement refused")
+	}
+	return nil
+}
+
 func (s *FleetSourceStore) Download(ctx context.Context, c Clip, dst string) (int64, string, error) {
+	if s.lease.ReadBenchmark != (dst == "") {
+		return 0, "", errors.New("fleet source destination mode refused")
+	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		if ctx.Err() != nil {
 			return 0, "", errors.New("fleet source cancelled")
@@ -448,9 +513,19 @@ func (s *FleetSourceStore) Download(ctx context.Context, c Clip, dst string) (in
 		if err != nil || r.Grant == nil {
 			return 0, "", errors.New("fleet exact GET unavailable")
 		}
+		started := s.now()
 		class := s.fetch(ctx, c, dst, *r.Grant)
+		elapsed := s.now().Sub(started)
 		r.Grant = nil
-		ack, err := s.exchange(fleetMessage{Kind: fleetFinish, ClipID: c.ClipID, Attempt: attempt, Class: class})
+		result := fleetMessage{Kind: fleetFinish, ClipID: c.ClipID, Attempt: attempt, Class: class}
+		if s.lease.ReadBenchmark {
+			result.StartedNS = started.UnixNano()
+			result.ElapsedNS = int64(elapsed)
+			if class == FleetOK {
+				result.Bytes = c.SizeBytes
+			}
+		}
+		ack, err := s.exchange(result)
 		if err != nil || ack.Grant != nil {
 			return 0, "", fmt.Errorf("fleet source attempt %d class=%s not acknowledged", attempt, class)
 		}
@@ -507,19 +582,29 @@ func (s *FleetSourceStore) fetch(ctx context.Context, c Clip, dst string, grant 
 		(version != "" && resp.Header.Get("x-amz-version-id") != version):
 		return FleetIdentity
 	}
-	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return FleetOther
-	}
+	// Benchmark reads the same exact bytes through the same checks, but
+	// never creates a media file.
+	var out io.Writer = io.Discard
+	var f *os.File
 	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(dst) // only this newly created disposable scratch file
+	if !s.lease.ReadBenchmark {
+		f, err = os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return FleetOther
 		}
-	}()
+		out = f
+		defer func() {
+			if !ok {
+				_ = os.Remove(dst)
+			}
+		}()
+	}
 	h := sha256.New()
-	n, readErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, c.SizeBytes+1))
-	closeErr := f.Close()
+	n, readErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, c.SizeBytes+1))
+	var closeErr error
+	if f != nil {
+		closeErr = f.Close()
+	}
 	if readErr != nil {
 		if !end.After(s.now()) {
 			return FleetExpired
