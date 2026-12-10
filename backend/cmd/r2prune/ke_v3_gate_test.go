@@ -1167,10 +1167,10 @@ func keV3RetireArgs(args []string) []string {
 }
 
 // TestKEV3RecordBounded: a gate over keV3RecordMax keys is refused before any database call (Mooney, Dec 4), and a
-// gate of exactly keV3RecordMax is not (the cap's other edge; 804c lowered it to 300 for the 30 s wire budget).
+// gate of exactly keV3RecordMax is not (raised to 1000 = keV3SQLBound after 0344/0345 batched SQL).
 func TestKEV3RecordBounded(t *testing.T) {
-	if keV3RecordMax != 300 {
-		t.Fatalf("keV3RecordMax is %d, not the 300 804c set for the 30 s wire budget", keV3RecordMax)
+	if keV3RecordMax != 1000 {
+		t.Fatalf("keV3RecordMax is %d, want 1000", keV3RecordMax)
 	}
 	if err := keV3RecordCap(keV3RecordMax); err != nil {
 		t.Fatalf("%d keys refused: %v", keV3RecordMax, err)

@@ -18,9 +18,8 @@ import (
 )
 
 // keV3RecordMax bounds one recorded receipt: --apply takes every member's exact key lock in one transaction.
-// 804c, Dec 6: held dense-stream keys cost ~31 ms each in the live hold check; 300 keeps a batch near 9 s inside the
-// 30 s wire budget.
-const keV3RecordMax = 300
+// Matches keV3SQLBound (1000) after migrations 0344/0345 batched retired_plan_set and deduplicated no_live_window.
+const keV3RecordMax = 1000
 
 // keV3RecordLockedTest, set only by tests, runs inside the record's locked transaction before its evidence re-check.
 var keV3RecordLockedTest func(context.Context, pgx.Tx) error
@@ -265,6 +264,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 	root := fs.String("copier-root", "", "directory holding every v3copy ledger (ledger-*)")
 	outDir := fs.String("out", "", "new report directory")
 	apply := fs.Bool("apply", false, "record the eligible keys (default: report only)")
+	skipCustodyExclude := fs.Bool("skip-custody-exclude", false, "with --apply: skip downloading the full ke_v3_custody table and writing custody-exclude.txt")
 	expect := fs.String("expect-eligible-sha256", "", "with --apply: SHA-256 of the reviewed dry run's eligible.tsv; the apply records exactly that set or nothing")
 	expectEvidence := fs.String("expect-evidence-sha256", "", "with --apply: SHA-256 of the reviewed dry run's waived.tsv followed by its transfers.tsv; the apply seals exactly that evidence or nothing")
 	supersedeName := fs.String("supersede", "", "waiver classes to apply, comma-separated: "+strings.Join(keV3ClassNames[:], ", ")+" (default: none)")
@@ -396,6 +396,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		dryFence = keV3DryFence(ctx, eligible, classes, endpointSHA, st.opened)
 	}
 	custody := []string(nil)
+	applied := false
 	var sealed, transfers, covers, identities int64
 	var sealedSHA string
 	if *apply && len(eligible) > 0 {
@@ -481,12 +482,18 @@ func runKEV3Record(ctx context.Context, args []string) error {
 			if committed, err := keV3CommittedWaivers(ctx, tx, keV3MembersSHA(eligible)); err != nil || committed != waived {
 				return errors.Join(err, errors.New("KE V3 receipt's committed waivers are not the reviewed waived.tsv: nothing is recorded"))
 			}
-			rows, err := tx.Query(ctx, `SELECT object_key FROM ke_v3_custody ORDER BY object_key COLLATE "C"`)
-			if err != nil {
-				return err
+			if !*skipCustodyExclude {
+				rows, err := tx.Query(ctx, `SELECT object_key FROM ke_v3_custody ORDER BY object_key COLLATE "C"`)
+				if err != nil {
+					return err
+				}
+				custody, err = pgx.CollectRows(rows, pgx.RowTo[string])
+				if err != nil {
+					return err
+				}
 			}
-			custody, err = pgx.CollectRows(rows, pgx.RowTo[string])
-			return err
+			applied = true
+			return nil
 		})
 		if err != nil {
 			return err
@@ -530,7 +537,7 @@ func runKEV3Record(ctx context.Context, args []string) error {
 		"fresh_listing_sha256": fresh.sha, "endpoint_sha256": endpointSHA, "gate_keys": len(gate.Members),
 		"eligible_keys": len(eligible), "eligible_bytes": bytes, "eligible_members_sha256": keV3MembersSHA(eligible),
 		"refused": reasons, "supersede": classes.String(), "evidence_sha256": sha256Hex([]byte(waived + plan)), "waived_keys": waivedKeys, "waived_bytes": waivedBytes,
-		"unresolved_attempts": len(unresolved), "applied": custody != nil, "custody_keys": len(custody),
+		"unresolved_attempts": len(unresolved), "applied": applied, "custody_keys": len(custody),
 		"sealed_waivers": sealed, "sealed_waivers_sha256": sealedSHA, "custody_transfers": transfers,
 		"cover_transfers": covers, "sealed_identity_tuples": identities,
 		"registry_live": reg.Live, "registry_current_etag": reg.ETag, "registry_keys": len(reg.Keys)}

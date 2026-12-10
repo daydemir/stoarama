@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,6 +14,9 @@ import (
 	"github.com/daydemir/stoarama/backend/internal/r2"
 	"github.com/jackc/pgx/v5"
 )
+
+// keV3HeadConcurrency bounds concurrent exact HEAD calls in admit and readback.
+const keV3HeadConcurrency = 32
 
 // keV3Store is the live store for retire --basis v3-custody. Each batch (at most keV3BatchSize keys) goes through
 // the unchanged #797 wire guard with one more admission in the same transaction G, under the same locks:
@@ -126,12 +130,8 @@ func (s keV3Store) admit(ctx context.Context, tx pgx.Tx, keys []string, marked *
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return wireRefusal("KE V3 pre-check", err)
 	}
-	for _, k := range keys {
-		status, size, etag, version, err := s.headExact(ctx, k)
-		if err != nil || status != http.StatusOK || size != s.want[k].Size || etag != s.want[k].ETag || version != "" {
-			return wireRefusal(fmt.Sprintf("KE key %s is not its V3 custody object at the wire (HTTP %d, %d bytes, ETag %q, version %q)",
-				k, status, size, etag, version), err)
-		}
+	if err := s.admitHeads(ctx, keys); err != nil {
+		return err
 	}
 	if err := s.reg.unchanged(ctx, s.s3, s.bucket); err != nil {
 		return wireRefusalOrPass("KE V3 wire refused before its attempt", err)
@@ -201,22 +201,104 @@ func (s keV3Store) tripwire(ctx context.Context) error {
 	return nil
 }
 
-// readback HEADs every attempted key once and records the exact-404 ones absent. held names every other key and
-// what its HEAD answered.
-func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]string, error) {
+func (s keV3Store) admitHeads(ctx context.Context, keys []string) error {
+	type headResult struct {
+		status  int
+		size    int64
+		etag    string
+		version string
+		err     error
+		bad     bool
+		genuine bool
+	}
+	results := make([]headResult, len(keys))
+	headCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, keV3HeadConcurrency)
+	var wg sync.WaitGroup
+	for i, k := range keys {
+		want := s.want[k]
+		wg.Add(1)
+		go func(i int, k string, want keV3Custody) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-headCtx.Done():
+				results[i] = headResult{err: headCtx.Err(), bad: true}
+				return
+			}
+			status, size, etag, version, err := s.headExact(headCtx, k)
+			bad := err != nil || status != http.StatusOK || size != want.Size || etag != want.ETag || version != ""
+			genuine := bad && headCtx.Err() == nil
+			results[i] = headResult{status: status, size: size, etag: etag, version: version, err: err, bad: bad, genuine: genuine}
+			if bad {
+				cancel()
+			}
+		}(i, k, want)
+	}
+	wg.Wait()
+	// Report the first genuine mismatch/error (never masked by a secondary cancellation from another key).
+	firstBad := -1
+	for i, r := range results {
+		if !r.bad {
+			continue
+		}
+		if firstBad < 0 {
+			firstBad = i
+		}
+		if r.genuine {
+			return wireRefusal(fmt.Sprintf("KE key %s is not its V3 custody object at the wire (HTTP %d, %d bytes, ETag %q, version %q)",
+				keys[i], r.status, r.size, r.etag, r.version), r.err)
+		}
+	}
+	if firstBad >= 0 {
+		r := results[firstBad]
+		return wireRefusal(fmt.Sprintf("KE key %s is not its V3 custody object at the wire (HTTP %d, %d bytes, ETag %q, version %q)",
+			keys[firstBad], r.status, r.size, r.etag, r.version), r.err)
+	}
+	return nil
+}
+
+func (s keV3Store) readbackHeads(ctx context.Context, keys []string) ([]string, map[string]string) {
+	type rbResult struct {
+		status int
+		err    error
+	}
+	results := make([]rbResult, len(keys))
+	sem := make(chan struct{}, keV3HeadConcurrency)
+	var wg sync.WaitGroup
+	for i, k := range keys {
+		wg.Add(1)
+		go func(i int, k string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			status, _, _, _, err := s.headExact(ctx, k)
+			results[i] = rbResult{status: status, err: err}
+		}(i, k)
+	}
+	wg.Wait()
 	held := map[string]string{}
 	var absent []string
-	for _, k := range keys {
-		status, _, _, _, err := s.headExact(ctx, k)
-		if err == nil && status == http.StatusNotFound {
+	for i, k := range keys {
+		r := results[i]
+		if r.err == nil && r.status == http.StatusNotFound {
 			absent = append(absent, k)
 			continue
 		}
-		held[k] = fmt.Sprintf("held: readback HTTP %d", status)
-		if err != nil {
-			held[k] += " " + wireNote("head", err)
+		held[k] = fmt.Sprintf("held: readback HTTP %d", r.status)
+		if r.err != nil {
+			held[k] += " " + wireNote("head", r.err)
 		}
 	}
+	return absent, held
+}
+
+// readback HEADs every attempted key once and records the exact-404 ones absent. held names every other key and
+// what its HEAD answered.
+func (s keV3Store) readback(ctx context.Context, keys []string) (map[string]string, error) {
+	absent, held := s.readbackHeads(ctx, keys)
 	if len(absent) == 0 {
 		return held, nil
 	}
