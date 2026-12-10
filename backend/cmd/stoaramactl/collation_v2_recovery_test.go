@@ -157,11 +157,34 @@ INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron
 		return collation.Output{Part: 1, Parts: 1, ObjectKey: key, NASRelativePath: "scoped/" + name + ".mp4", SizeBytes: int64(len(body)), SHA256: sha,
 			StartUTC: start.UTC(), EndUTC: start.Add(time.Minute).UTC(), SourceClipIDs: []int64{902}, R2VerifiedAt: time.Now()}
 	}
-	register := func(w collation.HourWork, out collation.Output) error {
+	register := func(w collation.HourWork, outs ...collation.Output) error {
 		m := collation.HourManifest{Generation: collation.Generation, Status: collation.StatusCollated, BatchID: w.BatchID, HourID: w.HourID,
-			RecordingID: w.RecordingID, LocalDate: w.LocalDate, DeliveryHour: w.DeliveryHour, Clips: []collation.ClipDisposition{}, Outputs: []collation.Output{out}}
+			RecordingID: w.RecordingID, LocalDate: w.LocalDate, DeliveryHour: w.DeliveryHour, Clips: []collation.ClipDisposition{}, Outputs: outs}
 		body, _ := json.Marshal(m)
 		return insertCollationHour(ctx, pool, w, m, collation.ManifestKey(w.BatchID, w.HourID), body)
+	}
+
+	// A batch still inserts every part and rolls back the entire hour when a
+	// later part violates a constraint. No partial catalogue survives.
+	batchHour := hourIn("goodplus-profile-fixture", 32, "2026-11-01", 8)
+	first := newPart("batch-first", start)
+	second := newPart("batch-second", start.Add(time.Minute))
+	first.Parts, second.Parts = 2, 2
+	first.ObjectKey, _, _ = partIn(batchHour.BatchID, "batch-first")
+	second.ObjectKey, _, _ = partIn(batchHour.BatchID, "batch-second")
+	if err := register(batchHour, first, second); err == nil {
+		t.Fatal("duplicate part accepted")
+	}
+	var partial int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM recording_collation_hours WHERE hour_id=$1`, batchHour.HourID).Scan(&partial); err != nil || partial != 0 {
+		t.Fatalf("partial hour after rejected batch: %d %v", partial, err)
+	}
+	second.Part = 2
+	if err := register(batchHour, first, second); err != nil {
+		t.Fatal("multi-part registration:", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM recording_collation_outputs o JOIN recording_collation_hours h ON h.id=o.collation_hour_id WHERE h.hour_id=$1`, batchHour.HourID).Scan(&partial); err != nil || partial != 2 {
+		t.Fatalf("registered parts=%d err=%v", partial, err)
 	}
 
 	// Before the fence, an earlier writer catalogued an hour in recovery-stale.
