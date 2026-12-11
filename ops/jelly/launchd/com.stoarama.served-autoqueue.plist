@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.stoarama.served-autoqueue</string>
+<key>ProgramArguments</key><array>
+<string>/Users/jelly/stoarama-finish-eae77803-v5-v3/install/with-env</string>
+<string>/Users/jelly/stoarama-served-autoqueue/stoaramactl</string>
+<string>nas-r2-copy</string><string>queue-served</string><string>--apply</string>
+</array>
+<key>StartInterval</key><integer>3600</integer>
+<key>WorkingDirectory</key><string>/Users/jelly/stoarama-served-autoqueue</string>
+<key>StandardOutPath</key><string>/Users/jelly/stoarama-served-autoqueue/runs.jsonl</string>
+<key>StandardErrorPath</key><string>/Users/jelly/stoarama-served-autoqueue/launchd.log</string>
+</dict></plist>
