@@ -545,6 +545,97 @@ class HeartbeatTraceTests(unittest.TestCase):
         self.assertIn("heartbeat_quarantine", steps)
         self.assertIn("heartbeat_copy_status", steps)
 
+    def test_held_inventory_does_not_block_upload_or_fake_heartbeat_authority(self):
+        version = mock.patch.object(pull, "CLIENT_VERSION", pull.STALL_TRACE_CLIENT_VERSION)
+        version.start()
+        self.addCleanup(version.stop)
+        inventory = pull.Inventory(self.cfg)
+        self.addCleanup(inventory.close)
+        runtime = pull.Runtime(self.cfg, inventory)
+        runtime.host_facts = lambda: {"machine": "fixture"}
+        runtime.storage_challenge.receive("a" * 64)
+        ring = pull.ClientLogRing()
+        uploaded, errors, sequences = threading.Event(), [], []
+        bodies = []
+
+        def upload(cfg, method, path, body, timeout):
+            self.assertEqual((method, path), ("POST", "/account/connections/client-logs"))
+            bodies.append(body)
+            uploaded.set()
+            return {"ok": True}
+
+        def run(fn):
+            try:
+                fn()
+            except Exception as exc:
+                errors.append(exc)
+
+        heartbeat = threading.Thread(target=run, args=(
+            lambda: pull.send_heartbeat(self.cfg, runtime, None),))
+        logger = threading.Thread(target=run, args=(
+            lambda: sequences.append(pull.client_log_upload_once(self.cfg, runtime, inventory, 0)),))
+        storage = {"available": True, "total_bytes": 10000, "free_bytes": 9000}
+        with mock.patch.object(pull, "CLIENT_LOG_RING", ring), \
+             mock.patch.object(pull, "request_json", side_effect=upload), \
+             mock.patch.object(pull, "storage_status", return_value=storage), \
+             mock.patch.object(pull, "r2_copy_http", side_effect=self.transport):
+            inventory.lock.acquire()
+            try:
+                heartbeat.start()
+                deadline = time.monotonic() + 5
+                entry = None
+                while time.monotonic() < deadline and entry is None:
+                    for phase in pull.stall_trace_report(self.trace, threshold=0):
+                        if (phase["event"] == "stuck_phase" and phase["step"] == "inventory_lock_wait"
+                                and {"lane": "heartbeat", "step": "heartbeat_inventory"} in phase["parent_phases"]):
+                            entry = phase
+                            break
+                    if entry is None:
+                        time.sleep(.01)
+                self.assertIsNotNone(entry, "heartbeat did not wait on the actual inventory lock")
+                ring.record("WARN", "stall watchdog " + json.dumps(entry))
+                logger.start()
+                self.assertTrue(uploaded.wait(5), "typed log upload waited for the held lock")
+                self.assertEqual(self.sent, [], "uncertain heartbeat must not send a budget-bearing sample")
+                self.assertNotIn("journal_entries", bodies[0])
+                self.assertNotIn("quarantined", bodies[0])
+                self.assertEqual(payloads([line["message"] for line in bodies[0]["lines"]])[0]["step"],
+                                 "inventory_lock_wait")
+            finally:
+                inventory.lock.release()
+                heartbeat.join(5)
+                if logger.ident is not None:
+                    logger.join(5)
+        self.assertFalse(heartbeat.is_alive() or logger.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(sequences, [bodies[0]["lines"][-1]["seq"]])
+        # Once the real inventory authority is available, ordinary heartbeat
+        # semantics and fresh mounted-storage sampling are unchanged.
+        self.assertEqual(self.sent[0]["client_version"], pull.STALL_TRACE_CLIENT_VERSION)
+        self.assertEqual(self.sent[0]["cleanup"]["r2_copy"]["mismatch_latched"], 0)
+        self.assertEqual(self.sent[0]["storage"], dict(storage, challenge_nonce="a" * 64))
+
+    def test_log_upload_unreadable_counts_are_omitted_and_next_upload_recovers(self):
+        inventory = pull.Inventory(self.cfg)
+        self.addCleanup(inventory.close)
+        runtime = pull.Runtime(self.cfg, inventory)
+        ring = pull.ClientLogRing()
+        bodies = []
+        with mock.patch.object(pull, "CLIENT_LOG_RING", ring), \
+             mock.patch.object(pull, "request_json", side_effect=lambda *a, **k: bodies.append(k["body"]) or {}):
+            ring.record("WARN", "first")
+            with mock.patch.object(pull, "cleanup_journal", side_effect=OSError("fixture")):
+                seq = pull.client_log_upload_once(self.cfg, runtime, inventory, 0)
+            ring.record("WARN", "second")
+            seq = pull.client_log_upload_once(self.cfg, runtime, inventory, seq)
+            pull.client_log_upload_once(self.cfg, runtime, None, seq)
+        self.assertNotIn("journal_entries", bodies[0])
+        self.assertNotIn("quarantined", bodies[0])
+        self.assertEqual((bodies[1]["journal_entries"], bodies[1]["quarantined"]), (0, 0))
+        self.assertEqual([line["message"] for line in bodies[1]["lines"]], ["second"])
+        self.assertNotIn("journal_entries", bodies[2])
+        self.assertNotIn("quarantined", bodies[2])
+
 
 class VersionCompatibilityTests(unittest.TestCase):
     def test_stall_trace_is_serve_check_plus_tracing(self):

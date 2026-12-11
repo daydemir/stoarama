@@ -918,3 +918,14 @@ up to three this-source function/line frames and safe `/proc/self` counters
 arguments, tokens or locals are recorded. Broad whole-scan and whole-sync sweeps
 are tracing-only; a whole copy item is the watchable fallback. This is
 observation only: it changes no timing, lease, deadline or authority.
+
+The client log uploader does not wait on a held inventory lock for optional
+journal and quarantine counts. If those counts are unknown, it omits them:
+the log handler stores SQL NULL and its admin read reports unknown (-1).
+The watchdog lines can therefore arrive even while inventory is locked.
+Heartbeat inventory/cleanup evidence is different: admission consumes its
+mismatch latch, and omitting cleanup status can leave the previous latch
+alongside a newly matched storage budget. The heartbeat retains its inventory
+reads and all existing storage-proof checks. Removing this diagnostic
+dependency is not a diagnosis or fix of the underlying inventory or heartbeat
+stall.

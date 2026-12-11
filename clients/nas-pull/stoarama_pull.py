@@ -677,15 +677,20 @@ CLIENT_LOG_RING = ClientLogRing()
 def client_log_upload_once(cfg, runtime, inventory, last_seq):
     """Upload the lines recorded after last_seq; returns the new last seq."""
     lines, dropped = CLIENT_LOG_RING.since(last_seq)
-    journal = quarantined = None
-    if inventory is not None:
+    body = {"client_version": CLIENT_VERSION, "boot_id": getattr(runtime, "boot_id", ""),
+            "dropped_lines": dropped, "lines": lines}
+    # The counts are optional diagnostics, not evidence or a permit. Never
+    # wait for an inventory owner to release the very lock a watchdog report
+    # may be diagnosing. If busy or unreadable, omit the unknown counts.
+    # Keep the lock through the existing reentrant reads, not the upload.
+    if inventory is not None and inventory.lock.acquire(blocking=False):
         try:
-            journal = len(cleanup_journal(inventory))
-            quarantined = len(cleanup_quarantined_items(inventory))
+            body["journal_entries"] = len(cleanup_journal(inventory))
+            body["quarantined"] = len(cleanup_quarantined_items(inventory))
         except Exception:
             pass
-    body = {"client_version": CLIENT_VERSION, "boot_id": getattr(runtime, "boot_id", ""), "journal_entries": journal,
-            "quarantined": quarantined, "dropped_lines": dropped, "lines": lines}
+        finally:
+            inventory.lock.release()
     request_json(cfg, "POST", "/account/connections/client-logs", body=body, timeout=HTTP_TIMEOUT_SEC)
     return lines[-1]["seq"] if lines else last_seq
 

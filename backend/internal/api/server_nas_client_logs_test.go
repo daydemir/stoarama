@@ -82,6 +82,30 @@ func TestNASClientLogsUploadRedactRetainAndRead(t *testing.T) {
 	if len(got["lines"].([]any)) != 2 || got["latest_upload"].(map[string]any)["journal_entries"].(float64) != 64 {
 		t.Fatalf("read %v", got)
 	}
+
+	// A watchdog message may be the only evidence available while the
+	// inventory lock is held. Omitted counts must be unknown, not zero.
+	w := cleanupCall(t, s.handleAccountNASClientLogs, 47, 5, "", "", map[string]any{
+		"client_version": nasStallTraceClientVersion, "boot_id": "boot-1", "dropped_lines": 0,
+		"lines": []map[string]any{
+			{"seq": 3, "at": "2026-11-10T00:10:02Z", "level": "WARN", "message": `stall watchdog {"event":"stuck_phase","step":"inventory_lock_wait"}`},
+		},
+	})
+	if w.Code != 200 {
+		t.Fatalf("omitted counts rejected: %d", w.Code)
+	}
+	var journalUnknown, quarantineUnknown bool
+	if err := pool.QueryRow(ctx, `SELECT journal_entries IS NULL,quarantined IS NULL,lines::text
+	 FROM nas_client_logs WHERE connection_id=13 AND client_version=$1`, nasStallTraceClientVersion).Scan(&journalUnknown, &quarantineUnknown, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !journalUnknown || !quarantineUnknown || !strings.Contains(stored, "inventory_lock_wait") {
+		t.Fatal("typed diagnostic not retained with unknown counts")
+	}
+	latest := read("since=1h")["latest_upload"].(map[string]any)
+	if latest["journal_entries"] != float64(-1) || latest["quarantined"] != float64(-1) {
+		t.Fatal("admin read treated missing diagnostic counts as known")
+	}
 }
 
 func nasDiagnosticPatterns() [][2]string {
