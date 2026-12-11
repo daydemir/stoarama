@@ -5,6 +5,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -16,11 +17,22 @@ spec = importlib.util.spec_from_file_location('autoqueue', HERE / 'autoqueue.py'
 aq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aq)
 
+# Synthetic local identity: never a real host, login or password.
+DB_URL = 'postgresql://nas_reader_test:fixture-only@db.example.invalid:5432/stoarama?sslmode=require'
+DB_HOST, DB_PORT, DB_NAME, DB_LOGIN = 'db.example.invalid', 5432, 'stoarama', 'nas_reader_test'
+DB_TUPLE_SHA256 = hashlib.sha256(json.dumps(
+    [DB_HOST, DB_PORT, DB_NAME, DB_LOGIN], separators=(',', ':')).encode()).hexdigest()
+DB_LOGIN_SHA256 = hashlib.sha256(DB_LOGIN.encode()).hexdigest()
+
 BINDING = {
     'schema': 'stoarama.feeder-epoch.v1',
     'commit': 'a' * 40,
     'cli_sha256': 'b' * 64,
     'canary_sha256': aq.CANARY_SHA256,
+    'canary_terminal': {'custody_keys_sha256': aq.CANARY_SHA256,
+                        'custody_identity_sha256': aq.CANARY_IDENTITY_SHA256,
+                        'retirement_provenance_sha256': aq.CANARY_RETIREMENT_SHA256,
+                        'receipts': [aq.CANARY_RECEIPT_SHA256]},
     'guard_digest': 'c' * 64,
     'guard_count': 3,
     'boot': 'boot-1',
@@ -35,6 +47,9 @@ BINDING = {
     'fence_drained': '71784a873220:true',
     'local_mismatch': 0,
     'pin': 'd' * 32,
+    'window_authority': {'load_id': 2, 'count': 60, 'sha256': 'a' * 64},
+    'db_identity_sha256': DB_TUPLE_SHA256,
+    'session_user_sha256': DB_LOGIN_SHA256,
 }
 CANARY = ['managed/acct-47/cam/a.mp4', 'joined/nightly-collation-v2/objects/' + 'e' * 64 + '.mp4']
 
@@ -54,10 +69,17 @@ def guard(**over):
         'pg_start': BINDING['pg_start'],
         'migrations': BINDING['migrations'],
         'pin': BINDING['pin'],
+        'window_authority': dict(BINDING['window_authority']),
         'freeze': list(BINDING['freeze']),
         'fence_rows': list(BINDING['fence_rows']),
         'fence_drained': BINDING['fence_drained'],
-        'v3': dict(receipts=0, custody=0, attempts=0, absent=0, waivers=0, unresolved=0),
+        'v3': dict(aq.V3_TERMINAL),
+        'v3_evidence': {'custody_keys_sha256': aq.CANARY_SHA256,
+                        'custody_identity_sha256': aq.CANARY_IDENTITY_SHA256,
+                        'retirement_provenance_sha256': aq.CANARY_RETIREMENT_SHA256,
+                        'receipts': [aq.CANARY_RECEIPT_SHA256]},
+        'canary_left_r2': aq.CANARY_COUNT,
+        'canary_reservations': 0,
         'open': dict(plans=0, batches=0, issued=0, permits=0, restore=0, writers=0,
                      selected=0, day_plans=0, inventory=0),
         'blocked': {'count': 3, 'digest': 'c' * 64},
@@ -84,12 +106,25 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
+        self.env = self.dir / 'recording-supervisor.env'
+        self.env.write_text('export DATABASE_URL="%s"\n' % DB_URL)
+        send_env = unittest.mock.patch.dict(os.environ, {'DATABASE_URL': DB_URL})
+        send_env.start()
+        self.addCleanup(send_env.stop)
+        self.durable = self.dir / 'q-durable.sh'
+        self.durable.write_bytes(b'#!/bin/sh\nexec q-readonly-env.py "$@"\n')
+        self.reader = self.dir / 'q-readonly-env.py'
+        self.reader.write_bytes(b'# reviewed reader fixture\n')
         patches = {
             'D': str(self.dir),
-            'COMMON': unittest.mock.Mock(read=lambda sql: None),
             'CANARY_SHA256': aq.CANARY_SHA256,
             'KEEP_RAW_HOURS': str(self.dir / 'keep-raw-hours.tsv'),
             'HEALTHZ_URL': 'https://example.invalid/healthz',
+            'DB_ENV': str(self.env),
+            'Q_DURABLE': str(self.durable),
+            'Q_READONLY_ENV': str(self.reader),
+            'Q_DURABLE_SHA256': hashlib.sha256(self.durable.read_bytes()).hexdigest(),
+            'Q_READONLY_ENV_SHA256': hashlib.sha256(self.reader.read_bytes()).hexdigest(),
         }
         for name, value in patches.items():
             patch = unittest.mock.patch.object(aq, name, value)
@@ -99,11 +134,17 @@ class Base(unittest.TestCase):
             'stream_id\tlocal_date\tdelivery_hour\n7\t2026-07-23\t7\n')
         self.keys = CANARY
 
+    def binding_source(self):
+        data = json.loads(json.dumps(BINDING))
+        data['q_durable_sha256'] = aq.Q_DURABLE_SHA256
+        data['q_readonly_env_sha256'] = aq.Q_READONLY_ENV_SHA256
+        return data
+
     def binding(self):
-        return aq.validate_binding(json.loads(json.dumps(BINDING)))
+        return aq.validate_binding(self.binding_source())
 
     def write_binding(self, **over):
-        data = dict(BINDING)
+        data = self.binding_source()
         data.update(over)
         (self.dir / aq.BINDING_NAME).write_text(json.dumps(data, indent=1))
 
@@ -119,16 +160,13 @@ class SqlContract(Base):
                                         return_value="(7,date '2026-07-23',14)"):
             return aq.candidates_sql(limit, aq.canary_sql(self.keys))
 
-    def test_intersection_requires_old_and_effective_window(self):
+    def test_effective_window_is_the_sole_authority(self):
         sql = self.sql()
-        old = "EXISTS(SELECT 1 FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id"
-        new = "EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w WHERE w.stream_id=r.stream_id"
-        self.assertIn(old, sql)
-        self.assertIn(new, sql)
-        self.assertIn("c.clip_start_at<w.end_at AND c.clip_end_at>w.start_at", sql)
+        self.assertNotIn('nas_media_keep20_windows', sql)
+        self.assertIn('JOIN nas_media_keep20_effective_windows w ON w.stream_id=r.stream_id', sql)
         self.assertIn("c.clip_start_at<w.end_at_effective AND c.clip_end_at>w.start_at_effective", sql)
-        # Two separate EXISTS feet: the live view alone never selects a row.
-        self.assertLess(sql.index(old), sql.index(new))
+        self.assertIn('c.clip_end_at>c.clip_start_at', sql)
+        self.assertIn('w.end_at_effective first_end', sql)
 
     def test_canary_keys_are_an_explicit_not_in_veto(self):
         sql = self.sql()
@@ -161,7 +199,7 @@ class SqlContract(Base):
 
     def test_local_timezone_stitched_exemption_and_keep_list_untouched(self):
         sql = self.sql()
-        self.assertIn("AT TIME ZONE z.timezone", sql)
+        self.assertIn("AT TIME ZONE w.timezone", sql)
         self.assertIn('BETWEEN 8 AND 19', sql)
         self.assertIn("interval '1 millisecond'", sql)
         self.assertIn("NOT EXISTS(SELECT 1 FROM (VALUES (7,date '2026-07-23',14))", sql)
@@ -169,9 +207,9 @@ class SqlContract(Base):
     def test_left_r2_keys_never_requeue_and_null_is_not_a_bypass(self):
         self.assertIn('coalesce(ke_v3_key_left_r2(c.object_key),true)=false', self.sql())
 
-    def test_no_scope_beyond_old_policy_plus_required_conditions(self):
-        # Old-policy predicates stay; the only additions are the live effective
-        # window, the sealed canary veto and the existing left-R2 exclusion.
+    def test_native_copy_scope_does_not_change_ke_or_retirement_vetoes(self):
+        # Effective windows govern edges only; native copy (not general
+        # delivery or stitching) still includes KE and retains left-R2.
         sql = self.sql()
         self.assertNotIn('keep_everything', sql)
         self.assertNotIn('blocked_reason', sql)
@@ -207,14 +245,100 @@ class Guard(Base):
     def test_clean_guard_passes(self):
         aq.check_guard(guard(), self.binding())
 
-    def test_each_required_v3_counter_blocks(self):
-        for name in ('receipts', 'custody', 'attempts', 'absent', 'waivers', 'unresolved'):
+    def test_each_terminal_v3_counter_is_exact_and_typed(self):
+        for name, expected in aq.V3_TERMINAL.items():
+            for bad in (expected - 1, expected + 1, True, str(expected), float(expected),
+                        None):
+                with self.subTest(name=name, bad=bad):
+                    body = guard()
+                    body['v3'] = dict(aq.V3_TERMINAL)
+                    body['v3'][name] = bad
+                    with self.assertRaises(aq.Halt) as caught:
+                        aq.check_guard(body, self.binding())
+                    self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_extra_or_missing_v3_counter_blocks(self):
+        body = guard()
+        body['v3'] = dict(aq.V3_TERMINAL, extra=0)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_state_drift')
+        body = guard()
+        del body['v3']['unresolved']
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_sum_preserving_count_substitution_blocks(self):
+        # The sealed terminal set is 80 absent rows and no waiver. A swap that
+        # keeps the resolved total at 80 still names a different terminal state.
+        body = guard()
+        body['v3'] = dict(aq.V3_TERMINAL, absent=79, waivers=1)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_extra_global_retirement_blocks_even_with_matching_receipt_count(self):
+        for name in ('custody', 'attempts', 'absent'):
             with self.subTest(name=name):
                 body = guard()
-                body['v3'][name] = 1
+                body['v3'] = dict(aq.V3_TERMINAL, **{name: aq.CANARY_COUNT + 1})
                 with self.assertRaises(aq.Halt) as caught:
                     aq.check_guard(body, self.binding())
-                self.assertEqual(caught.exception.code, 'v3_not_empty')
+                self.assertEqual(caught.exception.code, 'v3_state_drift')
+
+    def test_same_count_identity_or_provenance_drift_blocks(self):
+        for name in ('custody_keys_sha256', 'custody_identity_sha256',
+                     'retirement_provenance_sha256'):
+            with self.subTest(name=name):
+                body = guard()
+                body['v3_evidence'][name] = '0' * 64
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(body, self.binding())
+                self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+
+    def test_same_count_receipt_set_drift_blocks(self):
+        for receipts in ([], ['0' * 64], [aq.CANARY_RECEIPT_SHA256, '0' * 64],
+                         aq.CANARY_RECEIPT_SHA256, [1], [aq.CANARY_RECEIPT_SHA256, 1]):
+            with self.subTest(receipts=receipts):
+                body = guard()
+                body['v3_evidence']['receipts'] = receipts
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(body, self.binding())
+                self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+
+    def test_missing_or_extra_evidence_field_blocks(self):
+        body = guard()
+        del body['v3_evidence']['receipts']
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+        body = guard()
+        body['v3_evidence']['extra'] = '0' * 64
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'v3_evidence_drift')
+        for bad in (None, [], 'x', 0):
+            with self.subTest(bad=bad):
+                body = guard()
+                body['v3_evidence'] = bad
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(body, self.binding())
+                self.assertIn(caught.exception.code, ('guard_incomplete', 'v3_evidence_drift'))
+
+    def test_left_r2_must_be_the_exact_sealed_count(self):
+        for bad in (aq.CANARY_COUNT - 1, aq.CANARY_COUNT + 1, 0, True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(guard(canary_left_r2=bad), self.binding())
+                self.assertEqual(caught.exception.code, 'canary_left_r2')
+
+    def test_r2_survivor_reservation_on_a_canary_key_blocks(self):
+        for bad in (1, 2, True, '0', None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.check_guard(guard(canary_reservations=bad), self.binding())
+                self.assertEqual(caught.exception.code, 'canary_reserved')
 
     def test_each_open_authority_blocks(self):
         for name in ('plans', 'batches', 'issued', 'permits', 'restore', 'writers', 'selected'):
@@ -315,8 +439,66 @@ class Guard(Base):
                     aq.check_guard(guard(**change), self.binding())
                 self.assertEqual(caught.exception.code, code)
 
+    def test_window_authority_drift_blocks_even_with_same_pin(self):
+        for bad in (None, {}, {'load_id': True, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': 3, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 59, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 60, 'sha256': 'b' * 64}):
+            with self.subTest(bad=bad), self.assertRaises(aq.Halt) as caught:
+                aq.check_guard(guard(window_authority=bad), self.binding())
+            self.assertEqual(caught.exception.code, 'window_authority_drift')
+
 
 class Binding(Base):
+    def test_window_authority_binding_is_required_and_typed(self):
+        for bad in (None, {}, {'load_id': 0, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': True, 'count': 60, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 0, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': True, 'sha256': 'a' * 64},
+                    {'load_id': 2, 'count': 60, 'sha256': ''}):
+            with self.subTest(bad=bad), self.assertRaises(aq.Halt) as caught:
+                aq.validate_binding(dict(self.binding_source(), window_authority=bad))
+            self.assertEqual(caught.exception.code, 'window_authority_binding')
+
+    def test_canary_terminal_is_required_and_exactly_the_four_fields(self):
+        data = self.binding_source()
+        del data['canary_terminal']
+        with self.assertRaises(aq.Halt) as caught:
+            aq.validate_binding(data)
+        self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+        for bad in (None, [], 'x', 0, True,
+                    {k: v for k, v in BINDING['canary_terminal'].items()
+                     if k != 'receipts'},
+                    dict(BINDING['canary_terminal'], extra='0' * 64),
+                    dict(BINDING['canary_terminal'], custody_keys_sha256=None),
+                    dict(BINDING['canary_terminal'], custody_keys_sha256='A' * 64),
+                    dict(BINDING['canary_terminal'], custody_keys_sha256=1),
+                    dict(BINDING['canary_terminal'], custody_identity_sha256=''),
+                    dict(BINDING['canary_terminal'], receipts=aq.CANARY_RECEIPT_SHA256),
+                    dict(BINDING['canary_terminal'], receipts=None),
+                    dict(BINDING['canary_terminal'], receipts=[aq.CANARY_RECEIPT_SHA256, 1]),
+                    dict(BINDING['canary_terminal'], receipts=['not-a-digest'])):
+            with self.subTest(bad=bad):
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.validate_binding(dict(self.binding_source(), canary_terminal=bad))
+                self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+
+    def test_old_binding_without_canary_terminal_fails_closed(self):
+        # The pre-terminal runtime bindings carry no canary_terminal: they are
+        # unknown authority, never a learned baseline.
+        data = self.binding_source()
+        data.pop('canary_terminal')
+        (self.dir / aq.BINDING_NAME).write_text(json.dumps(data))
+        with self.assertRaises(aq.Halt) as caught:
+            aq.load_binding()
+        self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+
+    def test_a_different_terminal_pin_cannot_be_learned_from_live_state(self):
+        other = dict(BINDING['canary_terminal'], retirement_provenance_sha256='0' * 64)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.validate_binding(dict(self.binding_source(), canary_terminal=other))
+        self.assertEqual(caught.exception.code, 'canary_terminal_binding')
+
     def test_valid_binding_loads(self):
         loaded = self.binding_file()
         self.assertEqual(loaded['commit'], BINDING['commit'])
@@ -341,7 +523,11 @@ class Binding(Base):
             ('pin', 'nothex', 'binding_invalid'),
             ('migrations', ['0338', '0193'], 'binding_invalid'),
             ('migrations', [], 'binding_invalid'),
-            ('prep_common_sha256', '0' * 64, 'helper_binding_mismatch'),
+            ('q_durable_sha256', '0' * 64, 'read_helper_binding_mismatch'),
+            ('q_readonly_env_sha256', '0' * 64, 'read_helper_binding_mismatch'),
+            ('db_identity_sha256', 'G' * 64, 'read_helper_pin_missing'),
+            ('session_user_sha256', 'nothex', 'read_helper_pin_missing'),
+            ('prep_common_sha256', '0' * 64, 'helper_binding_stale'),
             ('with_env_sha256', '0' * 64, 'with_env_binding_mismatch'),
         ]
         for key, value, code in cases:
@@ -460,14 +646,16 @@ class Headroom(Base):
         # as a Python list repr.
         captured = {}
 
-        def fake_read(sql):
-            captured['sql'] = sql
+        def fake_read(sql, phase, binding, many=False):
+            captured['sql'] = (sql, phase)
             return []
         with unittest.mock.patch.object(aq, 'read', side_effect=fake_read), \
              unittest.mock.patch.object(aq, 'keep_raw_hours',
                                         return_value="(7,date '2026-07-23',14)"), \
              unittest.mock.patch.object(aq, 'skipped', return_value=set()):
-            aq.candidates(10, 1000, ['managed/acct-47/cam/a.mp4'])
+            aq.candidates(10, 1000, ['managed/acct-47/cam/a.mp4'], self.binding())
+        self.assertEqual(captured['sql'][1], 'candidate')
+        captured['sql'] = captured['sql'][0]
         self.assertIn("c.object_key NOT IN ('managed/acct-47/cam/a.mp4')", captured['sql'])
         self.assertNotIn('[', captured['sql'].split('NOT IN (')[1].split(')')[0])
         self.assertNotIn("'managed/acct-47/cam/a.mp4'\"", captured['sql'])
@@ -478,7 +666,7 @@ class Headroom(Base):
         with unittest.mock.patch.object(aq, 'read', return_value=rows), \
              unittest.mock.patch.object(aq, 'keep_raw_hours', return_value='(7,date \'2026-07-23\',14)'), \
              unittest.mock.patch.object(aq, 'skipped', return_value=set()):
-            chosen = aq.candidates(10, 1000, self.keys)
+            chosen = aq.candidates(10, 1000, self.keys, self.binding())
         self.assertEqual([r['source_id'] for r in chosen], [1])
         self.assertEqual(sum(r['size_bytes'] for r in chosen), 600)
 
@@ -487,7 +675,7 @@ class Headroom(Base):
         with unittest.mock.patch.object(aq, 'read', return_value=rows), \
              unittest.mock.patch.object(aq, 'keep_raw_hours', return_value='(7,date \'2026-07-23\',14)'), \
              unittest.mock.patch.object(aq, 'skipped', return_value=set()):
-            chosen = aq.candidates(10, 1000, self.keys)
+            chosen = aq.candidates(10, 1000, self.keys, self.binding())
         self.assertEqual([r['source_id'] for r in chosen], [1])
 
 
@@ -543,7 +731,7 @@ class QueueRefusal(Base):
 class QueueChunk(Base):
     def setUp(self):
         super().setUp()
-        self.binding_data = aq.validate_binding(json.loads(json.dumps(BINDING)))
+        self.binding_data = self.binding()
         self.result = unittest.mock.Mock(returncode=0, stdout='ok\n', stderr='')
         (self.dir / 'stoaramactl').write_bytes(b'#!cli\n')
         self.binding_data['cli_sha256'] = hashlib.sha256(b'#!cli\n').hexdigest()
@@ -558,7 +746,7 @@ class QueueChunk(Base):
         calls = []
         reads = []
 
-        def next_guard(canary):
+        def next_guard(canary, binding):
             reads.append(1)
             return guards.pop(0) if guards else guard()
 
@@ -591,6 +779,16 @@ class QueueChunk(Base):
         self.assertEqual(self.health.call_count, 2)
         self.assertEqual(sent['budget_at'], guard()['storage']['budget_at'])
 
+    def test_effective_send_identity_mismatch_refuses_before_native_cli(self):
+        with unittest.mock.patch.dict(os.environ, {'DATABASE_URL': DB_URL.replace('db.example.invalid', 'other.example.invalid')}), \
+             unittest.mock.patch.object(aq, 'guard_read', return_value=guard()), \
+             unittest.mock.patch.object(aq, 'subprocess') as proc, \
+             self.assertRaises(aq.Halt) as caught:
+            aq.queue_chunk([item(1, 'managed/acct-47/cam/ok.mp4', 100)], self.keys,
+                           aq.time.monotonic() + 100, self.binding_data, self.state)
+        self.assertEqual(caught.exception.code, 'db_identity_mismatch')
+        proc.run.assert_not_called()
+
     def test_partial_commit_by_cli_holds_instead_of_resending(self):
         # If a retry would need to fit next to rows the same CLI may have already
         # committed from this manifest, the guard's fresh depth removes the
@@ -620,6 +818,18 @@ class QueueChunk(Base):
         self.assertEqual(caught.exception.code, 'local_age')
         self.assertEqual(calls, [])
         self.assertFalse((self.dir / 'manifests').exists())
+
+    def test_reloaded_same_pin_after_manifest_never_reaches_cli(self):
+        reloaded = guard(window_authority={'load_id': 3, 'count': 60, 'sha256': 'a' * 64})
+        with unittest.mock.patch.object(aq, 'guard_read', side_effect=[guard(), reloaded]), \
+             unittest.mock.patch.object(aq, 'verify_cli'), \
+             unittest.mock.patch.object(aq, 'healthz'), \
+             unittest.mock.patch.object(aq, 'subprocess') as proc:
+            with self.assertRaises(aq.Halt) as caught:
+                aq.queue_chunk([item(1, 'managed/acct-47/cam/ok.mp4', 100)], self.keys,
+                               time.monotonic() + 60, self.binding_data, self.state)
+        self.assertEqual(caught.exception.code, 'window_authority_drift')
+        proc.run.assert_not_called()
 
     def test_unavailability_is_not_retried_only_typed_contention_is(self):
         unavailable = unittest.mock.Mock(returncode=1, stdout='',
@@ -652,6 +862,25 @@ class QueueChunk(Base):
         self.assertEqual(caught.exception.code, 'healthz_commit_mismatch')
         proc.run.assert_not_called()
 
+    def test_identity_guard_refusal_before_the_send_never_reaches_the_cli(self):
+        # The old failure shape: the read's identity guard raises P0001 before
+        # any SELECT. It is a hold, and the CLI never sees the manifest.
+        with unittest.mock.patch.object(
+                aq, 'guard_read',
+                side_effect=aq.Halt('read_failed', {'phase': 'guard',
+                                                    'elapsed_ms': 798,
+                                                    'rc': 3, 'sqlstate': 'P0001'},
+                                    alert=True)), \
+             unittest.mock.patch.object(aq, 'subprocess') as proc:
+            with self.assertRaises(aq.Halt) as caught:
+                aq.queue_chunk([item(1, 'managed/acct-47/cam/ok.mp4', 100)], self.keys,
+                               1000.0, self.binding_data, self.state)
+        self.assertEqual(caught.exception.code, 'read_failed')
+        self.assertEqual(caught.exception.record(),
+                         {'tick': 'hold', 'code': 'read_failed', 'phase': 'guard',
+                          'elapsed_ms': 798, 'rc': 3, 'sqlstate': 'P0001'})
+        proc.run.assert_not_called()
+
     def test_non_retryable_refusal_sends_once(self):
         refused = unittest.mock.Mock(returncode=1, stdout='',
                                      stderr='copy source 42: copy source lookup unavailable')
@@ -668,10 +897,10 @@ class Tick(Base):
         patches = {
             'canary_keys': lambda: self.keys,
             'load_binding': lambda: self.binding_data,
-            'common': lambda: unittest.mock.Mock(read=lambda sql: None),
+            'verify_readers': lambda b: None,
             'verify_cli': lambda b: self.events.append('cli'),
             'healthz': lambda b: self.events.append('healthz'),
-            'guard_read': lambda c: guard(),
+            'guard_read': lambda c, b: guard(),
             'log': lambda rec: self.events.append(rec),
         }
         for name, value in patches.items():
@@ -682,7 +911,7 @@ class Tick(Base):
     def run_tick(self, guards, rows=None, outcome=None):
         seq = list(guards)
 
-        def next_guard(canary):
+        def next_guard(canary, binding):
             return seq.pop(0) if len(seq) > 1 else seq[0]
 
         with unittest.mock.patch.object(aq, 'guard_read', side_effect=next_guard), \
@@ -780,20 +1009,25 @@ class Tick(Base):
         self.assertEqual(self.events[-1], {'tick': 'hold', 'code': 'busy'})
 
     def test_hold_record_is_typed_and_never_free_form(self):
-        halt = aq.Halt('guard_drift', {'nas_free': 5, 'note': 'free text', 'cli_sha256': 'a' * 64})
+        halt = aq.Halt('guard_drift', {'nas_free': 5, 'note': 'free text', 'cli_sha256': 'a' * 64,
+                                       'phase': 'candidate', 'sqlstate': 'P0001',
+                                       'elapsed_ms': 12, 'rc': 1, 'reason': 'timeout',
+                                       'code_note': 'P0001', 'host': 'db.example.invalid',
+                                       'login': 'nas_reader_test'})
         record = halt.record()
-        self.assertEqual(record, {'tick': 'hold', 'code': 'guard_drift',
-                                  'nas_free': 5, 'cli_sha256': 'a' * 64})
+        self.assertEqual(record, {'tick': 'hold', 'code': 'guard_drift', 'nas_free': 5,
+                                  'cli_sha256': 'a' * 64, 'phase': 'candidate',
+                                  'sqlstate': 'P0001', 'elapsed_ms': 12, 'rc': 1,
+                                  'reason': 'timeout'})
+        # A 5-char string under any other key is still free text, not a field.
+        self.assertNotIn('code_note', halt.record())
 
 
 class Helpers(Base):
-    def test_read_helper_assertion_is_a_typed_hold(self):
-        helper = unittest.mock.Mock()
-        helper.read.side_effect = AssertionError('read failed')
-        with unittest.mock.patch.object(aq, 'common', return_value=helper):
-            with self.assertRaises(aq.Halt) as caught:
-                aq.read('SELECT 1')
-        self.assertEqual(caught.exception.code, 'read_failed')
+    def fake_helper(self, returncode=0, stdout='', stderr=''):
+        return unittest.mock.patch.object(
+            aq.subprocess, 'run',
+            return_value=unittest.mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr))
 
     def test_script_digest_pin_is_enforced_when_present(self):
         binding = self.binding()
@@ -820,26 +1054,173 @@ class Helpers(Base):
             aq.verify_cli({'cli_sha256': '0' * 64})
         self.assertEqual(caught.exception.code, 'cli_missing')
 
-    def test_helper_digest_is_checked_without_importing(self):
-        path = self.dir / 'prep_common.py'
-        path.write_text('def read(sql):\n    raise AssertionError("not called")\n')
-        with unittest.mock.patch.object(aq, 'PREP_COMMON', str(path)), \
-             unittest.mock.patch.object(aq, 'PREP_COMMON_SHA256',
-                                       hashlib.sha256(path.read_bytes()).hexdigest()):
-            module = aq._load_common()
-        self.assertEqual(module.__file__, str(path))
-        self.assertTrue(callable(module.read))
-        with unittest.mock.patch.object(aq, 'PREP_COMMON', str(path)), \
-             unittest.mock.patch.object(aq, 'PREP_COMMON_SHA256', '0' * 64):
-            with self.assertRaises(aq.Halt) as caught:
-                aq._load_common()
-        self.assertEqual(caught.exception.code, 'helper_digest_mismatch')
+    def test_reader_hashes_paths_and_symlinks_are_proven_before_any_sql(self):
+        binding = self.binding()
+        aq.verify_readers(binding)
+        # A changed helper fails closed before the q helper is ever spawned.
+        self.durable.write_bytes(b'#!/bin/sh\nexit 0\n')
+        with self.fake_helper(stdout='{}') as run, \
+             self.assertRaises(aq.Halt) as caught:
+            aq.read('SELECT 1', 'guard', binding)
+        self.assertEqual(caught.exception.code, 'read_helper_digest_mismatch')
+        run.assert_not_called()
+        (self.dir / 'q-durable.sh').unlink()
+        self.durable.symlink_to(self.reader)
+        with self.assertRaises(aq.Halt) as caught:
+            aq.verify_readers(binding)
+        self.assertEqual(caught.exception.code, 'read_helper_missing')
 
-    def test_helper_is_lazy_for_pure_tests(self):
-        with unittest.mock.patch.object(aq, 'COMMON', None), \
-             unittest.mock.patch.object(aq, '_load_common',
-                                        side_effect=AssertionError('loaded too early')):
-            aq.assert_manifest([item(1, 'managed/acct-47/cam/ok.mp4')], self.keys)
+    def test_read_hands_sql_on_stdin_and_parses_only_one_json_value(self):
+        binding = self.binding()
+        with unittest.mock.patch.dict(os.environ, {'DATABASE_URL': DB_URL, 'PGPASSWORD': 'fixture-only',
+                                                  'HOME': '/unexpected-home'}), \
+             self.fake_helper(stdout=json.dumps({'a': 1})) as run:
+            self.assertEqual(aq.read('SELECT 1', 'guard', binding), {'a': 1})
+        argv, kwargs = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(argv, [str(self.durable), '/dev/stdin'])
+        self.assertNotIn('SELECT 1', ' '.join(argv))
+        self.assertEqual(kwargs['timeout'], aq.READ_TIMEOUT_SECONDS)
+        # The existing CLI's inherited credentials are not forwarded. The
+        # helper computes its own PG* from the one local config.
+        self.assertTrue(set(kwargs['env']) <= {'HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ'})
+        self.assertNotIn('DATABASE_URL', kwargs['env'])
+        self.assertNotIn('PGPASSWORD', kwargs['env'])
+        self.assertEqual(kwargs['env']['HOME'], '/Users/jelly')
+        script = kwargs['input']
+        for line in ("\\pset format unaligned", "\\pset tuples_only on",
+                     '\\set VERBOSITY verbose',
+                     'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;',
+                     "SET LOCAL lock_timeout='2s';", "SET LOCAL statement_timeout='120s';",
+                     'SET LOCAL ROLE stoarama;',
+                     "encode(sha256(convert_to(session_user,'UTF8')),'hex')<>'"
+                     + DB_LOGIN_SHA256 + "'", "current_user<>'stoarama'",
+                     "current_database()<>'stoarama'",
+                     "ERRCODE='P0001'", 'SELECT 1', 'ROLLBACK;'):
+            self.assertIn(line, script)
+        self.assertLess(script.index('SET LOCAL ROLE stoarama;'), script.index("ERRCODE='P0001'"))
+        self.assertLess(script.index("ERRCODE='P0001'"), script.index('SELECT 1'))
+        self.assertLess(script.index('SELECT 1'), script.index('ROLLBACK;'))
+        self.assertIn('SELECT 1;\nROLLBACK;', script)
+        self.assertNotIn(DB_LOGIN, script)
+        self.assertNotIn('jelly', script)
+
+    def test_unknown_read_phase_is_refused_before_the_helper(self):
+        binding = self.binding()
+        with self.fake_helper(stdout='{}') as run:
+            with self.assertRaises(aq.Halt) as caught:
+                aq.read('SELECT 1', 'other', binding)
+        self.assertEqual(caught.exception.code, 'read_invalid')
+        run.assert_not_called()
+
+    def test_nonzero_read_is_one_typed_hold_with_sqlstate_and_elapsed(self):
+        binding = self.binding()
+        for sqlstate in ('P0001', '57014', '55P03'):
+            with self.subTest(sqlstate=sqlstate):
+                with self.fake_helper(returncode=3, stdout='',
+                                      stderr='ERROR:  ' + sqlstate + ': something failed\n'):
+                    with self.assertRaises(aq.Halt) as caught:
+                        aq.read('SELECT 1', 'candidate', binding)
+                subject = caught.exception.subject
+                self.assertEqual(caught.exception.code, 'read_failed')
+                self.assertEqual(subject['sqlstate'], sqlstate)
+                self.assertEqual(subject['phase'], 'candidate')
+                self.assertEqual(subject['rc'], 3)
+                self.assertIs(type(subject['elapsed_ms']), int)
+                record = caught.exception.record()
+                self.assertNotIn('something failed', json.dumps(record))
+                self.assertEqual(record['sqlstate'], sqlstate)
+
+    def test_untyped_stderr_never_becomes_a_field(self):
+        binding = self.binding()
+        with self.fake_helper(returncode=2, stdout='',
+                              stderr='psql: error: could not connect postgres://u:p@h/db\n'):
+            with self.assertRaises(aq.Halt) as caught:
+                aq.read('SELECT 1', 'guard', binding)
+        record = caught.exception.record()
+        self.assertNotIn('sqlstate', record)
+        self.assertNotIn('p@h', json.dumps(record))
+        # An untyped non-zero exit is the helper failing to run: transport.
+        self.assertEqual(record['reason'], 'transport')
+        self.assertEqual(record['phase'], 'guard')
+
+    def test_read_timeout_and_transport_are_typed_reasons(self):
+        binding = self.binding()
+        with unittest.mock.patch.object(aq.subprocess, 'run',
+                                       side_effect=__import__('subprocess').TimeoutExpired('q', 1)):
+            with self.assertRaises(aq.Halt) as caught:
+                aq.read('SELECT 1', 'guard', binding)
+        self.assertEqual(caught.exception.record()['reason'], 'timeout')
+        with unittest.mock.patch.object(aq.subprocess, 'run', side_effect=OSError('no exec')):
+            with self.assertRaises(aq.Halt) as caught:
+                aq.read('SELECT 1', 'depth', binding)
+        subject = caught.exception.subject
+        self.assertEqual((subject['phase'], subject['reason']), ('depth', 'transport'))
+
+    def test_stdout_must_be_exactly_one_json_value(self):
+        binding = self.binding()
+        for stdout in ('not json\n', '', '{"a": 1}\nnoise\n', '{"a": 1}\n{"b": 2}\n'):
+            with self.subTest(stdout=stdout):
+                with self.fake_helper(stdout=stdout):
+                    with self.assertRaises(aq.Halt) as caught:
+                        aq.read('SELECT 1', 'guard', binding)
+                self.assertEqual(caught.exception.code, 'read_invalid')
+
+    def test_local_config_identity_must_equal_the_runtime_pin(self):
+        binding = self.binding()
+        # Wrong host, wrong login, wrong database: each is a typed refusal
+        # before the q helper runs.
+        for url in ('postgresql://nas_reader_test:fixture-only@other.example.invalid:5432/stoarama',
+                    'postgresql://other_login:fixture-only@db.example.invalid:5432/stoarama',
+                    'postgresql://nas_reader_test:fixture-only@db.example.invalid:5432/otherdb',
+                    'postgresql://nas_reader_test:fixture-only@db.example.invalid:6543/stoarama'):
+            with self.subTest(url=url):
+                self.env.write_text('DATABASE_URL=%s\n' % url)
+                with self.fake_helper(stdout='{}') as run:
+                    with self.assertRaises(aq.Halt) as caught:
+                        aq.read('SELECT 1', 'guard', binding)
+                self.assertEqual(caught.exception.code, 'db_identity_mismatch')
+                run.assert_not_called()
+                self.assertNotIn('example.invalid', json.dumps(caught.exception.record()))
+
+    def test_missing_duplicate_or_malformed_config_refuses(self):
+        binding = self.binding()
+        for body, code in (('', 'db_config_invalid'),
+                           ('PIANO=x\n', 'db_config_invalid'),
+                           ('DATABASE_URL=%s\nDATABASE_URL=%s\n' % (DB_URL, DB_URL),
+                            'db_config_invalid'),
+                           ('DATABASE_URL=%s\nexport\tDATABASE_URL=%s\n' % (DB_URL, DB_URL),
+                            'db_config_invalid'),
+                           ('DATABASE_URL=postgresql://nas_reader_test@db.example.invalid/stoarama\n',
+                            'db_config_invalid'),
+                           ('DATABASE_URL=postgresql://nas_reader_test:fixture-only@[bad/stoarama\n',
+                            'db_config_invalid'),
+                           ('DATABASE_URL=%s\n' % DB_URL.replace('sslmode=require', 'sslmode=prefer'),
+                            'db_config_invalid'),
+                           ('DATABASE_URL=%s\n' % DB_URL.replace('sslmode=require', 'sslmode='),
+                            'db_config_invalid'),
+                           ('DATABASE_URL=%s\n' % DB_URL.replace('sslmode=require', 'unsupported='),
+                            'db_config_invalid'),
+                           ('DATABASE_URL=%s&sslmode=\n' % DB_URL, 'db_config_invalid'),
+                           ('DATABASE_URL=%s&sslmode=require\n' % DB_URL, 'db_config_invalid'),
+                           ('DATABASE_URL=mysql://a@b/c\n', 'db_config_invalid')):
+            with self.subTest(body=body):
+                self.env.write_text(body)
+                with self.assertRaises(aq.Halt) as caught:
+                    aq.read('SELECT 1', 'guard', binding)
+                self.assertEqual(caught.exception.code, code)
+        self.env.unlink()
+        with self.assertRaises(aq.Halt) as caught:
+            aq.read('SELECT 1', 'guard', binding)
+        self.assertEqual(caught.exception.code, 'db_config_missing')
+
+    def test_config_identity_hashes_only_the_nonsecret_tuple(self):
+        url = aq.db_config()
+        self.assertEqual(aq.db_tuple(url), [DB_HOST, DB_PORT, DB_NAME, DB_LOGIN])
+        self.assertEqual(aq.db_identity(url), {'db_identity_sha256': DB_TUPLE_SHA256,
+                                               'session_user_sha256': DB_LOGIN_SHA256})
+        self.env.write_text('  export\tDATABASE_URL="%s"\n' % DB_URL)
+        self.assertEqual(aq.db_identity(aq.db_config()), {'db_identity_sha256': DB_TUPLE_SHA256,
+                                                         'session_user_sha256': DB_LOGIN_SHA256})
 
     def test_healthz_requires_exact_commit(self):
         response = unittest.mock.MagicMock()
@@ -884,9 +1265,82 @@ class Helpers(Base):
                       'ke_v3_retire_absent', 'ke_v3_waivers'):
             self.assertIn(table, sql)
 
+    def test_guard_sql_proves_the_sealed_terminal_evidence_over_global_tables(self):
+        sql = aq.GUARD_SQL
+        self.assertIn("'v3_evidence'", sql)
+        self.assertIn("'canary_left_r2'", sql)
+        self.assertIn("'canary_reservations'", sql)
+        # The three evidence formulas are the existing 0333 seal and ledger
+        # shapes, byte for byte, over the whole tables (no key filter).
+        self.assertIn("coalesce(string_agg(object_key||chr(10),'' ORDER BY object_key "
+                      "COLLATE \"C\"),'') FROM ke_v3_custody", sql)
+        self.assertIn("coalesce(string_agg(object_key||chr(9)||size_bytes::text||chr(9)||etag"
+                      "||chr(10),'' ORDER BY object_key COLLATE \"C\"),'') FROM ke_v3_custody", sql)
+        self.assertIn("string_agg(c.object_key||chr(9)||c.id::text||chr(9)||x.receipt_sha256"
+                      "||chr(9)||t.run_id||chr(9)||t.list_sha256||chr(9)||t.gate_receipt_sha256"
+                      "||chr(9)||coalesce(a.head_status::text,'')||chr(10),'' "
+                      "ORDER BY c.object_key COLLATE \"C\")", sql)
+        self.assertIn("FROM ke_v3_retire_attempts t JOIN ke_v3_custody c ON c.id=t.custody_id "
+                      "JOIN ke_v3_receipts x ON x.id=c.receipt_id", sql)
+        self.assertIn("LEFT JOIN ke_v3_retire_absent a ON a.attempt_id=t.id", sql)
+        self.assertIn("jsonb_agg(receipt_sha256 ORDER BY receipt_sha256)", sql)
+        # Counts are plain global counts: one scoped count would hide an extra
+        # retirement outside the sealed set.
+        for table in ('ke_v3_receipts', 'ke_v3_custody', 'ke_v3_retire_attempts',
+                      'ke_v3_retire_absent', 'ke_v3_waivers'):
+            self.assertIn('count(*) FROM ' + table + ')', sql)
+        # Exactly the 80 sealed keys must have left R2, and none may still be
+        # named by an R2 survivor reservation.
+        self.assertIn("unnest(ARRAY[{canary}]::text[]) AS k(object_key) "
+                      "WHERE ke_v3_key_left_r2(k.object_key) IS TRUE", sql)
+        self.assertIn("s.store='r2' AND s.bucket='stoarama' AND s.location IN ({canary})", sql)
+        # Both new checks consume the one sealed set, byte-identically, and the
+        # pre-existing global queue veto keeps its own exact key set too.
+        self.assertEqual(sql.count('unnest(ARRAY[{canary}]::text[]) AS k(object_key)'), 1)
+        self.assertEqual(sql.count('IN ({canary})'), 2)
+        canary_queue = next(line for line in sql.splitlines() if "'canary_queued'" in line)
+        self.assertNotIn('connection_id', canary_queue)
+        # Empty aggregates are always coalesced, never NULL-typed evidence.
+        self.assertEqual(sql.count('coalesce(string_agg('), 4)
+        self.assertIn("coalesce(jsonb_agg(receipt_sha256 ORDER BY receipt_sha256),"
+                      "'[]'::jsonb)", sql)
+
+    def test_survivor_reservation_overlapping_a_left_r2_key_blocks(self):
+        # The same sealed key can be both retired (left R2) and still named by
+        # an R2 survivor reservation. The left check alone would pass; the
+        # reservation fact must fail the tick on its own.
+        body = guard()
+        body['canary_left_r2'] = aq.CANARY_COUNT
+        body['canary_reservations'] = 1
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'canary_reserved')
+        self.assertEqual(caught.exception.record(),
+                         {'tick': 'hold', 'code': 'canary_reserved',
+                          'canary_reservations': 1})
+
+    def test_left_r2_and_reservation_checks_are_independent_of_the_queue_veto(self):
+        # A key that left R2 but is still named by an R2 survivor reservation
+        # passes the left check and fails only the reservation check; the
+        # unverified queue veto stays a third, separate fact.
+        self.assertEqual(len(set(aq.V3_TERMINAL)), 6)
+        self.assertEqual(sum(aq.V3_TERMINAL.values()), 1 + 3 * aq.CANARY_COUNT)
+        body = guard()
+        body['canary_left_r2'] = aq.CANARY_COUNT
+        body['canary_reservations'] = 1
+        body['canary_queued'] = 0
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'canary_reserved')
+        body['canary_reservations'] = 0
+        body['canary_queued'] = 1
+        with self.assertRaises(aq.Halt) as caught:
+            aq.check_guard(body, self.binding())
+        self.assertEqual(caught.exception.code, 'canary_queued')
+
     def test_guard_statement_has_no_nested_transaction(self):
-        # The installed helper owns BEGIN (identity guard) and ROLLBACK; a nested
-        # BEGIN would abort the whole read.
+        # read_script owns BEGIN (identity guard) and ROLLBACK; a nested BEGIN in
+        # the statement body would abort the whole read.
         source = (HERE / 'autoqueue.py').read_text()
         guard_block = source[source.index('GUARD_SQL = """'):source.index('def guard_read')]
         self.assertNotIn('BEGIN', guard_block)
@@ -894,8 +1348,9 @@ class Helpers(Base):
 
     def test_guard_read_caps_statement_inside_helper_transaction(self):
         with unittest.mock.patch.object(aq, 'read', return_value={}) as reader:
-            aq.guard_read(["managed/acct-47/cam/one.mp4"])
+            aq.guard_read(["managed/acct-47/cam/one.mp4"], self.binding())
         sql = reader.call_args.args[0]
+        self.assertEqual(reader.call_args.args[1], 'guard')
         self.assertTrue(sql.startswith("SET LOCAL statement_timeout='5s';SELECT json_build_object("))
         self.assertNotIn('BEGIN', sql)
         self.assertNotIn('ROLLBACK', sql)
@@ -906,21 +1361,45 @@ class Helpers(Base):
             self.assertNotIn(verb, source)
         self.assertNotIn('shell=True', source)
 
+    def test_a_read_failure_holds_and_never_reaches_the_cli(self):
+        binding = self.binding()
+        (self.dir / 'stoaramactl').write_bytes(b'#!cli\n')
+        with self.fake_helper(returncode=1, stdout='',
+                              stderr='ERROR:  P0001: read identity\n') as run:
+            with self.assertRaises(aq.Halt) as caught:
+                aq.guard_read(['managed/acct-47/cam/one.mp4'], binding)
+        self.assertEqual(caught.exception.code, 'read_failed')
+        self.assertEqual(caught.exception.subject['phase'], 'guard')
+        self.assertEqual(caught.exception.subject['sqlstate'], 'P0001')
+        self.assertEqual(len(run.call_args_list), 1)
+        # The same helper is used for every phase; only the phase label differs.
+        for phase, fn in (('candidate', lambda: aq.read('SELECT 1', 'candidate', binding)),
+                          ('depth', lambda: aq.read('SELECT 1', 'depth', binding))):
+            with self.subTest(phase=phase), \
+                 self.fake_helper(returncode=1, stdout='', stderr='ERROR:  57014: canceled\n'):
+                with self.assertRaises(aq.Halt) as caught:
+                    fn()
+            self.assertEqual(caught.exception.subject['phase'], phase)
+            self.assertEqual(caught.exception.subject['sqlstate'], '57014')
+
     def test_read_json_is_the_helper_decoded_row_and_refuses_anything_else(self):
         row = {'a': 1}
+        binding = self.binding()
         with unittest.mock.patch.object(aq, 'read', return_value=row):
-            self.assertEqual(aq.read_json('SELECT 1'), row)
-        # No text re-parsing: the installed helper already ran json.loads.
+            self.assertEqual(aq.read_json('SELECT 1', 'guard', binding), row)
+        # No text re-parsing and no last-line fallback: `read` already ran the
+        # strict single json.loads over the whole stdout.
         for value in ('{"a": 1}', '', 'not json', None, [row], [row, row], 5):
             with self.subTest(value=value):
                 with unittest.mock.patch.object(aq, 'read', return_value=value):
                     with self.assertRaises(aq.Halt):
-                        aq.read_json('SELECT 1')
+                        aq.read_json('SELECT 1', 'guard', binding)
         with unittest.mock.patch.object(aq, 'read', return_value=[row, {'b': 2}]):
-            self.assertEqual(aq.read_json('SELECT 1', many=True), [row, {'b': 2}])
+            self.assertEqual(aq.read_json('SELECT 1', 'guard', binding, many=True),
+                             [row, {'b': 2}])
         with unittest.mock.patch.object(aq, 'read', return_value=row):
             with self.assertRaises(aq.Halt):
-                aq.read_json('SELECT 1', many=True)
+                aq.read_json('SELECT 1', 'guard', binding, many=True)
 
     def test_live_read_failure_is_one_typed_hold(self):
         (self.dir / 'autoqueue.lock').write_text('')

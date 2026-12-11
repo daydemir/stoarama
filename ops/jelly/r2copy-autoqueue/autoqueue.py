@@ -22,8 +22,8 @@ import re
 import subprocess
 import sys
 import time
-import types
 import urllib.error
+import urllib.parse
 import urllib.request
 
 D = sys.argv[1] if len(sys.argv) > 1 else ''
@@ -41,10 +41,27 @@ BLOCKED_WATERMARK = 537795                # #803: no blocked row may appear past
 AGE_MAX_SECONDS = 179                     # 0..179 inclusive; 180 is stale
 
 # The pointed-to helper is reviewed read-only plumbing; the tick trusts its
-# bytes, not its path, so the digest is verified before any of it is executed.
-PREP_COMMON = '/Users/jelly/stoarama-cleanup-runner/resume-1442-prep/cutover-555-a38b6f26/prep_common.py'
-PREP_COMMON_SHA256 = '50287e5d9efe8c5ce6ba2990202c4f96f2b3549bd66a9dbedc3d87a225c12bb8'
+# bytes, not its path, so both digests and the actual non-symlink paths are
+# verified before any SQL is handed to it. It reads only the one local approved
+# `recording-supervisor.env`, validates the one exact DATABASE_URL and computes
+# the PG* environment in process. The send path is still the existing native CLI.
+Q_DURABLE = ('/Users/jelly/stoarama-evidence/nas-recovery-20261203/'
+             'reviewed-readonly-sql-tools/q-durable.sh')
+Q_DURABLE_SHA256 = '007e6b5599b0867f8fdd0c7d7840f5a71e4f4c5bf707d78ffcdd8f37d0883362'
+Q_READONLY_ENV = ('/Users/jelly/stoarama-evidence/nas-recovery-20261203/'
+                  'reviewed-readonly-sql-tools/q-readonly-env.py')
+Q_READONLY_ENV_SHA256 = '3f4d0d840f2767d58a7f174d3134a8a667a1435b83c039a1e068c2aad6aaa032'
+# The one local approved config both `with-env` and the q helper select from.
+DB_ENV = '/Users/jelly/Build/stoarama/local/recording-supervisor.env'
+READER_HOME = '/Users/jelly'
 WITH_ENV_SHA256 = 'ccd487e75692dbfbbfe58b06ae71bcaa4b56d307452da0f0a245a28ec0275807'
+# Read identity guard and transaction shape. The login is never written as a
+# literal: only its SHA-256, and only compared in memory.
+READ_PHASES = ('guard', 'candidate', 'depth')
+READ_REASONS = ('timeout', 'transport')
+SQLSTATE = re.compile(r'(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})\b')
+SQLSTATE_VALUE = re.compile(r'[0-9A-Z]{5}')   # typed field, never free text
+READ_TIMEOUT_SECONDS = 180                # bound on the q helper subprocess
 HEALTHZ_URL = 'https://stoarama-api.onrender.com/healthz'  # public canonical read, no credentials
 CANARY_SHA256 = '5dcc7d42452b91b519e337837946228ef69dd73cc083b2fadc5d4e646a3c8f02'
 # The actual 80 production keys are never committed. The operator installs the
@@ -52,6 +69,25 @@ CANARY_SHA256 = '5dcc7d42452b91b519e337837946228ef69dd73cc083b2fadc5d4e646a3c8f0
 CANARY_FILE = 'canary-801-keys-80.txt'
 CANARY_COUNT = 80
 BINDING_NAME = 'feeder-epoch.json'
+
+# The sealed V3 terminal state for that exact 80-key set (Deniz, 2026-12-08:
+# "keep everything is on v3 (durham mac mini)"). Every count is the plain global
+# table count, never a scoped subset that could hide an extra retirement: one
+# receipt, all 80 keys in custody, retired and observed absent, no waiver and no
+# unresolved attempt.
+V3_TERMINAL = {'receipts': 1, 'custody': CANARY_COUNT, 'attempts': CANARY_COUNT,
+               'absent': CANARY_COUNT, 'waivers': 0, 'unresolved': 0}
+# The exact evidence those global rows must hash to, using the formulas 0333's
+# seal and the retirement ledger already define: sorted key lines, sorted
+# key/size/etag identity lines, and the full retirement provenance line per
+# attempt. The custody key digest is the sealed canary file digest itself.
+CANARY_IDENTITY_SHA256 = '6ebcc8f8c1509b9dfa5fef16c139e682b7bceefe708178fbefdacd638c7b7147'
+CANARY_RETIREMENT_SHA256 = '3f2c76b4c50a341d935463bafa9cb69b501f7a772acf9a256141fc8d2fcb5cb6'
+CANARY_RECEIPT_SHA256 = 'ca88c3d433da9906f4849e5ea70c15e2b9aa7b2a574266415a712d50408016e7'
+CANARY_TERMINAL = {'custody_keys_sha256': CANARY_SHA256,
+                   'custody_identity_sha256': CANARY_IDENTITY_SHA256,
+                   'retirement_provenance_sha256': CANARY_RETIREMENT_SHA256,
+                   'receipts': [CANARY_RECEIPT_SHA256]}
 
 KEEP_RAW_HOURS = '/Users/jelly/stoarama-cleanup-runner/defer-stitched-raw-20261202/keep-raw-hours.tsv'
 
@@ -67,8 +103,6 @@ STAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z')
 # One drained fence: left(endpoint_sha256,12)||':'||r2_retirement_writes_blocked(...)
 FENCE_DRAINED = re.compile(r'[a-f0-9]{12}:true')
 
-COMMON = None
-
 
 class Halt(Exception):
     """One typed, bounded refusal. Never carries free-form diagnostics."""
@@ -83,10 +117,19 @@ class Halt(Exception):
         record = {'tick': 'hold', 'code': self.code}
         for key in sorted(self.subject):
             value = self.subject[key]
-            if type(value) in (bool, int):
+            if type(value) is bool:
                 record[key] = value
-            elif isinstance(value, str) and HEX64.fullmatch(value):
+            elif type(value) is int:
                 record[key] = value
+            elif isinstance(value, str):
+                # Only a 64-hex digest, the typed 5-char SQLSTATE field, the
+                # named read phase or the typed read reason may leave. Every
+                # other string is free text and is dropped.
+                if HEX64.fullmatch(value) or (key == 'sqlstate' and
+                                              SQLSTATE_VALUE.fullmatch(value)) or (
+                        key == 'phase' and value in READ_PHASES) or (
+                        key == 'reason' and value in READ_REASONS):
+                    record[key] = value
         return record
 
 
@@ -117,51 +160,205 @@ def log(rec):
     print(json.dumps(rec), flush=True)
 
 
-# --- the reviewed helper and the bound CLI -------------------------------
+# --- the reviewed read-only helper and the bound CLI ---------------------
 
-def _load_common():
-    # Execute the exact reviewed bytes, never a path that could change between
-    # the digest check and the import.
+READ_BODY = """\\pset format unaligned
+\\pset tuples_only on
+\\set VERBOSITY verbose
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL lock_timeout='2s';
+SET LOCAL statement_timeout='120s';
+SET LOCAL ROLE stoarama;
+DO $$BEGIN
+ IF encode(sha256(convert_to(session_user,'UTF8')),'hex')<>'{login}'
+   OR current_user<>'stoarama' OR current_database()<>'stoarama'
+ THEN RAISE EXCEPTION USING MESSAGE='read identity', ERRCODE='P0001';
+ END IF;
+END$$;
+"""
+
+
+def _verified(path, expected, missing, mismatch):
+    """Return the verified bytes of one reviewed helper, or a typed refusal.
+
+    The path itself must be a regular non-symlink file: a swappable path is as
+    untrustworthy as a wrong digest.
+    """
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise Halt(missing, alert=True)
     try:
-        with open(PREP_COMMON, 'rb') as source:
+        with open(path, 'rb') as source:
             raw = source.read()
     except OSError:
-        raise Halt('helper_missing', alert=True) from None
-    if _digest_bytes(raw) != PREP_COMMON_SHA256:
-        raise Halt('helper_digest_mismatch', alert=True)
-    module = types.ModuleType('prep_common')
-    module.__file__ = PREP_COMMON
-    exec(compile(raw, PREP_COMMON, 'exec'), module.__dict__)
-    return module
+        raise Halt(missing, alert=True) from None
+    if _digest_bytes(raw) != expected:
+        raise Halt(mismatch, alert=True)
+    return raw
 
 
-def common():
-    global COMMON
-    if COMMON is None:
-        COMMON = _load_common()
-    return COMMON
+def verify_readers(binding):
+    """Both reviewed helper bytes are proven before any SQL is handed over."""
+    _verified(Q_DURABLE, binding['q_durable_sha256'],
+              'read_helper_missing', 'read_helper_digest_mismatch')
+    _verified(Q_READONLY_ENV, binding['q_readonly_env_sha256'],
+              'read_helper_missing', 'read_helper_digest_mismatch')
 
 
-def read(sql):
-    """The installed helper's exact contract: one identity-guarded, read-only
-    READ COMMITTED transaction (its own BEGIN and ROLLBACK), returning
-    `json.loads(q.stdout)` for the one statement's row."""
+def db_config():
+    """The one exact DATABASE_URL the local approved config selects.
+
+    One safe parse of one line, exactly as the q helper's own reader does: no
+    shell sourcing, no network, no default and no second candidate.
+    """
     try:
-        return common().read(sql)
-    except AssertionError:
-        raise Halt('read_failed', alert=True) from None
+        with open(DB_ENV) as source:
+            values = [m.group(1).strip() for line in source.read().splitlines()
+                      if (m := re.fullmatch(r'\s*(?:export\s+)?DATABASE_URL=(.*)', line))]
+    except OSError:
+        raise Halt('db_config_missing', alert=True) from None
+    except UnicodeError:
+        raise Halt('db_config_invalid', alert=True) from None
+    if len(values) != 1 or not values[0]:
+        raise Halt('db_config_invalid', alert=True)
+    raw = values[0]
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1]
+    return parse_db_url(raw)
 
 
-def read_json(sql, many=False):
-    """The helper already decoded its single JSON row; anything else is a
-    refusal. No text re-parsing, no alternate shapes."""
-    value = read(sql)
+def parse_db_url(raw):
+    """Use the reviewed helper's URL shape and SSL validation."""
+    try:
+        url = urllib.parse.urlsplit(raw)
+        port = url.port
+        if (url.scheme not in ('postgres', 'postgresql') or not url.hostname or
+                not url.username or url.password is None or not url.path.startswith('/') or
+                not url.path[1:] or url.fragment):
+            raise ValueError()
+        pairs = urllib.parse.parse_qsl(url.query, strict_parsing=True, keep_blank_values=True) if url.query else []
+        query = dict(pairs)
+        if (len(pairs) != len(query) or set(query) - {'sslmode'} or
+                query.get('sslmode', 'require') not in ('require', 'verify-ca', 'verify-full')):
+            raise ValueError()
+    except (ValueError, UnicodeError):
+        raise Halt('db_config_invalid', alert=True) from None
+    if port is not None and not 0 < port <= 65535:
+        raise Halt('db_config_invalid', alert=True)
+    if urllib.parse.unquote(url.path[1:]) != 'stoarama':
+        raise Halt('db_identity_mismatch', alert=True)
+    if not urllib.parse.unquote(url.username or ''):
+        raise Halt('db_config_invalid', alert=True)
+    return url
+
+
+def db_tuple(url):
+    """Nonsecret canonical identity: host, port, database and login only."""
+    return [url.hostname, url.port or 5432,
+            urllib.parse.unquote(url.path[1:]), urllib.parse.unquote(url.username or '')]
+
+
+def db_identity(url):
+    """The exact typed identity: tuple digest plus login digest. Never the raw
+    host, login or URL."""
+    return {
+        'db_identity_sha256': _digest_bytes(
+            json.dumps(db_tuple(url), separators=(',', ':')).encode()),
+        'session_user_sha256': _digest_bytes(
+            urllib.parse.unquote(url.username or '').encode()),
+    }
+
+
+def assert_url_identity(url, binding):
+    """The actual consumer's identity must equal the runtime pin, exactly."""
+    actual = db_identity(url)
+    for name in ('db_identity_sha256', 'session_user_sha256'):
+        if actual[name] != binding[name]:
+            raise Halt('db_identity_mismatch', alert=True)
+    return actual
+
+
+def assert_identity(binding):
+    return assert_url_identity(db_config(), binding)
+
+
+def assert_send_identity(binding):
+    # The native CLI receives the effective with-env DATABASE_URL. A changed
+    # local configuration must not let reading and sending target different DBs.
+    return assert_url_identity(parse_db_url(os.environ.get('DATABASE_URL', '')), binding)
+
+
+def read_script(sql, binding):
+    """One identity-guarded RR READ ONLY transaction around one statement."""
+    login = binding['session_user_sha256']
+    if not HEX64.fullmatch(login):
+        raise Halt('read_helper_binding_mismatch', alert=True)
+    sql = sql.rstrip()
+    if not sql.endswith(';'):
+        sql += ';'
+    return READ_BODY.replace('{login}', login) + sql + '\nROLLBACK;\n'
+
+
+def _typed_sqlstate(stderr):
+    match = SQLSTATE.search(stderr or '')
+    return match.group(1) if match else None
+
+
+def read(sql, phase, binding):
+    """Run one statement through the reviewed q helper.
+
+    The helper owns the local config selection; this side re-proves both helper
+    bytes, the config identity and the pinned identity on every read, hands the
+    SQL on stdin (never argv), and returns exactly `json.loads(stdout)`. A typed
+    failure is a hold with phase, reason, SQLSTATE, elapsed ms and rc only.
+    """
+    if phase not in READ_PHASES:
+        raise Halt('read_invalid', alert=True)
+    verify_readers(binding)
+    assert_identity(binding)
+    started = time.monotonic()
+    # Do not forward the native CLI's inherited credentials to the reader.
+    # The approved helper reads its own one local configuration and creates
+    # the PG* environment itself, as before.
+    reader_env = {k: v for k, v in os.environ.items()
+                  if k in ('PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ')}
+    reader_env['HOME'] = READER_HOME
+    try:
+        p = subprocess.run([Q_DURABLE, '/dev/stdin'], input=read_script(sql, binding),
+                           capture_output=True, text=True, timeout=READ_TIMEOUT_SECONDS,
+                           env=reader_env)
+    except subprocess.TimeoutExpired:
+        raise Halt('read_failed', {'phase': phase, 'reason': 'timeout',
+                                   'elapsed_ms': int((time.monotonic() - started) * 1000)},
+                   alert=True) from None
+    except (OSError, subprocess.SubprocessError):
+        raise Halt('read_failed', {'phase': phase, 'reason': 'transport',
+                                   'elapsed_ms': int((time.monotonic() - started) * 1000)},
+                   alert=True) from None
+    elapsed = int((time.monotonic() - started) * 1000)
+    if p.returncode:
+        sqlstate = _typed_sqlstate(p.stderr)
+        subject = {'phase': phase, 'elapsed_ms': elapsed, 'rc': p.returncode,
+                   'sqlstate': sqlstate}
+        if sqlstate is None:
+            # No typed SQLSTATE means the helper never ran the statement: a
+            # connect/exec failure, which is a transport reason, not free text.
+            subject['reason'] = 'transport'
+        raise Halt('read_failed', subject, alert=True)
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise Halt('read_invalid', {'phase': phase, 'elapsed_ms': elapsed}, alert=True) from None
+
+
+def read_json(sql, phase, binding, many=False):
+    """The helper's single JSON value, or a typed refusal. No text fallback."""
+    value = read(sql, phase, binding)
     if many:
         if not isinstance(value, list):
-            raise Halt('read_invalid', alert=True)
+            raise Halt('read_invalid', {'phase': phase}, alert=True)
         return value
     if not isinstance(value, dict):
-        raise Halt('read_invalid', alert=True)
+        raise Halt('read_invalid', {'phase': phase}, alert=True)
     return value
 
 
@@ -279,8 +476,21 @@ def validate_binding(data):
     _require(data['fence_drained'].split(':')[0]
              == fences[0]['endpoint_sha256'][:12], 'fence_binding')
     _require(type(data.get('local_mismatch')) is int and data['local_mismatch'] == 0)
+    # A frozen public pin does not make a same-generation ledger reload
+    # impossible. Bind the actual load and the exact effective edges, never a
+    # historical window. An empty or unbound authority cannot enable the tick.
+    authority = data.get('window_authority')
+    _require(isinstance(authority, dict) and set(authority) == {'load_id', 'count', 'sha256'}
+             and type(authority['load_id']) is int and authority['load_id'] > 0
+             and type(authority['count']) is int and authority['count'] > 0
+             and isinstance(authority['sha256'], str) and bool(HEX64.fullmatch(authority['sha256'])),
+             'window_authority_binding')
+    # The binding must name the reviewed terminal state, independently of
+    # what the live guard returns.
+    _require(data.get('canary_terminal') == CANARY_TERMINAL, 'canary_terminal_binding')
     binding = {
         'schema': data['schema'],
+        'window_authority': dict(authority),
         'commit': data['commit'],
         'cli_sha256': data['cli_sha256'],
         'canary_sha256': data['canary_sha256'],
@@ -297,15 +507,27 @@ def validate_binding(data):
         'local_mismatch': data['local_mismatch'],
         'pin': data['pin'],
     }
-    for name in ('storage_version', 'script_sha256', 'prep_common_sha256',
-                 'with_env_sha256', 'raw_plist_sha256', 'served_plist_sha256'):
+    for name in ('storage_version', 'script_sha256', 'with_env_sha256',
+                 'raw_plist_sha256', 'served_plist_sha256'):
         if name in data:
             _require(isinstance(data[name], str) and len(data[name]) > 0)
             binding[name] = data[name]
+    # A binding that still carries the retired helper pin is stale authority:
+    # the obsolete session_user it hardcoded is exactly the P0001 cause, so
+    # refuse it instead of letting the old enable-time fact linger.
+    _require('prep_common_sha256' not in data, 'helper_binding_stale')
+    # The two reviewed reader pins and the current identity pin are mandatory:
+    # an absent pin is an unknown fact, never a pass.
+    for name in ('q_durable_sha256', 'q_readonly_env_sha256',
+                 'db_identity_sha256', 'session_user_sha256'):
+        _require(isinstance(data.get(name), str) and bool(HEX64.fullmatch(data[name])),
+                 'read_helper_pin_missing')
+        binding[name] = data[name]
     if 'storage_version' in binding:
         _require(binding['storage_version'] == binding['client_version'], 'storage_binding')
-    if 'prep_common_sha256' in binding:
-        _require(binding['prep_common_sha256'] == PREP_COMMON_SHA256, 'helper_binding_mismatch')
+    _require(binding['q_durable_sha256'] == Q_DURABLE_SHA256, 'read_helper_binding_mismatch')
+    _require(binding['q_readonly_env_sha256'] == Q_READONLY_ENV_SHA256,
+             'read_helper_binding_mismatch')
     if 'with_env_sha256' in binding:
         _require(binding['with_env_sha256'] == WITH_ENV_SHA256, 'with_env_binding_mismatch')
     return binding
@@ -339,15 +561,28 @@ def canary_sql(keys):
 
 # --- live facts ----------------------------------------------------------
 
-# One statement inside the helper's own identity-guarded READ COMMITTED READ
-# ONLY transaction (the helper supplies BEGIN and ROLLBACK; this SQL must never
-# add its own). A single statement sees one consistent snapshot even under READ
-# COMMITTED, so every value below belongs to the same instant 'at'.
+# One statement inside the feeder's own digest-guarded REPEATABLE READ READ ONLY
+# transaction (read_script supplies BEGIN, the identity DO block and ROLLBACK;
+# this SQL must never add its own). One snapshot proves every value below
+# belongs to the same instant 'at'.
+# The view is unique by stream and tied to the pin's latest ledger (0290).
+# Hash the actual UTC edges and stream identity in a stable order so even a
+# same-load edge change fails closed. Epoch seconds avoid session timezone
+# dependence; the historical edges are deliberately not part of the authority.
+WINDOW_AUTHORITY_SQL = """SELECT json_build_object(
+ 'load_id',nas_cleanup_best14_current(),'count',count(*),
+ 'sha256',encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_array(
+   stream_id,timezone,keep_everything,extract(epoch FROM start_at_effective),
+   extract(epoch FROM end_at_effective)) ORDER BY stream_id)::text,'[]'),'UTF8')),'hex'))
+ FROM nas_media_keep20_effective_windows
+"""
+
 GUARD_SQL = """SELECT json_build_object(
  'at',clock_timestamp(),
  'pg_start',pg_postmaster_start_time(),
  'migrations',(SELECT json_agg(version ORDER BY version) FROM schema_migrations),
  'pin',(SELECT generation FROM gss_public_generation_pin),
+ 'window_authority',({window_authority}),
  'freeze',(SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY f.singleton),'[]'::jsonb) FROM publication_freeze f),
  'fence_rows',(SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY f.bucket,f.endpoint_sha256),'[]'::jsonb) FROM r2_retirement_writer_fences f),
  'fence_drained',(SELECT string_agg(left(endpoint_sha256,12)||':'||r2_retirement_writes_blocked(bucket,endpoint_sha256),',' ORDER BY bucket,endpoint_sha256) FROM r2_retirement_writer_fences),
@@ -358,6 +593,15 @@ GUARD_SQL = """SELECT json_build_object(
    'absent',(SELECT count(*) FROM ke_v3_retire_absent),
    'waivers',(SELECT count(*) FROM ke_v3_waivers),
    'unresolved',(SELECT count(*) FROM ke_v3_retire_attempts a WHERE NOT EXISTS(SELECT 1 FROM ke_v3_retire_absent z WHERE z.attempt_id=a.id)))),
+ 'v3_evidence',(SELECT json_build_object(
+   'custody_keys_sha256',encode(sha256(convert_to((SELECT coalesce(string_agg(object_key||chr(10),'' ORDER BY object_key COLLATE "C"),'') FROM ke_v3_custody),'UTF8')),'hex'),
+   'custody_identity_sha256',encode(sha256(convert_to((SELECT coalesce(string_agg(object_key||chr(9)||size_bytes::text||chr(9)||etag||chr(10),'' ORDER BY object_key COLLATE "C"),'') FROM ke_v3_custody),'UTF8')),'hex'),
+   'retirement_provenance_sha256',encode(sha256(convert_to((SELECT coalesce(string_agg(c.object_key||chr(9)||c.id::text||chr(9)||x.receipt_sha256||chr(9)||t.run_id||chr(9)||t.list_sha256||chr(9)||t.gate_receipt_sha256||chr(9)||coalesce(a.head_status::text,'')||chr(10),'' ORDER BY c.object_key COLLATE "C"),'')
+     FROM ke_v3_retire_attempts t JOIN ke_v3_custody c ON c.id=t.custody_id JOIN ke_v3_receipts x ON x.id=c.receipt_id
+     LEFT JOIN ke_v3_retire_absent a ON a.attempt_id=t.id),'UTF8')),'hex'),
+   'receipts',(SELECT coalesce(jsonb_agg(receipt_sha256 ORDER BY receipt_sha256),'[]'::jsonb) FROM ke_v3_receipts))),
+ 'canary_left_r2',(SELECT count(*) FROM unnest(ARRAY[{canary}]::text[]) AS k(object_key) WHERE ke_v3_key_left_r2(k.object_key) IS TRUE),
+ 'canary_reservations',(SELECT count(*) FROM storage_survivor_reservations s WHERE s.store='r2' AND s.bucket='stoarama' AND s.location IN ({canary})),
  'open',(SELECT json_build_object(
    'plans',(SELECT count(*) FROM nas_cleanup_plans WHERE mode='enabled'),
    'batches',(SELECT count(*) FROM nas_cleanup_batches WHERE mode='enabled'),
@@ -371,7 +615,7 @@ GUARD_SQL = """SELECT json_build_object(
  'blocked',(SELECT json_build_object('count',count(*),'digest',encode(sha256(convert_to(coalesce(string_agg(id::text||chr(9)||blocked_reason||chr(9)||((extract(epoch FROM updated_at)*1000000)::bigint)::text||chr(10),'' ORDER BY id),''),'UTF8')),'hex')) FROM nas_r2_copy_items WHERE connection_id={connection} AND state='blocked' AND blocked_reason NOT IN ('source_changed','verify_missing')),
  'new_blocked',(SELECT count(*) FROM nas_r2_copy_items WHERE connection_id={connection} AND id>{watermark} AND state='blocked'),
  'queue_active',(SELECT json_build_object('count',count(*),'bytes',coalesce(sum((item->>'size_bytes')::bigint),0)) FROM nas_r2_copy_items WHERE connection_id={connection} AND state IN ('pending','leased','refresh_pending','refresh_leased')),
- 'canary_queued',(SELECT count(*) FROM nas_r2_copy_items WHERE connection_id={connection} AND item->>'bucket'='stoarama' AND item->>'object_key' IN ({canary}) AND state<>'verified'),
+ 'canary_queued',(SELECT count(*) FROM nas_r2_copy_items WHERE item->>'bucket'='stoarama' AND item->>'object_key' IN ({canary}) AND state<>'verified'),
  'workers',(SELECT r2_fast_copy_workers FROM connections WHERE id={connection}),
  'storage',(SELECT json_build_object(
    'boot',client_boot_id,'version',client_version,'storage_version',nas_storage_client_version,
@@ -384,14 +628,15 @@ GUARD_SQL = """SELECT json_build_object(
    'local_mismatch',(nas_cleanup_status->'r2_copy'->>'mismatch_latched')::bigint,
    'local_age',floor(extract(epoch FROM clock_timestamp()-nas_cleanup_status_at))) FROM connections WHERE id={connection})
 )
-"""
+""".replace('{window_authority}', WINDOW_AUTHORITY_SQL)
 
 
-def guard_read(canary):
+def guard_read(canary, binding):
     """The one live-fact read: before the tick and again before every send."""
     sql = GUARD_SQL.replace('{watermark}', str(BLOCKED_WATERMARK))
     sql = sql.replace('{connection}', str(CONNECTION_ID))
-    return read_json("SET LOCAL statement_timeout='5s';" + sql.replace('{canary}', canary_sql(canary)))
+    return read_json("SET LOCAL statement_timeout='5s';"
+                     + sql.replace('{canary}', canary_sql(canary)), 'guard', binding)
 
 
 def check_guard(guard, binding):
@@ -399,13 +644,15 @@ def check_guard(guard, binding):
 
     Every pre-send check re-runs this against a fresh single-statement read, so
     the epoch, the whole authority set, the boot/storage identity, the 0..179 s
-    ages, the exact-80 veto, the queue and the floor are proven together at the
-    instant of that read. There is no cached or per-chunk subset.
+    ages, the exact-80 veto, the sealed V3 terminal state and its evidence, the
+    left-R2 and survivor-reservation facts, the queue and the floor are proven
+    together at the instant of that read. There is no cached or per-chunk subset.
     """
     if not isinstance(guard, dict):
         raise Halt('guard_unavailable', alert=True)
     for name in ('pg_start', 'migrations', 'pin', 'freeze', 'fence_rows', 'fence_drained',
-                 'v3', 'open', 'blocked', 'new_blocked', 'queue_active', 'canary_queued',
+                 'window_authority', 'v3', 'v3_evidence', 'canary_left_r2', 'canary_reservations',
+                 'open', 'blocked', 'new_blocked', 'queue_active', 'canary_queued',
                  'workers', 'storage'):
         if name not in guard:
             raise Halt('guard_incomplete', alert=True)
@@ -415,17 +662,38 @@ def check_guard(guard, binding):
         raise Halt('pg_start_drift', alert=True)
     if guard['pin'] != binding['pin']:
         raise Halt('pin_drift', alert=True)
+    authority = guard['window_authority']
+    if (not isinstance(authority, dict) or type(authority.get('load_id')) is not int
+            or type(authority.get('count')) is not int or authority != binding['window_authority']):
+        raise Halt('window_authority_drift', alert=True)
     if _canon(guard['freeze']) != binding['freeze']:
         raise Halt('freeze_drift', alert=True)
     if _canon(guard['fence_rows']) != binding['fence_rows']:
         raise Halt('fence_drift', alert=True)
     if guard['fence_drained'] != binding['fence_drained']:
         raise Halt('fence_drift', alert=True)
-    v3 = guard['v3'] if isinstance(guard['v3'], dict) else {}
-    for name in ('receipts', 'custody', 'attempts', 'absent', 'waivers', 'unresolved'):
-        count = _int(v3.get(name))
-        if count != 0:
-            raise Halt('v3_not_empty', {'v3_' + name: count}, alert=True)
+    # The sealed V3 terminal state is one exact dictionary over the global
+    # tables, never a per-counter zero: the 80 keys must be the only retired
+    # set. A substituted count, a JSON boolean or any extra/missing counter
+    # fails closed.
+    v3 = guard['v3']
+    if not isinstance(v3, dict) or set(v3) != set(V3_TERMINAL):
+        raise Halt('v3_state_drift', alert=True)
+    for name, expected in V3_TERMINAL.items():
+        count = v3[name]
+        if type(count) is not int or count != expected:
+            raise Halt('v3_state_drift', {'v3_' + name: _int(count)}, alert=True)
+    # The same global rows must hash to the sealed runtime evidence. Counts
+    # alone cannot prove identity or provenance: one substituted receipt, size,
+    # etag, run/gate digest or a resolved extra key changes one of these.
+    if guard['v3_evidence'] != CANARY_TERMINAL:
+        raise Halt('v3_evidence_drift', alert=True)
+    left = guard['canary_left_r2']
+    if type(left) is not int or left != CANARY_COUNT:
+        raise Halt('canary_left_r2', {'canary_left_r2': _int(left)}, alert=True)
+    reserved = guard['canary_reservations']
+    if type(reserved) is not int or reserved != 0:
+        raise Halt('canary_reserved', {'canary_reservations': _int(reserved)}, alert=True)
     opened = guard['open'] if isinstance(guard['open'], dict) else {}
     for name in ('plans', 'batches', 'issued', 'permits', 'restore', 'writers', 'selected',
                  'day_plans', 'inventory'):
@@ -493,10 +761,11 @@ def headroom(free, depth):
 
 # --- selection ----------------------------------------------------------
 
-def queued_bytes():
+def queued_bytes(binding):
     # A summary read, never a gate: the helper returns the one scalar it sees.
     value = read("""SELECT coalesce(sum((item->>'size_bytes')::bigint),0) FROM nas_r2_copy_items
-        WHERE connection_id=13 AND state IN ('pending','leased','refresh_pending','refresh_leased')""")
+        WHERE connection_id=13 AND state IN ('pending','leased','refresh_pending','refresh_leased')""",
+        'depth', binding)
     return value if type(value) is int else 0
 
 
@@ -529,10 +798,9 @@ def keep_raw_hours():
 def candidates_sql(limit, canary):
     keep = keep_raw_hours()
     skip = ','.join(str(s) for s in sorted(skipped())) or '0'
-    # One row per clip overlapping its stream's pinned 20-day window (the
-    # immutable RAW intersection) AND its live effective view. KE included
-    # (Deniz: "the nas keeps all keep 20 footage"). The served generation's
-    # sealed canary keys never enter this lane.
+    # One row per clip overlapping its stream's current ledger window (0290).
+    # KE included only in the existing native copy lane, not general delivery
+    # or stitch admission. The sealed canary keys never enter this lane.
     return f"""SELECT coalesce(jsonb_agg(jsonb_build_object(
       'kind',x.kind,'source_id',x.source_id,'recording_id',x.recording_id,'stream_id',x.stream_id,
       'bucket',x.bucket,'object_key',x.object_key,'relative_path',x.relative_path,
@@ -542,35 +810,32 @@ def candidates_sql(limit, canary):
             c.size_bytes, lower(c.sha256) sha256,
             to_char(c.clip_start_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') start_at,
             to_char(c.clip_end_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') end_at,
-            (SELECT min(w.end_at) FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id
-              AND c.clip_start_at<w.end_at AND c.clip_end_at>w.start_at) first_end
+            w.end_at_effective first_end
      FROM recordings r JOIN recording_clips c ON c.recording_id=r.id AND c.bucket='stoarama' AND c.purged_at IS NULL
+     JOIN nas_media_keep20_effective_windows w ON w.stream_id=r.stream_id
+       AND w.start_at_effective<w.end_at_effective AND c.clip_end_at>c.clip_start_at
+       AND c.clip_start_at<w.end_at_effective AND c.clip_end_at>w.start_at_effective
      WHERE r.account_id=47 AND c.size_bytes>0 AND c.size_bytes<=2147483648 AND coalesce(c.sha256,'')<>''
        AND c.id NOT IN ({skip})
        AND c.object_key NOT IN ({canary})
-       AND EXISTS(SELECT 1 FROM nas_media_keep20_windows w WHERE w.stream_id=r.stream_id
-                  AND c.clip_start_at<w.end_at AND c.clip_end_at>w.start_at)
-       AND EXISTS(SELECT 1 FROM nas_media_keep20_effective_windows w WHERE w.stream_id=r.stream_id
-                  AND c.clip_start_at<w.end_at_effective AND c.clip_end_at>w.start_at_effective)
        -- A key V3 custody says has left R2 never re-enters raw copy; an
        -- unknown answer is treated as left, never as a bypass.
        AND coalesce(ke_v3_key_left_r2(c.object_key),true)=false
        AND NOT EXISTS(SELECT 1 FROM nas_inventory_files f WHERE f.connection_id=13 AND f.clip_id=c.id AND f.state='present')
        -- No raw for keep-20 hours stitching covers (collation hours local 08:00-19:59): their stitched
        -- output exists or is planned (Mooney 2026-12-02; Deniz Nov 26 "we dont need both").
-       AND NOT EXISTS(SELECT 1 FROM nas_media_keep20_windows z WHERE z.stream_id=r.stream_id
-                  AND extract(hour FROM c.clip_start_at AT TIME ZONE z.timezone) BETWEEN 8 AND 19
-                  AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE z.timezone) BETWEEN 8 AND 19
+       AND NOT (extract(hour FROM c.clip_start_at AT TIME ZONE w.timezone) BETWEEN 8 AND 19
+                  AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE w.timezone) BETWEEN 8 AND 19
                   AND NOT EXISTS(SELECT 1 FROM (VALUES {keep}) k(sid,day,h) WHERE k.sid=r.stream_id
-                    AND ((c.clip_start_at AT TIME ZONE z.timezone)::date=k.day AND extract(hour FROM c.clip_start_at AT TIME ZONE z.timezone)=k.h
-                       OR ((c.clip_end_at - interval '1 millisecond') AT TIME ZONE z.timezone)::date=k.day
-                          AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE z.timezone)=k.h)))
+                    AND ((c.clip_start_at AT TIME ZONE w.timezone)::date=k.day AND extract(hour FROM c.clip_start_at AT TIME ZONE w.timezone)=k.h
+                       OR ((c.clip_end_at - interval '1 millisecond') AT TIME ZONE w.timezone)::date=k.day
+                          AND extract(hour FROM (c.clip_end_at - interval '1 millisecond') AT TIME ZONE w.timezone)=k.h)))
        AND NOT EXISTS(SELECT 1 FROM nas_r2_copy_items q WHERE q.connection_id=13 AND q.kind='raw' AND q.source_id=c.id)
      ORDER BY first_end, c.id LIMIT {limit}) x"""
 
 
-def candidates(limit, want_bytes, canary):
-    rows = read_json(candidates_sql(limit, canary_sql(canary)), many=True)
+def candidates(limit, want_bytes, canary, binding):
+    rows = read_json(candidates_sql(limit, canary_sql(canary)), 'candidate', binding, many=True)
     if not isinstance(rows, list):
         raise Halt('candidates_unavailable', alert=True)
     seen_paths = set()
@@ -665,7 +930,7 @@ def queue_chunk(rows, canary, deadline, binding, state):
                                        'chunk': chunk})
     # Fresh full guard immediately before the manifest: the epoch, authority,
     # ages, exact-80 veto, queue depth and floor are proven at this instant.
-    fresh = check_guard(guard_read(canary), binding)
+    fresh = check_guard(guard_read(canary, binding), binding)
     if time.monotonic() >= deadline:
         raise Halt('retry_budget')
     left = headroom(fresh['free'], fresh['depth'])
@@ -698,12 +963,13 @@ def queue_chunk(rows, canary, deadline, binding, state):
         # A retry also re-proves the exact remaining capacity against the same
         # manifest. A typed 55P03 refused this statement; earlier items may
         # have committed. The next tick re-reads state instead of assuming zero writes.
-        fresh = check_guard(guard_read(canary), binding)
+        fresh = check_guard(guard_read(canary, binding), binding)
         left = headroom(fresh['free'], fresh['depth'])
         if left <= 0:
             raise Halt('capacity', {'available': left})
         if chunk > left:
             raise Halt('capacity_shrink', {'available': left, 'chunk': chunk})
+        assert_send_identity(binding)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise Halt('retry_budget')
@@ -734,11 +1000,11 @@ def run_tick():
     deadline = time.monotonic() + DEADLINE_SECONDS
     canary = canary_keys()
     binding = load_binding()
-    common()
+    verify_readers(binding)
     verify_cli(binding)
     verify_script(binding)
     healthz(binding)
-    state = check_guard(guard_read(canary), binding)
+    state = check_guard(guard_read(canary, binding), binding)
     queued_items = queued_bytes_total = 0
     for _ in range(MAX_CHUNKS):
         if time.monotonic() >= deadline:
@@ -748,7 +1014,7 @@ def run_tick():
         want = headroom(state['free'], state['depth'])
         if want <= 0:
             raise Halt('capacity', {'available': want})
-        rows = candidates(MAX_ITEMS, want, canary)
+        rows = candidates(MAX_ITEMS, want, canary, binding)
         if not rows:
             break
         hdr, attempts, code, refused, sent = queue_chunk(rows, canary, deadline, binding, state)
@@ -776,9 +1042,9 @@ def run_tick():
         queued_items += hdr['items']
         queued_bytes_total += hdr['bytes']
         # The next chunk starts from a fresh full guard.
-        state = check_guard(guard_read(canary), binding)
+        state = check_guard(guard_read(canary, binding), binding)
     try:
-        depth_now = queued_bytes()
+        depth_now = queued_bytes(binding)
     except Halt:
         depth_now = -1  # the summary never turns a successful queue into a hold
     log({'tick': 'queued' if queued_items else 'deep_enough_or_empty',
