@@ -649,7 +649,8 @@ class VersionCompatibilityTests(unittest.TestCase):
             self.assertIn(pull.SERVE_CHECK_CLIENT_VERSION, versions)
             self.assertIn(pull.STALL_TRACE_CLIENT_VERSION, versions)
         self.assertEqual(pull.SERVE_CHECK_ACCOUNTED_VERSIONS,
-                         frozenset((pull.SERVE_CHECK_CLIENT_VERSION, pull.STALL_TRACE_CLIENT_VERSION)))
+                         frozenset((pull.SERVE_CHECK_CLIENT_VERSION, pull.STALL_TRACE_CLIENT_VERSION,
+                                    pull.DIRTY_INDEX_CLIENT_VERSION)))
 
     def test_partial_recovery_prefix_accepts_both_exact_labels(self):
         item = dict(kind="served", relative_path="joined/b/file.mp4", source_id=7, size_bytes=10,

@@ -18,7 +18,7 @@ func TestStallTraceVersionIsServeCheckPlusTracing(t *testing.T) {
 	if nasStallTraceClientVersion != "r2-copy-v8-stall-trace" {
 		t.Fatalf("new immutable label moved: %q", nasStallTraceClientVersion)
 	}
-	for _, version := range []string{nasServeCheckClientVersion, nasStallTraceClientVersion} {
+	for _, version := range []string{nasServeCheckClientVersion, nasStallTraceClientVersion, nasDirtyIndexClientVersion} {
 		if !nasServeCheckVersion(version) {
 			t.Fatalf("%q lost the serve-check pair", version)
 		}
@@ -106,13 +106,13 @@ func TestStallTraceMigrationBindsExactServeCheckProtocol(t *testing.T) {
 	dayGSSRoster(t, exec, 1)
 
 	// Storage binding accepts both exact labels and refuses an unreviewed one.
-	for _, version := range []string{nasServeCheckClientVersion, nasStallTraceClientVersion} {
+	for _, version := range []string{nasServeCheckClientVersion, nasStallTraceClientVersion, nasDirtyIndexClientVersion} {
 		exec(`UPDATE connections SET client_version=$1,nas_storage_client_version=$1,nas_storage_budget_at=now(),
  nas_storage_free_bytes=3000000000000,nas_storage_total_bytes=7000000000000,nas_storage_reported_at=now(),last_seen_at=now() WHERE id=13`, version)
 	}
 	var tag string
-	if err := pool.QueryRow(ctx, `SELECT nas_storage_client_version FROM connections WHERE id=13`).Scan(&tag); err != nil || tag != nasStallTraceClientVersion {
-		t.Fatalf("storage binding did not persist stall-trace: %q %v", tag, err)
+	if err := pool.QueryRow(ctx, `SELECT nas_storage_client_version FROM connections WHERE id=13`).Scan(&tag); err != nil || tag != nasDirtyIndexClientVersion {
+		t.Fatalf("storage binding did not persist dirty-index: %q %v", tag, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE connections SET nas_storage_client_version='r2-copy-v8-stall-trace-x' WHERE id=13`); err == nil {
 		t.Fatal("storage binding accepted an unreviewed literal")
@@ -138,7 +138,7 @@ func TestStallTraceMigrationBindsExactServeCheckProtocol(t *testing.T) {
 		}
 		return ok
 	}
-	for _, version := range []string{nasDayAccountedClientVersion, nasServeCheckClientVersion, nasStallTraceClientVersion} {
+	for _, version := range []string{nasDayAccountedClientVersion, nasServeCheckClientVersion, nasStallTraceClientVersion, nasDirtyIndexClientVersion} {
 		if !valid(receipt(version)) {
 			t.Fatalf("exact receipt refused %q", version)
 		}
@@ -156,6 +156,8 @@ func TestStallTraceMigrationBindsExactServeCheckProtocol(t *testing.T) {
 	}{
 		{nasServeCheckClientVersion, nasServeCheckClientVersion, true},
 		{nasStallTraceClientVersion, nasStallTraceClientVersion, true},
+		{nasDirtyIndexClientVersion, nasDirtyIndexClientVersion, true},
+		{nasDirtyIndexClientVersion, nasStallTraceClientVersion, false},
 		{nasStallTraceClientVersion, nasServeCheckClientVersion, false},
 		{nasServeCheckClientVersion, nasStallTraceClientVersion, false},
 		{nasStallTraceClientVersion, nasReceiptRecoveryClientVersion, false},
