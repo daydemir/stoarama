@@ -427,7 +427,7 @@ func TestCleanupRecoveryEvidenceMatrixKeepsPriorVersions(t *testing.T) {
 	prior := []string{
 		nasFastCopyClientVersion, nasTunableCopyClientVersion, nasTunableDayClientVersion,
 		nasCleanupDayModesClientVersion, nasCleanupDayKEClientVersion,
-		nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion, nasDayAccountedClientVersion, nasServeCheckClientVersion, nasStallTraceClientVersion,
+		nasOutputRestoreClientVersion, nasDayInventoryClientVersion, nasLiveWindowDayClientVersion, nasSwapDayClientVersion, nasFloor1TBClientVersion, nasServedCopyClientVersion, nasDeliveryServeClientVersion, nasRangeResumeClientVersion, nasReceiptRecoveryClientVersion, nasDayAccountedClientVersion, nasServeCheckClientVersion, nasStallTraceClientVersion, nasDirtyIndexClientVersion,
 	}
 	for _, version := range prior {
 		if !nasCleanupRecoveryNameSizeLine(version) {
