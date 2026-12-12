@@ -1,4 +1,5 @@
 import pathlib
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -54,53 +55,100 @@ class DirtyIndexTests(unittest.TestCase):
                 ".file.mp4.r2-copy-7-recovery-9-",
             )
 
-    def test_sync_dirty_queries_use_partial_dirty_indexes(self):
+    def test_sync_dirty_queries_use_partial_dirty_indexes_after_legacy_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
-            inv = self._inventory(pathlib.Path(tmp))
+            root = pathlib.Path(tmp)
+            inv = self._inventory(root)
+            # Simulate a pre-upgrade DB that still has the legacy competing indexes
+            # and thousands of stale dirty rows before sparse live/current rows.
+            inv.db.execute("CREATE INDEX IF NOT EXISTS files_dirty_clip ON files(dirty, clip_id)")
+            inv.db.execute("CREATE INDEX IF NOT EXISTS unmatched_dirty_path ON unmatched_files(dirty, relative_path)")
+            inv.db.executemany(
+                """INSERT INTO files(
+                       clip_id, recording_id, relative_path, size_bytes, sha256,
+                       state, seen_generation, client_updated_at, dirty)
+                   VALUES (?, 1, ?, 100, ?, 'present', ?, '2026-12-12T00:00:00Z', 1)""",
+                [
+                    (i, f"stream-1/2026-12-01/{i}.mp4", "a" * 64,
+                     "scan-old" if i < 9950 else ("live" if i < 9975 else "scan-cur"))
+                    for i in range(1, 10001)
+                ],
+            )
+            inv.db.executemany(
+                """INSERT INTO unmatched_files(
+                       relative_path, size_bytes, sha256, state,
+                       seen_generation, client_updated_at, dirty)
+                   VALUES (?, 100, ?, 'present', ?, '2026-12-12T00:00:00Z', 1)""",
+                [
+                    (f"stream-1/2026-12-01/u{i:05d}.mp4", "b" * 64,
+                     "scan-old" if i < 9950 else ("live" if i < 9975 else "scan-cur"))
+                    for i in range(1, 10001)
+                ],
+            )
+            inv.db.commit()
+            inv.db.close()
+
+            # Re-open to trigger upgrade path.
+            inv = self._inventory(root)
             try:
-                # Seed clean and dirty rows across multiple generations so
-                # SQLite chooses indexes using real table stats.
-                inv.db.executemany(
-                    """INSERT INTO files(
-                           clip_id, recording_id, relative_path, size_bytes, sha256,
-                           state, seen_generation, client_updated_at, dirty)
-                       VALUES (?, 1, ?, 100, ?, 'present', ?, '2026-12-12T00:00:00Z', ?)""",
-                    [
-                        (i, f"stream-1/2026-12-01/{i}.mp4", "a" * 64,
-                         "scan-old" if i < 900 else "scan-cur", 1 if i >= 950 else 0)
-                        for i in range(1, 1001)
-                    ],
-                )
-                inv.db.executemany(
-                    """INSERT INTO unmatched_files(
-                           relative_path, size_bytes, sha256, state,
-                           seen_generation, client_updated_at, dirty)
-                       VALUES (?, 100, ?, 'present', ?, '2026-12-12T00:00:00Z', ?)""",
-                    [
-                        (f"stream-1/2026-12-01/u{i}.mp4", "b" * 64,
-                         "scan-old" if i < 90 else "scan-cur", 1 if i >= 95 else 0)
-                        for i in range(1, 101)
-                    ],
-                )
-                inv.db.commit()
+                indexes = {
+                    row[0]
+                    for row in inv.db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    ).fetchall()
+                }
+                self.assertNotIn("files_dirty_clip", indexes)
+                self.assertNotIn("unmatched_dirty_path", indexes)
+                self.assertIn("files_dirty_gen_clip", indexes)
+                self.assertIn("unmatched_dirty_gen_path", indexes)
 
-                plan_max_clip = self._plan_text(
-                    inv.db,
-                    "SELECT max(clip_id) FROM files WHERE dirty=1 AND seen_generation=?",
-                    ("scan-cur",),
-                )
-                self.assertIn("files_dirty_gen_clip", plan_max_clip)
+                full_files_select = """SELECT clip_id,recording_id,relative_path,size_bytes,sha256,state,
+                          verified_at,file_mtime_ns,client_updated_at,file_ctime_ns,file_inode,file_device,
+                          sidecar_relative_path,sidecar_size_bytes,sidecar_sha256,seen_generation
+                   FROM files WHERE dirty=1 AND {scope} AND clip_id>? AND clip_id<=?
+                     AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*'
+                     AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*'
+                   ORDER BY clip_id LIMIT ?"""
 
-                plan_rows_scan = self._plan_text(
-                    inv.db,
-                    """SELECT clip_id FROM files
-                       WHERE dirty=1 AND seen_generation=? AND clip_id>? AND clip_id<=?
-                         AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*'
-                         AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*'
-                       ORDER BY clip_id LIMIT ?""",
-                    ("scan-cur", 0, 1000, 500),
-                )
-                self.assertIn("files_dirty_gen_clip", plan_rows_scan)
+                full_unmatched_select = """SELECT relative_path,size_bytes,sha256,state,file_mtime_ns,client_updated_at,
+                          file_ctime_ns,file_inode,file_device,seen_generation
+                   FROM unmatched_files
+                   WHERE dirty=1 AND {scope} AND relative_path>? AND relative_path<=?
+                     AND relative_path<>'joined' AND relative_path NOT GLOB 'joined/*'
+                     AND relative_path<>'#recycle' AND relative_path NOT GLOB '#recycle/*'
+                   ORDER BY relative_path LIMIT ?"""
+
+                for scope, gen in (
+                    ("seen_generation=?", "scan-cur"),
+                    ("seen_generation IN (?, '')", "live"),
+                ):
+                    plan_max_clip = self._plan_text(
+                        inv.db,
+                        f"SELECT max(clip_id) FROM files WHERE dirty=1 AND {scope}",
+                        (gen,),
+                    )
+                    self.assertIn("files_dirty_gen_clip", plan_max_clip)
+
+                    plan_rows = self._plan_text(
+                        inv.db,
+                        full_files_select.format(scope=scope),
+                        (gen, -1, 10000, 500),
+                    )
+                    self.assertIn("files_dirty_gen_clip", plan_rows)
+
+                    plan_max_unmatched = self._plan_text(
+                        inv.db,
+                        f"SELECT max(relative_path) FROM unmatched_files WHERE dirty=1 AND {scope}",
+                        (gen,),
+                    )
+                    self.assertIn("unmatched_dirty_gen_path", plan_max_unmatched)
+
+                    plan_unmatched = self._plan_text(
+                        inv.db,
+                        full_unmatched_select.format(scope=scope),
+                        (gen, "", "stream-1/2026-12-01/u10000.mp4", 500),
+                    )
+                    self.assertIn("unmatched_dirty_gen_path", plan_unmatched)
 
                 plan_excl_files = self._plan_text(
                     inv.db,
@@ -109,13 +157,6 @@ class DirtyIndexTests(unittest.TestCase):
                            OR relative_path='#recycle' OR relative_path GLOB '#recycle/*')""",
                 )
                 self.assertIn("files_dirty_excluded", plan_excl_files)
-
-                plan_max_unmatched = self._plan_text(
-                    inv.db,
-                    "SELECT max(relative_path) FROM unmatched_files WHERE dirty=1 AND seen_generation=?",
-                    ("scan-cur",),
-                )
-                self.assertIn("unmatched_dirty_gen_path", plan_max_unmatched)
 
                 plan_excl_unmatched = self._plan_text(
                     inv.db,

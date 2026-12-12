@@ -1802,7 +1802,7 @@ class Inventory:
                     client_updated_at TEXT NOT NULL,
                     dirty INTEGER NOT NULL DEFAULT 1
                 );
-                CREATE INDEX IF NOT EXISTS files_dirty_clip ON files(dirty, clip_id);
+                DROP INDEX IF EXISTS files_dirty_clip;
                 CREATE INDEX IF NOT EXISTS files_dirty_gen_clip ON files(dirty, seen_generation, clip_id) WHERE dirty=1;
                 CREATE INDEX IF NOT EXISTS files_dirty_excluded ON files(dirty, relative_path)
                     WHERE dirty=1 AND (relative_path='joined' OR relative_path GLOB 'joined/*'
@@ -1837,7 +1837,7 @@ class Inventory:
                     client_updated_at TEXT NOT NULL,
                     dirty INTEGER NOT NULL DEFAULT 1
                 );
-                CREATE INDEX IF NOT EXISTS unmatched_dirty_path ON unmatched_files(dirty,relative_path);
+                DROP INDEX IF EXISTS unmatched_dirty_path;
                 CREATE INDEX IF NOT EXISTS unmatched_dirty_gen_path ON unmatched_files(dirty, seen_generation, relative_path) WHERE dirty=1;
                 CREATE INDEX IF NOT EXISTS unmatched_dirty_excluded ON unmatched_files(dirty, relative_path)
                     WHERE dirty=1 AND (relative_path='joined' OR relative_path GLOB 'joined/*'
