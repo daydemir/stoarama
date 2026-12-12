@@ -98,13 +98,18 @@ SERVE_CHECK_CLIENT_VERSION = "r2-copy-v8-serve-check"
 # this exact label with identical behavior. Instrumentation only: no authority,
 # no timing, no worker setting.
 STALL_TRACE_CLIENT_VERSION = "r2-copy-v8-stall-trace"
-# The exact pair accepted wherever serve-check's accounting protocol is used.
-# Each set below names both labels literally: no label inherits another's
+# The dirty-index release is the stall-trace release with partial SQLite
+# indexes covering Inventory.sync_dirty queries (WHERE dirty=1) so inventory
+# sweeps no longer hold Inventory.lock for minutes scanning clean rows.
+# Wire protocol, authority, timing and worker settings are identical.
+DIRTY_INDEX_CLIENT_VERSION = "r2-copy-v8-dirty-index"
+# The exact labels accepted wherever serve-check's accounting protocol is used.
+# Each set below names every label literally: no label inherits another's
 # behaviour by a shared set, and a future release adds its own name.
-SERVE_CHECK_ACCOUNTED_VERSIONS = frozenset((SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION))
-DAY_ACCOUNTED_VERSIONS = frozenset((DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION))
+SERVE_CHECK_ACCOUNTED_VERSIONS = frozenset((SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION, DIRTY_INDEX_CLIENT_VERSION))
+DAY_ACCOUNTED_VERSIONS = frozenset((DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION, DIRTY_INDEX_CLIENT_VERSION))
 DAY_RECEIPT_RECOVERY_VERSIONS = DAY_ACCOUNTED_VERSIONS | {RECEIPT_RECOVERY_CLIENT_VERSION}
-NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION))
+NAS_SERVED_COPY_VERSIONS = frozenset((SERVED_COPY_CLIENT_VERSION, DELIVERY_SERVE_CLIENT_VERSION, RANGE_RESUME_CLIENT_VERSION, RECEIPT_RECOVERY_CLIENT_VERSION, DAY_ACCOUNTED_CLIENT_VERSION, SERVE_CHECK_CLIENT_VERSION, STALL_TRACE_CLIENT_VERSION, DIRTY_INDEX_CLIENT_VERSION))
 NAS_SWAP_DAY_VERSIONS = frozenset((SWAP_DAY_CLIENT_VERSION, FLOOR_1TB_CLIENT_VERSION)) | NAS_SERVED_COPY_VERSIONS
 # These releases verify a day permit against its own live keep window.
 NAS_LIVE_WINDOW_DAY_VERSIONS = NAS_SWAP_DAY_VERSIONS | {LIVE_WINDOW_DAY_CLIENT_VERSION}
@@ -1798,6 +1803,10 @@ class Inventory:
                     dirty INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS files_dirty_clip ON files(dirty, clip_id);
+                CREATE INDEX IF NOT EXISTS files_dirty_gen_clip ON files(dirty, seen_generation, clip_id) WHERE dirty=1;
+                CREATE INDEX IF NOT EXISTS files_dirty_excluded ON files(dirty, relative_path)
+                    WHERE dirty=1 AND (relative_path='joined' OR relative_path GLOB 'joined/*'
+                                       OR relative_path='#recycle' OR relative_path GLOB '#recycle/*');
                 CREATE INDEX IF NOT EXISTS files_generation ON files(seen_generation);
                 CREATE INDEX IF NOT EXISTS files_live_updates ON files(client_updated_at,relative_path)
                     WHERE seen_generation='live' AND state='present';
@@ -1829,6 +1838,10 @@ class Inventory:
                     dirty INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS unmatched_dirty_path ON unmatched_files(dirty,relative_path);
+                CREATE INDEX IF NOT EXISTS unmatched_dirty_gen_path ON unmatched_files(dirty, seen_generation, relative_path) WHERE dirty=1;
+                CREATE INDEX IF NOT EXISTS unmatched_dirty_excluded ON unmatched_files(dirty, relative_path)
+                    WHERE dirty=1 AND (relative_path='joined' OR relative_path GLOB 'joined/*'
+                                       OR relative_path='#recycle' OR relative_path GLOB '#recycle/*');
                 """
             )
             added_columns = {
