@@ -182,4 +182,51 @@ func TestNASCleanupDayKEV3CustodyStitchedAndRaw(t *testing.T) {
 		rawKey2, int64(len(rawBody2))+1, etag2, cid2); err == nil {
 		t.Fatalf("expected trigger to reject tampered v3_raw expected_size")
 	}
+
+	// Incomplete multi-output cover: clip 704 has outputs 904 (in V3 custody) and 905 (NOT in V3 custody).
+	rawKey4 := "managed/acct-47/" + fx.dir + "/" + dayKESeoul(dayDate(fx.day), "080300")
+	fx.exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,display_path,size_bytes,etag,sha256,clip_start_at,clip_end_at,duration_ms,fire_at)
+ VALUES(704,31,1,'https://r2.example.test','stoarama',$1,$2,1236,repeat('1',32),repeat('1',64),$3,$4,60000,$3)`,
+		rawKey4, fx.dir+"/"+dayKESeoul(dayDate(fx.day), "080300"),
+		"2026-10-10T08:03:00+09:00", "2026-10-10T08:04:00+09:00")
+	fx.exec(`INSERT INTO nas_inventory_files(connection_id,recording_id,clip_id,relative_path,size_bytes,sha256,state,verified_at,client_updated_at)
+ VALUES(13,31,704,$1,1236,repeat('1',64),'present',now(),now())`,
+		fx.dir+"/"+dayKESeoul(dayDate(fx.day), "080300"))
+	b4 := []byte("multi-out-present-on-v3")
+	s4 := md5.Sum(b4)
+	e4 := hex.EncodeToString(s4[:])
+	sha4 := strings.Repeat("4", 64)
+	k4 := "joined/nightly-collation-v2/objects/" + sha4 + ".mp4"
+	b5 := []byte("multi-out-missing-from-v3")
+	s5 := md5.Sum(b5)
+	e5 := hex.EncodeToString(s5[:])
+	sha5 := strings.Repeat("5", 64)
+	k5 := "joined/nightly-collation-v2/objects/" + sha5 + ".mp4"
+	seedCollationOutput(t, fx.exec, 804, 904, 3, k4, int64(len(b4)), sha4, 704)
+	seedCollationOutput(t, fx.exec, 805, 905, 4, k5, int64(len(b5)), sha5, 704)
+	fx.exec(`INSERT INTO nas_cleanup_ke_survivor_loads(id,survivors_sha256,outputs,clips,covers) VALUES(2,repeat('2',64),2,2,3)`)
+	// Insert survivor load BEFORE k4 leaves R2 (real-world order), including clip 702 linked to output 904 (not in 904's source_clip_ids!).
+	fx.exec(`INSERT INTO nas_cleanup_ke_survivors(load_id,output_id,object_key,size_bytes,sha256,etag,clip_id,source)
+ VALUES(2,904,$1,$2,$3,$4,704,'ke-cover'),(2,905,$5,$6,$7,$8,704,'ke-cover'),(2,904,$1,$2,$3,$4,702,'ke-cover')`,
+		k4, int64(len(b4)), sha4, e4, k5, int64(len(b5)), sha5, e5)
+	seedKEV3Custody(t, fx.exec, k4, int64(len(b4)), e4, true)
+	var cid4 int64
+	if err := fx.pool.QueryRow(ctx, `SELECT id FROM ke_v3_custody WHERE object_key=$1`, k4).Scan(&cid4); err != nil {
+		t.Fatalf("missing custody for k4: %v", err)
+	}
+
+	held, unanswered, err = cleanupDayKEHeld(ctx, fx.pool, nil, []int64{704}, cleanupDayKEProof{Phase: "admission", LocalDate: fx.day})
+	if err != nil {
+		t.Fatalf("unexpected err on incomplete multi-output: %v", err)
+	}
+	if unanswered || len(held) != 1 || held[0] != 704 {
+		t.Fatalf("expected incomplete multi-output clip 704 held, got held=%v unanswered=%v", held, unanswered)
+	}
+
+	// SQL trigger must reject v3_stitched receipt when clip 702 is absent from output 904's source_clip_ids.
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_ke_receipts(phase,output_id,object_key,clip_id,expected_size,expected_etag,head_status,head_size,head_etag,verdict,evidence_kind,custody_id)
+ VALUES('admission',904,$1,702,$2,$3,0,0,'','present','v3_stitched',$4)`,
+		k4, int64(len(b4)), e4, cid4); err == nil {
+		t.Fatalf("expected trigger to reject v3_stitched receipt for clip absent from source_clip_ids")
+	}
 }

@@ -113,8 +113,7 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	// Keep 0319's same-statement batched scope validation for stitched
 	// covers. A scoped hold may never fall back to a raw reservation.
 	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,s.custody_id,NULL::bigint
- FROM nas_cleanup_ke_v3_stitched_covers($1::bigint[]) s
- WHERE (NOT $2 OR s.etag <> '')
+ FROM nas_cleanup_ke_v3_stitched_covers($1::bigint[],$2) s
  UNION ALL
  SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,NULL::bigint,NULL::bigint
  FROM nas_cleanup_ke_survivor_covers($1::bigint[]) s

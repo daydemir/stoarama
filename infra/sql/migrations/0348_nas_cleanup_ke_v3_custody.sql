@@ -108,6 +108,7 @@ BEGIN
    WHERE s.load_id = (SELECT max(id) FROM nas_cleanup_ke_survivor_loads)
      AND s.output_id = NEW.output_id
      AND s.clip_id = NEW.clip_id
+     AND s.clip_id = ANY(o.source_clip_ids)
      AND s.object_key = NEW.object_key
      AND s.size_bytes = NEW.expected_size
      AND s.etag = NEW.expected_etag
@@ -127,36 +128,51 @@ CREATE TRIGGER nas_cleanup_ke_v3_receipt_guard
  FOR EACH ROW EXECUTE FUNCTION guard_nas_ke_v3_receipt();
 ALTER TABLE nas_cleanup_ke_receipts ENABLE ALWAYS TRIGGER nas_cleanup_ke_v3_receipt_guard;
 
--- Stitched survivors whose object is already verified in Durham V3 custody
--- (including covers that already left R2 via ke_v3_cover_transfers, which
--- nas_cleanup_ke_survivor_covers intentionally excludes from the live-R2 lane).
-CREATE OR REPLACE FUNCTION nas_cleanup_ke_v3_stitched_covers(clips bigint[])
+-- Stitched survivors whose EVERY output for a clip in the latest survivor load
+-- is verified in Durham V3 custody with unique collated output lineage (including
+-- covers that already left R2 via ke_v3_cover_transfers). If any output of a
+-- clip fails V3 custody, lineage, or (for swaps) exact-ETag checks, zero rows
+-- are returned for that clip so incomplete coverage can never pass.
+CREATE OR REPLACE FUNCTION nas_cleanup_ke_v3_stitched_covers(clips bigint[], stitched_only boolean DEFAULT false)
  RETURNS TABLE(clip_id bigint, output_id bigint, object_key text, size_bytes bigint, etag text, sha256 text, custody_id bigint)
  LANGUAGE sql
  STABLE
 AS $$
- WITH valid AS MATERIALIZED (SELECT * FROM nas_cleanup_ke_source_scope_valid(clips))
- SELECT s.clip_id, s.output_id, s.object_key, s.size_bytes, s.etag, s.sha256, vc.id
- FROM nas_cleanup_ke_survivors s
- JOIN ke_v3_custody vc
-   ON vc.object_key = s.object_key
-  AND vc.size_bytes = s.size_bytes
-  AND (s.etag = '' OR vc.etag = s.etag)
- JOIN recording_collation_outputs o
-   ON o.id = s.output_id
-  AND o.object_key = s.object_key
-  AND o.size_bytes = s.size_bytes
-  AND lower(o.sha256) = s.sha256
- LEFT JOIN nas_cleanup_ke_source_scope n ON n.clip_id = s.clip_id
- LEFT JOIN valid v ON v.clip_id = s.clip_id
- WHERE s.load_id = (SELECT max(id) FROM nas_cleanup_ke_survivor_loads)
-   AND s.clip_id = ANY(clips)
-   AND (n.clip_id IS NULL OR v.clip_id IS NOT NULL)
-   AND NOT EXISTS (
-    SELECT 1 FROM recording_collation_outputs x
-    WHERE x.object_key = s.object_key AND x.id <> s.output_id
-   )
- ORDER BY s.clip_id, s.object_key
+ WITH latest AS (SELECT max(id) AS id FROM nas_cleanup_ke_survivor_loads),
+ valid AS MATERIALIZED (SELECT * FROM nas_cleanup_ke_source_scope_valid(clips)),
+ all_rows AS MATERIALIZED (
+  SELECT s.clip_id, s.output_id, s.object_key, s.size_bytes, s.etag, s.sha256, vc.id AS custody_id,
+   (vc.id IS NOT NULL
+    AND o.id IS NOT NULL
+    AND s.clip_id = ANY(o.source_clip_ids)
+    AND (NOT stitched_only OR s.etag <> '')
+    AND NOT EXISTS (
+     SELECT 1 FROM recording_collation_outputs x
+     WHERE x.object_key = s.object_key AND x.id <> s.output_id
+    )) AS ok
+  FROM nas_cleanup_ke_survivors s
+  LEFT JOIN ke_v3_custody vc
+    ON vc.object_key = s.object_key
+   AND vc.size_bytes = s.size_bytes
+   AND (s.etag = '' OR vc.etag = s.etag)
+  LEFT JOIN recording_collation_outputs o
+    ON o.id = s.output_id
+   AND o.object_key = s.object_key
+   AND o.size_bytes = s.size_bytes
+   AND lower(o.sha256) = s.sha256
+  LEFT JOIN nas_cleanup_ke_source_scope n ON n.clip_id = s.clip_id
+  LEFT JOIN valid v ON v.clip_id = s.clip_id
+  WHERE s.load_id = (SELECT id FROM latest)
+    AND s.clip_id = ANY(clips)
+    AND (n.clip_id IS NULL OR v.clip_id IS NOT NULL)
+ ),
+ incomplete AS (
+  SELECT DISTINCT clip_id FROM all_rows WHERE NOT ok
+ )
+ SELECT r.clip_id, r.output_id, r.object_key, r.size_bytes, r.etag, r.sha256, r.custody_id
+ FROM all_rows r
+ WHERE r.ok AND r.clip_id NOT IN (SELECT clip_id FROM incomplete)
+ ORDER BY r.clip_id, r.object_key
 $$;
 
 -- Exclude V3-custody NAS receipts from R2 retirement ke_receipt refusals:
