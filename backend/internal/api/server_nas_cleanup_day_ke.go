@@ -68,12 +68,15 @@ type cleanupDayKEProof struct {
 }
 
 // cleanupDayKEOutput is one typed survivor: a stitched output of the latest
-// completed load, or an exact permanently reserved raw. Raw never pretends to
-// be a stitched output ID.
+// completed load, an exact permanently reserved raw, or (for ordinary
+// outside-window units) the clip's own raw object verified in Durham V3
+// custody. Raw never pretends to be a stitched output ID.
 type cleanupDayKEOutput struct {
 	OutputID               int64
 	RawReservationID       *int64
 	RawNameSize            bool
+	V3StitchedCustodyID    *int64
+	V3RawCustodyID         *int64
 	Key                    string
 	SizeBytes              int64
 	ETag                   string
@@ -81,14 +84,15 @@ type cleanupDayKEOutput struct {
 	Bucket, EndpointSHA256 string
 }
 
-func (o cleanupDayKEOutput) raw() bool { return o.RawReservationID != nil }
+func (o cleanupDayKEOutput) raw() bool { return o.RawReservationID != nil || o.V3RawCustodyID != nil }
 
-// cleanupDayKEVerdict is the outcome of one covering output's live R2 check,
-// exactly as it is receipted. An uncovered verdict names no output: the clip
-// has no survivor row at all.
+// cleanupDayKEVerdict is the outcome of one covering output's survivor check
+// (Durham V3 custody or live R2 HEAD), exactly as it is receipted. An
+// uncovered verdict names no output: the clip has no survivor row at all.
 type cleanupDayKEVerdict struct {
 	Clip       int64
 	Output     cleanupDayKEOutput
+	CustodyID  *int64
 	Verdict    string
 	HeadStatus int
 	HeadSize   int64
@@ -108,13 +112,22 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	}
 	// Keep 0319's same-statement batched scope validation for stitched
 	// covers. A scoped hold may never fall back to a raw reservation.
-	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false
+	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,s.custody_id,NULL::bigint
+ FROM nas_cleanup_ke_v3_stitched_covers($1::bigint[],$2) s
+ UNION ALL
+ SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,NULL::bigint,NULL::bigint
  FROM nas_cleanup_ke_survivor_covers($1::bigint[]) s
  UNION ALL
- SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256,r.nas_ke_name_size
+ SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256,r.nas_ke_name_size,NULL::bigint,NULL::bigint
  FROM unnest($1::bigint[]) c(clip) CROSS JOIN LATERAL nas_cleanup_ke_raw_cover(c.clip) s
  JOIN storage_survivor_reservations r ON r.id=s.reservation_id
  WHERE NOT $2 AND ($3='' OR s.local_date::text=$3)
+ UNION ALL
+ SELECT c.id,0::bigint,c.object_key,c.size_bytes,v.etag,c.sha256,NULL::bigint,''::text,''::text,false,NULL::bigint,v.id
+ FROM recording_clips c
+ JOIN ke_v3_custody v ON v.object_key=c.object_key AND v.size_bytes=c.size_bytes AND v.etag=lower(btrim(trim(both '"' from c.etag)))
+ WHERE NOT $2 AND c.id=ANY($1::bigint[])
+   AND NOT EXISTS (SELECT 1 FROM nas_cleanup_ke_source_scope sc WHERE sc.clip_id=c.id)
  ORDER BY 1,3`, clips, proof.StitchedOnly, proof.LocalDate)
 	if err != nil {
 		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
@@ -124,7 +137,7 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	for rows.Next() {
 		var clip int64
 		var o cleanupDayKEOutput
-		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256, &o.RawNameSize); err != nil {
+		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256, &o.RawNameSize, &o.V3StitchedCustodyID, &o.V3RawCustodyID); err != nil {
 			return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 		}
 		out[clip] = append(out[clip], o)
@@ -132,20 +145,108 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 	}
+	// Deduplicate stitched outputs that appear in both V3 custody and live-R2
+	// survivor_covers (preferring V3 custody), and drop fallback V3 raw rows
+	// whenever a clip already has a stitched or raw-reservation cover.
+	for clip, list := range out {
+		v3StitchedOutputs := map[int64]bool{}
+		hasNonV3Raw := false
+		for _, o := range list {
+			if o.V3StitchedCustodyID != nil {
+				v3StitchedOutputs[o.OutputID] = true
+			}
+			if o.V3RawCustodyID == nil {
+				hasNonV3Raw = true
+			}
+		}
+		filtered := list[:0]
+		for _, o := range list {
+			if hasNonV3Raw && o.V3RawCustodyID != nil {
+				continue
+			}
+			if o.V3StitchedCustodyID == nil && o.OutputID > 0 && v3StitchedOutputs[o.OutputID] {
+				continue
+			}
+			filtered = append(filtered, o)
+		}
+		out[clip] = filtered
+	}
 	return out, nil
 }
 
-// cleanupDayKEVerdicts is the whole proof: which stitched outputs cover each
-// clip, one bounded HEAD per distinct key, and one verdict per output (or one
-// uncovered verdict per clip no load covers). A failed HEAD is a verdict for
-// its own output, never a failure of the check, so one unreachable key cannot
-// hide the rest. Each HEAD is the delete-authority read: it never follows a
-// redirect, and a 3xx is an error verdict.
+type keV3CustodyRow struct {
+	ID        int64
+	SizeBytes int64
+	ETag      string
+}
+
+func cleanupDayKEV3Custody(ctx context.Context, q cleanupDayQuerier, keys []string) (map[string]keV3CustodyRow, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	rows, err := q.Query(ctx, `SELECT id, object_key, size_bytes, etag FROM ke_v3_custody WHERE object_key = ANY($1::text[])`, keys)
+	if err != nil {
+		return nil, fmt.Errorf("Keep Everything V3 custody check unavailable: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]keV3CustodyRow, len(keys))
+	for rows.Next() {
+		var key string
+		var row keV3CustodyRow
+		if err := rows.Scan(&row.ID, &key, &row.SizeBytes, &row.ETag); err != nil {
+			return nil, fmt.Errorf("Keep Everything V3 custody check unavailable: %w", err)
+		}
+		out[key] = row
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("Keep Everything V3 custody check unavailable: %w", err)
+	}
+	return out, nil
+}
+
+func cleanupDayKEV3Matches(o cleanupDayKEOutput, c keV3CustodyRow, stitchedOnly bool) bool {
+	if c.SizeBytes != o.SizeBytes {
+		return false
+	}
+	if o.raw() {
+		return !stitchedOnly && o.ETag != "" && c.ETag == o.ETag
+	}
+	if o.V3StitchedCustodyID == nil {
+		return false
+	}
+	if stitchedOnly {
+		return o.ETag != "" && c.ETag == o.ETag
+	}
+	return o.ETag == "" || c.ETag == o.ETag
+}
+
+// cleanupDayKEVerdicts is the whole proof: which stitched outputs (or V3 raw
+// custody) cover each clip, Durham V3 custody verification first, then one
+// bounded live R2 HEAD per remaining distinct key, and one verdict per output
+// (or one uncovered verdict per clip no load covers). A failed HEAD is a
+// verdict for its own output, never a failure of the check, so one unreachable
+// key cannot hide the rest. Each HEAD is the delete-authority read: it never
+// follows a redirect, and a 3xx is an error verdict.
 func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Client, clips []int64, proof cleanupDayKEProof) ([]cleanupDayKEVerdict, error) {
 	sources, err := cleanupDayKESources(ctx, q, clips, proof)
 	if err != nil {
 		return nil, err
 	}
+	allKeySet := map[string]bool{}
+	for _, outputs := range sources {
+		for _, o := range outputs {
+			allKeySet[o.Key] = true
+		}
+	}
+	allKeys := make([]string, 0, len(allKeySet))
+	for k := range allKeySet {
+		allKeys = append(allKeys, k)
+	}
+	v3Custody, err := cleanupDayKEV3Custody(ctx, q, allKeys)
+	if err != nil {
+		return nil, err
+	}
+
 	type head struct {
 		status int
 		size   int64
@@ -155,7 +256,10 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 	keys := map[string]bool{}
 	for _, outputs := range sources {
 		for _, o := range outputs {
-			if !o.raw() || store != nil && o.Bucket == store.Bucket() && o.EndpointSHA256 == store.EndpointSHA256() {
+			if c, ok := v3Custody[o.Key]; ok && cleanupDayKEV3Matches(o, c, proof.StitchedOnly) {
+				continue
+			}
+			if !o.raw() || (o.RawReservationID != nil && store != nil && o.Bucket == store.Bucket() && o.EndpointSHA256 == store.EndpointSHA256()) {
 				keys[o.Key] = true
 			}
 		}
@@ -192,10 +296,17 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 		}
 		for _, o := range outputs {
 			v := cleanupDayKEVerdict{Clip: clip, Output: o}
+			if c, ok := v3Custody[o.Key]; ok && cleanupDayKEV3Matches(o, c, proof.StitchedOnly) {
+				cid := c.ID
+				v.CustodyID = &cid
+				v.Verdict = cleanupDayKEPresent
+				verdicts = append(verdicts, v)
+				continue
+			}
 			// No store, an unanswered key (its HEAD timed out) or a transport
 			// failure is an error: the clip stays held.
 			h, ok := heads[o.Key]
-			if !ok || o.raw() && (store == nil || o.Bucket != store.Bucket() || o.EndpointSHA256 != store.EndpointSHA256()) {
+			if !ok || o.raw() && (o.RawReservationID == nil || store == nil || o.Bucket != store.Bucket() || o.EndpointSHA256 != store.EndpointSHA256()) {
 				v.Verdict = cleanupDayKEError
 				verdicts = append(verdicts, v)
 				continue
@@ -259,6 +370,7 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 	}
 	outputs := make([]int64, len(verdicts))
 	rawReservations := make([]*int64, len(verdicts))
+	custodyIDs := make([]*int64, len(verdicts))
 	kinds := make([]string, len(verdicts))
 	keys := make([]string, len(verdicts))
 	clips := make([]int64, len(verdicts))
@@ -271,12 +383,21 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 	outcomes := make([]string, len(verdicts))
 	for i, v := range verdicts {
 		outputs[i], keys[i], clips[i] = v.Output.OutputID, v.Output.Key, v.Clip
-		rawReservations[i], kinds[i] = v.Output.RawReservationID, "stitched"
-		if v.Output.raw() {
-			if v.Output.RawNameSize {
-				kinds[i] = "raw_name_size"
+		if v.CustodyID != nil {
+			custodyIDs[i] = v.CustodyID
+			if v.Output.raw() {
+				kinds[i] = "v3_raw"
 			} else {
-				kinds[i] = "raw"
+				kinds[i] = "v3_stitched"
+			}
+		} else {
+			rawReservations[i], kinds[i] = v.Output.RawReservationID, "stitched"
+			if v.Output.RawReservationID != nil {
+				if v.Output.RawNameSize {
+					kinds[i] = "raw_name_size"
+				} else {
+					kinds[i] = "raw"
+				}
 			}
 		}
 		sizes[i], etags[i] = v.Output.SizeBytes, v.Output.ETag
@@ -284,9 +405,9 @@ func cleanupDayKEReceipts(ctx context.Context, q cleanupDayQuerier, verdicts []c
 		phases[i], outcomes[i] = proof.Phase, v.Verdict
 	}
 	if _, err := q.Exec(ctx, `INSERT INTO nas_cleanup_ke_receipts(phase,plan_id,unit_id,output_id,object_key,clip_id,
- expected_size,expected_etag,head_status,head_size,head_etag,verdict,evidence_kind,raw_reservation_id,raw_permit_attempt)
- SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v,kind,raw,CASE WHEN kind IN ('raw','raw_name_size') AND p='permit' THEN $15::integer END FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[],$13::text[],$14::bigint[])
-  x(p,o,k,c,s,e,st,hs,he,v,kind,raw)`, planID, unitID, phases, outputs, keys, clips, sizes, etags, statuses, headSizes, headETags, outcomes, kinds, rawReservations, proof.Attempt); err != nil {
+ expected_size,expected_etag,head_status,head_size,head_etag,verdict,evidence_kind,raw_reservation_id,raw_permit_attempt,custody_id)
+ SELECT p,$1,$2,o,k,c,s,e,st,hs,he,v,kind,raw,CASE WHEN kind IN ('raw','raw_name_size') AND p='permit' THEN $15::integer END,cid FROM unnest($3::text[],$4::bigint[],$5::text[],$6::bigint[],$7::bigint[],$8::text[],$9::int[],$10::bigint[],$11::text[],$12::text[],$13::text[],$14::bigint[],$16::bigint[])
+  x(p,o,k,c,s,e,st,hs,he,v,kind,raw,cid)`, planID, unitID, phases, outputs, keys, clips, sizes, etags, statuses, headSizes, headETags, outcomes, kinds, rawReservations, proof.Attempt, custodyIDs); err != nil {
 		return fmt.Errorf("Keep Everything day receipt failed: %w", err)
 	}
 	return nil
