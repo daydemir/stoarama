@@ -75,6 +75,7 @@ type cleanupDayKEOutput struct {
 	OutputID               int64
 	RawReservationID       *int64
 	RawNameSize            bool
+	V3StitchedCustodyID    *int64
 	V3RawCustodyID         *int64
 	Key                    string
 	SizeBytes              int64
@@ -111,15 +112,19 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	}
 	// Keep 0319's same-statement batched scope validation for stitched
 	// covers. A scoped hold may never fall back to a raw reservation.
-	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,NULL::bigint
+	rows, err := q.Query(ctx, `SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,s.custody_id,NULL::bigint
+ FROM nas_cleanup_ke_v3_stitched_covers($1::bigint[]) s
+ WHERE (NOT $2 OR s.etag <> '')
+ UNION ALL
+ SELECT s.clip_id,s.output_id,s.object_key,s.size_bytes,s.etag,s.sha256,NULL::bigint,''::text,''::text,false,NULL::bigint,NULL::bigint
  FROM nas_cleanup_ke_survivor_covers($1::bigint[]) s
  UNION ALL
- SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256,r.nas_ke_name_size,NULL::bigint
+ SELECT c.clip,0::bigint,s.object_key,s.size_bytes,s.etag,s.sha256,s.reservation_id,s.bucket,s.endpoint_sha256,r.nas_ke_name_size,NULL::bigint,NULL::bigint
  FROM unnest($1::bigint[]) c(clip) CROSS JOIN LATERAL nas_cleanup_ke_raw_cover(c.clip) s
  JOIN storage_survivor_reservations r ON r.id=s.reservation_id
  WHERE NOT $2 AND ($3='' OR s.local_date::text=$3)
  UNION ALL
- SELECT c.id,0::bigint,c.object_key,c.size_bytes,v.etag,c.sha256,NULL::bigint,''::text,''::text,false,v.id
+ SELECT c.id,0::bigint,c.object_key,c.size_bytes,v.etag,c.sha256,NULL::bigint,''::text,''::text,false,NULL::bigint,v.id
  FROM recording_clips c
  JOIN ke_v3_custody v ON v.object_key=c.object_key AND v.size_bytes=c.size_bytes AND v.etag=lower(btrim(trim(both '"' from c.etag)))
  WHERE NOT $2 AND c.id=ANY($1::bigint[])
@@ -133,7 +138,7 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	for rows.Next() {
 		var clip int64
 		var o cleanupDayKEOutput
-		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256, &o.RawNameSize, &o.V3RawCustodyID); err != nil {
+		if err := rows.Scan(&clip, &o.OutputID, &o.Key, &o.SizeBytes, &o.ETag, &o.SHA256, &o.RawReservationID, &o.Bucket, &o.EndpointSHA256, &o.RawNameSize, &o.V3StitchedCustodyID, &o.V3RawCustodyID); err != nil {
 			return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 		}
 		out[clip] = append(out[clip], o)
@@ -141,26 +146,31 @@ func cleanupDayKESources(ctx context.Context, q cleanupDayQuerier, clips []int64
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("Keep Everything survivor check unavailable: %w", err)
 	}
-	// If a clip already has a stitched or raw-reservation cover, keep those
-	// authoritative rows and drop the fallback V3 raw row so receipts stay
-	// unambiguous.
+	// Deduplicate stitched outputs that appear in both V3 custody and live-R2
+	// survivor_covers (preferring V3 custody), and drop fallback V3 raw rows
+	// whenever a clip already has a stitched or raw-reservation cover.
 	for clip, list := range out {
+		v3StitchedOutputs := map[int64]bool{}
 		hasNonV3Raw := false
 		for _, o := range list {
+			if o.V3StitchedCustodyID != nil {
+				v3StitchedOutputs[o.OutputID] = true
+			}
 			if o.V3RawCustodyID == nil {
 				hasNonV3Raw = true
-				break
 			}
 		}
-		if hasNonV3Raw {
-			filtered := list[:0]
-			for _, o := range list {
-				if o.V3RawCustodyID == nil {
-					filtered = append(filtered, o)
-				}
+		filtered := list[:0]
+		for _, o := range list {
+			if hasNonV3Raw && o.V3RawCustodyID != nil {
+				continue
 			}
-			out[clip] = filtered
+			if o.V3StitchedCustodyID == nil && o.OutputID > 0 && v3StitchedOutputs[o.OutputID] {
+				continue
+			}
+			filtered = append(filtered, o)
 		}
+		out[clip] = filtered
 	}
 	return out, nil
 }
@@ -195,11 +205,17 @@ func cleanupDayKEV3Custody(ctx context.Context, q cleanupDayQuerier, keys []stri
 	return out, nil
 }
 
-func cleanupDayKEV3Matches(o cleanupDayKEOutput, c keV3CustodyRow) bool {
+func cleanupDayKEV3Matches(o cleanupDayKEOutput, c keV3CustodyRow, stitchedOnly bool) bool {
 	if c.SizeBytes != o.SizeBytes {
 		return false
 	}
 	if o.raw() {
+		return !stitchedOnly && o.ETag != "" && c.ETag == o.ETag
+	}
+	if o.V3StitchedCustodyID == nil {
+		return false
+	}
+	if stitchedOnly {
 		return o.ETag != "" && c.ETag == o.ETag
 	}
 	return o.ETag == "" || c.ETag == o.ETag
@@ -241,7 +257,7 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 	keys := map[string]bool{}
 	for _, outputs := range sources {
 		for _, o := range outputs {
-			if c, ok := v3Custody[o.Key]; ok && cleanupDayKEV3Matches(o, c) {
+			if c, ok := v3Custody[o.Key]; ok && cleanupDayKEV3Matches(o, c, proof.StitchedOnly) {
 				continue
 			}
 			if !o.raw() || (o.RawReservationID != nil && store != nil && o.Bucket == store.Bucket() && o.EndpointSHA256 == store.EndpointSHA256()) {
@@ -281,7 +297,7 @@ func cleanupDayKEVerdicts(ctx context.Context, q cleanupDayQuerier, store *r2.Cl
 		}
 		for _, o := range outputs {
 			v := cleanupDayKEVerdict{Clip: clip, Output: o}
-			if c, ok := v3Custody[o.Key]; ok && cleanupDayKEV3Matches(o, c) {
+			if c, ok := v3Custody[o.Key]; ok && cleanupDayKEV3Matches(o, c, proof.StitchedOnly) {
 				cid := c.ID
 				v.CustodyID = &cid
 				v.Verdict = cleanupDayKEPresent
