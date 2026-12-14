@@ -337,8 +337,8 @@ AS $$
   SELECT sc.generation FROM protected
   JOIN nas_cleanup_gss_source_generation_clips sc ON sc.generation = protected.generation AND sc.clip_id = clip
   UNION
-  SELECT o.generation FROM protected
-  JOIN nas_cleanup_gss_source_outputs o ON o.generation = protected.generation AND o.clip_id = clip
+  SELECT o.generation FROM load l
+  JOIN nas_cleanup_gss_source_outputs o ON o.generation = l.live AND o.clip_id = clip
   UNION
   SELECT '' WHERE EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds h WHERE h.clip_id = clip)
    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id = clip)
