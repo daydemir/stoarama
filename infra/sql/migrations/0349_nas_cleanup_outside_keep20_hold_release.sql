@@ -1,7 +1,7 @@
 -- Append-only operator release of stale pre-cutover GSS/delivery source holds
 -- for NAS clips strictly outside Keep-20 (±1d guard) and strictly outside the
--- authoritative Best-14 ledger, with zero live pinned GSS outputs and zero
--- delivery_keep_holds (direct or via collated output lineage).
+-- authoritative Best-14 ledger, with zero GSS generation attribution, zero live
+-- pinned GSS outputs, and zero direct raw delivery_keep_holds.
 --
 -- Owner authorization (Deniz, 2026-12-14): Keep-Everything has moved to Durham
 -- V3 and non-Best-14 R2 generations (including rollback) have been retired off
@@ -150,16 +150,7 @@ BEGIN
  END IF;
 
  IF nas_cleanup_day_delivery_held(NEW.clip_id) THEN
-  RAISE EXCEPTION 'clip % has an active delivery_keep_holds entry', NEW.clip_id;
- END IF;
-
- IF EXISTS (
-  SELECT 1
-  FROM recording_collation_outputs o
-  JOIN delivery_keep_holds h ON h.object_key = o.object_key
-  WHERE o.source_clip_ids @> ARRAY[NEW.clip_id]
- ) THEN
-  RAISE EXCEPTION 'clip % sources a collated output in delivery_keep_holds', NEW.clip_id;
+  RAISE EXCEPTION 'clip % has an active direct delivery_keep_holds entry', NEW.clip_id;
  END IF;
 
  RETURN NEW;
@@ -198,12 +189,6 @@ AS $$
      WHERE o.clip_id = clip AND o.generation = p.generation
     )
     AND NOT nas_cleanup_day_delivery_held(clip)
-    AND NOT EXISTS (
-     SELECT 1
-     FROM recording_collation_outputs o
-     JOIN delivery_keep_holds h ON h.object_key = o.object_key
-     WHERE o.source_clip_ids @> ARRAY[clip]
-    )
  )
 $$;
 
