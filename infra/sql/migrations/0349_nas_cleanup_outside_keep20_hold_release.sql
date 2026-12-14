@@ -48,6 +48,31 @@ CREATE TRIGGER nas_cleanup_outside_keep20_releases_no_truncate
  FOR EACH STATEMENT EXECUTE FUNCTION nas_cleanup_outside_keep20_releases_immutable();
 ALTER TABLE nas_cleanup_outside_keep20_releases ENABLE ALWAYS TRIGGER nas_cleanup_outside_keep20_releases_no_truncate;
 
+-- Canonical per-source delivery evidence for a clip so a later delivery_keep_holds
+-- row on an output key that previously had only a delivery_keep_output_dependencies
+-- row (or a changed etag/size) is detected as new evidence and invalidates release.
+CREATE OR REPLACE FUNCTION nas_cleanup_outside_keep20_delivery_evidence(clip bigint)
+RETURNS TABLE (evidence text)
+LANGUAGE sql
+STABLE
+AS $$
+ SELECT 'raw:' || h.bucket || ':' || h.object_key || ':' || h.etag || ':' || h.size_bytes::text
+ FROM recording_clips c
+ JOIN delivery_keep_holds h ON h.bucket = c.bucket AND h.object_key = c.object_key
+ WHERE c.id = clip AND coalesce(c.object_key,'') <> ''
+ UNION
+ SELECT 'dkh:' || h.bucket || ':' || h.object_key || ':' || h.etag || ':' || h.size_bytes::text
+ FROM recording_collation_outputs o
+ JOIN delivery_keep_holds h ON h.object_key = o.object_key
+ WHERE o.source_clip_ids @> ARRAY[clip] AND coalesce(o.object_key,'') <> ''
+ UNION
+ SELECT 'dep:' || d.output_id::text || ':' || d.recording_id::text || ':' || o.object_key
+ FROM recording_collation_outputs o
+ JOIN recording_collation_hours h ON h.id = o.collation_hour_id
+ JOIN delivery_keep_output_dependencies d ON d.output_id = o.id AND d.recording_id = h.recording_id
+ WHERE o.source_clip_ids @> ARRAY[clip] AND coalesce(o.object_key,'') <> ''
+$$;
+
 CREATE OR REPLACE FUNCTION guard_nas_cleanup_outside_keep20_release()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -154,11 +179,11 @@ BEGIN
   RAISE EXCEPTION 'clip % has an active direct delivery_keep_holds entry', NEW.clip_id;
  END IF;
 
- -- Snapshot the exact pre-existing delivery source hold object keys for this
- -- clip so any future collated delivery hold immediately invalidates release.
+ -- Snapshot the exact pre-existing delivery source hold evidence for this
+ -- clip so any future delivery_keep_holds or dependency row invalidates release.
  NEW.released_delivery_objects := COALESCE(
-  (SELECT array_agg(d.object_key ORDER BY d.object_key)
-   FROM delivery_nas_source_hold_clip_objects(NEW.clip_id) d),
+  (SELECT array_agg(d.evidence ORDER BY d.evidence)
+   FROM nas_cleanup_outside_keep20_delivery_evidence(NEW.clip_id) d),
   '{}'::text[]
  );
 
@@ -220,8 +245,8 @@ AS $$
     )
     AND NOT nas_cleanup_day_delivery_held(clip)
     AND NOT EXISTS (
-     SELECT 1 FROM delivery_nas_source_hold_clip_objects(clip) d
-     WHERE NOT (d.object_key = ANY(r.released_delivery_objects))
+     SELECT 1 FROM nas_cleanup_outside_keep20_delivery_evidence(clip) d
+     WHERE NOT (d.evidence = ANY(r.released_delivery_objects))
     )
  )
 $$;
@@ -243,6 +268,19 @@ AS $$
    AND NOT delivery_nas_source_hold_released(clip)
    AND NOT nas_cleanup_outside_keep20_released(clip))
   OR nas_cleanup_day_delivery_held(clip) END
+$$;
+
+CREATE OR REPLACE FUNCTION nas_cleanup_day_ke_clips_held(clips bigint[])
+RETURNS TABLE (clip_id bigint)
+LANGUAGE sql
+STABLE
+AS $$
+ WITH valid AS MATERIALIZED (SELECT * FROM nas_cleanup_ke_source_scope_valid(clips))
+ SELECT i.id FROM unnest(clips) i(id) LEFT JOIN valid v ON v.clip_id=i.id
+ WHERE nas_cleanup_day_ke_clip_held_with_scope(
+  i.id,
+  v.clip_id IS NOT NULL OR nas_cleanup_outside_keep20_released(i.id)
+ )
 $$;
 
 CREATE OR REPLACE FUNCTION nas_cleanup_day_gss_live(clip bigint)

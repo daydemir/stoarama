@@ -80,18 +80,19 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 	fx.exec(`INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,live_manifest_sha256,best14_load_id,gss_roster_load_id,reason)
  VALUES(901,$1,$2,$3,$4,'stale pre-cutover hold'),(904,$1,$2,$3,$4,'stale pre-cutover hold'),(906,$1,$2,$3,$4,'stale pre-cutover hold')`, liveGen, manifestSHA, b14LoadID, gssLoadID)
 
-	// After release: clip 901 is unheld in NAS day lane (KE and non-KE) and GSS live returns 0 rows,
+	// After release: clip 901 is unheld in NAS day lane (single-clip, KE batch, and non-KE) and GSS live returns 0 rows,
 	// while shared delivery_nas_held() AND KE swap hold stay TRUE (R2 and swap lanes unaffected).
 	var heldKEAfter, heldNonKEAfter, deliveryHeld, keSwapHeld bool
-	var gssRowsAfter int
+	var gssRowsAfter, keBatchHeld int
 	if err := fx.pool.QueryRow(ctx, `SELECT nas_cleanup_day_clip_held_base(901, true), nas_cleanup_day_clip_held_base(901, false),
+ (SELECT count(*) FROM nas_cleanup_day_ke_clips_held(ARRAY[901::bigint])),
  delivery_nas_held('raw',901,'k/901.mp4',repeat('a',64),1000), nas_cleanup_day_swap_clip_held(901, true), (SELECT count(*) FROM nas_cleanup_day_gss_live(901))`).Scan(
-		&heldKEAfter, &heldNonKEAfter, &deliveryHeld, &keSwapHeld, &gssRowsAfter); err != nil {
+		&heldKEAfter, &heldNonKEAfter, &keBatchHeld, &deliveryHeld, &keSwapHeld, &gssRowsAfter); err != nil {
 		t.Fatalf("check after: %v", err)
 	}
-	if heldKEAfter || heldNonKEAfter || gssRowsAfter != 0 || !deliveryHeld || !keSwapHeld {
-		t.Fatalf("unexpected post-release state: heldKE=%v heldNonKE=%v gssRows=%d deliveryHeld=%v keSwapHeld=%v",
-			heldKEAfter, heldNonKEAfter, gssRowsAfter, deliveryHeld, keSwapHeld)
+	if heldKEAfter || heldNonKEAfter || keBatchHeld != 0 || gssRowsAfter != 0 || !deliveryHeld || !keSwapHeld {
+		t.Fatalf("unexpected post-release state: heldKE=%v heldNonKE=%v keBatchHeld=%d gssRows=%d deliveryHeld=%v keSwapHeld=%v",
+			heldKEAfter, heldNonKEAfter, keBatchHeld, gssRowsAfter, deliveryHeld, keSwapHeld)
 	}
 
 	// Clip 907 (stream 78, 2026-10-14): released with NO legacy GSS hold and NO delivery hold;
@@ -131,7 +132,26 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 		t.Fatalf("expected future collated delivery hold to re-engage hold on 908, got rel=%v held=%v", rel908, held908)
 	}
 
-	// (c) Appending 2026-10-16 to the SAME best14_load_id invalidates release on 909.
+	// (c) Clip 910: released while output already had a delivery_keep_output_dependencies row;
+	// adding a NEW delivery_keep_holds row for that same object_key must still invalidate release.
+	fx.exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,display_path,size_bytes,etag,sha256,clip_start_at,clip_end_at,duration_ms,fire_at)
+ VALUES(910,31,1,'https://r2.example.test','stoarama','managed/acct-47/k/910.mp4','k/910.mp4',1000,repeat('6',32),repeat('6',64),'2026-10-17T08:00:00+09:00','2026-10-17T08:01:00+09:00',60000,'2026-10-17T08:00:00+09:00')`)
+	depOutKey := "joined/nightly-collation-v2/objects/" + strings.Repeat("9", 64) + ".mp4"
+	seedCollationOutput(t, fx.exec, 9100, 9101, 9, depOutKey, 4000, strings.Repeat("9", 64), 910)
+	fx.exec(`INSERT INTO delivery_keep_output_dependencies(output_id,recording_id) VALUES(9101,31)`)
+	fx.exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(910)`)
+	fx.exec(`INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,live_manifest_sha256,best14_load_id,gss_roster_load_id,reason)
+ VALUES(910,$1,$2,$3,$4,'dep-only before')`, liveGen, manifestSHA, b14LoadID, gssLoadID)
+	fx.exec(`INSERT INTO delivery_keep_holds(bucket,object_key,etag,size_bytes,kind) VALUES('stoarama',$1,repeat('9',32),4000,'live_file')`, depOutKey)
+	var rel910, held910 bool
+	if err := fx.pool.QueryRow(ctx, `SELECT nas_cleanup_outside_keep20_released(910), nas_cleanup_day_clip_held_base(910, false)`).Scan(&rel910, &held910); err != nil {
+		t.Fatalf("check 910: %v", err)
+	}
+	if rel910 || !held910 {
+		t.Fatalf("expected new delivery_keep_holds row on same key to invalidate release on 910, got rel=%v held=%v", rel910, held910)
+	}
+
+	// (d) Appending 2026-10-16 to the SAME best14_load_id invalidates release on 909.
 	fx.exec(`INSERT INTO nas_cleanup_best14_days(load_id,stream_id,recording_id,local_date) VALUES($1,78,31,'2026-10-16')`, b14LoadID)
 	var rel909 bool
 	if err := fx.pool.QueryRow(ctx, `SELECT nas_cleanup_outside_keep20_released(909)`).Scan(&rel909); err != nil {
