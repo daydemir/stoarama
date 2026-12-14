@@ -136,6 +136,13 @@ BEGIN
  END IF;
 
  IF EXISTS (
+  SELECT 1 FROM nas_cleanup_gss_source_generation_clips g
+  WHERE g.clip_id = NEW.clip_id
+ ) THEN
+  RAISE EXCEPTION 'clip % has GSS generation attribution and cannot be released', NEW.clip_id;
+ END IF;
+
+ IF EXISTS (
   SELECT 1 FROM nas_cleanup_gss_source_outputs o
   WHERE o.clip_id = NEW.clip_id AND o.generation = live_gen
  ) THEN
@@ -183,10 +190,20 @@ AS $$
     AND r.best14_load_id = (SELECT max(id) FROM nas_cleanup_best14_loads WHERE generation = p.generation)
     AND r.gss_roster_load_id = (SELECT max(id) FROM nas_cleanup_gss_roster_loads)
     AND NOT EXISTS (
+     SELECT 1 FROM nas_cleanup_gss_source_generation_clips g
+     WHERE g.clip_id = clip
+    )
+    AND NOT EXISTS (
      SELECT 1 FROM nas_cleanup_gss_source_outputs o
      WHERE o.clip_id = clip AND o.generation = p.generation
     )
     AND NOT nas_cleanup_day_delivery_held(clip)
+    AND NOT EXISTS (
+     SELECT 1
+     FROM recording_collation_outputs o
+     JOIN delivery_keep_holds h ON h.object_key = o.object_key
+     WHERE o.source_clip_ids @> ARRAY[clip]
+    )
  )
 $$;
 
@@ -292,6 +309,7 @@ AS $$
   UNION
   SELECT '' WHERE EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds h WHERE h.clip_id = clip)
    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id = clip)
+   AND NOT EXISTS(SELECT 1 FROM released)
  ), known AS (
   SELECT s.generation, o.object_key, o.size_bytes, o.etag
   FROM sourced s
@@ -302,14 +320,12 @@ AS $$
      OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id = clip))
  )
  SELECT generation, object_key, size_bytes, etag, true FROM known
- WHERE NOT EXISTS(SELECT 1 FROM released) AND NOT EXISTS(SELECT 1 FROM held_without_proof)
+ WHERE NOT EXISTS(SELECT 1 FROM held_without_proof)
  UNION ALL
  SELECT s.generation, '', 0::bigint, '', false
- FROM sourced s WHERE NOT EXISTS(SELECT 1 FROM released)
-  AND NOT EXISTS(SELECT 1 FROM known k WHERE k.generation = s.generation)
+ FROM sourced s WHERE NOT EXISTS(SELECT 1 FROM known k WHERE k.generation = s.generation)
   AND NOT EXISTS(SELECT 1 FROM held_without_proof)
  UNION ALL
  SELECT '', '', 0::bigint, '', false FROM held_without_proof
- WHERE NOT EXISTS(SELECT 1 FROM released)
  ORDER BY 1,2
 $$;
