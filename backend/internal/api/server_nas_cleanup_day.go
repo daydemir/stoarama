@@ -823,9 +823,6 @@ func cleanupDayCheck(ctx context.Context, q cleanupDayQuerier, u nasCleanupDayUn
 		if !w.KeepEverything {
 			return nil
 		}
-		if store == nil {
-			return fmt.Errorf("R2 unavailable for the Keep Everything survivor check: %w", errCleanupDayUnanswered)
-		}
 		present := make([]int64, 0, len(files))
 		for _, f := range files {
 			present = append(present, f.id)
