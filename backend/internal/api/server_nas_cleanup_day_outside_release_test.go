@@ -10,8 +10,16 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 	ctx := context.Background()
 
 	var liveGen string
+	var b14LoadID, gssLoadID int64
 	if err := fx.pool.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&liveGen); err != nil {
 		t.Fatalf("read pin: %v", err)
+	}
+	if err := fx.pool.QueryRow(ctx, `SELECT max(id) FROM nas_cleanup_best14_loads WHERE generation=$1`, liveGen).Scan(&b14LoadID); err != nil {
+		t.Fatalf("read best14 load: %v", err)
+	}
+	dayGSSRoster(t, fx.exec, 1)
+	if err := fx.pool.QueryRow(ctx, `SELECT max(id) FROM nas_cleanup_gss_roster_loads`).Scan(&gssLoadID); err != nil {
+		t.Fatalf("read gss roster load: %v", err)
 	}
 
 	// Clip 901 (stream 78, 2026-10-10): strictly outside Keep-20 [2026-08-24, 2026-09-13) and Best-14 [2026-08-27, 2026-09-09].
@@ -23,10 +31,13 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 	// Clip 903 (stream 78, 2026-10-10): outside Keep-20, but has a live GSS output in pinned generation (must NEVER be releasable).
 	fx.exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,display_path,size_bytes,etag,sha256,clip_start_at,clip_end_at,duration_ms,fire_at)
  VALUES(903,31,1,'https://r2.example.test','stoarama','managed/acct-47/k/903.mp4','k/903.mp4',1000,repeat('c',32),repeat('c',64),'2026-10-10T08:02:00+09:00','2026-10-10T08:03:00+09:00',60000,'2026-10-10T08:02:00+09:00')`)
+	// Clip 904 (stream 78, 2026-10-11): released, then invalidated by a new Best-14 load under same pin.
+	fx.exec(`INSERT INTO recording_clips(id,recording_id,storage_destination_id,endpoint,bucket,object_key,display_path,size_bytes,etag,sha256,clip_start_at,clip_end_at,duration_ms,fire_at)
+ VALUES(904,31,1,'https://r2.example.test','stoarama','managed/acct-47/k/904.mp4','k/904.mp4',1000,repeat('e',32),repeat('e',64),'2026-10-11T08:00:00+09:00','2026-10-11T08:01:00+09:00',60000,'2026-10-11T08:00:00+09:00')`)
 
-	// Seed stale delivery_nas_source_holds + stale nas_cleanup_gss_source_holds on clip 901.
-	fx.exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(901)`)
-	fx.exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(901)`)
+	// Seed stale delivery_nas_source_holds + stale nas_cleanup_gss_source_holds on clips 901 and 904.
+	fx.exec(`INSERT INTO delivery_nas_source_holds(clip_id) VALUES(901),(904)`)
+	fx.exec(`INSERT INTO nas_cleanup_gss_source_holds(clip_id) VALUES(901),(904)`)
 	fx.exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,clip_id,object_key,size_bytes,etag)
  VALUES($1,903,'joined/live/903.mp4',2000,repeat('d',32))`, liveGen)
 
@@ -40,19 +51,20 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 		t.Fatalf("expected clip 901 held before release, got held=%v gssRows=%d", heldBefore, gssRowsBefore)
 	}
 
-	// Trigger must reject inside-Keep-20 clip 902 and live-GSS-output clip 903 and wrong generation.
-	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,reason) VALUES(902,$1,'bad')`, liveGen); err == nil {
+	// Trigger must reject inside-Keep-20 clip 902, live-GSS-output clip 903, and wrong generation.
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason) VALUES(902,$1,$2,$3,'bad')`, liveGen, b14LoadID, gssLoadID); err == nil {
 		t.Fatalf("expected trigger to reject inside-Keep-20 clip 902")
 	}
-	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,reason) VALUES(903,$1,'bad')`, liveGen); err == nil {
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason) VALUES(903,$1,$2,$3,'bad')`, liveGen, b14LoadID, gssLoadID); err == nil {
 		t.Fatalf("expected trigger to reject live-GSS-output clip 903")
 	}
-	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,reason) VALUES(901,repeat('0',32),'bad')`); err == nil {
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason) VALUES(901,repeat('0',32),$1,$2,'bad')`, b14LoadID, gssLoadID); err == nil {
 		t.Fatalf("expected trigger to reject mismatched live_generation")
 	}
 
-	// Release clip 901 cleanly.
-	fx.exec(`INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,reason) VALUES(901,$1,'stale pre-cutover hold')`, liveGen)
+	// Release clips 901 and 904 cleanly.
+	fx.exec(`INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason)
+ VALUES(901,$1,$2,$3,'stale pre-cutover hold'),(904,$1,$2,$3,'stale pre-cutover hold')`, liveGen, b14LoadID, gssLoadID)
 
 	// After release: clip 901 is unheld in NAS day lane (KE and non-KE) and GSS live returns 0 rows,
 	// while shared delivery_nas_held() stays TRUE (R2 lanes unaffected).
@@ -68,7 +80,30 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 			heldKEAfter, heldNonKEAfter, gssRowsAfter, deliveryHeld)
 	}
 
-	// Append-only: UPDATE and DELETE must fail.
+	// Appending a live pinned GSS output AFTER release must immediately re-engage holds on 901.
+	fx.exec(`INSERT INTO nas_cleanup_gss_source_outputs(generation,clip_id,object_key,size_bytes,etag)
+ VALUES($1,901,'joined/live/901.mp4',2000,repeat('f',32))`, liveGen)
+	var rel901 bool
+	var gss901 int
+	if err := fx.pool.QueryRow(ctx, `SELECT nas_cleanup_outside_keep20_released(901), (SELECT count(*) FROM nas_cleanup_day_gss_live(901))`).Scan(&rel901, &gss901); err != nil {
+		t.Fatalf("check after live output append: %v", err)
+	}
+	if rel901 || gss901 == 0 {
+		t.Fatalf("expected live output append to re-engage holds on 901, got rel=%v gssRows=%d", rel901, gss901)
+	}
+
+	// Recording a newer Best-14 load under the SAME pin must immediately re-engage holds on 904.
+	fx.exec(`INSERT INTO nas_cleanup_best14_loads(days_sha256,days,streams,generation) VALUES(repeat('9',64),14,1,$1)`, liveGen)
+	var rel904 bool
+	var gss904 int
+	if err := fx.pool.QueryRow(ctx, `SELECT nas_cleanup_outside_keep20_released(904), (SELECT count(*) FROM nas_cleanup_day_gss_live(904))`).Scan(&rel904, &gss904); err != nil {
+		t.Fatalf("check after new best14 load: %v", err)
+	}
+	if rel904 || gss904 == 0 {
+		t.Fatalf("expected new Best-14 load to re-engage holds on 904, got rel=%v gssRows=%d", rel904, gss904)
+	}
+
+	// Append-only: DELETE must fail.
 	if _, err := fx.pool.Exec(ctx, `DELETE FROM nas_cleanup_outside_keep20_releases WHERE clip_id=901`); err == nil {
 		t.Fatalf("expected DELETE to be rejected")
 	}
