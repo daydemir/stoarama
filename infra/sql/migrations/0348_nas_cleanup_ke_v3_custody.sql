@@ -167,11 +167,11 @@ AS $$
     AND (n.clip_id IS NULL OR v.clip_id IS NOT NULL)
  ),
  incomplete AS (
-  SELECT DISTINCT clip_id FROM all_rows WHERE NOT ok
+  SELECT DISTINCT clip_id FROM all_rows WHERE ok IS NOT TRUE
  )
  SELECT r.clip_id, r.output_id, r.object_key, r.size_bytes, r.etag, r.sha256, r.custody_id
  FROM all_rows r
- WHERE r.ok AND r.clip_id NOT IN (SELECT clip_id FROM incomplete)
+ WHERE r.ok IS TRUE AND r.clip_id NOT IN (SELECT clip_id FROM incomplete)
  ORDER BY r.clip_id, r.object_key
 $$;
 
