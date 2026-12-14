@@ -25,6 +25,7 @@ CREATE TABLE nas_cleanup_outside_keep20_releases (
  live_manifest_sha256 text NOT NULL CHECK (live_manifest_sha256 ~ '^[0-9a-f]{64}$'),
  best14_load_id bigint NOT NULL REFERENCES nas_cleanup_best14_loads(id) ON DELETE RESTRICT,
  gss_roster_load_id bigint NOT NULL REFERENCES nas_cleanup_gss_roster_loads(id) ON DELETE RESTRICT,
+ released_delivery_objects text[] NOT NULL DEFAULT '{}',
  reason text NOT NULL CHECK (btrim(reason) <> '' AND length(reason) <= 500),
  released_at timestamptz NOT NULL DEFAULT now()
 );
@@ -153,6 +154,14 @@ BEGIN
   RAISE EXCEPTION 'clip % has an active direct delivery_keep_holds entry', NEW.clip_id;
  END IF;
 
+ -- Snapshot the exact pre-existing delivery source hold object keys for this
+ -- clip so any future collated delivery hold immediately invalidates release.
+ NEW.released_delivery_objects := COALESCE(
+  (SELECT array_agg(d.object_key ORDER BY d.object_key)
+   FROM delivery_nas_source_hold_clip_objects(NEW.clip_id) d),
+  '{}'::text[]
+ );
+
  RETURN NEW;
 END $$;
 
@@ -163,8 +172,9 @@ ALTER TABLE nas_cleanup_outside_keep20_releases ENABLE ALWAYS TRIGGER nas_cleanu
 
 -- Live use-time check: requires the pin, latest Best-14 load for that pin,
 -- latest GSS roster load (serving that exact pin and manifest sha256) to still
--- match the release row, AND re-checks that no live pinned GSS output or
--- delivery_keep_holds entry exists for the clip.
+-- match the release row, AND re-checks Keep-20 (±1d guard), Best-14 days,
+-- GSS attribution/outputs, direct delivery holds, and that no new delivery
+-- source-hold objects have been attached since release.
 CREATE OR REPLACE FUNCTION nas_cleanup_outside_keep20_released(clip bigint)
 RETURNS boolean
 LANGUAGE sql
@@ -177,7 +187,27 @@ AS $$
   JOIN nas_cleanup_gss_roster_loads l ON l.id = r.gss_roster_load_id AND l.live_generation = p.generation
   JOIN nas_cleanup_gss_generation_indexes i ON i.generations_sha256 = l.generations_sha256
    AND (i.objects -> p.generation ->> 'sha256') = r.live_manifest_sha256
+  JOIN recording_clips c ON c.id = r.clip_id
+  JOIN recordings rec ON rec.id = c.recording_id AND rec.account_id = 47
+  CROSS JOIN LATERAL nas_cleanup_day_window(rec.stream_id) w
   WHERE r.clip_id = clip
+    AND c.clip_start_at IS NOT NULL
+    AND c.clip_end_at IS NOT NULL
+    AND c.clip_end_at > c.clip_start_at
+    AND c.clip_end_at <= c.clip_start_at + interval '400 days'
+    AND nas_cleanup_best14_loaded(rec.stream_id)
+    AND NOT (c.clip_start_at < w.end_at AND c.clip_end_at > w.start_at)
+    AND NOT EXISTS (
+     SELECT 1
+     FROM generate_series(
+      (c.clip_start_at AT TIME ZONE w.timezone)::date,
+      ((c.clip_end_at - interval '1 microsecond') AT TIME ZONE w.timezone)::date,
+      interval '1 day'
+     ) g(d)
+     WHERE (g.d::date > (w.start_at AT TIME ZONE w.timezone)::date - 2
+        AND g.d::date < ((w.end_at - interval '1 microsecond') AT TIME ZONE w.timezone)::date + 2)
+        OR nas_cleanup_best14_day(rec.stream_id, g.d::date)
+    )
     AND r.best14_load_id = (SELECT max(id) FROM nas_cleanup_best14_loads WHERE generation = p.generation)
     AND r.gss_roster_load_id = (SELECT max(id) FROM nas_cleanup_gss_roster_loads)
     AND NOT EXISTS (
@@ -189,6 +219,10 @@ AS $$
      WHERE o.clip_id = clip AND o.generation = p.generation
     )
     AND NOT nas_cleanup_day_delivery_held(clip)
+    AND NOT EXISTS (
+     SELECT 1 FROM delivery_nas_source_hold_clip_objects(clip) d
+     WHERE NOT (d.object_key = ANY(r.released_delivery_objects))
+    )
  )
 $$;
 
@@ -197,45 +231,18 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 AS $$
- SELECT CASE WHEN keep_everything THEN nas_cleanup_day_ke_clip_held_with_scope(clip,nas_cleanup_ke_source_scope_ok(clip)) ELSE
+ SELECT CASE WHEN keep_everything THEN
+  nas_cleanup_day_ke_clip_held_with_scope(
+   clip,
+   nas_cleanup_ke_source_scope_ok(clip) OR nas_cleanup_outside_keep20_released(clip)
+  )
+ ELSE
   EXISTS(SELECT 1 FROM nas_cleanup_incident_sources h WHERE h.clip_id=clip)
   OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files h WHERE h.kind='raw' AND h.source_id=clip)
   OR EXISTS(SELECT 1 FROM delivery_nas_source_holds h WHERE h.clip_id=clip
    AND NOT delivery_nas_source_hold_released(clip)
    AND NOT nas_cleanup_outside_keep20_released(clip))
   OR nas_cleanup_day_delivery_held(clip) END
-$$;
-
-CREATE OR REPLACE FUNCTION nas_cleanup_day_ke_clip_held_with_scope(clip bigint, scope_valid boolean)
-RETURNS boolean
-LANGUAGE sql
-STABLE
-AS $$
- SELECT EXISTS(SELECT 1 FROM recording_clips c JOIN recordings r ON r.id=c.recording_id WHERE c.id=clip AND (
-  CASE WHEN scope_valid OR nas_cleanup_outside_keep20_released(c.id)
-   THEN nas_cleanup_day_delivery_held(c.id)
-   ELSE delivery_nas_held('raw',c.id,c.display_path,lower(c.sha256),c.size_bytes) END
-  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_sources h WHERE h.clip_id=c.id)
-  OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files h WHERE h.kind='raw' AND h.source_id=c.id)
-  OR EXISTS(SELECT 1 FROM r2_retirement_reservations h WHERE h.kind='raw' AND h.source_id=c.id)
-  OR EXISTS(SELECT 1 FROM nas_stitch_r2_input_holds h WHERE h.catalog_clip_id=c.id AND h.released_at IS NULL)
-  OR EXISTS(SELECT 1 FROM nas_stitch_tasks t WHERE t.recording_id=r.id
-   AND t.hour_at>=date_trunc('hour',c.clip_start_at,'UTC') AND t.hour_at<c.clip_end_at
-   AND (t.state IN ('pending','leased','held') OR (t.state='verified' AND t.cleanup_plan_id IS NULL AND t.registration_abandoned_at IS NULL)))
-  OR EXISTS(SELECT 1 FROM nas_stitch_r2_hours t WHERE t.recording_id=r.id
-   AND t.hour_at>=date_trunc('hour',c.clip_start_at,'UTC') AND t.hour_at<c.clip_end_at AND t.state IN ('pending','leased'))
-  OR EXISTS(SELECT 1 FROM recording_joined_snapshot_scopes scope
-   JOIN recording_joined_batches batch ON batch.id=scope.batch_record_id AND batch.state='snapshotting'
-   WHERE scope.recording_id=r.id AND scope.recording_job_id=c.recording_job_id AND scope.high_water_clip_id>=c.id)
-  OR EXISTS(SELECT 1 FROM recording_joined_dry_run_scopes scope
-   JOIN recording_joined_dry_runs run ON run.id=scope.dry_run_id
-   WHERE scope.recording_id=r.id AND scope.recording_job_id=c.recording_job_id AND scope.high_water_clip_id>=c.id
-    AND NOT EXISTS(SELECT 1 FROM recording_joined_batches batch WHERE batch.batch_id=run.batch_id
-     AND batch.connection_id=run.connection_id AND batch.generation=run.generation AND batch.state IN ('frozen','index_sealed','published')))
-  OR (EXISTS(SELECT 1 FROM recording_joined_source_snapshots snapshot WHERE snapshot.clip_id=c.id)
-   AND NOT r2_joined_source_released(c.id))
-  OR EXISTS(SELECT 1 FROM nas_cleanup_source_holds h JOIN nas_cleanup_plans p ON p.id=h.plan_id
-   WHERE h.clip_id=c.id AND p.mode<>'retired')))
 $$;
 
 CREATE OR REPLACE FUNCTION nas_cleanup_day_gss_live(clip bigint)
@@ -292,6 +299,9 @@ AS $$
   SELECT sc.generation FROM protected
   JOIN nas_cleanup_gss_source_generation_clips sc ON sc.generation = protected.generation AND sc.clip_id = clip
   UNION
+  SELECT o.generation FROM protected
+  JOIN nas_cleanup_gss_source_outputs o ON o.generation = protected.generation AND o.clip_id = clip
+  UNION
   SELECT '' WHERE EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds h WHERE h.clip_id = clip)
    AND NOT EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id = clip)
    AND NOT EXISTS(SELECT 1 FROM released)
@@ -302,7 +312,8 @@ AS $$
  ), held_without_proof AS (
   SELECT true WHERE EXISTS(SELECT 1 FROM unproven)
    AND (EXISTS(SELECT 1 FROM nas_cleanup_gss_source_holds h WHERE h.clip_id = clip)
-     OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id = clip))
+     OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_generation_clips g WHERE g.clip_id = clip)
+     OR EXISTS(SELECT 1 FROM nas_cleanup_gss_source_outputs o WHERE o.clip_id = clip))
  )
  SELECT generation, object_key, size_bytes, etag, true FROM known
  WHERE NOT EXISTS(SELECT 1 FROM held_without_proof)
