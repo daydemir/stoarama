@@ -1032,7 +1032,7 @@ class Runner:
         self.preparer()
         try:
             proc = subprocess.run(['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=sqlstate'],
-                input=('BEGIN;' + sql + ';COMMIT;').encode(),
+                input=('BEGIN READ WRITE;' + sql + ';COMMIT;').encode(),
                 env=self.prepare.pg_env(), capture_output=True, timeout=PSQL_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
             raise Halt(step + ': psql process timeout') from None
@@ -1995,7 +1995,13 @@ class Runner:
         catalog = self.query(units + """,
           cov AS (SELECT DISTINCT v.clip_id FROM nas_cleanup_day_swap_covers(ARRAY(SELECT c.id FROM c WHERE c.swap)) v),
           ke_held AS MATERIALIZED (SELECT clip_id FROM nas_cleanup_day_ke_clips_held(ARRAY(SELECT DISTINCT c.id FROM c WHERE c.ke AND NOT c.swap))),
-          ke_covered AS MATERIALIZED (SELECT DISTINCT clip_id FROM nas_cleanup_ke_survivor_covers(ARRAY(SELECT DISTINCT c.id FROM c))),
+          ke_covered AS MATERIALIZED (
+            SELECT clip_id FROM nas_cleanup_ke_survivor_covers(ARRAY(SELECT DISTINCT c.id FROM c))
+            UNION
+            SELECT clip_id FROM nas_cleanup_ke_v3_stitched_covers(ARRAY(SELECT DISTINCT c.id FROM c))
+            UNION
+            SELECT clip_id FROM nas_cleanup_ke_v3_raw_covers(ARRAY(SELECT DISTINCT c.id FROM c WHERE NOT c.swap))
+          ),
           o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
               (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
                 OR EXISTS(SELECT 1 FROM nas_cleanup_incident_files f WHERE f.kind='collated' AND f.source_id=o.id)
