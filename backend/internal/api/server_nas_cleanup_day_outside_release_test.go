@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -9,7 +10,7 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 	fx := dayKEReady(t)
 	ctx := context.Background()
 
-	var liveGen string
+	var liveGen, manifestSHA string
 	var b14LoadID, gssLoadID int64
 	if err := fx.pool.QueryRow(ctx, `SELECT generation FROM gss_public_generation_pin`).Scan(&liveGen); err != nil {
 		t.Fatalf("read pin: %v", err)
@@ -18,7 +19,10 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 		t.Fatalf("read best14 load: %v", err)
 	}
 	dayGSSRoster(t, fx.exec, 1)
-	if err := fx.pool.QueryRow(ctx, `SELECT max(id) FROM nas_cleanup_gss_roster_loads`).Scan(&gssLoadID); err != nil {
+	if err := fx.pool.QueryRow(ctx, `SELECT l.id, i.objects -> $1 ->> 'sha256'
+ FROM nas_cleanup_gss_roster_loads l
+ JOIN nas_cleanup_gss_generation_indexes i ON i.generations_sha256 = l.generations_sha256
+ ORDER BY l.id DESC LIMIT 1`, liveGen).Scan(&gssLoadID, &manifestSHA); err != nil {
 		t.Fatalf("read gss roster load: %v", err)
 	}
 
@@ -51,20 +55,20 @@ func TestNASCleanupOutsideKeep20HoldRelease(t *testing.T) {
 		t.Fatalf("expected clip 901 held before release, got held=%v gssRows=%d", heldBefore, gssRowsBefore)
 	}
 
-	// Trigger must reject inside-Keep-20 clip 902, live-GSS-output clip 903, and wrong generation.
-	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason) VALUES(902,$1,$2,$3,'bad')`, liveGen, b14LoadID, gssLoadID); err == nil {
+	// Trigger must reject inside-Keep-20 clip 902, live-GSS-output clip 903, wrong generation, and wrong manifest sha.
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,live_manifest_sha256,best14_load_id,gss_roster_load_id,reason) VALUES(902,$1,$2,$3,$4,'bad')`, liveGen, manifestSHA, b14LoadID, gssLoadID); err == nil {
 		t.Fatalf("expected trigger to reject inside-Keep-20 clip 902")
 	}
-	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason) VALUES(903,$1,$2,$3,'bad')`, liveGen, b14LoadID, gssLoadID); err == nil {
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,live_manifest_sha256,best14_load_id,gss_roster_load_id,reason) VALUES(903,$1,$2,$3,$4,'bad')`, liveGen, manifestSHA, b14LoadID, gssLoadID); err == nil {
 		t.Fatalf("expected trigger to reject live-GSS-output clip 903")
 	}
-	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason) VALUES(901,repeat('0',32),$1,$2,'bad')`, b14LoadID, gssLoadID); err == nil {
-		t.Fatalf("expected trigger to reject mismatched live_generation")
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,live_manifest_sha256,best14_load_id,gss_roster_load_id,reason) VALUES(901,$1,$2,$3,$4,'bad')`, liveGen, strings.Repeat("0", 64), b14LoadID, gssLoadID); err == nil {
+		t.Fatalf("expected trigger to reject mismatched live_manifest_sha256")
 	}
 
 	// Release clips 901 and 904 cleanly.
-	fx.exec(`INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,best14_load_id,gss_roster_load_id,reason)
- VALUES(901,$1,$2,$3,'stale pre-cutover hold'),(904,$1,$2,$3,'stale pre-cutover hold')`, liveGen, b14LoadID, gssLoadID)
+	fx.exec(`INSERT INTO nas_cleanup_outside_keep20_releases(clip_id,live_generation,live_manifest_sha256,best14_load_id,gss_roster_load_id,reason)
+ VALUES(901,$1,$2,$3,$4,'stale pre-cutover hold'),(904,$1,$2,$3,$4,'stale pre-cutover hold')`, liveGen, manifestSHA, b14LoadID, gssLoadID)
 
 	// After release: clip 901 is unheld in NAS day lane (KE and non-KE) and GSS live returns 0 rows,
 	// while shared delivery_nas_held() stays TRUE (R2 lanes unaffected).

@@ -1,18 +1,19 @@
 -- Append-only operator release of stale pre-cutover GSS/delivery source holds
 -- for NAS clips strictly outside Keep-20 (±1d guard) and strictly outside the
--- authoritative Best-14 ledger, with zero live pinned GSS outputs.
+-- authoritative Best-14 ledger, with zero live pinned GSS outputs and zero
+-- delivery_keep_holds (direct or via collated output lineage).
 --
 -- Owner authorization (Deniz, 2026-12-14): Keep-Everything has moved to Durham
 -- V3 and non-Best-14 R2 generations (including rollback) have been retired off
 -- R2; NAS should retain Keep-20 only ("leftover old stoarama data remove").
 --
 -- Accordingly, an explicit row in nas_cleanup_outside_keep20_releases waives
--- ONLY stale delivery_nas_source_holds and non-live/zero-output GSS holds
--- (retired rollback generations and zero-output pre-cutover attribution) in the
--- NAS day-cleanup lane, while pinning to ALL THREE live authorities:
+-- ONLY stale delivery_nas_source_holds and non-live/zero-output GSS holds in
+-- the NAS day-cleanup lane, while pinning to ALL FOUR live authorities:
 --   1. gss_public_generation_pin.generation
 --   2. latest nas_cleanup_best14_loads.id for the pinned generation
---   3. latest nas_cleanup_gss_roster_loads.id
+--   3. latest nas_cleanup_gss_roster_loads.id (which MUST serve the live pin)
+--   4. exact live GSS manifest sha256 recorded in nas_cleanup_gss_generation_indexes
 -- AND re-checking live nas_cleanup_gss_source_outputs + delivery_keep_holds at
 -- USE TIME, so any new Best-14 load, new roster import, new live GSS output,
 -- pin move, or new delivery_keep_holds row immediately re-engages every hold.
@@ -21,6 +22,7 @@
 CREATE TABLE nas_cleanup_outside_keep20_releases (
  clip_id bigint PRIMARY KEY REFERENCES recording_clips(id) ON DELETE RESTRICT,
  live_generation text NOT NULL CHECK (live_generation ~ '^[0-9a-f]{32}$'),
+ live_manifest_sha256 text NOT NULL CHECK (live_manifest_sha256 ~ '^[0-9a-f]{64}$'),
  best14_load_id bigint NOT NULL REFERENCES nas_cleanup_best14_loads(id) ON DELETE RESTRICT,
  gss_roster_load_id bigint NOT NULL REFERENCES nas_cleanup_gss_roster_loads(id) ON DELETE RESTRICT,
  reason text NOT NULL CHECK (btrim(reason) <> '' AND length(reason) <= 500),
@@ -52,7 +54,8 @@ AS $$
 DECLARE
  live_gen text;
  latest_b14 bigint;
- latest_gss bigint;
+ latest_gss record;
+ manifest_sha text;
  clip_rec record;
  win_rec record;
  start_day date;
@@ -73,9 +76,21 @@ BEGIN
   RAISE EXCEPTION 'outside-keep20 release best14_load_id % does not match latest % for pinned generation %', NEW.best14_load_id, latest_b14, live_gen;
  END IF;
 
- SELECT max(id) INTO latest_gss FROM nas_cleanup_gss_roster_loads;
- IF latest_gss IS NULL OR NEW.gss_roster_load_id <> latest_gss THEN
-  RAISE EXCEPTION 'outside-keep20 release gss_roster_load_id % does not match latest %', NEW.gss_roster_load_id, latest_gss;
+ SELECT l.id, l.live_generation, (i.objects -> live_gen ->> 'sha256') AS live_sha
+   INTO latest_gss
+ FROM nas_cleanup_gss_roster_loads l
+ JOIN nas_cleanup_gss_generation_indexes i ON i.generations_sha256 = l.generations_sha256
+ ORDER BY l.id DESC
+ LIMIT 1;
+ IF NOT FOUND OR NEW.gss_roster_load_id <> latest_gss.id THEN
+  RAISE EXCEPTION 'outside-keep20 release gss_roster_load_id % does not match latest roster load', NEW.gss_roster_load_id;
+ END IF;
+ IF latest_gss.live_generation <> live_gen THEN
+  RAISE EXCEPTION 'latest GSS roster load % serves %, not pinned live generation %', latest_gss.id, latest_gss.live_generation, live_gen;
+ END IF;
+ manifest_sha := latest_gss.live_sha;
+ IF manifest_sha IS NULL OR NEW.live_manifest_sha256 <> manifest_sha THEN
+  RAISE EXCEPTION 'outside-keep20 release live_manifest_sha256 does not match pinned generation manifest';
  END IF;
 
  SELECT c.id, c.clip_start_at, c.clip_end_at, r.stream_id
@@ -131,6 +146,15 @@ BEGIN
   RAISE EXCEPTION 'clip % has an active delivery_keep_holds entry', NEW.clip_id;
  END IF;
 
+ IF EXISTS (
+  SELECT 1
+  FROM recording_collation_outputs o
+  JOIN delivery_keep_holds h ON h.object_key = o.object_key
+  WHERE o.source_clip_ids @> ARRAY[NEW.clip_id]
+ ) THEN
+  RAISE EXCEPTION 'clip % sources a collated output in delivery_keep_holds', NEW.clip_id;
+ END IF;
+
  RETURN NEW;
 END $$;
 
@@ -139,9 +163,10 @@ CREATE TRIGGER nas_cleanup_outside_keep20_releases_guard
  FOR EACH ROW EXECUTE FUNCTION guard_nas_cleanup_outside_keep20_release();
 ALTER TABLE nas_cleanup_outside_keep20_releases ENABLE ALWAYS TRIGGER nas_cleanup_outside_keep20_releases_guard;
 
--- Live use-time check: requires the pin, latest Best-14 load for that pin, and
--- latest GSS roster load to still match the release row, AND re-checks that no
--- live pinned GSS output or delivery_keep_holds entry exists for the clip.
+-- Live use-time check: requires the pin, latest Best-14 load for that pin,
+-- latest GSS roster load (serving that exact pin and manifest sha256) to still
+-- match the release row, AND re-checks that no live pinned GSS output or
+-- delivery_keep_holds entry exists for the clip.
 CREATE OR REPLACE FUNCTION nas_cleanup_outside_keep20_released(clip bigint)
 RETURNS boolean
 LANGUAGE sql
@@ -151,6 +176,9 @@ AS $$
   SELECT 1
   FROM nas_cleanup_outside_keep20_releases r
   JOIN gss_public_generation_pin p ON p.generation = r.live_generation
+  JOIN nas_cleanup_gss_roster_loads l ON l.id = r.gss_roster_load_id AND l.live_generation = p.generation
+  JOIN nas_cleanup_gss_generation_indexes i ON i.generations_sha256 = l.generations_sha256
+   AND (i.objects -> p.generation ->> 'sha256') = r.live_manifest_sha256
   WHERE r.clip_id = clip
     AND r.best14_load_id = (SELECT max(id) FROM nas_cleanup_best14_loads WHERE generation = p.generation)
     AND r.gss_roster_load_id = (SELECT max(id) FROM nas_cleanup_gss_roster_loads)
