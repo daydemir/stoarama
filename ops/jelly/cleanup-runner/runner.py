@@ -1998,9 +1998,13 @@ class Runner:
           ke_covered AS MATERIALIZED (
             SELECT clip_id FROM nas_cleanup_ke_survivor_covers(ARRAY(SELECT DISTINCT c.id FROM c))
             UNION
-            SELECT clip_id FROM nas_cleanup_ke_v3_stitched_covers(ARRAY(SELECT DISTINCT c.id FROM c))
+            SELECT clip_id FROM nas_cleanup_ke_v3_stitched_covers(ARRAY(SELECT DISTINCT c.id FROM c), false)
             UNION
-            SELECT clip_id FROM nas_cleanup_ke_v3_raw_covers(ARRAY(SELECT DISTINCT c.id FROM c WHERE NOT c.swap))
+            SELECT rc.id AS clip_id
+            FROM recording_clips rc
+            JOIN ke_v3_custody v ON v.object_key=rc.object_key AND v.size_bytes=rc.size_bytes AND v.etag=lower(btrim(trim(both '"' from rc.etag)))
+            WHERE rc.id IN (SELECT DISTINCT c.id FROM c WHERE NOT c.swap)
+              AND NOT EXISTS (SELECT 1 FROM nas_cleanup_ke_source_scope sc WHERE sc.clip_id=rc.id)
           ),
           o AS (SELECT u.dir,u.d,(o.start_at<u.we AND o.end_at>u.ws) inside,
               (delivery_nas_held('collated',o.id,'joined/'||o.nas_relative_path,lower(o.sha256),o.size_bytes)
