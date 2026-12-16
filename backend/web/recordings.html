@@ -4164,17 +4164,19 @@
         root.innerHTML = `<div class="clip-summary">Loading recording...</div>`;
         clipPageState.captureHealth = null;
       }
-      const recPromise = fetchJSON(recordingAPIPath(`/${encodeURIComponent(recId)}`));
+      let recReadyResolve;
+      const recReady = new Promise((resolve) => { recReadyResolve = resolve; });
       if (firstLoad) {
         // Start timeline enrichment and capture-health in parallel with the
         // recording metadata fetch instead of waiting sequentially.
-        void loadRecordingDetailEnrichment(recId, recPromise);
+        void loadRecordingDetailEnrichment(recId, recReady);
         void loadRecordingDetailCaptureHealth(recId);
       }
       let rec;
       try {
-		rec = await recPromise;
+		rec = await fetchJSON(recordingAPIPath(`/${encodeURIComponent(recId)}`));
       } catch (err) {
+        recReadyResolve();
         if (loadToken !== clipPageState.detailLoadToken) return;
         root.innerHTML = `<div class="clip-summary" role="alert" style="color:var(--err)">${escapeHTML(String(err.message || err))}</div>`;
         clipPageState.loading = false;
@@ -4183,6 +4185,7 @@
       if (loadToken !== clipPageState.detailLoadToken) return;
 	  clipPageState.rec = rec;
       clipPageState.recName = String((rec && (rec.stream_name || rec.name)) || `Recording #${recId}`);
+      recReadyResolve();
       renderClipPage();
       clipPageState.loading = false;
     }
