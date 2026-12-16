@@ -144,17 +144,60 @@ func (s *Server) loadGlobalDeliveryRegistryScope(ctx context.Context, public boo
 }
 
 // publicDeliveryHoldRecheck bounds how long a loaded public generation is
-// served before its files and assets are checked against delivery_keep_holds
-// again.
+// served before its holds fence is rechecked.
 const publicDeliveryHoldRecheck = 15 * time.Second
+
+// publicDeliveryHoldFullRecheck bounds how long a catalog-fingerprint fast
+// path may skip a full RequireDeliveryKeep scan as a defense-in-depth backstop.
+const publicDeliveryHoldFullRecheck = 10 * time.Minute
+
+// deliveryHoldsFingerprint captures the catalog identity of delivery_keep_holds
+// and its immutability trigger/function (delivery_hold_identity). Because holds
+// are append-only under that guard, any table rename, drop/recreate, TRUNCATE
+// (relfilenode change), trigger disable/re-enable (tg xmin change), or guard
+// function replacement (proc xmin change) invalidates the fingerprint and
+// forces a full RequireDeliveryKeep scan.
+type deliveryHoldsFingerprint struct {
+	tableOID    uint32
+	relfilenode uint32
+	triggerOID  uint32
+	triggerXmin string
+	procOID     uint32
+	procXmin    string
+}
+
+func readDeliveryHoldsFingerprint(ctx context.Context, q deliveryKeepQuerier) (deliveryHoldsFingerprint, bool, error) {
+	var fp deliveryHoldsFingerprint
+	var enabled string
+	err := q.QueryRow(ctx, `SELECT c.oid, pg_relation_filenode(c.oid), t.oid, t.xmin::text, t.tgenabled::text, p.oid, p.xmin::text
+ FROM pg_class c
+ JOIN pg_trigger t ON t.tgrelid=c.oid AND t.tgname='delivery_hold_identity' AND NOT t.tgisinternal
+ JOIN pg_proc p ON p.oid=t.tgfoid
+ WHERE c.oid=to_regclass('delivery_keep_holds')`).Scan(
+		&fp.tableOID,
+		&fp.relfilenode,
+		&fp.triggerOID,
+		&fp.triggerXmin,
+		&enabled,
+		&fp.procOID,
+		&fp.procXmin,
+	)
+	if err != nil {
+		return deliveryHoldsFingerprint{}, false, err
+	}
+	return fp, enabled == "O" || enabled == "A", nil
+}
 
 // publicDeliveryEntry is the served public generation and when its holds were
 // last confirmed. It is immutable and replaced whole under globalDeliveryMu.
 // A 55k-file registry retains ~22 MB once parsed and allocates ~84 MB while
 // loading.
 type publicDeliveryEntry struct {
-	registry   *globalDeliveryRegistry
-	admittedAt time.Time
+	registry      *globalDeliveryRegistry
+	admittedAt    time.Time
+	fullCheckedAt time.Time
+	holdsFP       deliveryHoldsFingerprint
+	holdsVerified bool
 }
 
 func (e *publicDeliveryEntry) serves(pin string) bool {
@@ -212,11 +255,30 @@ func (s *Server) loadPublicDeliveryRegistry(ctx context.Context, generation stri
 	return registry, nil
 }
 
+func buildPublicDeliveryKeepSnapshot(registry *globalDeliveryRegistry) (DeliveryKeepSnapshot, error) {
+	keep := DeliveryKeepSnapshot{Objects: make(map[string]DeliveryKeepIdentity, len(registry.Assets)+len(registry.Files))}
+	for _, o := range registry.Assets {
+		if err := keep.add(o, "asset"); err != nil {
+			return DeliveryKeepSnapshot{}, err
+		}
+	}
+	for _, o := range registry.Files {
+		if err := keep.add(o, "live_file"); err != nil {
+			return DeliveryKeepSnapshot{}, err
+		}
+	}
+	return keep, nil
+}
+
 // admitPublicDeliveryRegistry reuses entry's registry when it is the pin, or
-// loads the pin from R2, then confirms the pin and its holds and stores it.
+// loads the pin from R2, then confirms the pin and its holds and stores a new
+// immutable entry. When reusing a verified entry inside the 10-minute full
+// backstop window, it verifies the delivery_keep_holds catalog/trigger
+// fingerprint first and skips re-scanning all holds if unchanged.
 func (s *Server) admitPublicDeliveryRegistry(ctx context.Context, entry *publicDeliveryEntry, pin, generation string) (*globalDeliveryRegistry, error) {
 	var registry *globalDeliveryRegistry
-	if entry != nil && entry.registry.Generation == pin {
+	reusing := entry != nil && entry.registry.Generation == pin
+	if reusing {
 		registry = entry.registry
 	} else {
 		var err error
@@ -224,18 +286,18 @@ func (s *Server) admitPublicDeliveryRegistry(ctx context.Context, entry *publicD
 			return nil, err
 		}
 	}
-	keep := DeliveryKeepSnapshot{Objects: map[string]DeliveryKeepIdentity{}}
-	for _, o := range registry.Assets {
-		if err := keep.add(o, "asset"); err != nil {
-			return nil, err
-		}
-	}
-	for _, o := range registry.Files {
-		if err := keep.add(o, "live_file"); err != nil {
-			return nil, err
-		}
-	}
 	checked := time.Now()
+	canFastPath := reusing && entry.holdsVerified && !entry.fullCheckedAt.IsZero() && checked.Sub(entry.fullCheckedAt) < publicDeliveryHoldFullRecheck
+	var keep DeliveryKeepSnapshot
+	if !canFastPath {
+		var err error
+		if keep, err = buildPublicDeliveryKeepSnapshot(registry); err != nil {
+			return nil, err
+		}
+	}
+	var nextFullCheckedAt time.Time
+	var nextFP deliveryHoldsFingerprint
+	var nextVerified bool
 	if err := s.publicDeliveryFence(ctx, func(tx pgx.Tx) error {
 		again, err := readPublicDeliveryPin(ctx, tx, generation)
 		if err != nil {
@@ -244,11 +306,38 @@ func (s *Server) admitPublicDeliveryRegistry(ctx context.Context, entry *publicD
 		if again != pin {
 			return errors.New("public generation moved while loading")
 		}
-		return RequireDeliveryKeep(ctx, tx, keep)
+		// Read the catalog fingerprint BEFORE any full scan so a concurrent
+		// mutation committing between fingerprint read and scan can never be
+		// stamped onto a pre-mutation verified entry.
+		fp, fpOK, fpErr := readDeliveryHoldsFingerprint(ctx, tx)
+		if canFastPath && fpErr == nil && fpOK && fp == entry.holdsFP {
+			nextFullCheckedAt = entry.fullCheckedAt
+			nextFP = fp
+			nextVerified = true
+			return nil
+		}
+		if len(keep.Objects) == 0 {
+			if keep, err = buildPublicDeliveryKeepSnapshot(registry); err != nil {
+				return err
+			}
+		}
+		if err := RequireDeliveryKeep(ctx, tx, keep); err != nil {
+			return err
+		}
+		nextFullCheckedAt = checked
+		nextFP = fp
+		nextVerified = fpErr == nil && fpOK
+		return nil
 	}); err != nil {
 		return nil, err
 	}
-	s.publicDelivery.Store(&publicDeliveryEntry{registry: registry, admittedAt: checked})
+	s.publicDelivery.Store(&publicDeliveryEntry{
+		registry:      registry,
+		admittedAt:    checked,
+		fullCheckedAt: nextFullCheckedAt,
+		holdsFP:       nextFP,
+		holdsVerified: nextVerified,
+	})
 	return registry, nil
 }
 

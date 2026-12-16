@@ -711,3 +711,167 @@ func TestPublicGlobalDeliveryHoldRecheckFailsClosed(t *testing.T) {
 		t.Fatalf("failed hold check kept serving past the recheck: %v", err)
 	}
 }
+
+func agePublicDeliveryEntry(s *Server, admittedAgo, fullCheckedAgo time.Duration) *publicDeliveryEntry {
+	cur := s.publicDelivery.Load()
+	next := *cur
+	now := time.Now()
+	next.admittedAt = now.Add(-admittedAgo)
+	if fullCheckedAgo > 0 {
+		next.fullCheckedAt = now.Add(-fullCheckedAgo)
+	}
+	s.publicDelivery.Store(&next)
+	return &next
+}
+
+// TestPublicGlobalDeliveryFingerprintFastPathAndFenceInvariants verifies that a
+// verified entry reuses the catalog/trigger fingerprint at 15s (avoiding the
+// full hold scan and keep-map allocation), while table rename, trigger toggling,
+// guard function replacement, TRUNCATE, and the 10m full backstop all force
+// full verification and fail closed on missing holds.
+func TestPublicGlobalDeliveryFingerprintFastPathAndFenceInvariants(t *testing.T) {
+	t.Run("fast_path_recheck_skips_full_scan_and_alloc", func(t *testing.T) {
+		db := cleanupTestPool(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, _, _, _ := publicDeliveryPoolFixture(t, ctx, db, 2)
+		first, err := s.loadGlobalDeliveryRegistryScope(ctx, true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := s.publicDelivery.Load()
+		if entry == nil || !entry.holdsVerified || entry.fullCheckedAt.IsZero() {
+			t.Fatalf("expected verified entry with fingerprint, got %+v", entry)
+		}
+		origFullChecked := entry.fullCheckedAt
+		agePublicDeliveryEntry(s, publicDeliveryHoldRecheck+time.Second, 0)
+
+		beforeAlloc := totalAlloc()
+		got, err := s.loadGlobalDeliveryRegistryScope(ctx, true, "")
+		allocDelta := totalAlloc() - beforeAlloc
+		if err != nil || got != first {
+			t.Fatalf("fast-path recheck failed: err=%v same=%t", err, got == first)
+		}
+		after := s.publicDelivery.Load()
+		if after == nil || after == entry || !after.holdsVerified {
+			t.Fatalf("expected new immutable verified entry, got %+v", after)
+		}
+		if !after.fullCheckedAt.Equal(origFullChecked) {
+			t.Fatalf("fast path unexpectedly ran full check: before=%v after=%v", origFullChecked, after.fullCheckedAt)
+		}
+		if allocDelta > 512*1024 {
+			t.Fatalf("fast-path recheck allocated %d B (>512 KiB)", allocDelta)
+		}
+	})
+
+	t.Run("verified_entry_table_rename_fails_closed", func(t *testing.T) {
+		db := cleanupTestPool(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, _, _, _ := publicDeliveryPoolFixture(t, ctx, db, 2)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `ALTER TABLE delivery_keep_holds RENAME TO fixture_holds`); err != nil {
+			t.Fatal(err)
+		}
+		agePublicDeliveryEntry(s, publicDeliveryHoldRecheck+time.Second, 0)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err == nil || s.publicDelivery.Load() != nil {
+			t.Fatalf("renamed table kept serving past recheck: %v", err)
+		}
+	})
+
+	t.Run("disable_delete_reenable_trigger_in_one_tx_fails_closed", func(t *testing.T) {
+		db := cleanupTestPool(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, _, _, _ := publicDeliveryPoolFixture(t, ctx, db, 2)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`ALTER TABLE delivery_keep_holds DISABLE TRIGGER delivery_hold_identity`,
+			`DELETE FROM delivery_keep_holds`,
+			`ALTER TABLE delivery_keep_holds ENABLE TRIGGER delivery_hold_identity`,
+		} {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				_ = tx.Rollback(ctx)
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		agePublicDeliveryEntry(s, publicDeliveryHoldRecheck+time.Second, 0)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err == nil || s.publicDelivery.Load() != nil {
+			t.Fatalf("trigger toggle + delete bypassed fingerprint check: %v", err)
+		}
+	})
+
+	t.Run("guard_function_replace_forces_full_check", func(t *testing.T) {
+		db := cleanupTestPool(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, _, _, _ := publicDeliveryPoolFixture(t, ctx, db, 2)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		origFullChecked := s.publicDelivery.Load().fullCheckedAt
+		if _, err := db.Exec(ctx, `CREATE OR REPLACE FUNCTION guard_delivery_hold_identity() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF TG_OP='DELETE' OR ROW(NEW.bucket,NEW.object_key,NEW.etag,NEW.size_bytes,NEW.recording_id,NEW.kind)
+ IS DISTINCT FROM ROW(OLD.bucket,OLD.object_key,OLD.etag,OLD.size_bytes,OLD.recording_id,OLD.kind)
+ OR (OLD.sha256<>'' AND NEW.sha256<>OLD.sha256) OR (OLD.relative_path<>'' AND NEW.relative_path<>OLD.relative_path) THEN
+ RAISE EXCEPTION 'delivery keep hold requires separately reviewed release/migration'; END IF;
+ RETURN NEW;
+END $$`); err != nil {
+			t.Fatal(err)
+		}
+		agePublicDeliveryEntry(s, publicDeliveryHoldRecheck+time.Second, 0)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatalf("recheck after function replace failed unexpectedly: %v", err)
+		}
+		after := s.publicDelivery.Load()
+		if !after.fullCheckedAt.After(origFullChecked) {
+			t.Fatalf("guard function replacement did not trigger full recheck")
+		}
+	})
+
+	t.Run("truncate_changes_relfilenode_and_fails_closed", func(t *testing.T) {
+		db := cleanupTestPool(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, _, _, _ := publicDeliveryPoolFixture(t, ctx, db, 2)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `TRUNCATE TABLE delivery_keep_holds`); err != nil {
+			t.Fatal(err)
+		}
+		agePublicDeliveryEntry(s, publicDeliveryHoldRecheck+time.Second, 0)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err == nil || s.publicDelivery.Load() != nil {
+			t.Fatalf("TRUNCATE bypassed fingerprint check: %v", err)
+		}
+	})
+
+	t.Run("ten_minute_backstop_forces_full_check", func(t *testing.T) {
+		db := cleanupTestPool(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, _, _, _ := publicDeliveryPoolFixture(t, ctx, db, 2)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		aged := agePublicDeliveryEntry(s, publicDeliveryHoldRecheck+time.Second, publicDeliveryHoldFullRecheck+time.Second)
+		if _, err := s.loadGlobalDeliveryRegistryScope(ctx, true, ""); err != nil {
+			t.Fatalf("10m backstop recheck failed: %v", err)
+		}
+		after := s.publicDelivery.Load()
+		if !after.fullCheckedAt.After(aged.fullCheckedAt) {
+			t.Fatalf("10m backstop did not force full check")
+		}
+	})
+}

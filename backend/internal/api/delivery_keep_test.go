@@ -338,6 +338,9 @@ func (r afterScanRow) Scan(dest ...any) error {
 	r.after()
 	return err
 }
+func (w *swapAfterFirstDependencyCheck) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return w.q.Query(ctx, sql, args...)
+}
 func (w *swapAfterFirstDependencyCheck) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	row := w.q.QueryRow(ctx, sql, args...)
 	if w.done || !strings.Contains(sql, "delivery_keep_output_dependencies") {

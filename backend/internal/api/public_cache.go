@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	publicResponseCacheMaxBytes   = 8 << 20 // 8 MiB hard memory cap (fits easily inside GOMEMLIMIT=400MiB)
-	publicResponseCacheMaxEntry   = 1 << 20 // 1 MiB max single response
-	publicResponseCacheFlightTTL  = 25 * time.Second
-	jsonGzipMinBytes              = 512
+	publicResponseCacheMaxBytes       = 8 << 20 // 8 MiB hard memory cap (fits easily inside GOMEMLIMIT=400MiB)
+	publicResponseCacheMaxEntry       = 1 << 20 // 1 MiB max single response
+	publicResponseCacheFlightTTL      = 25 * time.Second
+	publicResponseCacheRefreshWorkers = 2
+	jsonGzipMinBytes                  = 512
 )
 
 type cachedPublicPayload struct {
@@ -29,7 +30,8 @@ type cachedPublicPayload struct {
 	gz          []byte // nil if gzip did not shrink raw
 	etagRaw     string
 	etagGz      string
-	expiresAt   time.Time
+	freshUntil  time.Time
+	staleUntil  time.Time
 }
 
 type publicCacheEntry struct {
@@ -49,15 +51,16 @@ type publicCacheFlight struct {
 }
 
 // publicResponseCache is a strictly byte-bounded, singleflight in-memory LRU
-// cache for anonymous read-only public JSON endpoints.
+// cache with stale-while-revalidate for public read-only JSON endpoints.
 type publicResponseCache struct {
-	mu         sync.Mutex
-	maxBytes   int64
-	bytes      int64
-	generation uint64
-	entries    map[string]*publicCacheEntry
-	order      list.List
-	flights    map[string]*publicCacheFlight
+	mu           sync.Mutex
+	maxBytes     int64
+	bytes        int64
+	generation   uint64
+	entries      map[string]*publicCacheEntry
+	order        list.List
+	flights      map[string]*publicCacheFlight
+	refreshSlots chan struct{}
 }
 
 func newPublicResponseCache(maxBytes int64) *publicResponseCache {
@@ -65,9 +68,10 @@ func newPublicResponseCache(maxBytes int64) *publicResponseCache {
 		maxBytes = publicResponseCacheMaxBytes
 	}
 	return &publicResponseCache{
-		maxBytes: maxBytes,
-		entries:  make(map[string]*publicCacheEntry),
-		flights:  make(map[string]*publicCacheFlight),
+		maxBytes:     maxBytes,
+		entries:      make(map[string]*publicCacheEntry),
+		flights:      make(map[string]*publicCacheFlight),
+		refreshSlots: make(chan struct{}, publicResponseCacheRefreshWorkers),
 	}
 }
 
@@ -83,19 +87,19 @@ func (c *publicResponseCache) Invalidate() {
 	c.mu.Unlock()
 }
 
-func (c *publicResponseCache) get(key string, now time.Time) (cachedPublicPayload, bool) {
+func (c *publicResponseCache) get(key string, now time.Time) (cachedPublicPayload, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
 	if !ok {
-		return cachedPublicPayload{}, false
+		return cachedPublicPayload{}, false, false
 	}
-	if !now.Before(e.payload.expiresAt) {
+	if !now.Before(e.payload.staleUntil) {
 		c.removeLocked(e)
-		return cachedPublicPayload{}, false
+		return cachedPublicPayload{}, false, false
 	}
 	c.order.MoveToFront(e.elem)
-	return e.payload, true
+	return e.payload, now.Before(e.payload.freshUntil), true
 }
 
 func (c *publicResponseCache) put(key string, payload cachedPublicPayload, expectedGen uint64) {
@@ -259,31 +263,121 @@ func (s *Server) invalidatesPublicCache(next http.HandlerFunc) http.HandlerFunc 
 	}
 }
 
-// withPublicCache wraps an anonymous public read-only JSON GET handler with a
-// strictly bounded, singleflight in-memory cache + ETag + gzip support.
-// Requests carrying auth cookies or headers bypass the cache cleanly and still
-// get JSON gzip compression.
-func (s *Server) withPublicCache(ttl time.Duration, next http.HandlerFunc) http.HandlerFunc {
+func clonePublicCacheRequest(r *http.Request, ctx context.Context) *http.Request {
+	leadReq := r.Clone(ctx)
+	leadReq.Header.Del("Cookie")
+	leadReq.Header.Del("Authorization")
+	leadReq.Header.Del("X-API-Key")
+	return leadReq
+}
+
+func (s *Server) runPublicCacheFlight(key string, gen uint64, freshTTL, staleTTL time.Duration, flight *publicCacheFlight, r *http.Request, next http.HandlerFunc, releaseSlot func()) {
+	if releaseSlot != nil {
+		defer releaseSlot()
+	}
+	leadCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publicResponseCacheFlightTTL)
+	defer cancel()
+	leadReq := clonePublicCacheRequest(r, leadCtx)
+	rec := httptest.NewRecorder()
+	next(rec, leadReq)
+	res := rec.Result()
+	body := rec.Body.Bytes()
+	ct := res.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json; charset=utf-8"
+	}
+	if res.StatusCode == http.StatusOK && len(body) > 0 && len(body) <= publicResponseCacheMaxEntry && strings.HasPrefix(strings.ToLower(ct), "application/json") {
+		raw := append([]byte(nil), body...)
+		etagRaw, etagGz := makeETags(raw)
+		doneAt := time.Now()
+		if staleTTL < 0 {
+			staleTTL = 0
+		}
+		payload := cachedPublicPayload{
+			contentType: ct,
+			raw:         raw,
+			gz:          gzipBytes(raw),
+			etagRaw:     etagRaw,
+			etagGz:      etagGz,
+			freshUntil:  doneAt.Add(freshTTL),
+			staleUntil:  doneAt.Add(freshTTL + staleTTL),
+		}
+		s.publicCache.put(key, payload, gen)
+		flight.payload = payload
+		flight.ok = true
+	} else {
+		flight.status = res.StatusCode
+		flight.headers = res.Header.Clone()
+		flight.body = append([]byte(nil), body...)
+	}
+	s.publicCache.mu.Lock()
+	delete(s.publicCache.flights, key)
+	close(flight.done)
+	s.publicCache.mu.Unlock()
+}
+
+// withPublicCache wraps a user-independent public read-only JSON GET handler
+// with a strictly bounded, singleflight SWR in-memory cache + ETag + gzip.
+// Signed-in and anonymous callers share the cache because cookies and auth
+// headers are stripped before populating it.
+func (s *Server) withPublicCache(freshTTL, staleTTL time.Duration, next http.HandlerFunc) http.HandlerFunc {
+	return s.withPublicCacheMode(freshTTL, staleTTL, false, next)
+}
+
+// withAnonymousPublicCache wraps a public JSON GET handler whose response
+// varies when a caller carries session/auth credentials (e.g. account-scoped
+// recording statuses). Authenticated callers bypass the cache cleanly.
+func (s *Server) withAnonymousPublicCache(freshTTL, staleTTL time.Duration, next http.HandlerFunc) http.HandlerFunc {
+	return s.withPublicCacheMode(freshTTL, staleTTL, true, next)
+}
+
+func (s *Server) withPublicCacheMode(freshTTL, staleTTL time.Duration, bypassAuth bool, next http.HandlerFunc) http.HandlerFunc {
 	compressed := withJSONGzip(next)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.publicCache == nil || r.Method != http.MethodGet || requestHasAuthCredentials(r) {
+		if s.publicCache == nil || r.Method != http.MethodGet || (bypassAuth && requestHasAuthCredentials(r)) {
 			compressed(w, r)
 			return
 		}
 		key := r.URL.RequestURI()
 		now := time.Now()
-		if payload, ok := s.publicCache.get(key, now); ok {
+		if payload, fresh, ok := s.publicCache.get(key, now); ok && fresh {
 			serveCachedPublicPayload(w, r, payload)
 			return
 		}
 
 		s.publicCache.mu.Lock()
-		if e, ok := s.publicCache.entries[key]; ok && now.Before(e.payload.expiresAt) {
-			s.publicCache.order.MoveToFront(e.elem)
-			payload := e.payload
-			s.publicCache.mu.Unlock()
-			serveCachedPublicPayload(w, r, payload)
-			return
+		if e, ok := s.publicCache.entries[key]; ok {
+			if now.Before(e.payload.freshUntil) {
+				s.publicCache.order.MoveToFront(e.elem)
+				payload := e.payload
+				s.publicCache.mu.Unlock()
+				serveCachedPublicPayload(w, r, payload)
+				return
+			}
+			if now.Before(e.payload.staleUntil) {
+				s.publicCache.order.MoveToFront(e.elem)
+				payload := e.payload
+				var bgFlight *publicCacheFlight
+				var bgGen uint64
+				if _, running := s.publicCache.flights[key]; !running {
+					select {
+					case s.publicCache.refreshSlots <- struct{}{}:
+						bgGen = s.publicCache.generation
+						bgFlight = &publicCacheFlight{done: make(chan struct{})}
+						s.publicCache.flights[key] = bgFlight
+					default:
+					}
+				}
+				s.publicCache.mu.Unlock()
+				if bgFlight != nil {
+					go s.runPublicCacheFlight(key, bgGen, freshTTL, staleTTL, bgFlight, r, next, func() {
+						<-s.publicCache.refreshSlots
+					})
+				}
+				serveCachedPublicPayload(w, r, payload)
+				return
+			}
+			s.publicCache.removeLocked(e)
 		}
 		flight, joining := s.publicCache.flights[key]
 		var gen uint64
@@ -297,42 +391,7 @@ func (s *Server) withPublicCache(ttl time.Duration, next http.HandlerFunc) http.
 		if !joining {
 			// Leader runs detached from caller disconnect with a bounded timeout
 			// so one departed browser never fails coalesced waiters.
-			go func() {
-				leadCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publicResponseCacheFlightTTL)
-				defer cancel()
-				leadReq := r.Clone(leadCtx)
-				rec := httptest.NewRecorder()
-				next(rec, leadReq)
-				res := rec.Result()
-				body := rec.Body.Bytes()
-				ct := res.Header.Get("Content-Type")
-				if ct == "" {
-					ct = "application/json; charset=utf-8"
-				}
-				if res.StatusCode == http.StatusOK && len(body) > 0 && len(body) <= publicResponseCacheMaxEntry && strings.HasPrefix(strings.ToLower(ct), "application/json") {
-					raw := append([]byte(nil), body...)
-					etagRaw, etagGz := makeETags(raw)
-					payload := cachedPublicPayload{
-						contentType: ct,
-						raw:         raw,
-						gz:          gzipBytes(raw),
-						etagRaw:     etagRaw,
-						etagGz:      etagGz,
-						expiresAt:   time.Now().Add(ttl),
-					}
-					s.publicCache.put(key, payload, gen)
-					flight.payload = payload
-					flight.ok = true
-				} else {
-					flight.status = res.StatusCode
-					flight.headers = res.Header.Clone()
-					flight.body = append([]byte(nil), body...)
-				}
-				s.publicCache.mu.Lock()
-				delete(s.publicCache.flights, key)
-				close(flight.done)
-				s.publicCache.mu.Unlock()
-			}()
+			go s.runPublicCacheFlight(key, gen, freshTTL, staleTTL, flight, r, next, nil)
 		}
 
 		select {

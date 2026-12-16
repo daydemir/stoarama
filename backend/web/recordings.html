@@ -6383,6 +6383,7 @@
     // List view refreshes the cards; relay detail view refreshes the lease/status
     // banner so it does not keep a stale "not started yet" message after a node leases.
     window.setInterval(() => {
+      if (document.hidden) return;
       if (clipPageState.recId && clipPageState.rec && clipPageState.rec.capture_via === 'relay' && !detailEditorOpen()) {
         void loadClipPage();
       } else if (!clipPageState.recId && (sharedReadOnly || !newRecordingRoute())
