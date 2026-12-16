@@ -106,6 +106,7 @@ type Server struct {
 	recordingEnrichmentCache recordingMetricCache[recordingListEnrichmentResult]
 	recordingProgressCache   recordingMetricCache[map[int64]recordingJoinedProgress]
 	recordingHealthPageCache recordingMetricCache[recordingCaptureHealthPage]
+	joinedFolderRootCache    recordingMetricCache[[]joinedFolderRootRow]
 	previewKeys              previewKeyCache
 	publicCache              *publicResponseCache
 }
@@ -535,23 +536,23 @@ func (s *Server) router() http.Handler {
 			public.Get("/capture/streams/{id}/segments/latest", s.handleCaptureStreamSegmentLatest)
 			public.Post("/capture/streams/{id}/day-zip", s.handleDayZipCreate)
 			public.Get("/capture/day-zip/{jobId}", s.handleDayZipGet)
-			public.Get("/korea/inventory", s.withPublicCache(60*time.Second, s.handleKoreaInventory))
-			public.Get("/dashboard/overview", s.withPublicCache(30*time.Second, s.handleDashboardOverview))
-			public.Get("/dashboard/streams", s.withPublicCache(30*time.Second, s.handleDashboardStreams))
+			public.Get("/korea/inventory", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleKoreaInventory))
+			public.Get("/dashboard/overview", s.withPublicCache(2*time.Minute, 15*time.Minute, s.handleDashboardOverview))
+			public.Get("/dashboard/streams", s.withAnonymousPublicCache(90*time.Second, 5*time.Minute, s.handleDashboardStreams))
 			public.Get("/dashboard/streams.csv", s.handleDashboardStreamsCSV)
-			public.Get("/dashboard/countries", s.withPublicCache(60*time.Second, s.handleDashboardCountries))
-			public.Get("/dashboard/cities", s.withPublicCache(60*time.Second, s.handleDashboardCities))
-			public.Get("/dashboard/providers", s.withPublicCache(60*time.Second, s.handleDashboardProviders))
-			public.Get("/dashboard/sources", s.withPublicCache(60*time.Second, s.handleDashboardSources))
-			public.Get("/dashboard/youtube-channels", s.withPublicCache(60*time.Second, s.handleDashboardYouTubeChannels))
-			public.Get("/dashboard/tags", s.withPublicCache(60*time.Second, s.handleDashboardTags))
+			public.Get("/dashboard/countries", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardCountries))
+			public.Get("/dashboard/cities", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardCities))
+			public.Get("/dashboard/providers", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardProviders))
+			public.Get("/dashboard/sources", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardSources))
+			public.Get("/dashboard/youtube-channels", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardYouTubeChannels))
+			public.Get("/dashboard/tags", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardTags))
 			public.Post("/dashboard/streams/image-urls", withJSONGzip(s.handleDashboardStreamImageURLs))
-			public.Get("/dashboard/inference", s.withPublicCache(30*time.Second, s.handleDashboardInference))
-			public.Get("/dashboard/servers", s.withPublicCache(30*time.Second, s.handleDashboardServers))
-			public.Get("/dashboard/pipelines/overview", s.withPublicCache(30*time.Second, s.handleDashboardPipelinesOverview))
+			public.Get("/dashboard/inference", s.withPublicCache(2*time.Minute, 15*time.Minute, s.handleDashboardInference))
+			public.Get("/dashboard/servers", s.withPublicCache(2*time.Minute, 15*time.Minute, s.handleDashboardServers))
+			public.Get("/dashboard/pipelines/overview", s.withPublicCache(2*time.Minute, 15*time.Minute, s.handleDashboardPipelinesOverview))
 			public.Get("/dashboard/pipelines/{pipeline_id}", withJSONGzip(s.handleDashboardPipelineDetail))
 			public.Get("/dashboard/pipelines/{pipeline_id}/streams", withJSONGzip(s.handleDashboardPipelineStreams))
-			public.Get("/dashboard/queue-health", s.withPublicCache(15*time.Second, s.handleDashboardQueueHealth))
+			public.Get("/dashboard/queue-health", s.withPublicCache(30*time.Second, 2*time.Minute, s.handleDashboardQueueHealth))
 			public.Get("/dashboard/streams/{id}", withJSONGzip(s.handleDashboardStreamDetail))
 			public.Get("/dashboard/streams/{id}/resolve", s.handleDashboardStreamResolve)
 			public.Get("/dashboard/streams/{id}/skyline.m3u8", s.handleDashboardStreamSkylineManifest)

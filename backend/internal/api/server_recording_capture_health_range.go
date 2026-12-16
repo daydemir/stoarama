@@ -139,7 +139,7 @@ func (s *Server) writeRecordingCaptureHealth(w http.ResponseWriter, r *http.Requ
 	if metrics.includesJoined() {
 		classSlots = s.recordingMetricHeavyWorkSlots()
 	}
-	page, err := loadRecordingMetricCachedWithClass(ctx, &s.recordingHealthPageCache, key, captureHealthPageTimeout, recordingHealthPageCacheTTL, recordingMetricFailureTTL, classSlots, s.recordingMetricWorkSlots(), func(loadCtx context.Context) (recordingCaptureHealthPage, error) {
+	page, err := loadRecordingMetricCachedSWR(ctx, &s.recordingHealthPageCache, key, captureHealthPageTimeout, recordingHealthPageCacheTTL, recordingHealthPageStaleTTL, recordingMetricFailureTTL, classSlots, s.recordingMetricWorkSlots(), func(loadCtx context.Context) (recordingCaptureHealthPage, error) {
 		return s.recordingCaptureHealthPage(r.Clone(loadCtx), accountID, recordingID, metrics)
 	})
 	if err != nil {

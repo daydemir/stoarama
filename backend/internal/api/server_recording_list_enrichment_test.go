@@ -316,3 +316,54 @@ func TestRecordingMetricFlightSurvivesLeaderDisconnect(t *testing.T) {
 		t.Fatalf("cached value=%d err=%v calls=%d", value, err, calls.Load())
 	}
 }
+
+func TestRecordingMetricCacheSWRPreservesLastGoodValueOnRefreshFailure(t *testing.T) {
+	var cache recordingMetricCache[int]
+	slots := make(chan struct{}, 1)
+	key := recordingMetricCacheKey{AccountID: 47, Shared: true, Scope: "700"}
+	var calls atomic.Int32
+	refreshDone := make(chan struct{})
+	failNext := atomic.Bool{}
+
+	loader := func(context.Context) (int, error) {
+		n := calls.Add(1)
+		if failNext.Load() {
+			defer close(refreshDone)
+			return 0, context.DeadlineExceeded
+		}
+		return int(n) * 10, nil
+	}
+
+	val, err := loadRecordingMetricCachedSWR(context.Background(), &cache, key, time.Second, 20*time.Millisecond, 5*time.Second, time.Second, nil, slots, loader)
+	if err != nil || val != 10 {
+		t.Fatalf("initial load val=%d err=%v", val, err)
+	}
+
+	// Expire fresh window, fail the background refresh: caller gets 10 immediately
+	// and subsequent caller STILL gets 10 (failed refresh must not overwrite good value).
+	time.Sleep(30 * time.Millisecond)
+	failNext.Store(true)
+	val, err = loadRecordingMetricCachedSWR(context.Background(), &cache, key, time.Second, 20*time.Millisecond, 5*time.Second, time.Second, nil, slots, loader)
+	if err != nil || val != 10 {
+		t.Fatalf("stale load val=%d err=%v", val, err)
+	}
+	<-refreshDone
+	// Wait briefly for runRecordingMetricFlight lock cleanup.
+	time.Sleep(15 * time.Millisecond)
+
+	// Next refresh succeeds and updates cached value.
+	failNext.Store(false)
+	val, err = loadRecordingMetricCachedSWR(context.Background(), &cache, key, time.Second, 5*time.Second, 5*time.Second, time.Second, nil, slots, loader)
+	if err != nil || val != 10 {
+		t.Fatalf("expected preserved stale value 10 after transient refresh error, got val=%d err=%v", val, err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		val, err = loadRecordingMetricCachedSWR(context.Background(), &cache, key, time.Second, 5*time.Second, 5*time.Second, time.Second, nil, slots, loader)
+		if err == nil && val == 30 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("SWR never refreshed to 30, got val=%d err=%v calls=%d", val, err, calls.Load())
+}

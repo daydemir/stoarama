@@ -20,11 +20,18 @@ const (
 	// A cold indexed joined batch can take 15 seconds; let it finish once instead
 	// of timing out at 8 seconds and starting the same work again.
 	recordingJoinedProgressTimeout = 20 * time.Second
-	recordingEnrichmentCacheTTL    = 30 * time.Second
-	recordingProgressCacheTTL      = 60 * time.Second
-	recordingHealthPageCacheTTL    = 30 * time.Second
+	recordingJoinedRootTimeout     = 20 * time.Second
+	recordingEnrichmentCacheTTL    = 2 * time.Minute
+	recordingEnrichmentStaleTTL    = 15 * time.Minute
+	recordingProgressCacheTTL      = 3 * time.Minute
+	recordingProgressStaleTTL      = 20 * time.Minute
+	recordingHealthPageCacheTTL    = 2 * time.Minute
+	recordingHealthPageStaleTTL    = 15 * time.Minute
+	recordingJoinedRootCacheTTL    = 2 * time.Minute
+	recordingJoinedRootStaleTTL    = 20 * time.Minute
 	recordingMetricFailureTTL      = 5 * time.Second
 	recordingMetricConcurrency     = 2
+	recordingMetricCacheMaxEntries = 256
 	recordingEnrichmentBatchSize   = 12
 )
 
@@ -36,9 +43,10 @@ type recordingMetricCacheKey struct {
 }
 
 type recordingMetricCacheEntry[T any] struct {
-	Value     T
-	Err       error
-	ExpiresAt time.Time
+	Value      T
+	Err        error
+	FreshUntil time.Time
+	ExpiresAt  time.Time
 }
 
 type recordingMetricFlight[T any] struct {
@@ -183,11 +191,43 @@ func loadRecordingMetricCached[T any](ctx context.Context, cache *recordingMetri
 // while allowing a stricter class gate. Joined-heavy work uses one class slot, so
 // it cannot occupy both total slots and starve captured-bin or timeline reads.
 func loadRecordingMetricCachedWithClass[T any](ctx context.Context, cache *recordingMetricCache[T], key recordingMetricCacheKey, loadBudget, successTTL, failureTTL time.Duration, classSlots, totalSlots chan struct{}, loader func(context.Context) (T, error)) (T, error) {
+	return loadRecordingMetricCachedSWR(ctx, cache, key, loadBudget, successTTL, 0, failureTTL, classSlots, totalSlots, loader)
+}
+
+// loadRecordingMetricCachedSWR adds stale-while-revalidate on top of
+// loadRecordingMetricCachedWithClass. A successful entry serves fresh until
+// freshTTL and serves stale up to freshTTL+staleTTL while launching at most one
+// background refresh (which yields to foreground cold requests when slots are
+// busy and never overwrites a valid stale value with a transient error).
+func loadRecordingMetricCachedSWR[T any](ctx context.Context, cache *recordingMetricCache[T], key recordingMetricCacheKey, loadBudget, freshTTL, staleTTL, failureTTL time.Duration, classSlots, totalSlots chan struct{}, loader func(context.Context) (T, error)) (T, error) {
 	now := time.Now()
 	cache.Mu.Lock()
-	if entry, ok := cache.Entries[key]; ok && now.Before(entry.ExpiresAt) {
-		cache.Mu.Unlock()
-		return entry.Value, entry.Err
+	if entry, ok := cache.Entries[key]; ok {
+		freshDeadline := entry.FreshUntil
+		if freshDeadline.IsZero() {
+			freshDeadline = entry.ExpiresAt
+		}
+		if now.Before(freshDeadline) {
+			cache.Mu.Unlock()
+			return entry.Value, entry.Err
+		}
+		if entry.Err == nil && now.Before(entry.ExpiresAt) {
+			var bgFlight *recordingMetricFlight[T]
+			if _, running := cache.Flights[key]; !running {
+				if cache.Flights == nil {
+					cache.Flights = make(map[recordingMetricCacheKey]*recordingMetricFlight[T])
+				}
+				bgFlight = &recordingMetricFlight[T]{Done: make(chan struct{})}
+				cache.Flights[key] = bgFlight
+			}
+			val := entry.Value
+			cache.Mu.Unlock()
+			if bgFlight != nil {
+				loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), loadBudget)
+				go runRecordingMetricFlight(loadCtx, cancel, cache, key, bgFlight, freshTTL, staleTTL, failureTTL, classSlots, totalSlots, true, loader)
+			}
+			return val, nil
+		}
 	}
 	if flight, ok := cache.Flights[key]; ok {
 		cache.Mu.Unlock()
@@ -199,17 +239,37 @@ func loadRecordingMetricCachedWithClass[T any](ctx context.Context, cache *recor
 	if cache.Flights == nil {
 		cache.Flights = make(map[recordingMetricCacheKey]*recordingMetricFlight[T])
 	}
+	pruneRecordingMetricCacheLocked(cache, now)
+	flight := &recordingMetricFlight[T]{Done: make(chan struct{})}
+	cache.Flights[key] = flight
+	cache.Mu.Unlock()
+	loadCtx, cancel := detachedRecordingMetricContext(ctx, loadBudget)
+	go runRecordingMetricFlight(loadCtx, cancel, cache, key, flight, freshTTL, staleTTL, failureTTL, classSlots, totalSlots, false, loader)
+	return waitForRecordingMetricFlight(ctx, flight)
+}
+
+func pruneRecordingMetricCacheLocked[T any](cache *recordingMetricCache[T], now time.Time) {
 	for staleKey, entry := range cache.Entries {
 		if !now.Before(entry.ExpiresAt) {
 			delete(cache.Entries, staleKey)
 		}
 	}
-	flight := &recordingMetricFlight[T]{Done: make(chan struct{})}
-	cache.Flights[key] = flight
-	cache.Mu.Unlock()
-	loadCtx, cancel := detachedRecordingMetricContext(ctx, loadBudget)
-	go runRecordingMetricFlight(loadCtx, cancel, cache, key, flight, successTTL, failureTTL, classSlots, totalSlots, loader)
-	return waitForRecordingMetricFlight(ctx, flight)
+	for len(cache.Entries) > recordingMetricCacheMaxEntries {
+		var oldestKey recordingMetricCacheKey
+		var oldestExp time.Time
+		first := true
+		for k, entry := range cache.Entries {
+			if first || entry.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = entry.ExpiresAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(cache.Entries, oldestKey)
+	}
 }
 
 func waitForRecordingMetricFlight[T any](ctx context.Context, flight *recordingMetricFlight[T]) (T, error) {
@@ -230,53 +290,94 @@ func detachedRecordingMetricContext(ctx context.Context, loadBudget time.Duratio
 	return context.WithTimeout(parent, loadBudget)
 }
 
-func runRecordingMetricFlight[T any](ctx context.Context, cancel context.CancelFunc, cache *recordingMetricCache[T], key recordingMetricCacheKey, flight *recordingMetricFlight[T], successTTL, failureTTL time.Duration, classSlots, totalSlots chan struct{}, loader func(context.Context) (T, error)) {
+func runRecordingMetricFlight[T any](ctx context.Context, cancel context.CancelFunc, cache *recordingMetricCache[T], key recordingMetricCacheKey, flight *recordingMetricFlight[T], freshTTL, staleTTL, failureTTL time.Duration, classSlots, totalSlots chan struct{}, background bool, loader func(context.Context) (T, error)) {
 	defer cancel()
 	var value T
 	var err error
 	classAcquired := false
-	if classSlots != nil {
-		select {
-		case classSlots <- struct{}{}:
-			classAcquired = true
-		case <-ctx.Done():
-			err = ctx.Err()
+	totalAcquired := false
+	if background {
+		if classSlots != nil {
+			select {
+			case classSlots <- struct{}{}:
+				classAcquired = true
+			default:
+				err = context.Canceled
+			}
+		}
+		if err == nil {
+			select {
+			case totalSlots <- struct{}{}:
+				totalAcquired = true
+			default:
+				err = context.Canceled
+			}
+		}
+	} else {
+		if classSlots != nil {
+			select {
+			case classSlots <- struct{}{}:
+				classAcquired = true
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		if err == nil {
+			select {
+			case totalSlots <- struct{}{}:
+				totalAcquired = true
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
 		}
 	}
-	if err == nil {
-		select {
-		case totalSlots <- struct{}{}:
-			ctxErr := ctx.Err()
-			if deadline, ok := ctx.Deadline(); ctxErr == nil && ok && !time.Now().Before(deadline) {
-				ctxErr = context.DeadlineExceeded
-			}
-			if ctxErr != nil {
-				err = ctxErr
-			} else {
-				value, err = loader(ctx)
-			}
-			<-totalSlots
-		case <-ctx.Done():
-			err = ctx.Err()
+	if err == nil && totalAcquired {
+		ctxErr := ctx.Err()
+		if deadline, ok := ctx.Deadline(); ctxErr == nil && ok && !time.Now().Before(deadline) {
+			ctxErr = context.DeadlineExceeded
 		}
+		if ctxErr != nil {
+			err = ctxErr
+		} else {
+			value, err = loader(ctx)
+		}
+	}
+	if totalAcquired {
+		<-totalSlots
 	}
 	if classAcquired {
 		<-classSlots
 	}
 
+	doneAt := time.Now()
 	cache.Mu.Lock()
 	flight.Value = value
 	flight.Err = err
 	delete(cache.Flights, key)
-	ttl := successTTL
-	if err != nil {
-		ttl = failureTTL
-	}
-	// A caller disconnect should not make a healthy metric key fail for every
-	// other browser. Deadlines and database failures are briefly cached to stop
-	// retry herds.
-	if ttl > 0 && !errors.Is(err, context.Canceled) {
-		cache.Entries[key] = recordingMetricCacheEntry[T]{Value: value, Err: err, ExpiresAt: time.Now().Add(ttl)}
+	if err == nil {
+		if freshTTL > 0 {
+			if staleTTL < 0 {
+				staleTTL = 0
+			}
+			cache.Entries[key] = recordingMetricCacheEntry[T]{
+				Value:      value,
+				FreshUntil: doneAt.Add(freshTTL),
+				ExpiresAt:  doneAt.Add(freshTTL + staleTTL),
+			}
+			pruneRecordingMetricCacheLocked(cache, doneAt)
+		}
+	} else if !errors.Is(err, context.Canceled) && failureTTL > 0 {
+		// Preserve an existing good stale value on transient refresh failure.
+		if existing, ok := cache.Entries[key]; !ok || existing.Err != nil || !doneAt.Before(existing.ExpiresAt) {
+			exp := doneAt.Add(failureTTL)
+			cache.Entries[key] = recordingMetricCacheEntry[T]{
+				Value:      value,
+				Err:        err,
+				FreshUntil: exp,
+				ExpiresAt:  exp,
+			}
+			pruneRecordingMetricCacheLocked(cache, doneAt)
+		}
 	}
 	close(flight.Done)
 	cache.Mu.Unlock()
@@ -425,7 +526,7 @@ func (s *Server) handleRecordingListEnrichment(w http.ResponseWriter, r *http.Re
 	if !timelineOnly {
 		classSlots = s.recordingEnrichmentHeavyWorkSlots()
 	}
-	result, err := loadRecordingMetricCachedWithClass(ctx, &s.recordingEnrichmentCache, key, recordingListEnrichmentTimeout, recordingEnrichmentCacheTTL, recordingMetricFailureTTL, classSlots, s.recordingMetricWorkSlots(), func(loadCtx context.Context) (recordingListEnrichmentResult, error) {
+	result, err := loadRecordingMetricCachedSWR(ctx, &s.recordingEnrichmentCache, key, recordingListEnrichmentTimeout, recordingEnrichmentCacheTTL, recordingEnrichmentStaleTTL, recordingMetricFailureTTL, classSlots, s.recordingMetricWorkSlots(), func(loadCtx context.Context) (recordingListEnrichmentResult, error) {
 		if timelineOnly {
 			timeline, loadErr := s.recordingTimelineHealthForAccount(loadCtx, accountID, ids)
 			return recordingListEnrichmentResult{Bins: map[int64][]recordingHealthBin{}, Timeline: timeline}, loadErr
@@ -511,7 +612,7 @@ func (s *Server) handleRecordingJoinedProgress(w http.ResponseWriter, r *http.Re
 		return
 	}
 	key := recordingMetricCacheKey{AccountID: accountID, RecordingID: recordingID, Shared: shared, Scope: recordingMetricScopeSignature(ids)}
-	progress, err := loadRecordingMetricCachedWithClass(ctx, &s.recordingProgressCache, key, recordingJoinedProgressTimeout, recordingProgressCacheTTL, recordingMetricFailureTTL, s.recordingMetricHeavyWorkSlots(), s.recordingMetricWorkSlots(), func(loadCtx context.Context) (map[int64]recordingJoinedProgress, error) {
+	progress, err := loadRecordingMetricCachedSWR(ctx, &s.recordingProgressCache, key, recordingJoinedProgressTimeout, recordingProgressCacheTTL, recordingProgressStaleTTL, recordingMetricFailureTTL, s.recordingMetricHeavyWorkSlots(), s.recordingMetricWorkSlots(), func(loadCtx context.Context) (map[int64]recordingJoinedProgress, error) {
 		return s.recordingJoinedProgressForAccount(loadCtx, accountID, ids)
 	})
 	if err != nil {

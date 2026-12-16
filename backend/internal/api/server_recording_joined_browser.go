@@ -214,6 +214,13 @@ type joinedFolderFile struct {
 	TypeClass    string
 }
 
+type joinedFolderRootRow struct {
+	RecordingID int64
+	Name        string
+	ClipCount   int64
+	SizeBytes   int64
+}
+
 type joinedFolderRootEntry struct {
 	RecordingID int64
 	Name        string
@@ -360,22 +367,16 @@ func joinedFolderEntryCount(folders []joinedFolderEntry, files []joinedFolderFil
 	return total
 }
 
-func (s *Server) handleAccountJoinedFolderRoot(w http.ResponseWriter, r *http.Request) {
-	principal, ok := accountPrincipalFromContext(r.Context())
-	if !ok {
-		util.WriteError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-	tx, err := s.pool.BeginTx(r.Context(), pgx.TxOptions{AccessMode: pgx.ReadOnly})
+func (s *Server) queryJoinedFolderRootRows(ctx context.Context, accountID int64) ([]joinedFolderRootRow, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		util.WriteError(w, http.StatusInternalServerError, "list joined recording folders")
-		return
+		return nil, err
 	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
+	defer func() { _ = tx.Rollback(ctx) }()
 	// Keep the recording_id aggregation/sort in memory instead of spilling
 	// ~8 MB of relative_path strings to disk under default work_mem.
-	_, _ = tx.Exec(r.Context(), `SET LOCAL work_mem = '16MB'`)
-	rows, err := tx.Query(r.Context(), `
+	_, _ = tx.Exec(ctx, `SET LOCAL work_mem = '16MB'`)
+	rows, err := tx.Query(ctx, `
 		SELECT h.recording_id,
 		       min(split_part(a.relative_path,'/',1)) AS folder_name,
 		       count(*) AS clip_count,
@@ -403,32 +404,58 @@ func (s *Server) handleAccountJoinedFolderRoot(w http.ResponseWriter, r *http.Re
 		      AND manifest.etag IS NOT NULL AND manifest.etag<>''
 		      AND manifest.version_id IS NOT NULL)
 		GROUP BY h.recording_id
-		ORDER BY folder_name,h.recording_id`, principal.AccountID)
+		ORDER BY folder_name,h.recording_id`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]joinedFolderRootRow, 0)
+	for rows.Next() {
+		var row joinedFolderRootRow
+		if err := rows.Scan(&row.RecordingID, &row.Name, &row.ClipCount, &row.SizeBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Server) handleAccountJoinedFolderRoot(w http.ResponseWriter, r *http.Request) {
+	principal, ok := accountPrincipalFromContext(r.Context())
+	if !ok {
+		util.WriteError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), recordingJoinedRootTimeout)
+	defer cancel()
+	key := recordingMetricCacheKey{AccountID: principal.AccountID, Scope: "joined-folder-root"}
+	rows, err := loadRecordingMetricCachedSWR(ctx, &s.joinedFolderRootCache, key, recordingJoinedRootTimeout, recordingJoinedRootCacheTTL, recordingJoinedRootStaleTTL, recordingMetricFailureTTL, s.recordingMetricHeavyWorkSlots(), s.recordingMetricWorkSlots(), func(loadCtx context.Context) ([]joinedFolderRootRow, error) {
+		return s.queryJoinedFolderRootRows(loadCtx, principal.AccountID)
+	})
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, "list joined recording folders")
 		return
 	}
-	defer rows.Close()
 	root := s.recordingJoinedAPIRoot(principal)
-	entries := make([]joinedFolderRootEntry, 0)
-	for rows.Next() {
-		var entry joinedFolderRootEntry
-		var sizeBytes int64
-		if err := rows.Scan(&entry.RecordingID, &entry.Name, &entry.ClipCount, &sizeBytes); err != nil {
-			util.WriteError(w, http.StatusInternalServerError, "list joined recording folders")
-			return
+	archiveEnabled := s.joinedArchiveConfigured()
+	entries := make([]joinedFolderRootEntry, 0, len(rows))
+	for _, row := range rows {
+		name := row.Name
+		if strings.TrimSpace(name) == "" {
+			name = fmt.Sprintf("Recording %d", row.RecordingID)
 		}
-		if strings.TrimSpace(entry.Name) == "" {
-			entry.Name = fmt.Sprintf("Recording %d", entry.RecordingID)
-		}
-		entry.Size = joinedFolderSize(sizeBytes)
-		entry.Path = fmt.Sprintf("%s/recordings/%d/joined/folder", root, entry.RecordingID)
-		entry.ArchivePath = joinedFolderArchivePath(entry.Path, nil, s.joinedArchiveConfigured())
-		entries = append(entries, entry)
-	}
-	if err := rows.Err(); err != nil {
-		util.WriteError(w, http.StatusInternalServerError, "list joined recording folders")
-		return
+		entryPath := fmt.Sprintf("%s/recordings/%d/joined/folder", root, row.RecordingID)
+		entries = append(entries, joinedFolderRootEntry{
+			RecordingID: row.RecordingID,
+			Name:        name,
+			ClipCount:   row.ClipCount,
+			Size:        joinedFolderSize(row.SizeBytes),
+			Path:        entryPath,
+			ArchivePath: joinedFolderArchivePath(entryPath, nil, archiveEnabled),
+		})
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")

@@ -19,7 +19,7 @@ func TestPublicResponseCacheBehavior(t *testing.T) {
 	s := &Server{publicCache: newPublicResponseCache(1 << 20)}
 	var calls atomic.Int32
 	payload := `{"items":[` + strings.Repeat(`"stream-value",`, 60) + `"end"]}`
-	h := s.withPublicCache(time.Minute, func(w http.ResponseWriter, r *http.Request) {
+	h := s.withAnonymousPublicCache(time.Minute, 5*time.Minute, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -112,7 +112,7 @@ func TestPublicResponseCacheSingleflightDetachesLeaderCancel(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
-	h := s.withPublicCache(time.Minute, func(w http.ResponseWriter, r *http.Request) {
+	h := s.withPublicCache(time.Minute, 5*time.Minute, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		close(started)
 		<-release
@@ -153,6 +153,76 @@ func TestPublicResponseCacheSingleflightDetachesLeaderCancel(t *testing.T) {
 	if rec2.Code != http.StatusOK || rec2.Body.String() != `{"ok":true}` {
 		t.Fatalf("waiter failed after leader disconnect: status=%d body=%q", rec2.Code, rec2.Body.String())
 	}
+}
+
+func TestPublicResponseCacheSharedAuthAndStaleWhileRevalidate(t *testing.T) {
+	s := &Server{publicCache: newPublicResponseCache(1 << 20)}
+	var calls atomic.Int32
+	var seenAuth atomic.Bool
+	refreshRelease := make(chan struct{})
+	refreshStarted := make(chan struct{})
+	h := s.withPublicCache(20*time.Millisecond, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" {
+			seenAuth.Store(true)
+		}
+		n := calls.Add(1)
+		if n == 2 {
+			close(refreshStarted)
+			<-refreshRelease
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"version":` + string(rune('0'+n)) + `}`))
+	})
+
+	// Signed-in caller populates shared cache with auth headers stripped.
+	reqSignedIn := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/countries", nil)
+	reqSignedIn.AddCookie(&http.Cookie{Name: accountSessionCookie, Value: "secret-session"})
+	reqSignedIn.Header.Set("Authorization", "Bearer secret")
+	rec1 := httptest.NewRecorder()
+	h(rec1, reqSignedIn)
+	if rec1.Code != http.StatusOK || rec1.Body.String() != `{"version":1}` {
+		t.Fatalf("first signed-in call: status=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+	if seenAuth.Load() {
+		t.Fatal("shared public cache leaked auth credentials to handler")
+	}
+
+	// Second signed-in caller hits fresh cache directly.
+	rec2 := httptest.NewRecorder()
+	h(rec2, reqSignedIn)
+	if calls.Load() != 1 || rec2.Body.String() != `{"version":1}` {
+		t.Fatalf("signed-in caller did not hit shared cache: calls=%d body=%q", calls.Load(), rec2.Body.String())
+	}
+
+	// Wait past freshTTL (still inside staleTTL): caller gets stale immediately
+	// while a single background refresh runs.
+	time.Sleep(30 * time.Millisecond)
+	recStale := httptest.NewRecorder()
+	h(recStale, reqSignedIn)
+	if recStale.Code != http.StatusOK || recStale.Body.String() != `{"version":1}` {
+		t.Fatalf("expected immediate stale payload, got status=%d body=%q", recStale.Code, recStale.Body.String())
+	}
+	<-refreshStarted
+
+	// Another request during in-flight refresh also gets stale without spawning a second refresh.
+	recStale2 := httptest.NewRecorder()
+	h(recStale2, reqSignedIn)
+	if recStale2.Body.String() != `{"version":1}` || calls.Load() != 2 {
+		t.Fatalf("expected single background refresh: calls=%d body=%q", calls.Load(), recStale2.Body.String())
+	}
+
+	close(refreshRelease)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		recFresh := httptest.NewRecorder()
+		h(recFresh, reqSignedIn)
+		if recFresh.Body.String() == `{"version":2}` {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("background SWR refresh never updated cached payload")
 }
 
 func TestStaticFontsAndPrecompressedHTML(t *testing.T) {
