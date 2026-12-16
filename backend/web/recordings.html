@@ -5,10 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Stoarama Recordings</title>
   <link rel="icon" href="data:," />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+  <link rel="stylesheet" href="/static/fonts.css" />
   <style>
     :root {
       --bg: #0a0f1a;
@@ -2735,6 +2732,22 @@
     let streamDebounce = 0;          // setTimeout handle for the debounce
     let activeHls = null;            // live hls.js instance, if any
     let detailHls = null;
+    let hlsLoadPromise = null;
+    function ensureHlsJS() {
+      if (window.Hls) return Promise.resolve(window.Hls);
+      if (!(window.MediaSource || window.ManagedMediaSource)) return Promise.resolve(null);
+      if (!hlsLoadPromise) {
+        hlsLoadPromise = new Promise((resolve) => {
+          const s = document.createElement('script');
+          s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+          s.async = true;
+          s.onload = () => resolve(window.Hls || null);
+          s.onerror = () => resolve(null);
+          document.head.appendChild(s);
+        });
+      }
+      return hlsLoadPromise;
+    }
     let detailPlayerToken = 0;
 
     function isHLSURL(url) {
@@ -2815,9 +2828,14 @@
           mount.innerHTML = `<iframe src="https://www.youtube.com/embed/${encodeURIComponent(id)}?autoplay=1&mute=1" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
           return;
         }
+        const hlsReady = ensureHlsJS();
         const url = await recordingPlayURL(stream);
         if (token !== detailPlayerToken) return;
         if (!url) throw new Error('No inline player available for this stream.');
+        if (url.toLowerCase().includes('.m3u8')) {
+          await hlsReady;
+          if (token !== detailPlayerToken) return;
+        }
         const video = document.createElement('video');
         video.muted = true;
         video.autoplay = true;
@@ -2844,8 +2862,12 @@
     // Mount an in-browser player for a probe-confirmed source. Browser playback is
     // best-effort only: on error/timeout we show a soft note and DO NOT gate Start.
     // token guards against a stale URL winning a race with a newer one.
-    function mountPreview(url, token) {
+    async function mountPreview(url, token) {
       teardownPreview();
+      if (isHLSURL(url)) {
+        await ensureHlsJS();
+        if (token !== state.streamProbe.token) return;
+      }
       const v = els.streamPreview;
       const softNote = () => {
         if (token !== state.streamProbe.token) return;
@@ -4138,11 +4160,23 @@
       const firstLoad = !clipPageState.rec;
       const loadToken = ++clipPageState.detailLoadToken;
       clipPageState.loading = true;
-      if (firstLoad) root.innerHTML = `<div class="clip-summary">Loading recording...</div>`;
+      if (firstLoad) {
+        root.innerHTML = `<div class="clip-summary">Loading recording...</div>`;
+        clipPageState.captureHealth = null;
+      }
+      let recReadyResolve;
+      const recReady = new Promise((resolve) => { recReadyResolve = resolve; });
+      if (firstLoad) {
+        // Start timeline enrichment and capture-health in parallel with the
+        // recording metadata fetch instead of waiting sequentially.
+        void loadRecordingDetailEnrichment(recId, recReady);
+        void loadRecordingDetailCaptureHealth(recId);
+      }
       let rec;
       try {
 		rec = await fetchJSON(recordingAPIPath(`/${encodeURIComponent(recId)}`));
       } catch (err) {
+        recReadyResolve();
         if (loadToken !== clipPageState.detailLoadToken) return;
         root.innerHTML = `<div class="clip-summary" role="alert" style="color:var(--err)">${escapeHTML(String(err.message || err))}</div>`;
         clipPageState.loading = false;
@@ -4151,18 +4185,15 @@
       if (loadToken !== clipPageState.detailLoadToken) return;
 	  clipPageState.rec = rec;
       clipPageState.recName = String((rec && (rec.stream_name || rec.name)) || `Recording #${recId}`);
-      if (firstLoad) clipPageState.captureHealth = null;
+      recReadyResolve();
       renderClipPage();
-      if (firstLoad) {
-        void loadRecordingDetailEnrichment(recId);
-        void loadRecordingDetailCaptureHealth(recId);
-      }
       clipPageState.loading = false;
     }
 
-	async function loadRecordingDetailEnrichment(recId) {
+	async function loadRecordingDetailEnrichment(recId, waitForRec = null) {
 	  try {
 	    const payload = await fetchJSON(recordingAPIPath(`/enrichment?recording_id=${encodeURIComponent(recId)}&timeline_only=1`));
+	    if (waitForRec) await waitForRec.catch(() => {});
 	    const item = Array.isArray(payload.items) ? payload.items[0] : null;
 	    if (!item || Number(item.recording_id) !== Number(clipPageState.recId) || !clipPageState.rec) return;
 	    clipPageState.rec.timeline_health = item.timeline_health || null;
@@ -4205,18 +4236,18 @@
     // Reload the recording JSON after a schedule/storage/billing edit, then re-render
     // the whole detail view (cards + current clip page). Keeps one source of truth.
     async function reloadClipPageRecording() {
+      clipPageState.captureHealth = null;
+      const recPromise = fetchJSON(recordingAPIPath(`/${encodeURIComponent(clipPageState.recId)}`));
+      void loadRecordingDetailEnrichment(clipPageState.recId, recPromise);
+      void loadRecordingDetailCaptureHealth(clipPageState.recId);
       try {
-        clipPageState.rec = await fetchJSON(recordingAPIPath(`/${encodeURIComponent(clipPageState.recId)}`));
+        clipPageState.rec = await recPromise;
       } catch (err) {
         window.alert(String(err.message || err));
         return;
       }
       clipPageState.recName = String((clipPageState.rec.stream_name || clipPageState.rec.name) || `Recording #${clipPageState.recId}`);
-	  clipPageState.captureHealth = null;
       renderClipPage();
-	  void loadRecordingDetailEnrichment(clipPageState.recId);
-	  void loadRecordingDetailCaptureHealth(clipPageState.recId);
-      await loadClipPage();
     }
 
     function scheduleLabelFull(rec) {

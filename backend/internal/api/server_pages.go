@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 
 	webassets "github.com/daydemir/stoarama/backend/web"
@@ -50,24 +51,32 @@ func writeHTML(w http.ResponseWriter, body []byte) {
 	_, _ = w.Write(body)
 }
 
-func (s *Server) handleStreamsApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.streamsHTML)
+func (s *Server) serveHTML(w http.ResponseWriter, r *http.Request, page staticPayload, fallback []byte) {
+	if len(page.raw) > 0 {
+		page.serve(w, r)
+		return
+	}
+	writeHTML(w, fallback)
 }
 
-func (s *Server) handleDocsApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.docsHTML)
+func (s *Server) handleStreamsApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.streamsPage, s.streamsHTML)
 }
 
-func (s *Server) handlePricingApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.pricingHTML)
+func (s *Server) handleDocsApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.docsPage, s.docsHTML)
 }
 
-func (s *Server) handleAdminApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.adminHTML)
+func (s *Server) handlePricingApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.pricingPage, s.pricingHTML)
 }
 
-func (s *Server) handleRecordingsApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.recordingsHTML)
+func (s *Server) handleAdminApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.adminPage, s.adminHTML)
+}
+
+func (s *Server) handleRecordingsApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.recordingsPage, s.recordingsHTML)
 }
 
 func (s *Server) handleSharedRecordingsApp(w http.ResponseWriter, r *http.Request) {
@@ -76,15 +85,19 @@ func (s *Server) handleSharedRecordingsApp(w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
+	if len(s.sharedRecsPage.raw) > 0 {
+		s.sharedRecsPage.serve(w, r)
+		return
+	}
 	writeHTML(w, s.recordingsHTML)
 }
 
-func (s *Server) handleOrgSettingsApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.orgSettingsHTML)
+func (s *Server) handleOrgSettingsApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.orgSettingsPage, s.orgSettingsHTML)
 }
 
-func (s *Server) handleNASFilesApp(w http.ResponseWriter, _ *http.Request) {
-	writeHTML(w, s.nasFilesHTML)
+func (s *Server) handleNASFilesApp(w http.ResponseWriter, r *http.Request) {
+	s.serveHTML(w, r, s.nasFilesPage, s.nasFilesHTML)
 }
 
 func (s *Server) handleKoreaApp(w http.ResponseWriter, r *http.Request) {
@@ -104,18 +117,78 @@ func (s *Server) handleKoreaApp(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDashboardStatic(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(strings.TrimSpace(r.URL.Path), "/static/")
-	if name != "dashboard.js" {
+	switch name {
+	case "dashboard.js":
+		if len(s.dashboardJS.raw) > 0 {
+			s.dashboardJS.serve(w, r)
+			return
+		}
+		body, err := webassets.ReadStatic(name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		newStaticPayload(body, "text/javascript; charset=utf-8", "public, max-age=300", true).serve(w, r)
+	case "fonts.css":
+		if len(s.fontsCSS.raw) > 0 {
+			s.fontsCSS.serve(w, r)
+			return
+		}
+		body, err := loadStaticFontsCSS()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		newStaticPayload(body, "text/css; charset=utf-8", "public, max-age=300", true).serve(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func loadStaticFontsCSS() ([]byte, error) {
+	raw, err := webassets.ReadStatic("global-delivery/fonts.css")
+	if err != nil {
+		return nil, err
+	}
+	rewritten := strings.ReplaceAll(string(raw), "url(fonts/", "url(/static/fonts/")
+	return []byte(rewritten), nil
+}
+
+func (s *Server) initStaticPayloads() {
+	s.streamsPage = newStaticPayload(s.streamsHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.recordingsPage = newStaticPayload(s.recordingsHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.sharedRecsPage = newStaticPayload(s.recordingsHTML, "text/html; charset=utf-8", "no-store", true)
+	s.accountPage = newStaticPayload(s.accountHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.orgSettingsPage = newStaticPayload(s.orgSettingsHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.nasFilesPage = newStaticPayload(s.nasFilesHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.docsPage = newStaticPayload(s.docsHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.pricingPage = newStaticPayload(s.pricingHTML, "text/html; charset=utf-8", "no-cache", true)
+	s.adminPage = newStaticPayload(s.adminHTML, "text/html; charset=utf-8", "no-cache", true)
+	if body, err := webassets.ReadStatic("dashboard.js"); err == nil {
+		s.dashboardJS = newStaticPayload(body, "text/javascript; charset=utf-8", "public, max-age=300", true)
+	}
+	if body, err := loadStaticFontsCSS(); err == nil {
+		s.fontsCSS = newStaticPayload(body, "text/css; charset=utf-8", "public, max-age=300", true)
+	}
+}
+
+func (s *Server) handleStaticFont(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(strings.TrimSpace(r.URL.Path), "/static/fonts/")
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "..") || path.Ext(name) != ".woff2" {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := webassets.ReadStatic(name)
+	data, err := webassets.ReadStatic("global-delivery/fonts/" + name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Content-Type", "font/woff2")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleDocsRoot(w http.ResponseWriter, r *http.Request) {

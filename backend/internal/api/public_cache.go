@@ -1,0 +1,457 @@
+package api
+
+import (
+	"bytes"
+	"compress/gzip"
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"mime"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	publicResponseCacheMaxBytes   = 8 << 20 // 8 MiB hard memory cap (fits easily inside GOMEMLIMIT=400MiB)
+	publicResponseCacheMaxEntry   = 1 << 20 // 1 MiB max single response
+	publicResponseCacheFlightTTL  = 25 * time.Second
+	jsonGzipMinBytes              = 512
+)
+
+type cachedPublicPayload struct {
+	contentType string
+	raw         []byte
+	gz          []byte // nil if gzip did not shrink raw
+	etagRaw     string
+	etagGz      string
+	expiresAt   time.Time
+}
+
+type publicCacheEntry struct {
+	key     string
+	payload cachedPublicPayload
+	size    int64
+	elem    *list.Element
+}
+
+type publicCacheFlight struct {
+	done    chan struct{}
+	payload cachedPublicPayload
+	ok      bool
+	status  int
+	headers http.Header
+	body    []byte
+}
+
+// publicResponseCache is a strictly byte-bounded, singleflight in-memory LRU
+// cache for anonymous read-only public JSON endpoints.
+type publicResponseCache struct {
+	mu         sync.Mutex
+	maxBytes   int64
+	bytes      int64
+	generation uint64
+	entries    map[string]*publicCacheEntry
+	order      list.List
+	flights    map[string]*publicCacheFlight
+}
+
+func newPublicResponseCache(maxBytes int64) *publicResponseCache {
+	if maxBytes <= 0 {
+		maxBytes = publicResponseCacheMaxBytes
+	}
+	return &publicResponseCache{
+		maxBytes: maxBytes,
+		entries:  make(map[string]*publicCacheEntry),
+		flights:  make(map[string]*publicCacheFlight),
+	}
+}
+
+func (c *publicResponseCache) Invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	c.entries = make(map[string]*publicCacheEntry)
+	c.order.Init()
+	c.bytes = 0
+	c.mu.Unlock()
+}
+
+func (c *publicResponseCache) get(key string, now time.Time) (cachedPublicPayload, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return cachedPublicPayload{}, false
+	}
+	if !now.Before(e.payload.expiresAt) {
+		c.removeLocked(e)
+		return cachedPublicPayload{}, false
+	}
+	c.order.MoveToFront(e.elem)
+	return e.payload, true
+}
+
+func (c *publicResponseCache) put(key string, payload cachedPublicPayload, expectedGen uint64) {
+	size := int64(len(payload.raw) + len(payload.gz) + len(key) + 256)
+	if size > publicResponseCacheMaxEntry || size > c.maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generation != expectedGen {
+		return
+	}
+	if old, ok := c.entries[key]; ok {
+		c.removeLocked(old)
+	}
+	for c.bytes+size > c.maxBytes {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		c.removeLocked(back.Value.(*publicCacheEntry))
+	}
+	if c.bytes+size > c.maxBytes {
+		return
+	}
+	e := &publicCacheEntry{key: key, payload: payload, size: size}
+	e.elem = c.order.PushFront(e)
+	c.entries[key] = e
+	c.bytes += size
+}
+
+func (c *publicResponseCache) removeLocked(e *publicCacheEntry) {
+	if e.elem != nil {
+		c.order.Remove(e.elem)
+		e.elem = nil
+	}
+	delete(c.entries, e.key)
+	c.bytes -= e.size
+}
+
+func requestHasAuthCredentials(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" || strings.TrimSpace(r.Header.Get("X-API-Key")) != "" {
+		return true
+	}
+	if cookie, err := r.Cookie(accountSessionCookie); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		return true
+	}
+	return false
+}
+
+func acceptsGzipEncoding(r *http.Request) bool {
+	for _, value := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		coding, params, err := mime.ParseMediaType(strings.TrimSpace(value))
+		if err != nil || !strings.EqualFold(coding, "gzip") {
+			continue
+		}
+		if q, ok := params["q"]; ok {
+			weight, err := strconv.ParseFloat(q, 64)
+			if err != nil || !(weight > 0 && weight <= 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	want := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" || strings.TrimPrefix(cand, "W/") == want {
+			return true
+		}
+	}
+	return false
+}
+
+func gzipBytes(raw []byte) []byte {
+	if len(raw) < jsonGzipMinBytes {
+		return nil
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil
+	}
+	if _, err := zw.Write(raw); err != nil {
+		_ = zw.Close()
+		return nil
+	}
+	if err := zw.Close(); err != nil {
+		return nil
+	}
+	if buf.Len() >= len(raw) {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func makeETags(raw []byte) (string, string) {
+	sum := sha256.Sum256(raw)
+	tag := hex.EncodeToString(sum[:12])
+	return `"` + tag + `"`, `"` + tag + `-gz"`
+}
+
+func serveCachedPublicPayload(w http.ResponseWriter, r *http.Request, p cachedPublicPayload) {
+	useGz := len(p.gz) > 0 && acceptsGzipEncoding(r)
+	etag := p.etagRaw
+	body := p.raw
+	if useGz {
+		etag = p.etagGz
+		body = p.gz
+	}
+	h := w.Header()
+	h.Set("Content-Type", p.contentType)
+	h.Set("Vary", "Accept-Encoding")
+	h.Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if useGz {
+		h.Set("Content-Encoding", "gzip")
+	}
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (s *Server) invalidatePublicCache() {
+	if s.publicCache != nil {
+		s.publicCache.Invalidate()
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (s *Server) invalidatesPublicCache(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		next(sw, r)
+		if sw.status < http.StatusBadRequest {
+			s.invalidatePublicCache()
+		}
+	}
+}
+
+// withPublicCache wraps an anonymous public read-only JSON GET handler with a
+// strictly bounded, singleflight in-memory cache + ETag + gzip support.
+// Requests carrying auth cookies or headers bypass the cache cleanly and still
+// get JSON gzip compression.
+func (s *Server) withPublicCache(ttl time.Duration, next http.HandlerFunc) http.HandlerFunc {
+	compressed := withJSONGzip(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.publicCache == nil || r.Method != http.MethodGet || requestHasAuthCredentials(r) {
+			compressed(w, r)
+			return
+		}
+		key := r.URL.RequestURI()
+		now := time.Now()
+		if payload, ok := s.publicCache.get(key, now); ok {
+			serveCachedPublicPayload(w, r, payload)
+			return
+		}
+
+		s.publicCache.mu.Lock()
+		if e, ok := s.publicCache.entries[key]; ok && now.Before(e.payload.expiresAt) {
+			s.publicCache.order.MoveToFront(e.elem)
+			payload := e.payload
+			s.publicCache.mu.Unlock()
+			serveCachedPublicPayload(w, r, payload)
+			return
+		}
+		flight, joining := s.publicCache.flights[key]
+		var gen uint64
+		if !joining {
+			gen = s.publicCache.generation
+			flight = &publicCacheFlight{done: make(chan struct{})}
+			s.publicCache.flights[key] = flight
+		}
+		s.publicCache.mu.Unlock()
+
+		if !joining {
+			// Leader runs detached from caller disconnect with a bounded timeout
+			// so one departed browser never fails coalesced waiters.
+			go func() {
+				leadCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publicResponseCacheFlightTTL)
+				defer cancel()
+				leadReq := r.Clone(leadCtx)
+				rec := httptest.NewRecorder()
+				next(rec, leadReq)
+				res := rec.Result()
+				body := rec.Body.Bytes()
+				ct := res.Header.Get("Content-Type")
+				if ct == "" {
+					ct = "application/json; charset=utf-8"
+				}
+				if res.StatusCode == http.StatusOK && len(body) > 0 && len(body) <= publicResponseCacheMaxEntry && strings.HasPrefix(strings.ToLower(ct), "application/json") {
+					raw := append([]byte(nil), body...)
+					etagRaw, etagGz := makeETags(raw)
+					payload := cachedPublicPayload{
+						contentType: ct,
+						raw:         raw,
+						gz:          gzipBytes(raw),
+						etagRaw:     etagRaw,
+						etagGz:      etagGz,
+						expiresAt:   time.Now().Add(ttl),
+					}
+					s.publicCache.put(key, payload, gen)
+					flight.payload = payload
+					flight.ok = true
+				} else {
+					flight.status = res.StatusCode
+					flight.headers = res.Header.Clone()
+					flight.body = append([]byte(nil), body...)
+				}
+				s.publicCache.mu.Lock()
+				delete(s.publicCache.flights, key)
+				close(flight.done)
+				s.publicCache.mu.Unlock()
+			}()
+		}
+
+		select {
+		case <-flight.done:
+		case <-r.Context().Done():
+			return
+		}
+		if flight.ok {
+			serveCachedPublicPayload(w, r, flight.payload)
+			return
+		}
+		for k, vals := range flight.headers {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		status := flight.status
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(flight.body)
+	}
+}
+
+// withJSONGzip buffers and gzips small/medium JSON responses when the client
+// advertises Accept-Encoding: gzip. Never use on streaming, CSV, zip, or binary
+// file download handlers.
+func withJSONGzip(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !acceptsGzipEncoding(r) {
+			next(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		next(rec, r)
+		h := w.Header()
+		for k, vals := range rec.Header() {
+			if strings.EqualFold(k, "Content-Length") {
+				continue
+			}
+			for _, v := range vals {
+				h.Add(k, v)
+			}
+		}
+		body := rec.Body.Bytes()
+		ct := strings.ToLower(rec.Header().Get("Content-Type"))
+		alreadyEncoded := rec.Header().Get("Content-Encoding") != ""
+		if !alreadyEncoded && strings.HasPrefix(ct, "application/json") && len(body) >= jsonGzipMinBytes {
+			if gz := gzipBytes(body); len(gz) > 0 {
+				h.Add("Vary", "Accept-Encoding")
+				h.Set("Content-Encoding", "gzip")
+				h.Set("Content-Length", strconv.Itoa(len(gz)))
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(gz)
+				return
+			}
+		}
+		h.Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(body)
+	}
+}
+
+// staticPayload holds pre-encoded bytes and per-encoding ETags for embedded
+// HTML, JS, CSS, and font assets so serving takes zero compression CPU.
+type staticPayload struct {
+	contentType  string
+	cacheControl string
+	raw          []byte
+	gz           []byte
+	etagRaw      string
+	etagGz       string
+}
+
+func newStaticPayload(body []byte, contentType, cacheControl string, compress bool) staticPayload {
+	raw := append([]byte(nil), body...)
+	etagRaw, etagGz := makeETags(raw)
+	var gz []byte
+	if compress {
+		gz = gzipBytes(raw)
+	}
+	return staticPayload{
+		contentType:  contentType,
+		cacheControl: cacheControl,
+		raw:          raw,
+		gz:           gz,
+		etagRaw:      etagRaw,
+		etagGz:       etagGz,
+	}
+}
+
+func (p staticPayload) serve(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", p.contentType)
+	if p.cacheControl != "" {
+		h.Set("Cache-Control", p.cacheControl)
+	}
+	useGz := len(p.gz) > 0 && acceptsGzipEncoding(r)
+	etag := p.etagRaw
+	body := p.raw
+	if useGz {
+		etag = p.etagGz
+		body = p.gz
+	}
+	if len(p.gz) > 0 {
+		h.Set("Vary", "Accept-Encoding")
+	}
+	if etag != "" && !strings.Contains(p.cacheControl, "no-store") {
+		h.Set("ETag", etag)
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	if useGz {
+		h.Set("Content-Encoding", "gzip")
+	}
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}

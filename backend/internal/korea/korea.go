@@ -139,6 +139,8 @@ type queryer interface {
 }
 
 func LoadInventory(ctx context.Context, q queryer) (Inventory, error) {
+	// Strict superset SQL pre-filter so we avoid shipping ~17k non-Korea streams
+	// over the wire; Go's isKoreaCandidate remains the authoritative classifier.
 	rows, err := q.Query(ctx, `
 		SELECT
 			id, provider, external_id, name, slug, source_url, source_page_url,
@@ -146,6 +148,19 @@ func LoadInventory(ctx context.Context, q queryer) (Inventory, error) {
 			location_country, location_country_code, location_city, location_text,
 			created_at, updated_at
 		FROM streams
+		WHERE UPPER(REPLACE(TRIM(COALESCE(provider, '')), ' ', '_')) IN (
+				'GIGAEYES', 'KBS', 'SPATIC', 'TOPIS', 'UTIC', 'POLICE', 'UTIC_POLICE', 'NAVER_MAP'
+			)
+		   OR LOWER(COALESCE(source_url, '')) LIKE '%loomex.net%'
+		   OR LOWER(COALESCE(source_url, '')) LIKE '%spatic.go.kr%'
+		   OR LOWER(COALESCE(source_url, '')) LIKE '%topiscctv%'
+		   OR LOWER(COALESCE(source_url, '')) LIKE '%ktict.co.kr%'
+		   OR LOWER(COALESCE(source_url, '')) LIKE '%koroad%'
+		   OR LOWER(COALESCE(source_page_url, '')) LIKE '%@gigaeyeslivetv%'
+		   OR LOWER(COALESCE(source_page_url, '')) LIKE '%d.kbs.co.kr%'
+		   OR LOWER(COALESCE(source_page_url, '')) LIKE '%spatic.go.kr%'
+		   OR LOWER(COALESCE(source_page_url, '')) LIKE '%topis.seoul.go.kr%'
+		   OR LOWER(COALESCE(source_page_url, '')) LIKE '%map.naver.com%'
 		ORDER BY id ASC
 	`)
 	if err != nil {
