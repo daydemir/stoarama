@@ -10,7 +10,8 @@ async function ensureDownloadPaths(r,d){
  if(d.current_download_generation===gen&&d.current_download_paths)return d.current_download_paths;
  const key=r.id+':'+gen;if(pathRequests.has(key))return pathRequests.get(key);for(const old of pathRequests.keys())if(old.startsWith(r.id+':')&&old!==key)pathRequests.delete(old);
  const task=(async()=>{const path='/api/coverage-delivery/manifest?stream='+r.id+'&scope=available';
-  const url=window.GLOBAL_DELIVERY_PUBLIC?'/api/v1/global-street-scores-delivery/metadata?path='+encodeURIComponent(path)+'&generation='+encodeURIComponent(gen):path;
+  const gssBase=(window.GLOBAL_DELIVERY&&window.GLOBAL_DELIVERY.api)||'/api/v1/global-street-scores-delivery';
+  const url=window.GLOBAL_DELIVERY_PUBLIC?gssBase+'/metadata?path='+encodeURIComponent(path)+'&generation='+encodeURIComponent(gen):path;
   const response=await fetch(url);if(!response.ok)throw Error('Current download paths unavailable');const manifest=await response.json();
   if(manifest.recording_id!==r.id||manifest.period[0]!==r.start||manifest.period[1]!==r.end||(window.GLOBAL_DELIVERY_PUBLIC&&manifest.generation!==gen))throw Error('Current path identity differs');
   const paths={};for(const output of manifest.outputs){if(!output.available)continue;const id=String(output.id),value=output.path;

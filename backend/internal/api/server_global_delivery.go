@@ -512,9 +512,19 @@ func startGlobalDeliveryAsset(w http.ResponseWriter, r *http.Request, contentTyp
 	return w, func() {}
 }
 
+func (s *Server) resolveDeliveryAccess(w http.ResponseWriter, r *http.Request) (pinned bool, ok bool) {
+	if strings.HasPrefix(r.URL.Path, publicGlobalDeliveryAPI+"/") {
+		return true, true
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/v1/account/stored/") {
+		return true, s.authorizeStoredDataset(w, r)
+	}
+	return false, authorizeGlobalDelivery(w, r)
+}
+
 func (s *Server) handleGlobalDeliveryAsset(w http.ResponseWriter, r *http.Request) {
-	public := strings.HasPrefix(r.URL.Path, publicGlobalDeliveryAPI+"/")
-	if !public && !authorizeGlobalDelivery(w, r) {
+	public, ok := s.resolveDeliveryAccess(w, r)
+	if !ok {
 		return
 	}
 	registry, err := s.loadGlobalDeliveryRegistryScope(r.Context(), public, r.URL.Query().Get("generation"))
@@ -580,8 +590,8 @@ func globalDeliveryFileID(r *http.Request) string {
 	return id
 }
 func (s *Server) globalDeliveryFile(w http.ResponseWriter, r *http.Request) (globalDeliveryObject, bool) {
-	public := strings.HasPrefix(r.URL.Path, publicGlobalDeliveryAPI+"/")
-	if !public && !authorizeGlobalDelivery(w, r) {
+	public, ok := s.resolveDeliveryAccess(w, r)
+	if !ok {
 		return globalDeliveryObject{}, false
 	}
 	registry, err := s.loadGlobalDeliveryRegistryScope(r.Context(), public, r.URL.Query().Get("generation"))
@@ -602,7 +612,7 @@ func (s *Server) globalDeliveryFile(w http.ResponseWriter, r *http.Request) (glo
 		util.WriteError(w, http.StatusConflict, "Download presentation path differs.")
 		return globalDeliveryObject{}, false
 	}
-	if public && strings.HasPrefix(r.URL.Path, publicGlobalDeliveryAPI+"/ticket/") {
+	if public && (strings.HasPrefix(r.URL.Path, publicGlobalDeliveryAPI+"/ticket/") || strings.Contains(r.URL.Path, "/ticket/")) {
 		return object, true
 	}
 	head, err := s.globalDeliveryObjectStore().HeadExact(r.Context(), object.Key, object.ETag, object.VersionID)

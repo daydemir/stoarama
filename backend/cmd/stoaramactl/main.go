@@ -65,6 +65,8 @@ func main() {
 		return
 	case "global-street-scores-delivery":
 		runGlobalDelivery(ctx, cfg, os.Args[2:])
+	case "stored-dataset":
+		runStoredDataset(ctx, cfg, os.Args[2:])
 	case "migrate":
 		runMigrate(ctx, cfg, os.Args[2:])
 	case "capture":

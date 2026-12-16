@@ -856,6 +856,8 @@
         <button id="recordingsRetryBtn" class="secondary" type="button">Try loading again</button>
       </div>
 
+      <div id="storedDatasetsBanner" class="panel hidden" style="margin-bottom:14px;padding:14px 16px;" role="region" aria-label="Stored content"></div>
+
       <!-- Recording cards -->
       <div id="cards" class="cards" aria-busy="false"></div>
 
@@ -5924,9 +5926,46 @@
       }
       renderLedger();
       renderCardBanner();
+      renderStoredBanner();
       renderStorageChooser();
       startButtonLabel();
       renderCostEstimate();
+    }
+
+    function renderStoredBanner() {
+      const el = document.getElementById('storedDatasetsBanner');
+      if (!el) return;
+      const items = (state.billing && Array.isArray(state.billing.stored_content)) ? state.billing.stored_content : [];
+      if (!items.length) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+        return;
+      }
+      el.innerHTML = items.map((ds) => {
+        const tb = Number(ds.stored_tb || 0).toFixed(2);
+        const files = Number(ds.file_count || 0).toLocaleString();
+        const recs = Number(ds.recording_count || 0);
+        const mo = '$' + (Number(ds.monthly_amount_cents || 0) / 100).toFixed(2);
+        let note = '';
+        if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
+          const dt = new Date(ds.billing_starts_at).toLocaleDateString([], { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+          note = ` · ${mo}/mo starting ${dt}`;
+        } else if (ds.billing_state === 'active') {
+          note = ` · ${mo}/mo`;
+        }
+        return `<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+          <div>
+            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);font-family:var(--mono);">Stored on Stoarama</div>
+            <div style="font-weight:600;font-size:15px;margin-top:2px;">${escapeHtml(ds.title)}</div>
+            <div style="font-size:12px;color:var(--muted);font-family:var(--mono);margin-top:2px;">${tb} TB · ${files} files · ${recs} recordings${escapeHtml(note)}</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <a class="secondary" style="display:inline-flex;align-items:center;padding:7px 12px;border:1px solid var(--border);border-radius:10px;text-decoration:none;font-size:13px;" href="${escapeHtml(ds.files_path)}">Browse files</a>
+            <a class="primary" style="display:inline-flex;align-items:center;padding:7px 14px;border-radius:10px;text-decoration:none;font-size:13px;font-weight:600;" href="${escapeHtml(ds.page_path)}">Open dataset →</a>
+          </div>
+        </div>`;
+      }).join('');
+      el.classList.remove('hidden');
     }
 
     function renderCardBanner() {

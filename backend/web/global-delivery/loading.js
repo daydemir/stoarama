@@ -1,5 +1,5 @@
 /* Progressive delivery feedback; keep verified content visible during refresh. */
-(()=>{'use strict';const $=s=>document.querySelector(s),api='/api/v1/global-street-scores-delivery/',fetchOriginal=window.fetch.bind(window);let active=0,seen=new WeakSet();
+(()=>{'use strict';const $=s=>document.querySelector(s),api=((window.GLOBAL_DELIVERY&&window.GLOBAL_DELIVERY.api)||'/api/v1/global-street-scores-delivery')+'/',fetchOriginal=window.fetch.bind(window);let active=0,seen=new WeakSet();
 const streams=$('#streams');if(streams&&!streams.children.length)streams.innerHTML=Array.from({length:5},()=>'<div class="loading-row" aria-hidden="true"><div class="loading-thumb skeleton"></div><div class="loading-lines"><i class="skeleton"></i><i class="skeleton short"></i></div><div class="loading-days">'+Array.from({length:14},()=>'<i class="skeleton"></i>').join('')+'</div></div>').join('');
 let indicator=document.createElement('span');indicator.className='refresh-indicator';indicator.setAttribute('role','status');indicator.setAttribute('aria-live','polite');$('.view-status')?.append(indicator);
 function pending(delta){active=Math.max(0,active+delta);if(window.coverageApp)indicator.textContent=active?'Updating…':(indicator.dataset.freshness||'');}

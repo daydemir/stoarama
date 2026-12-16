@@ -227,6 +227,14 @@
       <div id="teamList" class="rec-list hidden"></div>
     </section>
 
+    <section id="storedContentPanel" class="panel hidden">
+      <div class="section-title">
+        <h2>Stored content</h2>
+      </div>
+      <div class="sub" style="margin-bottom:12px;">Hosted R2 datasets associated with this organization.</div>
+      <div id="storedContentList" class="rec-list"></div>
+    </section>
+
     <section id="billingPanel" class="panel hidden">
       <div class="section-title">
         <h2 id="billingHeading">Billing</h2>
@@ -450,6 +458,12 @@
       catch (_) { return ''; }
     }
 
+    function fmtDayUTC(iso) {
+      if (!iso) return '';
+      try { return new Date(iso).toLocaleDateString([], { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' }); }
+      catch (_) { return ''; }
+    }
+
     function escapeHTML(v) {
       return String(v == null ? '' : v)
         .replaceAll('&', '&amp;')
@@ -504,8 +518,66 @@
         const schedDetail = `<b>${projHours}</b> recording-hour${projHours === 1 ? '' : 's'} × <b>${usd(hourRate)}</b> upcoming`;
         rows.push(item('Scheduled', schedDetail, usd(schedCents)));
       }
-      const storeDetail = `<b>${shm.toFixed(3)}</b> hours of footage stored × <b>${usd(shmRate)}</b>`;
-      rows.push(item('Storage', shm > 0 ? storeDetail : '0 hours of footage stored', freeOr(usdStorage(shm, shmRate, storeCents), storeCents)));
+      const storedItems = Array.isArray(b.stored_content) ? b.stored_content : [];
+      const storedPanel = document.getElementById('storedContentPanel');
+      const storedList = document.getElementById('storedContentList');
+      if (storedPanel && storedList) {
+        if (storedItems.length > 0) {
+          storedList.innerHTML = storedItems.map(ds => {
+            const tb = Number(ds.stored_tb || 0).toFixed(2);
+            const files = Number(ds.file_count || 0).toLocaleString();
+            const recs = Number(ds.recording_count || 0);
+            const rate = usd(ds.rate_cents_per_tb_month || 2000);
+            const mo = usd(ds.monthly_amount_cents || 0);
+            let billingNote = 'Not yet scheduled';
+            if (!ds.pin_matches) {
+              billingNote = 'Measurement out of sync';
+            } else if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
+              billingNote = `${mo}/mo · Billing begins ${fmtDayUTC(ds.billing_starts_at)}`;
+            } else if (ds.billing_state === 'active') {
+              billingNote = `${mo}/mo active (${rate}/TB-mo)`;
+            }
+            return `<div class="rec-row kv-row">
+              <div>
+                <div style="font-weight:600;">${escapeHTML(ds.title)}</div>
+                <div class="sub mono">${tb} TB · ${files} files · ${recs} recordings · ${escapeHTML(billingNote)}</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <a class="btn-link" href="${escapeHTML(ds.files_path)}">Browse files</a>
+                <a class="btn-link" style="border-color:var(--accent);color:var(--accent);" href="${escapeHTML(ds.page_path)}">Open →</a>
+              </div>
+            </div>`;
+          }).join('');
+          storedPanel.classList.remove('hidden');
+        } else {
+          storedPanel.classList.add('hidden');
+        }
+      }
+
+      if (storedItems.length > 0) {
+        for (const ds of storedItems) {
+          const tb = Number(ds.stored_tb || 0).toFixed(2);
+          const rate = usd(ds.rate_cents_per_tb_month || 2000);
+          const mo = usd(ds.monthly_amount_cents || 0);
+          const detail = `<a href="${escapeHTML(ds.page_path)}"><b>${escapeHTML(ds.title)}</b></a> · <b>${tb} TB</b> × <b>${rate}/TB-mo</b>`;
+          let amt = freeOr(mo, ds.monthly_amount_cents || 0);
+          if (!ds.pin_matches) {
+            amt = `<span style="color:var(--warn);">Out of sync</span>`;
+          } else if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
+            amt = `<span style="color:var(--muted);">Begins ${fmtDayUTC(ds.billing_starts_at)}</span>`;
+          } else if (ds.billing_state === 'unscheduled') {
+            amt = `<span style="color:var(--muted);">Unscheduled</span>`;
+          }
+          rows.push(item('Stored content', detail, amt));
+        }
+        if (shm > 0 || storeCents > 0) {
+          const storeDetail = `<b>${shm.toFixed(3)}</b> hours of footage stored × <b>${usd(shmRate)}</b>`;
+          rows.push(item('Storage', storeDetail, freeOr(usdStorage(shm, shmRate, storeCents), storeCents)));
+        }
+      } else {
+        const storeDetail = `<b>${shm.toFixed(3)}</b> hours of footage stored × <b>${usd(shmRate)}</b>`;
+        rows.push(item('Storage', shm > 0 ? storeDetail : '0 hours of footage stored', freeOr(usdStorage(shm, shmRate, storeCents), storeCents)));
+      }
       const totalLabel = b.period_end ? `Projected total (through ${fmtDay(b.period_end)})` : 'Projected total';
       rows.push(
         `<div class="bill-label bill-total bill-total-label">${totalLabel}</div>` +
