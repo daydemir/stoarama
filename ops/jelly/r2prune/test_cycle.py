@@ -229,6 +229,38 @@ class PostgresLane(Lane):
 
 
 @needs_db
+class CatalogIntervals(PostgresLane):
+    schema = """
+CREATE TABLE recordings(id int, stream_id int);
+INSERT INTO recordings VALUES (1, 7);
+CREATE TABLE recording_clips AS SELECT i AS id, 1 AS recording_id, 'stoarama' AS bucket,
+ 'raw/' || i AS object_key, to_timestamp(a) AS clip_start_at, to_timestamp(b) AS clip_end_at,
+ 1 AS size_bytes, 'f' AS sha256, 'test/key' AS display_path
+ FROM (VALUES (1,100.69,101.32),(2,99.99,100.01),(3,100,101),(4,100.2,100.2),
+              (5,100.21,100.20),(6,NULL,100.3),(7,100.1,NULL)) AS clips(i,a,b);
+CREATE TABLE nas_inventory_files(clip_id int, connection_id int, state text, relative_path text,
+ sha256 text, size_bytes bigint, verified_at timestamptz);
+CREATE TABLE recording_collation_hours AS SELECT 1 AS id, 1 AS recording_id;
+CREATE TABLE recording_collation_outputs AS SELECT id,1 AS collation_hour_id,'col/' || id AS object_key,
+ clip_start_at AS start_at, clip_end_at AS end_at, size_bytes, sha256, display_path AS nas_relative_path
+ FROM recording_clips;
+CREATE TABLE recording_collation_output_acks(output_id int, connection_id int, sha256 text,
+ size_bytes bigint, verified_at timestamptz);
+"""
+
+    def test_export_encloses_positive_intervals_and_refuses_invalid_times(self):
+        export = Path(__file__).resolve().parents[3] / 'backend/cmd/r2prune/sql/identities.sql'
+        rows = self.sql(r'\set stream 7' + '\n' + export.read_text()).splitlines()
+        actual = {}
+        for row in rows:
+            fields = row.split('\t')
+            actual[fields[1]] = tuple(map(int, fields[3:5]))
+        bounds = [(100, 102), (99, 101), (100, 101), (100, 0), (100, 0), (0, 0), (100, 0)]
+        self.assertEqual(actual, {f'{kind}/{i}': pair for kind in ('raw', 'col')
+                                  for i, pair in enumerate(bounds, 1)})
+
+
+@needs_db
 class AgainstPostgres(PostgresLane):
     schema = SCHEMA
 
