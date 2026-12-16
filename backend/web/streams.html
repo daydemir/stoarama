@@ -5,9 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Stoarama Streams</title>
   <link rel="icon" href="data:," />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/fonts.css" />
   <style>
     :root {
       --bg: #0a0f1a;
@@ -1974,9 +1972,24 @@
 </div>
 <datalist id="streamTagSuggestionsList"></datalist>
 
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
 <script src="/static/dashboard.js"></script>
 <script>
+let hlsLoadPromise = null;
+function ensureHlsJS() {
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (!(window.MediaSource || window.ManagedMediaSource)) return Promise.resolve(null);
+  if (!hlsLoadPromise) {
+    hlsLoadPromise = new Promise((resolve) => {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+      s.async = true;
+      s.onload = () => resolve(window.Hls || null);
+      s.onerror = () => resolve(null);
+      document.head.appendChild(s);
+    });
+  }
+  return hlsLoadPromise;
+}
 const {
   CAPTURE_TYPES,
   captureTypeLabel: formatCaptureTypeLabel,
@@ -4139,12 +4152,25 @@ function clearImageCache() {
   if (streamImageObserver) streamImageObserver.disconnect();
 }
 
+function applyStreamSegmentCounts(counts) {
+  if (!counts || typeof counts !== 'object') return;
+  const seg = document.getElementById('streamSourceSegment');
+  if (!seg) return;
+  const fmt = (n) => Number(n || 0).toLocaleString('en-US');
+  for (const key of ['all', 'video', 'still_image', 'youtube']) {
+    if (counts[key] === undefined || counts[key] === null) continue;
+    const el = seg.querySelector(`.seg-count[data-seg-count="${key}"]`);
+    if (el) el.textContent = fmt(counts[key]);
+  }
+}
+
 // ─── Overview metrics ─────────────────────────────────────────────────────────
 async function loadOverview() {
   const [ov, qh] = await Promise.all([
     fetchJSON('/api/v1/dashboard/overview'),
     fetchJSON('/api/v1/dashboard/queue-health'),
   ]);
+  applyStreamSegmentCounts(ov && ov.segment_counts);
   streamAllTotal = Number(ov.streams_total || 0);
   overviewStreamsTotal = Number(ov.streams_total || 0);
   overviewRecordingOn = Number(ov.recording_on || 0);
@@ -5342,34 +5368,16 @@ function applySourceSegment(seg, opts = {}) {
   });
 })();
 
-// Fetch live per-type totals via the existing count API (limit=1 -> {total}) so the
-// segment labels don't imply the grand total is one browsable type. Korea is a region
-// subset (no count). Best-effort: failures leave the label bare, never block the list.
+// Segment counts are piggybacked on /api/v1/dashboard/overview so page load
+// never fires four extra full-catalog /dashboard/streams?limit=1 requests.
 let streamSegmentCountsLoaded = false;
 async function loadStreamSegmentCounts() {
   if (streamSegmentCountsLoaded) return;
   streamSegmentCountsLoaded = true;
-  const seg = document.getElementById('streamSourceSegment');
-  if (!seg) return;
-  const fmt = (n) => Number(n || 0).toLocaleString('en-US');
-  const set = (key, n) => {
-    const el = seg.querySelector(`.seg-count[data-seg-count="${key}"]`);
-    if (el) el.textContent = fmt(n);
-  };
-  const totalFor = async (qs) => {
-    const suffix = qs ? `&${qs}` : '';
-    const payload = await fetchJSON(`/api/v1/dashboard/streams?limit=1${suffix}`);
-    return Number(payload && payload.total) || 0;
-  };
-  const jobs = [
-    ['all', 'capture_types=hls,http_video,youtube_watch'],
-    ['video', 'capture_types=hls,http_video'],
-    ['still_image', 'capture_type=still_image'],
-    ['youtube', 'capture_type=youtube_watch'],
-  ];
-  await Promise.all(jobs.map(async ([key, qs]) => {
-    try { set(key, await totalFor(qs)); } catch (_) { /* leave bare */ }
-  }));
+  try {
+    const ov = await fetchJSON('/api/v1/dashboard/overview');
+    applyStreamSegmentCounts(ov && ov.segment_counts);
+  } catch (_) { /* leave bare */ }
 }
 
 function updateStreamPageControls() {
@@ -5742,6 +5750,7 @@ async function mountDetailLivePlayer(stream) {
   // server proxy. A failed fresh resolve means the upstream is genuinely
   // unavailable: fall back honestly to the source link instead of a black box.
   let url = '';
+  const hlsReady = kind === 'hls' ? ensureHlsJS() : Promise.resolve(null);
   try {
     url = await resolveDetailPlayURL(stream);
   } catch (_) {
@@ -5750,6 +5759,9 @@ async function mountDetailLivePlayer(stream) {
   if (!url) {
     showDetailNoInlineFallback(stream);
     return;
+  }
+  if (kind === 'hls') {
+    await hlsReady;
   }
   const video = makeLiveVideoElement();
   detailLivePlayerMount.appendChild(video);
@@ -6682,8 +6694,9 @@ async function applyStreamsRouteState(opts = {}) {
         : typedSourceSegment));
   applySourceSegment(initialSourceSegment, { preserveFilters: true, preserveSourceTypes: params.has('capture_types') || legacyTypes.length > 0 });
   setStreamsView(streamsView, { replaceURL: true });
-  void loadStreamSegmentCounts();
-  await refreshAllStreamFilterOptions();
+  // Start stream list, filter dropdowns, and overview/segment counts in parallel
+  // with independent error handling so filter dropdowns never block first render.
+  void refreshAllStreamFilterOptions().catch(() => {});
   await loadStreamsForActiveView({ replaceURL: true });
 }
 
@@ -6697,8 +6710,8 @@ window.addEventListener('popstate', () => {
 (async function init() {
   try {
     void resolveSessionState();
-    await applyStreamsRouteState();
     void loadOverview().catch(() => {});
+    await applyStreamsRouteState();
   } catch (err) {
     if (detailStreamID) setDetailStatus(String(err), 'err');
     else setStreamStatus(String(err), 'err');

@@ -93,9 +93,7 @@ const accountPrincipalContextKey accountContextKey = "account_principal"
 const accountRequestStartedContextKey accountContextKey = "account_request_started"
 
 func (s *Server) handleAccountApp(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(s.accountHTML)
+	s.serveHTML(w, r, s.accountPage, s.accountHTML)
 }
 
 func loadAccountHTML() ([]byte, error) {

@@ -5,15 +5,19 @@ import (
 	"time"
 )
 
-func (s *Server) recordingProcessIssueCountsSince(ctx context.Context, window time.Duration) (map[int64]int64, error) {
+func (s *Server) recordingProcessIssueCountsSince(ctx context.Context, streamIDs []int64, window time.Duration) (map[int64]int64, error) {
 	out := map[int64]int64{}
+	if len(streamIDs) == 0 {
+		return out, nil
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT stream_id, COUNT(*)::bigint
 		FROM recording_process_runs
-		WHERE COALESCE(stopped_at, updated_at, started_at) >= now() - ($1 * interval '1 second')
+		WHERE stream_id = ANY($1::bigint[])
+		  AND COALESCE(stopped_at, updated_at, started_at) >= now() - ($2 * interval '1 second')
 		  AND status IN ('stopped', 'failed', 'crashed')
 		GROUP BY stream_id
-	`, int64(window/time.Second))
+	`, streamIDs, int64(window/time.Second))
 	if err != nil {
 		return nil, err
 	}

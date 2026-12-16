@@ -15,24 +15,12 @@ type recordingJoinedProgress struct {
 	Percent          *int  `json:"joined_percent"`
 }
 
-const recordingJoinedReadyFromCandidateHoursSQL = `SELECT DISTINCT ms.source_id,src.clip_id
-	FROM candidate_hours h
-	JOIN recording_joined_artifacts media
-	  ON media.hour_record_id=h.id
-	 AND media.batch_record_id=h.batch_record_id
-	 AND media.account_id=h.account_id
-	 AND media.artifact_kind='media'
-	 AND media.published_at IS NOT NULL
-	 AND media.etag IS NOT NULL AND media.etag<>''
-	 AND media.version_id IS NOT NULL
-	JOIN recording_joined_media_sources ms ON ms.artifact_id=media.id
-	JOIN recording_joined_sources src
-	  ON src.id=ms.source_id
-	 AND src.hour_record_id=h.id
-	 AND src.recording_id=h.recording_id
-	 AND src.account_id=h.account_id
-	 AND src.batch_record_id=h.batch_record_id
-	WHERE EXISTS (
+const recordingJoinedPublishedHoursSQL = `SELECT h.id,h.batch_record_id,h.account_id,h.recording_id
+	FROM recording_joined_hours h
+	WHERE h.account_id=$1
+	  AND h.recording_id=ANY($2::bigint[])
+	  AND h.state='sealed'
+	  AND EXISTS (
 	    SELECT 1
 	    FROM recording_joined_artifacts manifest
 	    WHERE manifest.hour_record_id=h.id
@@ -45,12 +33,18 @@ const recordingJoinedReadyFromCandidateHoursSQL = `SELECT DISTINCT ms.source_id,
 	      AND manifest.version_id IS NOT NULL
 	  )`
 
-const recordingJoinedReadyClipsSQL = `WITH candidate_hours AS MATERIALIZED (
-	SELECT id,batch_record_id,account_id,recording_id
-	FROM recording_joined_hours
-	WHERE account_id=$1 AND recording_id=ANY($2::bigint[]) AND state='sealed'
-)
-` + recordingJoinedReadyFromCandidateHoursSQL
+const recordingJoinedReadyMediaSourcesSQL = `SELECT DISTINCT
+		ms.source_id,h.id AS hour_record_id,h.batch_record_id,h.account_id,h.recording_id
+	FROM published_hours h
+	JOIN recording_joined_artifacts media
+	  ON media.hour_record_id=h.id
+	 AND media.batch_record_id=h.batch_record_id
+	 AND media.account_id=h.account_id
+	 AND media.artifact_kind='media'
+	 AND media.published_at IS NOT NULL
+	 AND media.etag IS NOT NULL AND media.etag<>''
+	 AND media.version_id IS NOT NULL
+	JOIN recording_joined_media_sources ms ON ms.artifact_id=media.id`
 
 const recordingJoinedProgressSQL = `WITH requested AS (
 	SELECT DISTINCT id AS recording_id
@@ -58,27 +52,29 @@ const recordingJoinedProgressSQL = `WITH requested AS (
 	WHERE account_id=$1 AND status<>'canceled' AND id=ANY($2::bigint[])
 ), frozen_sources AS MATERIALIZED (
 	SELECT DISTINCT ON (src.recording_id,src.clip_id)
-		src.id AS source_id,src.recording_id,src.clip_id,src.start_at,src.end_at
+		src.id AS source_id,src.account_id,src.recording_id,src.clip_id,
+		src.batch_record_id,src.hour_record_id,src.start_at,src.end_at
 	FROM recording_joined_sources src
 	JOIN requested req ON req.recording_id=src.recording_id
 	WHERE src.account_id=$1 AND src.recording_id=ANY($2::bigint[])
 	ORDER BY src.recording_id,src.clip_id,src.batch_record_id DESC,src.id DESC
-), ready_sources AS (` + recordingJoinedReadyClipsSQL + `), source AS (
+), published_hours AS MATERIALIZED (` + recordingJoinedPublishedHoursSQL + `), ready_sources AS MATERIALIZED (` + recordingJoinedReadyMediaSourcesSQL + `), agg AS (
 	SELECT src.recording_id,
-		COALESCE(sum(EXTRACT(epoch FROM (src.end_at-src.start_at))*1000),0)::bigint AS duration_ms
+		COALESCE(sum(EXTRACT(epoch FROM (src.end_at-src.start_at))*1000),0)::bigint AS source_ms,
+		COALESCE(sum(EXTRACT(epoch FROM (src.end_at-src.start_at))*1000)
+			FILTER (WHERE ready.source_id IS NOT NULL),0)::bigint AS ready_ms
 	FROM frozen_sources src
-	GROUP BY src.recording_id
-), ready AS (
-	SELECT src.recording_id,
-		COALESCE(sum(EXTRACT(epoch FROM (src.end_at-src.start_at))*1000),0)::bigint AS duration_ms
-	FROM frozen_sources src
-	JOIN ready_sources ready_source ON ready_source.source_id=src.source_id
+	LEFT JOIN ready_sources ready
+	  ON ready.source_id=src.source_id
+	 AND ready.hour_record_id=src.hour_record_id
+	 AND ready.batch_record_id=src.batch_record_id
+	 AND ready.account_id=src.account_id
+	 AND ready.recording_id=src.recording_id
 	GROUP BY src.recording_id
 )
-SELECT req.recording_id,COALESCE(source.duration_ms,0),COALESCE(ready.duration_ms,0)
+SELECT req.recording_id,COALESCE(agg.source_ms,0),COALESCE(agg.ready_ms,0)
 FROM requested req
-LEFT JOIN source ON source.recording_id=req.recording_id
-LEFT JOIN ready ON ready.recording_id=req.recording_id
+LEFT JOIN agg ON agg.recording_id=req.recording_id
 ORDER BY req.recording_id`
 
 // recordingJoinedProgressForAccount returns duration-based joined coverage for
@@ -196,20 +192,48 @@ const recordingJoinedProgressBinsSQL = `WITH bins AS (
 	SELECT recording_id,bin_start,bin_end,ordinality
 	FROM unnest($1::bigint[],$2::timestamptz[],$3::timestamptz[])
 		WITH ORDINALITY b(recording_id,bin_start,bin_end,ordinality)
-), requested AS (
-	SELECT DISTINCT recording_id FROM bins
+), bin_bounds AS MATERIALIZED (
+	SELECT recording_id,min(bin_start) AS min_start,max(bin_end) AS max_end
+	FROM bins
+	GROUP BY recording_id
+), overlapping_clips AS MATERIALIZED (
+	SELECT DISTINCT src.recording_id,src.clip_id
+	FROM recording_joined_sources src
+	JOIN bin_bounds bb ON bb.recording_id=src.recording_id
+	WHERE src.account_id=$4
+	  AND src.start_at<bb.max_end
+	  AND src.end_at>bb.min_start
 ), frozen_sources AS MATERIALIZED (
 	SELECT DISTINCT ON (src.recording_id,src.clip_id)
-		src.id AS source_id,src.recording_id,src.clip_id,src.start_at,src.end_at
+		src.id AS source_id,src.account_id,src.recording_id,src.clip_id,
+		src.batch_record_id,src.hour_record_id,src.start_at,src.end_at
 	FROM recording_joined_sources src
-	JOIN requested req ON req.recording_id=src.recording_id
+	JOIN overlapping_clips oc
+	  ON oc.recording_id=src.recording_id
+	 AND oc.clip_id=src.clip_id
 	WHERE src.account_id=$4
 	ORDER BY src.recording_id,src.clip_id,src.batch_record_id DESC,src.id DESC
-), candidate_hours AS MATERIALIZED (
-	SELECT id,batch_record_id,account_id,recording_id
-	FROM recording_joined_hours
-	WHERE account_id=$4 AND recording_id=ANY($1::bigint[]) AND state='sealed'
-), ready AS (` + recordingJoinedReadyFromCandidateHoursSQL + `)
+), active_hours AS MATERIALIZED (
+	SELECT DISTINCT hour_record_id FROM frozen_sources
+), published_hours AS MATERIALIZED (
+	SELECT h.id,h.batch_record_id,h.account_id,h.recording_id
+	FROM recording_joined_hours h
+	JOIN active_hours ah ON ah.hour_record_id=h.id
+	WHERE h.account_id=$4
+	  AND h.state='sealed'
+	  AND EXISTS (
+	    SELECT 1
+	    FROM recording_joined_artifacts manifest
+	    WHERE manifest.hour_record_id=h.id
+	      AND manifest.batch_record_id=h.batch_record_id
+	      AND manifest.account_id=h.account_id
+	      AND manifest.artifact_kind='hour_manifest'
+	      AND manifest.publication_state='published'
+	      AND manifest.published_at IS NOT NULL
+	      AND manifest.etag IS NOT NULL AND manifest.etag<>''
+	      AND manifest.version_id IS NOT NULL
+	  )
+), ready AS MATERIALIZED (` + recordingJoinedReadyMediaSourcesSQL + `)
 SELECT b.ordinality,
 	COALESCE(sum(EXTRACT(epoch FROM (least(src.end_at,b.bin_end)-greatest(src.start_at,b.bin_start)))*1000),0)::bigint,
 	COALESCE(sum(EXTRACT(epoch FROM (least(src.end_at,b.bin_end)-greatest(src.start_at,b.bin_start)))*1000)
@@ -217,7 +241,12 @@ SELECT b.ordinality,
 FROM bins b
 LEFT JOIN frozen_sources src ON src.recording_id=b.recording_id
 	AND src.start_at<b.bin_end AND src.end_at>b.bin_start
-LEFT JOIN ready ON ready.source_id=src.source_id
+LEFT JOIN ready
+  ON ready.source_id=src.source_id
+ AND ready.hour_record_id=src.hour_record_id
+ AND ready.batch_record_id=src.batch_record_id
+ AND ready.account_id=src.account_id
+ AND ready.recording_id=src.recording_id
 GROUP BY b.ordinality
 ORDER BY b.ordinality`
 

@@ -241,6 +241,55 @@ var joinedFolderRootTemplate = template.Must(template.New("joined-folder-root").
 :root{color-scheme:dark;font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0d0f13;color:#f3f5f8}*{box-sizing:border-box}body{max-width:1280px;margin:0 auto;padding:22px 20px 48px}a{color:#a8ceff}a:focus-visible{outline:2px solid #8bbcff;outline-offset:2px}.back{display:inline-flex;align-items:center;min-height:44px;margin-bottom:14px;color:#aeb8c7;font-size:13px;text-decoration:none}.back:hover{color:#f3f5f8}h1{margin:0 0 5px;font-size:clamp(24px,3vw,32px);letter-spacing:-.025em}.note{max-width:70ch;margin:0 0 16px;color:#aeb8c7;font-size:13px;line-height:1.45}.browser{overflow:hidden;border:1px solid #303744;border-radius:10px;background:#15191f}.entry{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:14px;min-height:52px;padding:7px 12px;border-bottom:1px solid #292f39}.entry:last-child{border-bottom:0}.folder{display:flex;align-items:center;gap:10px;min-width:0;min-height:38px;color:#f3f5f8;font:650 13px ui-monospace,SFMono-Regular,Menlo,monospace;text-decoration:none}.folder:hover .name{text-decoration:underline;text-underline-offset:3px}.folder-icon{position:relative;flex:0 0 auto;width:19px;height:13px;border-radius:3px;background:#5e9de7}.folder-icon:before{content:"";position:absolute;top:-4px;left:2px;width:8px;height:5px;border-radius:3px 3px 0 0;background:inherit}.name{min-width:0;overflow-wrap:anywhere}.meta{margin-top:3px;color:#aeb8c7;font:11px ui-monospace,SFMono-Regular,Menlo,monospace}.actions{display:flex;gap:6px}.button{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:5px 10px;border:1px solid #4d596b;border-radius:6px;color:#dceaff;font-size:12px;text-decoration:none}.button:hover{border-color:#78aeea;background:#202a36}.empty{padding:24px 16px;color:#aeb8c7;text-align:center}@media(max-width:680px){body{padding:14px 10px 36px}.entry{grid-template-columns:1fr;gap:6px;padding:8px 9px}.actions{justify-content:flex-start}.button{min-height:40px}}
 </style></head><body><a class="back" href="{{.BackPath}}">Back to recordings</a><h1>Joined recordings</h1><p class="note">Each folder uses its canonical delivery name. Open a folder to browse its published MP4 files.</p><main class="browser">{{range .Folders}}<div class="entry"><div><a class="folder" href="{{.Path}}"><span class="folder-icon" aria-hidden="true"></span><span class="name">{{.Name}}</span></a><div class="meta">{{.ClipCount}} MP4 · {{.Size}}</div></div>{{if .ArchivePath}}<div class="actions"><a class="button" href="{{.ArchivePath}}">Download ZIP</a></div>{{end}}</div>{{else}}<div class="empty">No joined recordings are published yet.</div>{{end}}</main></body></html>`))
 
+var errJoinedFolderTooLarge = errors.New("joined folder is too large to browse")
+
+func (s *Server) recordingJoinedFolderFiles(ctx context.Context, principal accountPrincipal, recordingID int64, maxFiles int) (recordingJoinedList, error) {
+	var recordingExists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM recordings WHERE id=$1 AND account_id=$2 AND status IN ('active','paused','completed')
+	)`, recordingID, principal.AccountID).Scan(&recordingExists); err != nil {
+		return recordingJoinedList{}, err
+	}
+	if !recordingExists {
+		return recordingJoinedList{}, pgx.ErrNoRows
+	}
+	rows, err := s.pool.Query(ctx, `SELECT a.id,h.hour_id,a.artifact_kind,a.content_type,a.relative_path,
+		a.expected_size_bytes,a.expected_sha256,a.published_at,h.local_date::text,h.delivery_hour,
+		h.scheduled_start_at,h.scheduled_end_at `+recordingJoinedPublishedArtifactScopeSQL+`
+		AND a.artifact_kind='media'
+		ORDER BY h.local_date,h.delivery_hour,a.ordinal,a.id
+		LIMIT $3`, recordingID, principal.AccountID, maxFiles+1)
+	if err != nil {
+		return recordingJoinedList{}, err
+	}
+	defer rows.Close()
+	root := s.recordingJoinedAPIRoot(principal)
+	files := make([]recordingJoinedFile, 0, 128)
+	for rows.Next() {
+		if len(files) >= maxFiles {
+			return recordingJoinedList{}, errJoinedFolderTooLarge
+		}
+		var file recordingJoinedFile
+		if err := rows.Scan(&file.ArtifactID, &file.HourID, &file.Kind, &file.ContentType, &file.RelativePath,
+			&file.SizeBytes, &file.SHA256, &file.PublishedAt, &file.LocalDate, &file.DeliveryHour,
+			&file.ScheduledFrom, &file.ScheduledTo); err != nil {
+			return recordingJoinedList{}, err
+		}
+		file.DownloadPath = fmt.Sprintf("%s/recordings/%d/joined/%d/download", root, recordingID, file.ArtifactID)
+		files = append(files, file)
+	}
+	if err := rows.Err(); err != nil {
+		return recordingJoinedList{}, err
+	}
+	return recordingJoinedList{
+		RecordingID: recordingID,
+		Files:       files,
+		Total:       int64(len(files)),
+		Limit:       maxFiles,
+		FolderPath:  fmt.Sprintf("%s/recordings/%d/joined/folder", root, recordingID),
+	}, nil
+}
+
 // handleAccountRecordingJoinedFolder renders a same-origin folder view for
 // people who do not have R2 access. It uses the same account/cohort scope as the
 // joined clip browser and exposes only delivery-relative paths.
@@ -259,31 +308,18 @@ func (s *Server) handleAccountRecordingJoinedFolder(w http.ResponseWriter, r *ht
 		util.WriteError(w, http.StatusBadRequest, "invalid joined folder")
 		return
 	}
-	result, err := s.recordingJoinedFiles(r.Context(), principal, recordingID,
-		[]string{"media"}, recordingJoinedBrowserMaxLimit, 0)
+	result, err := s.recordingJoinedFolderFiles(r.Context(), principal, recordingID, recordingJoinedFolderMaxFiles)
 	if errors.Is(err, pgx.ErrNoRows) {
 		util.WriteError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	if errors.Is(err, errJoinedFolderTooLarge) {
+		util.WriteError(w, http.StatusServiceUnavailable, "joined folder is too large to browse")
 		return
 	}
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, "list joined recording folder")
 		return
-	}
-	if result.Total > recordingJoinedFolderMaxFiles {
-		util.WriteError(w, http.StatusServiceUnavailable, "joined folder is too large to browse")
-		return
-	}
-	for offset := len(result.Files); int64(offset) < result.Total; offset += recordingJoinedBrowserMaxLimit {
-		next, nextErr := s.recordingJoinedFiles(r.Context(), principal, recordingID,
-			[]string{"media"}, recordingJoinedBrowserMaxLimit, offset)
-		if nextErr != nil {
-			util.WriteError(w, http.StatusInternalServerError, "list joined recording folder")
-			return
-		}
-		if len(next.Files) == 0 {
-			break
-		}
-		result.Files = append(result.Files, next.Files...)
 	}
 	rootName := joinedCanonicalRootName(result.Files)
 	if rootName == "" {
@@ -330,7 +366,16 @@ func (s *Server) handleAccountJoinedFolderRoot(w http.ResponseWriter, r *http.Re
 		util.WriteError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	rows, err := s.pool.Query(r.Context(), `
+	tx, err := s.pool.BeginTx(r.Context(), pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		util.WriteError(w, http.StatusInternalServerError, "list joined recording folders")
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	// Keep the recording_id aggregation/sort in memory instead of spilling
+	// ~8 MB of relative_path strings to disk under default work_mem.
+	_, _ = tx.Exec(r.Context(), `SET LOCAL work_mem = '16MB'`)
+	rows, err := tx.Query(r.Context(), `
 		SELECT h.recording_id,
 		       min(split_part(a.relative_path,'/',1)) AS folder_name,
 		       count(*) AS clip_count,

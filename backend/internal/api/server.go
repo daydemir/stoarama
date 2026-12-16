@@ -72,6 +72,17 @@ type Server struct {
 	docsHTML                 []byte
 	pricingHTML              []byte
 	adminHTML                []byte
+	streamsPage              staticPayload
+	recordingsPage           staticPayload
+	sharedRecsPage           staticPayload
+	accountPage              staticPayload
+	orgSettingsPage          staticPayload
+	nasFilesPage             staticPayload
+	docsPage                 staticPayload
+	pricingPage              staticPayload
+	adminPage                staticPayload
+	dashboardJS              staticPayload
+	fontsCSS                 staticPayload
 	billing                  *billing.Client
 	exportMu                 sync.Mutex
 	frameExports             map[string]*frameExportJob
@@ -95,6 +106,8 @@ type Server struct {
 	recordingEnrichmentCache recordingMetricCache[recordingListEnrichmentResult]
 	recordingProgressCache   recordingMetricCache[map[int64]recordingJoinedProgress]
 	recordingHealthPageCache recordingMetricCache[recordingCaptureHealthPage]
+	previewKeys              previewKeyCache
+	publicCache              *publicResponseCache
 }
 
 const accountSessionCookie = "stoarama_session"
@@ -208,7 +221,9 @@ func NewRouter(cfg config.Config, pool *pgxpool.Pool, r2c *r2.Client, mailer ema
 		dayZipSlot:              make(chan struct{}, 1),
 		authLinkLimiter:         newAuthLinkLimiter(),
 		sharedRecordingsLimiter: newSharedRecordingsLimiter(),
+		publicCache:             newPublicResponseCache(publicResponseCacheMaxBytes),
 	}
+	s.initStaticPayloads()
 	if key := strings.TrimSpace(cfg.StorageCredKey); key != "" {
 		cipher, err := secretbox.NewFromBase64Key(key)
 		if err != nil {
@@ -239,6 +254,7 @@ func (s *Server) router() http.Handler {
 	r.Get("/global-street-scores-delivery", s.handleGlobalDeliveryPage)
 	r.Get("/global-street-scores-delivery/files", s.handleGlobalDeliveryPage)
 	r.Get("/global-street-scores-delivery/static/*", s.handleGlobalDeliveryStatic)
+	r.Get("/static/fonts/{file}", s.handleStaticFont)
 	r.Get("/static/{asset}", s.handleDashboardStatic)
 	r.Get("/", s.handleStreamsApp)
 	r.Get("/streams", s.handleStreamsApp)
@@ -280,17 +296,17 @@ func (s *Server) router() http.Handler {
 			shared.Post("/logout", s.handleSharedRecordingsLogout)
 			shared.Group(func(read chi.Router) {
 				read.Use(s.requireSharedRecordingsAuth)
-				read.Get("/recordings", s.handleSharedRecordingsList)
-				read.Get("/recordings/enrichment", s.handleSharedRecordingListEnrichment)
-				read.Get("/recordings/joined-progress", s.handleSharedRecordingJoinedProgress)
+				read.Get("/recordings", withJSONGzip(s.handleSharedRecordingsList))
+				read.Get("/recordings/enrichment", withJSONGzip(s.handleSharedRecordingListEnrichment))
+				read.Get("/recordings/joined-progress", withJSONGzip(s.handleSharedRecordingJoinedProgress))
 				read.Get("/recordings/joined/folder", s.handleSharedJoinedFolderRoot)
-				read.Get("/recordings/{id}", s.handleSharedRecordingGet)
-				read.Get("/recordings/{id}/capture-health", s.handleSharedRecordingCaptureHealth)
-				read.Get("/recordings/{id}/joined", s.handleSharedRecordingJoinedList)
+				read.Get("/recordings/{id}", withJSONGzip(s.handleSharedRecordingGet))
+				read.Get("/recordings/{id}/capture-health", withJSONGzip(s.handleSharedRecordingCaptureHealth))
+				read.Get("/recordings/{id}/joined", withJSONGzip(s.handleSharedRecordingJoinedList))
 				read.Get("/recordings/{id}/joined/folder", s.handleSharedRecordingJoinedFolder)
 				read.Get("/recordings/{id}/joined/folder/archive", s.handleSharedRecordingJoinedFolderArchive)
 				read.Get("/recordings/{id}/joined/{joinedId}/download", s.handleSharedRecordingJoinedDownload)
-				read.Get("/recordings/{id}/clips", s.handleSharedRecordingClips)
+				read.Get("/recordings/{id}/clips", withJSONGzip(s.handleSharedRecordingClips))
 				read.Get("/recordings/{id}/clips/{clipId}/download", s.handleSharedRecordingClipDownload)
 			})
 		})
@@ -327,9 +343,9 @@ func (s *Server) router() http.Handler {
 			account.Get("/storage-destinations", s.handleAccountStorageDestinationsList)
 			account.Post("/storage-destinations", s.handleAccountStorageDestinationsCreate)
 			account.Delete("/storage-destinations/{id}", s.handleAccountStorageDestinationDelete)
-			account.Get("/recordings", s.handleAccountRecordingsList)
-			account.Get("/recordings/enrichment", s.handleAccountRecordingListEnrichment)
-			account.Get("/recordings/joined-progress", s.handleAccountRecordingJoinedProgress)
+			account.Get("/recordings", withJSONGzip(s.handleAccountRecordingsList))
+			account.Get("/recordings/enrichment", withJSONGzip(s.handleAccountRecordingListEnrichment))
+			account.Get("/recordings/joined-progress", withJSONGzip(s.handleAccountRecordingJoinedProgress))
 			account.Get("/recordings/joined/folder", s.handleAccountJoinedFolderRoot)
 			account.Get("/recordings/qualification", s.handleAccountRecordingQualification)
 			account.Get("/recordings/streak-priority", s.handleAccountRecordingStreakPriority)
@@ -399,10 +415,10 @@ func (s *Server) router() http.Handler {
 			account.Post("/connections/selected-verify/{itemId}/result", s.handleAccountConnectionSelectedVerifyResult)
 			account.Post("/connections/benchmark/claim", s.handleAccountConnectionBenchmarkClaim)
 			account.Post("/connections/benchmark/{benchmarkId}/result", s.handleAccountConnectionBenchmarkResult)
-			account.Get("/recordings/{id}", s.handleAccountRecordingGet)
-			account.Get("/recordings/{id}/capture-health", s.handleAccountRecordingCaptureHealth)
-			account.Get("/recordings/{id}/clips", s.handleAccountRecordingClips)
-			account.Get("/recordings/{id}/joined", s.handleAccountRecordingJoinedList)
+			account.Get("/recordings/{id}", withJSONGzip(s.handleAccountRecordingGet))
+			account.Get("/recordings/{id}/capture-health", withJSONGzip(s.handleAccountRecordingCaptureHealth))
+			account.Get("/recordings/{id}/clips", withJSONGzip(s.handleAccountRecordingClips))
+			account.Get("/recordings/{id}/joined", withJSONGzip(s.handleAccountRecordingJoinedList))
 			account.Get("/recordings/{id}/joined/folder", s.handleAccountRecordingJoinedFolder)
 			account.Get("/recordings/{id}/joined/folder/archive", s.handleAccountRecordingJoinedFolderArchive)
 			account.Get("/recordings/{id}/joined/{joinedId}/download", s.handleAccountRecordingJoinedDownload)
@@ -511,24 +527,24 @@ func (s *Server) router() http.Handler {
 			public.Get("/capture/streams/{id}/segments/latest", s.handleCaptureStreamSegmentLatest)
 			public.Post("/capture/streams/{id}/day-zip", s.handleDayZipCreate)
 			public.Get("/capture/day-zip/{jobId}", s.handleDayZipGet)
-			public.Get("/korea/inventory", s.handleKoreaInventory)
-			public.Get("/dashboard/overview", s.handleDashboardOverview)
-			public.Get("/dashboard/streams", s.handleDashboardStreams)
+			public.Get("/korea/inventory", s.withPublicCache(60*time.Second, s.handleKoreaInventory))
+			public.Get("/dashboard/overview", s.withPublicCache(30*time.Second, s.handleDashboardOverview))
+			public.Get("/dashboard/streams", s.withPublicCache(30*time.Second, s.handleDashboardStreams))
 			public.Get("/dashboard/streams.csv", s.handleDashboardStreamsCSV)
-			public.Get("/dashboard/countries", s.handleDashboardCountries)
-			public.Get("/dashboard/cities", s.handleDashboardCities)
-			public.Get("/dashboard/providers", s.handleDashboardProviders)
-			public.Get("/dashboard/sources", s.handleDashboardSources)
-			public.Get("/dashboard/youtube-channels", s.handleDashboardYouTubeChannels)
-			public.Get("/dashboard/tags", s.handleDashboardTags)
-			public.Post("/dashboard/streams/image-urls", s.handleDashboardStreamImageURLs)
-			public.Get("/dashboard/inference", s.handleDashboardInference)
-			public.Get("/dashboard/servers", s.handleDashboardServers)
-			public.Get("/dashboard/pipelines/overview", s.handleDashboardPipelinesOverview)
-			public.Get("/dashboard/pipelines/{pipeline_id}", s.handleDashboardPipelineDetail)
-			public.Get("/dashboard/pipelines/{pipeline_id}/streams", s.handleDashboardPipelineStreams)
-			public.Get("/dashboard/queue-health", s.handleDashboardQueueHealth)
-			public.Get("/dashboard/streams/{id}", s.handleDashboardStreamDetail)
+			public.Get("/dashboard/countries", s.withPublicCache(60*time.Second, s.handleDashboardCountries))
+			public.Get("/dashboard/cities", s.withPublicCache(60*time.Second, s.handleDashboardCities))
+			public.Get("/dashboard/providers", s.withPublicCache(60*time.Second, s.handleDashboardProviders))
+			public.Get("/dashboard/sources", s.withPublicCache(60*time.Second, s.handleDashboardSources))
+			public.Get("/dashboard/youtube-channels", s.withPublicCache(60*time.Second, s.handleDashboardYouTubeChannels))
+			public.Get("/dashboard/tags", s.withPublicCache(60*time.Second, s.handleDashboardTags))
+			public.Post("/dashboard/streams/image-urls", withJSONGzip(s.handleDashboardStreamImageURLs))
+			public.Get("/dashboard/inference", s.withPublicCache(30*time.Second, s.handleDashboardInference))
+			public.Get("/dashboard/servers", s.withPublicCache(30*time.Second, s.handleDashboardServers))
+			public.Get("/dashboard/pipelines/overview", s.withPublicCache(30*time.Second, s.handleDashboardPipelinesOverview))
+			public.Get("/dashboard/pipelines/{pipeline_id}", withJSONGzip(s.handleDashboardPipelineDetail))
+			public.Get("/dashboard/pipelines/{pipeline_id}/streams", withJSONGzip(s.handleDashboardPipelineStreams))
+			public.Get("/dashboard/queue-health", s.withPublicCache(15*time.Second, s.handleDashboardQueueHealth))
+			public.Get("/dashboard/streams/{id}", withJSONGzip(s.handleDashboardStreamDetail))
 			public.Get("/dashboard/streams/{id}/resolve", s.handleDashboardStreamResolve)
 			public.Get("/dashboard/streams/{id}/skyline.m3u8", s.handleDashboardStreamSkylineManifest)
 			public.Get("/dashboard/streams/{id}/skyline-segment", s.handleDashboardStreamSkylineSegment)
@@ -541,9 +557,9 @@ func (s *Server) router() http.Handler {
 		api.Group(func(admin chi.Router) {
 			admin.Use(s.requireAdminAuth)
 
-			admin.Post("/streams", s.handleStreamsCreate)
-			admin.Patch("/streams/{id}", s.handleStreamsPatch)
-			admin.Post("/streams/{id}/delete", s.handleAdminStreamSoftDelete)
+			admin.Post("/streams", s.invalidatesPublicCache(s.handleStreamsCreate))
+			admin.Patch("/streams/{id}", s.invalidatesPublicCache(s.handleStreamsPatch))
+			admin.Post("/streams/{id}/delete", s.invalidatesPublicCache(s.handleAdminStreamSoftDelete))
 			admin.Get("/streams/{id}/source-revisions", s.handleStreamSourceRevisionsList)
 			admin.Get("/streams", s.handleStreamsList)
 			admin.Post("/source-candidates/{id}/review", s.handleSourceCandidateReview)
@@ -595,11 +611,11 @@ func (s *Server) router() http.Handler {
 		api.Group(func(memberSession chi.Router) {
 			memberSession.Use(s.requireAccountSessionAuth)
 
-			memberSession.Post("/dashboard/streams", s.handleDashboardStreamAdd)
-			memberSession.Post("/dashboard/streams/{id}/tags", s.handleDashboardStreamTagsAdd)
-			memberSession.Delete("/dashboard/streams/{id}/tags", s.handleDashboardStreamTagsRemove)
-			memberSession.Put("/dashboard/streams/{id}/note", s.handleDashboardStreamNotePut)
-			memberSession.Delete("/dashboard/streams/{id}/note", s.handleDashboardStreamNoteDelete)
+			memberSession.Post("/dashboard/streams", s.invalidatesPublicCache(s.handleDashboardStreamAdd))
+			memberSession.Post("/dashboard/streams/{id}/tags", s.invalidatesPublicCache(s.handleDashboardStreamTagsAdd))
+			memberSession.Delete("/dashboard/streams/{id}/tags", s.invalidatesPublicCache(s.handleDashboardStreamTagsRemove))
+			memberSession.Put("/dashboard/streams/{id}/note", s.invalidatesPublicCache(s.handleDashboardStreamNotePut))
+			memberSession.Delete("/dashboard/streams/{id}/note", s.invalidatesPublicCache(s.handleDashboardStreamNoteDelete))
 
 			// Team members: browser-session UI actions (cookie-only). Owner-gated on
 			// MemberRole inside the handlers; list is visible to any member.
@@ -3648,12 +3664,15 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("iterate recording health counts: %v", summaryRows.Err()))
 		return
 	}
+	allRecordingIDs := make([]int64, 0, len(frameIDs)+len(clipIDs))
+	allRecordingIDs = append(allRecordingIDs, frameIDs...)
+	allRecordingIDs = append(allRecordingIDs, clipIDs...)
 	success2h, err := s.successCaptureCountsSince(r.Context(), frameIDs, clipIDs, 2*time.Hour)
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("query recording health counters 2h: %v", err))
 		return
 	}
-	processIssueCounts2h, err := s.recordingProcessIssueCountsSince(r.Context(), 2*time.Hour)
+	processIssueCounts2h, err := s.recordingProcessIssueCountsSince(r.Context(), allRecordingIDs, 2*time.Hour)
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("query recording process issue counters: %v", err))
 		return
@@ -3661,6 +3680,11 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 	outageEpisodes2h, err := s.outageEpisodeCountsSince(r.Context(), frameIDs, clipIDs, 2*time.Hour, 0)
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("query recording outage counters: %v", err))
+		return
+	}
+	segmentCounts, err := s.dashboardStreamSegmentCounts(r.Context())
+	if err != nil {
+		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("query stream segment counts: %v", err))
 		return
 	}
 	var recHealthy, recDegraded, recStale int64
@@ -3701,7 +3725,48 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 		"recording_healthy_total":  recHealthy,
 		"recording_degraded_total": recDegraded,
 		"recording_stale_total":    recStale,
+		"segment_counts":           segmentCounts,
 	})
+}
+
+func (s *Server) dashboardStreamSegmentCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT capture_type, COUNT(*)::bigint
+		FROM streams
+		WHERE deleted_at IS NULL
+		GROUP BY capture_type
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int64{
+		"all":         0,
+		"video":       0,
+		"still_image": 0,
+		"youtube":     0,
+	}
+	for rows.Next() {
+		var ct string
+		var n int64
+		if err := rows.Scan(&ct, &n); err != nil {
+			return nil, err
+		}
+		switch ct {
+		case capture.CaptureTypeHLS, capture.CaptureTypeHTTPVideo:
+			counts["video"] += n
+			counts["all"] += n
+		case capture.CaptureTypeYouTubeWatch:
+			counts["youtube"] += n
+			counts["all"] += n
+		case capture.CaptureTypeStillImage:
+			counts["still_image"] += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
 func dashboardCountryExprSQL() string {
@@ -3820,11 +3885,11 @@ func dashboardBuildStreamWhereFromRequest(r *http.Request, cfg dashboardStreamWh
 	}
 	if len(tags) > 0 {
 		args = append(args, tags)
-		where = append(where, fmt.Sprintf("COALESCE(s.tags, ARRAY[]::text[]) && $%d::text[]", len(args)))
+		where = append(where, fmt.Sprintf("s.tags && $%d::text[]", len(args)))
 	}
 	if len(tagsNot) > 0 {
 		args = append(args, tagsNot)
-		where = append(where, fmt.Sprintf("NOT (COALESCE(s.tags, ARRAY[]::text[]) && $%d::text[])", len(args)))
+		where = append(where, fmt.Sprintf("NOT (s.tags && $%d::text[])", len(args)))
 	}
 	if country != "" {
 		args = append(args, strings.ToLower(country))
@@ -3886,24 +3951,16 @@ func dashboardBuildStreamWhereFromRequest(r *http.Request, cfg dashboardStreamWh
 	}
 	if raw := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("seen_people"))); raw == "1" || raw == "true" {
 		where = append(where, `EXISTS (
-			SELECT 1 FROM (
-				SELECT person_count
-				FROM survey_detections
-				WHERE stream_id = s.id
-				ORDER BY captured_at DESC
-				LIMIT 1
-			) _sp WHERE _sp.person_count > 0
+			SELECT 1
+			FROM stream_survey_latest ssl
+			WHERE ssl.stream_id = s.id AND ssl.person_count > 0
 		)`)
 	}
 	if raw := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("seen_vehicles"))); raw == "1" || raw == "true" {
 		where = append(where, `EXISTS (
-			SELECT 1 FROM (
-				SELECT car_count + motorcycle_count + bus_count + truck_count AS vc
-				FROM survey_detections
-				WHERE stream_id = s.id
-				ORDER BY captured_at DESC
-				LIMIT 1
-			) _sv WHERE _sv.vc > 0
+			SELECT 1
+			FROM stream_survey_latest ssl
+			WHERE ssl.stream_id = s.id AND ssl.vehicle_count > 0
 		)`)
 	}
 	return where, args, nil
@@ -3937,8 +3994,8 @@ func (s *Server) handleDashboardStreams(w http.ResponseWriter, r *http.Request) 
 		"runtime_status":                    "COALESCE(rt.status, '')",
 		"tags_count":                        "COALESCE(array_length(s.tags, 1), 0)",
 		"id":                                "s.id",
-		"survey_last_person_count":          "det.survey_last_person",
-		"survey_last_vehicle_count":         "det.survey_last_vehicle",
+		"survey_last_person_count":          "det.person_count",
+		"survey_last_vehicle_count":         "det.vehicle_count",
 	}
 	orderExpr, _, sortDir, ok := parseSortQuery(w, r, orderColumns, "survey_last_person_count", "desc")
 	if !ok {
@@ -4026,23 +4083,14 @@ func (s *Server) handleDashboardStreams(w http.ResponseWriter, r *http.Request) 
 			COALESCE(sis.inferenced_captures, 0)::bigint,
 			COALESCE(sis.person_detections_total, 0)::bigint,
 			COALESCE(sis.avg_people_per_inferenced_capture, 0)::double precision,
-			det.survey_last_person,
-			det.survey_last_vehicle,
-			det.survey_last_sampled_at
+			det.person_count,
+			det.vehicle_count,
+			det.captured_at
 		FROM streams s
 		LEFT JOIN stream_health sh ON sh.stream_id = s.id
 		LEFT JOIN stream_capture_runtime rt ON rt.stream_id = s.id
 		LEFT JOIN stream_inference_stats sis ON sis.stream_id = s.id
-		LEFT JOIN LATERAL (
-			SELECT
-				person_count                                           AS survey_last_person,
-				(car_count + motorcycle_count + bus_count + truck_count) AS survey_last_vehicle,
-				captured_at                                            AS survey_last_sampled_at
-			FROM survey_detections sd
-			WHERE sd.stream_id = s.id
-			ORDER BY sd.captured_at DESC
-			LIMIT 1
-		) det ON true
+		LEFT JOIN stream_survey_latest det ON det.stream_id = s.id
 		WHERE %s
 			ORDER BY %s %s NULLS LAST, s.id ASC
 			LIMIT $%d OFFSET $%d
@@ -4130,24 +4178,23 @@ func (s *Server) handleDashboardStreams(w http.ResponseWriter, r *http.Request) 
 	if len(items) > 0 {
 		frameStreamIDs := make([]int64, 0, len(items))
 		clipStreamIDs := make([]int64, 0, len(items))
+		recordingOnIDs := make([]int64, 0, 8)
 		for _, it := range items {
 			if isClipNativeExecutionClass(firstNonEmpty(string(it.Stream.ExecutionClass), derefString(it.Stream.CaptureRuntimeClass))) {
 				clipStreamIDs = append(clipStreamIDs, it.Stream.ID)
 			} else {
 				frameStreamIDs = append(frameStreamIDs, it.Stream.ID)
 			}
+			if it.Stream.RecordingState == model.RecordingStateOn {
+				recordingOnIDs = append(recordingOnIDs, it.Stream.ID)
+			}
 		}
-		success10m, err := s.successCaptureCountsSince(r.Context(), frameStreamIDs, clipStreamIDs, 10*time.Minute)
+		success10m, success2h, err := s.successCaptureCountsDualWindow(r.Context(), frameStreamIDs, clipStreamIDs, 10*time.Minute, 2*time.Hour)
 		if err != nil {
-			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("dashboard success counters query 10m: %v", err))
+			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("dashboard success counters query: %v", err))
 			return
 		}
-		success2h, err := s.successCaptureCountsSince(r.Context(), frameStreamIDs, clipStreamIDs, 2*time.Hour)
-		if err != nil {
-			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("dashboard success counters query 2h: %v", err))
-			return
-		}
-		processIssueCounts2h, err := s.recordingProcessIssueCountsSince(r.Context(), 2*time.Hour)
+		processIssueCounts2h, err := s.recordingProcessIssueCountsSince(r.Context(), recordingOnIDs, 2*time.Hour)
 		if err != nil {
 			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("dashboard process issue counters query: %v", err))
 			return
@@ -4655,21 +4702,7 @@ func (s *Server) latestPreviewObjectKeys(ctx context.Context, streamIDs []int64)
 		return nil, fmt.Errorf("iterate latest preview candidates: %w", rows.Err())
 	}
 
-	out := make(map[int64]string, len(streamIDs))
-	for _, c := range candidates {
-		if _, ok := out[c.StreamID]; ok {
-			continue
-		}
-		if _, err := s.r2.Head(ctx, c.ObjectKey); err != nil {
-			if r2.IsNotFound(err) {
-				_ = s.cleanupStalePreviewObjectReference(ctx, c)
-				continue
-			}
-			return nil, fmt.Errorf("verify preview object %s: %w", c.ObjectKey, err)
-		}
-		out[c.StreamID] = c.ObjectKey
-	}
-	return out, nil
+	return s.verifyPreviewCandidates(ctx, candidates)
 }
 
 func (s *Server) cleanupStalePreviewObjectReference(ctx context.Context, c previewObjectCandidate) error {
@@ -6683,13 +6716,9 @@ func (s *Server) handleDashboardStreamDetail(w http.ResponseWriter, r *http.Requ
 	var snap *surveySnapshot
 	var sp surveySnapshot
 	snapErr := s.pool.QueryRow(r.Context(), `
-		SELECT person_count,
-		       car_count + motorcycle_count + bus_count + truck_count,
-		       captured_at
-		FROM survey_detections
+		SELECT person_count, vehicle_count, captured_at
+		FROM stream_survey_latest
 		WHERE stream_id = $1
-		ORDER BY captured_at DESC
-		LIMIT 1
 	`, id).Scan(&sp.LastPersonCount, &sp.LastVehicleCount, &sp.LastSampledAt)
 	if snapErr == nil {
 		snap = &sp
@@ -7568,6 +7597,76 @@ func (s *Server) successCaptureCountsSince(ctx context.Context, frameStreamIDs, 
 		out[k] = v
 	}
 	return out, nil
+}
+
+// successCaptureCountsDualWindow computes both a short and long window (e.g.
+// 10m and 2h) in one query per table instead of two separate queries.
+func (s *Server) successCaptureCountsDualWindow(ctx context.Context, frameStreamIDs, clipStreamIDs []int64, shortWindow, longWindow time.Duration) (map[int64]int64, map[int64]int64, error) {
+	shortOut := make(map[int64]int64, len(frameStreamIDs)+len(clipStreamIDs))
+	longOut := make(map[int64]int64, len(frameStreamIDs)+len(clipStreamIDs))
+	shortSec := maxInt64(int64(shortWindow.Seconds()), 60)
+	longSec := maxInt64(int64(longWindow.Seconds()), shortSec)
+	if len(frameStreamIDs) > 0 {
+		rows, err := s.pool.Query(ctx, `
+			SELECT
+				f.stream_id,
+				COUNT(*) FILTER (WHERE f.captured_at >= now() - make_interval(secs => $2))::bigint,
+				COUNT(*)::bigint
+			FROM frames f
+			WHERE f.stream_id = ANY($1::bigint[])
+			  AND f.capture_status='success'
+			  AND f.captured_at >= now() - make_interval(secs => $3)
+			GROUP BY f.stream_id
+		`, frameStreamIDs, shortSec, longSec)
+		if err != nil {
+			return nil, nil, fmt.Errorf("query dual success frame counts: %w", err)
+		}
+		for rows.Next() {
+			var streamID, sc, lc int64
+			if err := rows.Scan(&streamID, &sc, &lc); err != nil {
+				rows.Close()
+				return nil, nil, fmt.Errorf("scan dual success frame count: %w", err)
+			}
+			shortOut[streamID] = sc
+			longOut[streamID] = lc
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, fmt.Errorf("iterate dual success frame counts: %w", err)
+		}
+		rows.Close()
+	}
+	if len(clipStreamIDs) > 0 {
+		rows, err := s.pool.Query(ctx, `
+			SELECT
+				cs.stream_id,
+				COUNT(*) FILTER (WHERE cs.segment_end_at >= now() - make_interval(secs => $2))::bigint,
+				COUNT(*)::bigint
+			FROM capture_segments cs
+			WHERE cs.stream_id = ANY($1::bigint[])
+			  AND cs.capture_status='success'
+			  AND cs.segment_end_at >= now() - make_interval(secs => $3)
+			GROUP BY cs.stream_id
+		`, clipStreamIDs, shortSec, longSec)
+		if err != nil {
+			return nil, nil, fmt.Errorf("query dual success segment counts: %w", err)
+		}
+		for rows.Next() {
+			var streamID, sc, lc int64
+			if err := rows.Scan(&streamID, &sc, &lc); err != nil {
+				rows.Close()
+				return nil, nil, fmt.Errorf("scan dual success segment count: %w", err)
+			}
+			shortOut[streamID] = sc
+			longOut[streamID] = lc
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, fmt.Errorf("iterate dual success segment counts: %w", err)
+		}
+		rows.Close()
+	}
+	return shortOut, longOut, nil
 }
 
 func isClipNativeExecutionClass(raw string) bool {
