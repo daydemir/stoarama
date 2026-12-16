@@ -686,15 +686,29 @@ HEAD targets rechecks this proof. An extra unscoped or resized NAS-present clip 
 day. For these scoped KE clips alone, the preparer and runner use the same
 KE contributor proof as the server instead of the non-KE GSS prefilter. Existing direct holds, other lane gates, permits and receipts stay.
 
-At a reconciled natural runner boundary, with no deploy/migration or permit
-in flight and the reviewed complete survivor load committed, pin a K snapshot
-built after that load. Run `stoaramactl nas-ke-source-scope load` with the
-exact `--roster`, `--expected-sha256`, `--keep-keys`, and
-`--expected-keep-sha256` and `--dry-run`. It proves all 6,779 keys in K
-(`ke_stitched,k_roster`) and live R2, evaluates the real server check for each
-day without writing a receipt, reports the pilot balance and held days, and
-rolls back. Verify the scope table is empty. Only after the separate owner
-review may `--apply --expected-dry-run-sha256 <reported digest>` repeat it
-and commit; a changed report or K digest refuses. Committing scope is the authority change:
-the normal runner can then admit/enable plans. There is no direct-delete
-command or change to R2 deletion authority.
+With the reviewed complete survivor load committed, pin a K snapshot built
+after that load. Run `stoaramactl nas-ke-source-scope load` with the exact
+`--roster`, `--expected-sha256`, `--keep-keys`, and
+`--expected-keep-sha256 --dry-run`, saving stdout as a JSON proof file. This
+can run while unrelated work proceeds, with no deployment, migrations or
+retention-authority changes in flight. It is a repeatable-read transaction
+with an **uncommitted** scope INSERT (temporary WAL and foreign-key locks),
+not a read-only transaction. It proves all 6,779 keys in K
+(`ke_stitched,k_roster`) and live R2, evaluates the real day check without
+writing receipts, reports the observed pilot balance, eligible/held days
+and guarded import duration, then rolls back. Verify the scope remains empty.
+
+After separate owner review of that exact file, use a short, reconciled quiet
+boundary with no active or unresolved permit. Run the same command with
+`--apply --dry-run-proof <file> --expected-dry-run-sha256 <file SHA256>` instead.
+Under the existing authority locks it compares the pinned schema, live
+window/ledger/roster and fence state, runs the actual guarded INSERT against
+current data, and compares all 6,779 cover identities and both K reasons.
+No R2 HEAD or per-day dry-run is repeated under the locks. Drift or a failed
+guard refuses and rolls back. Do not present the dry-run eligibility/pilot
+balance as an unchanged live result: ordinary admission, enable and each
+permit independently recheck every live hold, bound and R2 HEAD. Committing
+scope is the authority change, and requires separate GO. The scope grants
+no direct-delete command or change to R2 deletion authority. Keep the R2
+writer fence and stitched K protections intact; any future R2 deletion thaw
+requires separate custody review for these only-surviving stitched covers.

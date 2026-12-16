@@ -41,7 +41,10 @@ func NASKEExactScopeDryRun(ctx context.Context, tx pgx.Tx, store *r2.Client) (NA
 	if err != nil || !loaded {
 		return report, fmt.Errorf("scope dry-run requires a completed GSS roster")
 	}
-	if err := cleanupMaintenanceCheck(ctx, tx); err != nil {
+	// Preview observes maintenance in its pinned snapshot; it must not
+	// hold the singleton lock through a lengthy noncommitting HEAD pass.
+	var maintenance bool
+	if err := tx.QueryRow(ctx, `SELECT active FROM nas_cleanup_maintenance WHERE singleton`).Scan(&maintenance); err != nil || maintenance {
 		return report, fmt.Errorf("scope dry-run maintenance gate unavailable or active")
 	}
 	rows, err := tx.Query(ctx, `SELECT stream_id,to_char(local_date,'YYYY-MM-DD'),relative_path,size_bytes

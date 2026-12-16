@@ -5,6 +5,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // The production insert guard is bound to the owner's real 54,729-row digest,
@@ -47,7 +49,22 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 	if _, err := f.pool.Exec(ctx, seed); err == nil || !strings.Contains(err.Error(), "one exact approved") {
 		t.Fatalf("an unapproved roster was accepted: %v", err)
 	}
+	// In this disposable schema only, allow the synthetic roster. A real
+	// preview never disables this guard; its fixed production digest must pass.
 	f.exec(`ALTER TABLE nas_cleanup_ke_source_scope DISABLE TRIGGER nas_cleanup_ke_source_scope_insert`)
+	preview, err := f.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := preview.Exec(ctx, seed); err != nil {
+		_ = preview.Rollback(ctx)
+		t.Fatal(err)
+	}
+	held(true) // A concurrent live reader still sees the original hold.
+	if err := preview.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	held(true)
 	f.exec(seed)
 	f.exec(`ALTER TABLE nas_cleanup_ke_source_scope ENABLE ALWAYS TRIGGER nas_cleanup_ke_source_scope_insert`)
 	held(false)
@@ -77,7 +94,19 @@ func TestNASKEExactSourceScopeKeepsEveryOtherGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := NASKEExactScopeDryRun(ctx, tx, f.store)
+	// A preview must not delay an emergency maintenance transition. Check
+	// the conflicting row lock on another connection before rollback.
+	otherTx, lockErr := f.pool.Begin(ctx)
+	if lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	var active bool
+	lockErr = otherTx.QueryRow(ctx, `SELECT active FROM nas_cleanup_maintenance WHERE singleton FOR UPDATE NOWAIT`).Scan(&active)
+	_ = otherTx.Rollback(ctx)
 	_ = tx.Rollback(ctx)
+	if lockErr != nil {
+		t.Fatalf("dry-run locked maintenance: %v", lockErr)
+	}
 	if err != nil || report.EligibleDays != 1 || report.EligibleClips != 1 || report.EligibleBytes != 100 {
 		t.Fatalf("dry-run: %+v %v", report, err)
 	}
