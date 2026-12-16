@@ -16,6 +16,7 @@ import (
 	stripe "github.com/stripe/stripe-go/v82"
 
 	"github.com/daydemir/stoarama/backend/internal/billing"
+	"github.com/daydemir/stoarama/backend/internal/stored"
 	"github.com/daydemir/stoarama/backend/internal/util"
 )
 
@@ -124,11 +125,23 @@ func (s *Server) handleAccountBillingMe(w http.ResponseWriter, r *http.Request) 
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("project recording hours: %v", err))
 		return
 	}
+	storedDatasets, err := stored.LoadForAccount(r.Context(), s.pool, principal.AccountID, now)
+	if err != nil {
+		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("load stored datasets: %v", err))
+		return
+	}
+	var activeStoredCents int64
+	for _, ds := range storedDatasets {
+		if ds.BillingState == stored.BillingActive {
+			activeStoredCents += ds.MonthlyAmountCents
+		}
+	}
+
 	projectedHoursInt := int(math.Round(projectedHours))
 	projectedRecordingCents := projectedHoursInt * recordingHourRateCents
 	toDateRecordingCents := hours * recordingHourRateCents
 	toDateStorageCents := int(math.Round(avgStreamHours * float64(streamHourMonthRateCents)))
-	projectedTotalCents := toDateRecordingCents + projectedRecordingCents + toDateStorageCents
+	projectedTotalCents := int64(toDateRecordingCents+projectedRecordingCents+toDateStorageCents) + activeStoredCents
 
 	// Managed storage is offered only when billing is on AND the operator R2 is
 	// configured; otherwise the UI shows BYO only and the provision endpoint 503s.
@@ -145,12 +158,13 @@ func (s *Server) handleAccountBillingMe(w http.ResponseWriter, r *http.Request) 
 		"estimated_storage_amount_cents":   int64(toDateStorageCents),
 		"projected_recording_hours":        projectedHoursInt,
 		"projected_recording_amount_cents": int64(projectedRecordingCents),
-		"projected_total_amount_cents":     int64(projectedTotalCents),
+		"projected_total_amount_cents":     projectedTotalCents,
 		"is_projection":                    true,
 		"period_start":                     periodStart,
 		"period_end":                       periodEnd,
 		"recording_hour_rate_cents":        recordingHourRateCents,
 		"stream_hour_month_rate_cents":     streamHourMonthRateCents,
+		"stored_content":                   storedDatasets,
 	})
 }
 
