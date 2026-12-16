@@ -41,8 +41,8 @@ func TestStoredDatasetsSyncBillingAndOrgAccess(t *testing.T) {
 		t.Fatalf("expected SyncTx to reject missing/foreign recording")
 	}
 
-	// Sync validly for account 47 with recording 31 and billing_starts_at = Jan 1, 2027.
-	jan1 := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Sync validly for account 47 with recording 31 and a future billing_starts_at.
+	futureStart := time.Now().UTC().AddDate(1, 0, 0).Truncate(24 * time.Hour)
 	tx, err := fx.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestStoredDatasetsSyncBillingAndOrgAccess(t *testing.T) {
 		Generation:          pin,
 		Measurement:         stored.Measurement{StoredBytes: 7_920_000_000_000, FileCount: 60757, RecordingIDs: []int64{31}},
 		RateCentsPerTBMonth: 2000,
-		BillingStartsAt:     &jan1,
+		BillingStartsAt:     &futureStart,
 		SetBillingStartsAt:  true,
 	}); err != nil {
 		t.Fatalf("SyncTx failed: %v", err)
@@ -127,6 +127,25 @@ func TestStoredDatasetsSyncBillingAndOrgAccess(t *testing.T) {
 	}
 	if billResp.ProjectedTotalCents != 0 {
 		t.Fatalf("expected projected_total_amount_cents=0 while scheduled, got %d", billResp.ProjectedTotalCents)
+	}
+
+	// 3b. Active dataset with stale generation (pin_matches=false) must NOT be added to projected total.
+	pastStart := time.Now().UTC().Add(-24 * time.Hour)
+	fx.exec(`UPDATE stored_datasets SET billing_starts_at=$1, generation=repeat('0',32) WHERE slug='global-street-scores'`, pastStart)
+	brecStale := httptest.NewRecorder()
+	srv.handleAccountBillingMe(brecStale, breq)
+	if brecStale.Code != http.StatusOK {
+		t.Fatalf("handleAccountBillingMe(stale) status = %d", brecStale.Code)
+	}
+	var staleResp struct {
+		ProjectedTotalCents int64         `json:"projected_total_amount_cents"`
+		StoredContent       []stored.View `json:"stored_content"`
+	}
+	if err := json.Unmarshal(brecStale.Body.Bytes(), &staleResp); err != nil {
+		t.Fatalf("decode stale billing: %v", err)
+	}
+	if len(staleResp.StoredContent) != 1 || staleResp.StoredContent[0].PinMatches || staleResp.ProjectedTotalCents != 0 {
+		t.Fatalf("expected stale active dataset excluded from projected total, got pin_matches=%v total=%d", staleResp.StoredContent[0].PinMatches, staleResp.ProjectedTotalCents)
 	}
 
 	// 4. Signed-out GET /stored/global-street-scores redirects to /account?redirect_path=...

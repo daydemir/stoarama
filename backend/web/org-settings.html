@@ -458,6 +458,12 @@
       catch (_) { return ''; }
     }
 
+    function fmtDayUTC(iso) {
+      if (!iso) return '';
+      try { return new Date(iso).toLocaleDateString([], { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' }); }
+      catch (_) { return ''; }
+    }
+
     function escapeHTML(v) {
       return String(v == null ? '' : v)
         .replaceAll('&', '&amp;')
@@ -524,8 +530,10 @@
             const rate = usd(ds.rate_cents_per_tb_month || 2000);
             const mo = usd(ds.monthly_amount_cents || 0);
             let billingNote = 'Not yet scheduled';
-            if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
-              billingNote = `${mo}/mo · Billing begins ${fmtDay(ds.billing_starts_at)}`;
+            if (!ds.pin_matches) {
+              billingNote = 'Measurement out of sync';
+            } else if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
+              billingNote = `${mo}/mo · Billing begins ${fmtDayUTC(ds.billing_starts_at)}`;
             } else if (ds.billing_state === 'active') {
               billingNote = `${mo}/mo active (${rate}/TB-mo)`;
             }
@@ -553,12 +561,18 @@
           const mo = usd(ds.monthly_amount_cents || 0);
           const detail = `<a href="${escapeHTML(ds.page_path)}"><b>${escapeHTML(ds.title)}</b></a> · <b>${tb} TB</b> × <b>${rate}/TB-mo</b>`;
           let amt = freeOr(mo, ds.monthly_amount_cents || 0);
-          if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
-            amt = `<span style="color:var(--muted);">Begins ${fmtDay(ds.billing_starts_at)}</span>`;
+          if (!ds.pin_matches) {
+            amt = `<span style="color:var(--warn);">Out of sync</span>`;
+          } else if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
+            amt = `<span style="color:var(--muted);">Begins ${fmtDayUTC(ds.billing_starts_at)}</span>`;
           } else if (ds.billing_state === 'unscheduled') {
             amt = `<span style="color:var(--muted);">Unscheduled</span>`;
           }
           rows.push(item('Stored content', detail, amt));
+        }
+        if (shm > 0 || storeCents > 0) {
+          const storeDetail = `<b>${shm.toFixed(3)}</b> hours of footage stored × <b>${usd(shmRate)}</b>`;
+          rows.push(item('Storage', storeDetail, freeOr(usdStorage(shm, shmRate, storeCents), storeCents)));
         }
       } else {
         const storeDetail = `<b>${shm.toFixed(3)}</b> hours of footage stored × <b>${usd(shmRate)}</b>`;

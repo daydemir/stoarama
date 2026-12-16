@@ -5948,7 +5948,7 @@
         const mo = '$' + (Number(ds.monthly_amount_cents || 0) / 100).toFixed(2);
         let note = '';
         if (ds.billing_state === 'scheduled' && ds.billing_starts_at) {
-          const dt = new Date(ds.billing_starts_at).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+          const dt = new Date(ds.billing_starts_at).toLocaleDateString([], { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
           note = ` · ${mo}/mo starting ${dt}`;
         } else if (ds.billing_state === 'active') {
           note = ` · ${mo}/mo`;

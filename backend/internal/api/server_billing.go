@@ -132,7 +132,7 @@ func (s *Server) handleAccountBillingMe(w http.ResponseWriter, r *http.Request) 
 	}
 	var activeStoredCents int64
 	for _, ds := range storedDatasets {
-		if ds.BillingState == stored.BillingActive {
+		if ds.BillingState == stored.BillingActive && ds.PinMatches {
 			activeStoredCents += ds.MonthlyAmountCents
 		}
 	}
