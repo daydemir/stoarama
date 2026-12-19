@@ -1,5 +1,5 @@
 #!/opt/homebrew/bin/python3
-"""Accept a controller-reviewed 419 candidate and run the existing publisher once."""
+"""Accept a controller-reviewed 419 or exact additive roster candidate through one publisher."""
 import argparse
 import datetime
 import gzip
@@ -14,6 +14,7 @@ import tempfile
 
 HOME = Path.home()
 BASE = HOME / "stoarama-delivery-jobs"
+GSS_SOURCE = BASE / "repo/backend/scripts/gss"
 GSS = HOME / "Build/stoarama/records/finish-plan-20261117/gss-delivery"
 ROLLOUT = GSS / "stitch-rollout-419"
 PARENT = "2c6c75d247adad19a6442241357c33de"
@@ -38,11 +39,15 @@ def registry(path):
         f.seek(0)
         return json.load(gzip.GzipFile(fileobj=f) if compressed else f)
 
-def current():
+def current_bytes():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"current.json"
         subprocess.run([BASE/"bin/aws","--endpoint-url","worker-read-relay","s3","cp","--quiet",POINTER,path],check=True)
-        return registry(path)
+        return path.read_bytes()
+
+def current():
+    raw=current_bytes()
+    return json.loads(gzip.decompress(raw) if raw[:2]==b"\x1f\x8b" else raw)
 
 def verify_live(gen):
     require(re.fullmatch("[a-f0-9]{32}",gen),"invalid generation")
@@ -121,6 +126,102 @@ def candidate_ledger(build):
     require(sha(path)==LEDGER_SHA,"candidate build carries a different Best-14 ledger")
     return path
 
+def additive_module():
+    # This is the same reviewed checkout the one publisher's cycle uses.
+    sys.path.insert(0,str(GSS_SOURCE))
+    import additive_roster
+    return additive_roster
+
+def bound_additive_request(build, registry_sha, additions_sha, ledger_sha, grades_sha):
+    A=additive_module()
+    build=Path(build).resolve(strict=True)
+    require(build.is_relative_to(BASE/"candidates"),"candidate must be in the Sunny candidates directory")
+    generation=build/"generation"
+    A.bound_bytes(generation/"registry.json.gz",registry_sha)
+    request=A.request(A.bound_bytes(generation/"additions.json",additions_sha))
+    A.bound_bytes(generation/"best14-days.tsv",ledger_sha)
+    A.bound_bytes(generation/"best14-grades.tsv",grades_sha)
+    A.bound_bytes(generation/"parent-best14-days.tsv",request["parent_ledger_sha256"])
+    A.bound_bytes(generation/"parent-best14-grades.tsv",request["parent_grades_sha256"])
+    A.evidence_bytes(generation/"evidence",request["additions"])
+    reg=registry(generation/"registry.json.gz")
+    require(re.fullmatch("[a-f0-9]{32}",reg["generation"]) and reg["generation"]!=request["parent_generation"]
+            and reg.get("parent_generation")==request["parent_generation"],"candidate parent identity differs")
+    return dict(kind="additive_roster",build=str(build),generation=reg["generation"],parent=request["parent_generation"],
+                parent_registry_sha256=request["parent_registry_sha256"],parent_ledger_sha256=request["parent_ledger_sha256"],
+                registry_sha256=registry_sha,additions_sha256=additions_sha,ledger_sha256=ledger_sha,grades_sha256=grades_sha)
+
+def catalog_identity_sql(additions):
+    # Hex encoding keeps reviewed Unicode names out of SQL syntax. Only the
+    # exact real recording/stream/plaza name and scheduling timezone qualify.
+    def sql_text(value):
+        return "convert_from(decode('%s','hex'),'UTF8')"%value.encode("utf-8").hex()
+    pairs=",".join("(%d,%d,%s,%s,%s)"%(a["recording_id"],a["stream_id"],
+        sql_text(a["metadata"]["timezone"]),sql_text(a["metadata"]["name"]),sql_text(a["catalog"]["name"]))
+        for a in additions)
+    return ("SELECT count(*)="+str(len(additions))+" FROM (VALUES "+pairs+
+        ") AS expected(recording_id,stream_id,tz,metadata_name,catalog_name)"
+        " JOIN recordings r ON r.id=expected.recording_id AND r.stream_id=expected.stream_id AND r.account_id=47"
+        " JOIN streams s ON s.id=r.stream_id"
+        " WHERE r.cron_timezone=expected.tz AND coalesce(nullif(s.local_timezone,''),expected.tz)=expected.tz"
+        " AND expected.metadata_name IN (r.name,s.name,r.naming_metadata_jsonb->>'plaza_name')"
+        " AND expected.catalog_name IN (r.name,s.name,r.naming_metadata_jsonb->>'plaza_name');")
+
+def check_cycle_claim(request, build, generation, parent, ledger_sha, additive):
+    require(Path(build).resolve(strict=True)==Path(request["build"]).resolve(strict=True)
+            and generation==request["generation"] and parent==request["parent"],
+            "publisher claim is not this cycle's build/generation/parent")
+    is_additive=request.get("kind")=="additive_roster"
+    require(additive==("1" if is_additive else "0") and ledger_sha==(
+        request["ledger_sha256"] if is_additive else LEDGER_SHA),"publisher claim ledger or kind differs")
+
+def check_additive(request):
+    A=additive_module()
+    build=Path(request["build"])
+    require(bound_additive_request(build,request["registry_sha256"],request["additions_sha256"],request["ledger_sha256"],
+                                   request["grades_sha256"])==request,"additive request changed")
+    raw=current_bytes()
+    require(A.digest(raw)==request["parent_registry_sha256"],"reviewed parent registry is no longer live")
+    live=json.loads(gzip.decompress(raw) if raw[:2]==b"\x1f\x8b" else raw)
+    require(live["generation"]==request["parent"],"parent is no longer live")
+    verify_live(live["generation"])
+    pin=pin_state()
+    require(pin["generation"]==request["parent"] and pin["served_ledger_sha256"]==request["parent_ledger_sha256"],
+            "served pin/ledger differs from reviewed parent")
+    gen=build/"generation"
+    adds=A.request((gen/"additions.json").read_bytes())
+    require(sha(GSS/"best14-days.tsv")==adds["parent_ledger_sha256"] and
+            sha(GSS/"best14-grades.tsv")==adds["parent_grades_sha256"],"installed parent ledger/grades changed")
+    require(sha(GSS/"best14-ledger.tsv")==adds["parent_hours_sha256"] and
+            sha(GSS/"best14-ledger-streams.tsv")==adds["parent_streams_sha256"],"parent coverage changed")
+    reg=registry(gen/"registry.json.gz")
+    base=A.B.AssetStore(live,build/"in/assets")
+    newstore=A.B.AssetStore(reg,gen/"objects")
+    new_days=(gen/"best14-days.tsv").read_bytes()
+    ids,counts=A.validate_candidate(live,reg,base,newstore,adds,
+        (gen/"parent-best14-days.tsv").read_bytes(),new_days,
+        (gen/"parent-best14-grades.tsv").read_bytes(),(gen/"best14-grades.tsv").read_bytes())
+    A.validate_coverage_extension(live,reg,base,newstore,
+        (GSS/"best14-ledger.tsv").read_bytes(),(GSS/"best14-ledger-streams.tsv").read_bytes(),
+        (build/"ledger/best14-ledger.tsv").read_bytes(),(build/"ledger/best14-ledger-streams.tsv").read_bytes(),ids,new_days)
+    summary=json.loads((gen/"summary.json").read_bytes())
+    require(summary["generation"]==request["generation"] and summary["parent_generation"]==request["parent"]
+            and summary["availability"]==counts and summary["added_recording_ids"]==ids
+            and summary["additive_request_sha256"]==request["additions_sha256"]
+            and summary["ledger_sha256"]==request["ledger_sha256"] and summary["grades_sha256"]==request["grades_sha256"]
+            and summary["regressed_slots"]==summary["regressed_stream_days"]==0,"candidate summary differs from verified assets")
+    require(sql_bool(catalog_identity_sql(adds["additions"])),
+            "candidate recording, stream, name or timezone differs from reviewed catalog")
+    require(sql_bool(f"SELECT nas_keep20_publication_ready('{request['parent']}');"),"rollback generation is not ready")
+    # PR D is a separate reviewed prerequisite, not an implicit grant from
+    # a new roster, request file or existing 419 publication authorization.
+    require(sql_bool("SELECT to_regprocedure('nas_gss_additive_transition_ready(text,text,text,text)') IS NOT NULL;"),
+            "additive transition-hold gate is not installed; no activation")
+    require(sql_bool("SELECT nas_gss_additive_transition_ready('%s','%s','%s','%s');"%(
+        request["parent"],request["generation"],request["additions_sha256"],request["ledger_sha256"])),
+        "exact additive transition/custody holds are not ready")
+    return sum(len(a["files"]) for a in adds["additions"])
+
 def eligible_files():
     status=json.loads((ROLLOUT/"oversight-latest.json").read_bytes())
     checkpoint=status["checkpoint"]
@@ -136,6 +237,9 @@ def eligible_files():
     return eligible
 
 def check_candidate(request):
+    if request.get("kind")=="additive_roster":
+        return check_additive(request)
+    require("kind" not in request,"unknown publication request kind")
     live,pin=preflight()
     require(live["generation"]==request["parent"],"parent is no longer live")
     require(pin["served_ledger_sha256"]==LEDGER_SHA,
@@ -190,17 +294,27 @@ def run():
     # A crash or error after claim requires reconciling the existing attempt.
     os.link(paths[0],claim)
     paths[0].unlink()
-    proc=subprocess.run(["/bin/sh",GSS/"cadence/republish-cycle.sh",BASE/"repo",request["build"]],
-                        env={**os.environ,"STOARAMA_PUBLISH_CLAIM":str(claim),"GSS_LEDGER_SHA256":LEDGER_SHA})
-    state(dict(request,eligible_assemblies=accepted,exit=proc.returncode),request["generation"]+".result.json")
+    additive=request.get("kind")=="additive_roster"
+    env={**os.environ,"STOARAMA_PUBLISH_CLAIM":str(claim),
+         "GSS_LEDGER_SHA256":request["ledger_sha256"] if additive else LEDGER_SHA,
+         "GSS_ADDITIVE_ROSTER":"1" if additive else "0"}
+    proc=subprocess.run(["/bin/sh",GSS/"cadence/republish-cycle.sh",BASE/"repo",request["build"]],env=env)
+    count={"verified_files":accepted} if additive else {"eligible_assemblies":accepted}
+    state(dict(request,**count,exit=proc.returncode),request["generation"]+".result.json")
     proc.check_returncode()
     subprocess.run(["launchctl","kickstart",f"gui/{os.getuid()}/com.stoarama.gss-qa"],check=True)
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     sub=p.add_subparsers(dest="cmd",required=True)
-    sub.add_parser("preflight"); sub.add_parser("run"); sub.add_parser("preswap")
+    sub.add_parser("preflight"); sub.add_parser("run")
+    for name in ("prestage","preswap"):
+        claim=sub.add_parser(name)
+        claim.add_argument("build"); claim.add_argument("generation"); claim.add_argument("parent")
     queue=sub.add_parser("submit");queue.add_argument("build");queue.add_argument("reviewed_registry_sha256")
+    for name in ("check-additive","submit-additive"):
+        cmd=sub.add_parser(name);cmd.add_argument("build");cmd.add_argument("reviewed_registry_sha256")
+        cmd.add_argument("reviewed_additions_sha256");cmd.add_argument("reviewed_ledger_sha256");cmd.add_argument("reviewed_grades_sha256")
     a=p.parse_args()
     if a.cmd=="preflight":
         live,pin=preflight()
@@ -211,18 +325,33 @@ if __name__=="__main__":
                 "utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
         state(result,"publication-preflight.json")
         print(json.dumps(result))
-    elif a.cmd=="preswap":
-        request=json.loads(Path(os.environ["STOARAMA_PUBLISH_CLAIM"]).read_bytes())
+    elif a.cmd in ("prestage","preswap"):
+        claim=Path(os.environ["STOARAMA_PUBLISH_CLAIM"]).resolve(strict=True)
+        request=json.loads(claim.read_bytes())
+        require(claim==(BASE/"state"/(request["generation"]+".claimed.json")).resolve(strict=True),"not the owned publisher claim")
+        check_cycle_claim(request,a.build,a.generation,a.parent,os.environ["GSS_LEDGER_SHA256"],
+                          os.environ.get("GSS_ADDITIVE_ROSTER","0"))
         n=check_candidate(request)
+        if a.cmd=="prestage":
+            print(f"{n} receipts match exact owned cycle before staging")
+            sys.exit(0)
         with tempfile.TemporaryDirectory() as tmp:
             staged=Path(tmp)/"staged.json.gz"
             uri=POINTER.rsplit("/public/current.json",1)[0]+"/public/generations/"+request["generation"]+".json"
             subprocess.run([BASE/"bin/aws","--endpoint-url","worker-read-relay","s3","cp","--quiet",uri,staged],check=True)
             require(sha(staged)==request["registry_sha256"],"create-only staged registry differs from controller review")
         print(f"{n} eligible receipts match staged candidate")
-    elif a.cmd=="submit":
-        request=bound_request(a.build,a.reviewed_registry_sha256)
-        candidate_ledger(request["build"])
+    elif a.cmd in ("submit","check-additive","submit-additive"):
+        if a.cmd=="submit":
+            request=bound_request(a.build,a.reviewed_registry_sha256)
+            candidate_ledger(request["build"])
+        else:
+            request=bound_additive_request(a.build,a.reviewed_registry_sha256,a.reviewed_additions_sha256,
+                                            a.reviewed_ledger_sha256,a.reviewed_grades_sha256)
+            n=check_additive(request)
+            if a.cmd=="check-additive":
+                print(json.dumps(dict(request,verified_files=n)))
+                sys.exit(0)
         require(not (BASE/"state"/(request["generation"]+".claimed.json")).exists(),"candidate already claimed")
         with tempfile.NamedTemporaryFile(mode="w",dir=BASE/"requests",delete=False) as f:
             json.dump(request,f); f.flush(); os.fsync(f.fileno())
