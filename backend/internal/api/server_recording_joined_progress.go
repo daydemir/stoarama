@@ -69,7 +69,9 @@ const recordingJoinedProgressSQL = `WITH requested AS (
 	 AND ready.hour_record_id=src.hour_record_id
 	 AND ready.batch_record_id=src.batch_record_id
 	 AND ready.account_id=src.account_id
-	 AND ready.recording_id=src.recording_id
+	 -- Use IS NOT DISTINCT FROM on recording_id so Postgres hashes on source_id
+	 -- instead of choosing a quadratic Merge Left Join on presorted recording_id.
+	 AND (ready.recording_id IS NOT DISTINCT FROM src.recording_id)
 	GROUP BY src.recording_id
 )
 SELECT req.recording_id,COALESCE(agg.source_ms,0),COALESCE(agg.ready_ms,0)
@@ -246,7 +248,7 @@ LEFT JOIN ready
  AND ready.hour_record_id=src.hour_record_id
  AND ready.batch_record_id=src.batch_record_id
  AND ready.account_id=src.account_id
- AND ready.recording_id=src.recording_id
+ AND (ready.recording_id IS NOT DISTINCT FROM src.recording_id)
 GROUP BY b.ordinality
 ORDER BY b.ordinality`
 
