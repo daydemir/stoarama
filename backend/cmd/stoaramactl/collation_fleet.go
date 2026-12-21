@@ -720,6 +720,9 @@ func fleetWorker(ctx context.Context, args []string, rd io.Reader, wr io.Writer)
 	if err := lease.Validate(time.Now()); err != nil {
 		return err
 	}
+	if lease.ReadBenchmark {
+		return errors.New("fleet build worker refuses benchmark lease")
+	}
 	for _, c := range lease.Work.Clips {
 		if c.CaptureLeaseOrdinal != 0 {
 			return errors.New("fleet lease ordinal execution not yet approved")
