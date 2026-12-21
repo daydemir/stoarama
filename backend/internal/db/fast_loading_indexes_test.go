@@ -253,3 +253,53 @@ func TestStreamSurveyLatestMigration(t *testing.T) {
 		t.Fatalf("expected 0 rows after deleting all frames, got %d", count)
 	}
 }
+
+func TestJoinedAutovacuumTuningMigration(t *testing.T) {
+	dsn := os.Getenv("STOARAMA_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set STOARAMA_TEST_DATABASE_URL")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+
+	schema := fmt.Sprintf("joined_autovacuum_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
+	if _, err := conn.Exec(ctx, "SET search_path TO "+schema); err != nil {
+		t.Fatal(err)
+	}
+	tables := []string{"recording_joined_media_sources", "recording_joined_hours", "recording_joined_artifacts"}
+	for _, tbl := range tables {
+		if _, err := conn.Exec(ctx, "CREATE TABLE "+tbl+"(id bigint)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join("../../../infra/sql/migrations/0354_joined_autovacuum_tuning.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, string(raw)); err != nil {
+		t.Fatalf("apply 0354 migration: %v", err)
+	}
+	for _, tbl := range tables {
+		var opts []string
+		if err := conn.QueryRow(ctx, `SELECT coalesce(c.reloptions, ARRAY[]::text[]) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, schema, tbl).Scan(&opts); err != nil {
+			t.Fatalf("read reloptions for %s: %v", tbl, err)
+		}
+		joined := strings.Join(opts, ",")
+		if !strings.Contains(joined, "autovacuum_vacuum_insert_scale_factor=0.05") || !strings.Contains(joined, "autovacuum_vacuum_scale_factor=0.05") {
+			t.Fatalf("unexpected reloptions for %s: %v", tbl, opts)
+		}
+	}
+}

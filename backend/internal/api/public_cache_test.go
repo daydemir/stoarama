@@ -3,6 +3,7 @@ package api
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -298,5 +299,104 @@ func TestPreviewKeyCache(t *testing.T) {
 	cache.invalidate("b")
 	if cache.has("b", now) {
 		t.Fatal("expected miss after invalidate")
+	}
+}
+
+func TestDashboardStreamsCacheOverlaysAccountRecordings(t *testing.T) {
+	s := &Server{publicCache: newPublicResponseCache(1 << 20)}
+	var baseCalls atomic.Int32
+	baseBody := `{"items":[{"stream":{"id":101,"name":"Cam A"},"recording_status":"not_recording"},{"stream":{"id":202,"name":"Cam B"},"recording_status":"not_recording"}],"limit":50,"offset":0,"total":2}`
+	resolveAccount := func(r *http.Request) (int64, bool) {
+		c, err := r.Cookie(accountSessionCookie)
+		if err != nil {
+			return 0, false
+		}
+		switch c.Value {
+		case "acct-47":
+			return 47, true
+		case "acct-99":
+			return 99, true
+		default:
+			return 0, false
+		}
+	}
+	resolveRecordings := func(_ context.Context, accountID int64, streamIDs []int64) (map[int64]streamRecording, error) {
+		if len(streamIDs) != 2 || streamIDs[0] != 101 || streamIDs[1] != 202 {
+			t.Fatalf("unexpected streamIDs: %v", streamIDs)
+		}
+		if accountID == 47 {
+			return map[int64]streamRecording{101: {ID: 9001, State: streamRecordingActive}}, nil
+		}
+		return map[int64]streamRecording{202: {ID: 9002, State: streamRecordingPaused}}, nil
+	}
+	h := s.withDashboardStreamsCacheResolver(time.Minute, 5*time.Minute, func(w http.ResponseWriter, r *http.Request) {
+		baseCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(baseBody))
+	}, resolveAccount, resolveRecordings)
+
+	type respDoc struct {
+		Items []struct {
+			Stream          struct{ ID int64 `json:"id"` } `json:"stream"`
+			RecordingID     *int64                         `json:"recording_id"`
+			RecordingStatus string                         `json:"recording_status"`
+		} `json:"items"`
+		Total int64 `json:"total"`
+	}
+
+	// 1. Signed-in account 47 populates shared base cache and gets ONLY account 47 badges.
+	req47 := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/streams?tags=FD&limit=50", nil)
+	req47.AddCookie(&http.Cookie{Name: accountSessionCookie, Value: "acct-47"})
+	rec47 := httptest.NewRecorder()
+	h(rec47, req47)
+	if rec47.Code != http.StatusOK || rec47.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("acct 47 status=%d cc=%q", rec47.Code, rec47.Header().Get("Cache-Control"))
+	}
+	var doc47 respDoc
+	if err := json.Unmarshal(rec47.Body.Bytes(), &doc47); err != nil {
+		t.Fatal(err)
+	}
+	if doc47.Total != 2 || doc47.Items[0].RecordingID == nil || *doc47.Items[0].RecordingID != 9001 || doc47.Items[0].RecordingStatus != "active" || doc47.Items[1].RecordingID != nil || doc47.Items[1].RecordingStatus != "not_recording" {
+		t.Fatalf("unexpected acct 47 doc: %+v", doc47)
+	}
+
+	// 2. Signed-in account 99 reuses the shared base cache (no second base handler call) and gets ONLY account 99 badges.
+	req99 := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/streams?tags=FD&limit=50", nil)
+	req99.AddCookie(&http.Cookie{Name: accountSessionCookie, Value: "acct-99"})
+	rec99 := httptest.NewRecorder()
+	h(rec99, req99)
+	if baseCalls.Load() != 1 {
+		t.Fatalf("expected shared base cache hit for acct 99, baseCalls=%d", baseCalls.Load())
+	}
+	var doc99 respDoc
+	if err := json.Unmarshal(rec99.Body.Bytes(), &doc99); err != nil {
+		t.Fatal(err)
+	}
+	if doc99.Items[0].RecordingID != nil || doc99.Items[1].RecordingID == nil || *doc99.Items[1].RecordingID != 9002 || doc99.Items[1].RecordingStatus != "paused" {
+		t.Fatalf("unexpected acct 99 doc: %+v", doc99)
+	}
+
+	// 3. Anonymous caller reuses the same base cache and sees zero account badges.
+	recAnon := httptest.NewRecorder()
+	h(recAnon, httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/streams?tags=FD&limit=50", nil))
+	if baseCalls.Load() != 1 {
+		t.Fatalf("expected shared base cache hit for anonymous caller, baseCalls=%d", baseCalls.Load())
+	}
+	var docAnon respDoc
+	if err := json.Unmarshal(recAnon.Body.Bytes(), &docAnon); err != nil {
+		t.Fatal(err)
+	}
+	if docAnon.Items[0].RecordingID != nil || docAnon.Items[1].RecordingID != nil {
+		t.Fatalf("account recording badges leaked to anonymous caller: %+v", docAnon)
+	}
+
+	// 4. Signed-in caller with recording_statuses filter bypasses shared cache cleanly.
+	reqFiltered := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/streams?tags=FD&recording_statuses=active", nil)
+	reqFiltered.AddCookie(&http.Cookie{Name: accountSessionCookie, Value: "acct-47"})
+	recFiltered := httptest.NewRecorder()
+	h(recFiltered, reqFiltered)
+	if baseCalls.Load() != 2 {
+		t.Fatalf("recording_statuses filter did not bypass cache: baseCalls=%d", baseCalls.Load())
 	}
 }

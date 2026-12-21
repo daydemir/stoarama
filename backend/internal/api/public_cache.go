@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/daydemir/stoarama/backend/internal/util"
 )
 
 const (
@@ -331,6 +335,98 @@ func (s *Server) withAnonymousPublicCache(freshTTL, staleTTL time.Duration, next
 	return s.withPublicCacheMode(freshTTL, staleTTL, true, next)
 }
 
+type publicCacheResult struct {
+	payload  cachedPublicPayload
+	ok       bool
+	canceled bool
+	status   int
+	headers  http.Header
+	body     []byte
+}
+
+func (s *Server) fetchPublicCache(r *http.Request, freshTTL, staleTTL time.Duration, next http.HandlerFunc) publicCacheResult {
+	key := r.URL.RequestURI()
+	now := time.Now()
+	if payload, fresh, ok := s.publicCache.get(key, now); ok && fresh {
+		return publicCacheResult{payload: payload, ok: true}
+	}
+
+	s.publicCache.mu.Lock()
+	if e, ok := s.publicCache.entries[key]; ok {
+		if now.Before(e.payload.freshUntil) {
+			s.publicCache.order.MoveToFront(e.elem)
+			payload := e.payload
+			s.publicCache.mu.Unlock()
+			return publicCacheResult{payload: payload, ok: true}
+		}
+		if now.Before(e.payload.staleUntil) {
+			s.publicCache.order.MoveToFront(e.elem)
+			payload := e.payload
+			var bgFlight *publicCacheFlight
+			var bgGen uint64
+			if _, running := s.publicCache.flights[key]; !running {
+				select {
+				case s.publicCache.refreshSlots <- struct{}{}:
+					bgGen = s.publicCache.generation
+					bgFlight = &publicCacheFlight{done: make(chan struct{})}
+					s.publicCache.flights[key] = bgFlight
+				default:
+				}
+			}
+			s.publicCache.mu.Unlock()
+			if bgFlight != nil {
+				go s.runPublicCacheFlight(key, bgGen, freshTTL, staleTTL, bgFlight, r, next, func() {
+					<-s.publicCache.refreshSlots
+				})
+			}
+			return publicCacheResult{payload: payload, ok: true}
+		}
+		s.publicCache.removeLocked(e)
+	}
+	flight, joining := s.publicCache.flights[key]
+	var gen uint64
+	if !joining {
+		gen = s.publicCache.generation
+		flight = &publicCacheFlight{done: make(chan struct{})}
+		s.publicCache.flights[key] = flight
+	}
+	s.publicCache.mu.Unlock()
+
+	if !joining {
+		// Leader runs detached from caller disconnect with a bounded timeout
+		// so one departed browser never fails coalesced waiters.
+		go s.runPublicCacheFlight(key, gen, freshTTL, staleTTL, flight, r, next, nil)
+	}
+
+	select {
+	case <-flight.done:
+	case <-r.Context().Done():
+		return publicCacheResult{canceled: true}
+	}
+	if flight.ok {
+		return publicCacheResult{payload: flight.payload, ok: true}
+	}
+	return publicCacheResult{
+		status:  flight.status,
+		headers: flight.headers,
+		body:    flight.body,
+	}
+}
+
+func writePublicCacheMissError(w http.ResponseWriter, res publicCacheResult) {
+	for k, vals := range res.headers {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	status := res.status
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(res.body)
+}
+
 func (s *Server) withPublicCacheMode(freshTTL, staleTTL time.Duration, bypassAuth bool, next http.HandlerFunc) http.HandlerFunc {
 	compressed := withJSONGzip(next)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -338,83 +434,132 @@ func (s *Server) withPublicCacheMode(freshTTL, staleTTL time.Duration, bypassAut
 			compressed(w, r)
 			return
 		}
-		key := r.URL.RequestURI()
-		now := time.Now()
-		if payload, fresh, ok := s.publicCache.get(key, now); ok && fresh {
-			serveCachedPublicPayload(w, r, payload)
+		res := s.fetchPublicCache(r, freshTTL, staleTTL, next)
+		if res.canceled {
 			return
 		}
-
-		s.publicCache.mu.Lock()
-		if e, ok := s.publicCache.entries[key]; ok {
-			if now.Before(e.payload.freshUntil) {
-				s.publicCache.order.MoveToFront(e.elem)
-				payload := e.payload
-				s.publicCache.mu.Unlock()
-				serveCachedPublicPayload(w, r, payload)
-				return
-			}
-			if now.Before(e.payload.staleUntil) {
-				s.publicCache.order.MoveToFront(e.elem)
-				payload := e.payload
-				var bgFlight *publicCacheFlight
-				var bgGen uint64
-				if _, running := s.publicCache.flights[key]; !running {
-					select {
-					case s.publicCache.refreshSlots <- struct{}{}:
-						bgGen = s.publicCache.generation
-						bgFlight = &publicCacheFlight{done: make(chan struct{})}
-						s.publicCache.flights[key] = bgFlight
-					default:
-					}
-				}
-				s.publicCache.mu.Unlock()
-				if bgFlight != nil {
-					go s.runPublicCacheFlight(key, bgGen, freshTTL, staleTTL, bgFlight, r, next, func() {
-						<-s.publicCache.refreshSlots
-					})
-				}
-				serveCachedPublicPayload(w, r, payload)
-				return
-			}
-			s.publicCache.removeLocked(e)
-		}
-		flight, joining := s.publicCache.flights[key]
-		var gen uint64
-		if !joining {
-			gen = s.publicCache.generation
-			flight = &publicCacheFlight{done: make(chan struct{})}
-			s.publicCache.flights[key] = flight
-		}
-		s.publicCache.mu.Unlock()
-
-		if !joining {
-			// Leader runs detached from caller disconnect with a bounded timeout
-			// so one departed browser never fails coalesced waiters.
-			go s.runPublicCacheFlight(key, gen, freshTTL, staleTTL, flight, r, next, nil)
-		}
-
-		select {
-		case <-flight.done:
-		case <-r.Context().Done():
+		if res.ok {
+			serveCachedPublicPayload(w, r, res.payload)
 			return
 		}
-		if flight.ok {
-			serveCachedPublicPayload(w, r, flight.payload)
-			return
-		}
-		for k, vals := range flight.headers {
-			for _, v := range vals {
-				w.Header().Add(k, v)
-			}
-		}
-		status := flight.status
-		if status == 0 {
-			status = http.StatusInternalServerError
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write(flight.body)
+		writePublicCacheMissError(w, res)
 	}
+}
+
+// withDashboardStreamsCache shares the anonymous SWR base stream-list cache
+// with signed-in callers whenever recording_statuses is not filtered, then
+// overlays only the acting account's live recording_id / recording_status
+// badges on the page's stream IDs (~1 small indexed query). Requests filtering
+// by recording_statuses bypass the shared cache so account-scoped WHERE clauses
+// stay exact.
+func (s *Server) withDashboardStreamsCache(freshTTL, staleTTL time.Duration, next http.HandlerFunc) http.HandlerFunc {
+	return s.withDashboardStreamsCacheResolver(freshTTL, staleTTL, next, s.optionalActingAccountID, s.actingRecordingsForStreams)
+}
+
+func (s *Server) withDashboardStreamsCacheResolver(
+	freshTTL, staleTTL time.Duration,
+	next http.HandlerFunc,
+	resolveAccount func(*http.Request) (int64, bool),
+	resolveRecordings func(context.Context, int64, []int64) (map[int64]streamRecording, error),
+) http.HandlerFunc {
+	compressed := withJSONGzip(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.publicCache == nil || r.Method != http.MethodGet {
+			compressed(w, r)
+			return
+		}
+		hasAuth := requestHasAuthCredentials(r)
+		if hasAuth && strings.TrimSpace(r.URL.Query().Get("recording_statuses")) != "" {
+			compressed(w, r)
+			return
+		}
+		var actingAccountID int64
+		var hasActingAccount bool
+		if hasAuth && resolveAccount != nil {
+			actingAccountID, hasActingAccount = resolveAccount(r)
+		}
+		res := s.fetchPublicCache(r, freshTTL, staleTTL, next)
+		if res.canceled {
+			return
+		}
+		if !res.ok {
+			writePublicCacheMissError(w, res)
+			return
+		}
+		if !hasActingAccount {
+			serveCachedPublicPayload(w, r, res.payload)
+			return
+		}
+		overlaid, err := overlayDashboardStreamsRecordings(r.Context(), res.payload.raw, actingAccountID, resolveRecordings)
+		if err != nil {
+			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("resolve acting recordings: %v", err))
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", res.payload.contentType)
+		h.Set("Cache-Control", "private, no-store")
+		h.Set("Vary", "Accept-Encoding")
+		body := overlaid
+		if acceptsGzipEncoding(r) && len(overlaid) >= jsonGzipMinBytes {
+			if gz := gzipBytes(overlaid); len(gz) > 0 {
+				h.Set("Content-Encoding", "gzip")
+				body = gz
+			}
+		}
+		h.Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}
+}
+
+func overlayDashboardStreamsRecordings(
+	ctx context.Context,
+	baseRaw []byte,
+	accountID int64,
+	resolveRecordings func(context.Context, int64, []int64) (map[int64]streamRecording, error),
+) ([]byte, error) {
+	var doc struct {
+		Items  []map[string]json.RawMessage `json:"items"`
+		Limit  json.RawMessage              `json:"limit"`
+		Offset json.RawMessage              `json:"offset"`
+		Total  json.RawMessage              `json:"total"`
+	}
+	if err := json.Unmarshal(baseRaw, &doc); err != nil {
+		return nil, err
+	}
+	if len(doc.Items) == 0 {
+		return baseRaw, nil
+	}
+	streamIDs := make([]int64, 0, len(doc.Items))
+	itemStreamIDs := make([]int64, len(doc.Items))
+	for i, item := range doc.Items {
+		var meta struct {
+			ID int64 `json:"id"`
+		}
+		if rawStream, ok := item["stream"]; ok {
+			if err := json.Unmarshal(rawStream, &meta); err == nil && meta.ID > 0 {
+				itemStreamIDs[i] = meta.ID
+				streamIDs = append(streamIDs, meta.ID)
+			}
+		}
+	}
+	recordings, err := resolveRecordings(ctx, accountID, streamIDs)
+	if err != nil {
+		return nil, err
+	}
+	notRecRaw, _ := json.Marshal(streamRecordingNotRecording)
+	for i, item := range doc.Items {
+		if rec, ok := recordings[itemStreamIDs[i]]; ok {
+			idRaw, _ := json.Marshal(rec.ID)
+			stateRaw, _ := json.Marshal(rec.State)
+			item["recording_id"] = idRaw
+			item["recording_status"] = stateRaw
+		} else {
+			delete(item, "recording_id")
+			item["recording_status"] = notRecRaw
+		}
+	}
+	return json.Marshal(doc)
 }
 
 // withJSONGzip buffers and gzips small/medium JSON responses when the client
