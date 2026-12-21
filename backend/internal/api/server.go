@@ -538,7 +538,7 @@ func (s *Server) router() http.Handler {
 			public.Get("/capture/day-zip/{jobId}", s.handleDayZipGet)
 			public.Get("/korea/inventory", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleKoreaInventory))
 			public.Get("/dashboard/overview", s.withPublicCache(2*time.Minute, 15*time.Minute, s.handleDashboardOverview))
-			public.Get("/dashboard/streams", s.withAnonymousPublicCache(90*time.Second, 5*time.Minute, s.handleDashboardStreams))
+			public.Get("/dashboard/streams", s.withDashboardStreamsCache(90*time.Second, 5*time.Minute, s.handleDashboardStreams))
 			public.Get("/dashboard/streams.csv", s.handleDashboardStreamsCSV)
 			public.Get("/dashboard/countries", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardCountries))
 			public.Get("/dashboard/cities", s.withPublicCache(5*time.Minute, 2*time.Hour, s.handleDashboardCities))

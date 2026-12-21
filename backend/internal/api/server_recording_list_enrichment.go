@@ -16,7 +16,10 @@ import (
 )
 
 const (
-	recordingListEnrichmentTimeout = 5 * time.Second
+	// A cold 12-ID enrichment batch runs ~4.5-5.2s on basic_256mb; give it
+	// enough headroom to finish once and populate the SWR cache instead of
+	// returning 503 right at 5s.
+	recordingListEnrichmentTimeout = 12 * time.Second
 	// A cold indexed joined batch can take 15 seconds; let it finish once instead
 	// of timing out at 8 seconds and starting the same work again.
 	recordingJoinedProgressTimeout = 20 * time.Second
