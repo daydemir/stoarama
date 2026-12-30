@@ -161,7 +161,16 @@ func isLockTimeout(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
+// ensureMigrationsTable writes only when the table is absent, so a fully
+// migrated API still boots while the database is read-only for maintenance.
 func ensureMigrationsTable(ctx context.Context, pool *pgxpool.Pool) error {
+	var exists bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
+		return fmt.Errorf("look up schema_migrations: %w", err)
+	}
+	if exists {
+		return nil
+	}
 	_, err := pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version text PRIMARY KEY,

@@ -207,3 +207,26 @@ func TestMigrateUpRefusesEmptyMigration(t *testing.T) {
 		}
 	}
 }
+
+// During database maintenance writes are refused. An API restart then must
+// still pass its startup migration check when nothing is pending.
+func TestMigrateUpNeedsNoWriteWhenNothingIsPending(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	name := "9999_migrate_read_only_test.sql"
+	dir := writeMigration(t, name, "SELECT 1;\n")
+	defer func() { _, _ = pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = $1`, name) }()
+	if err := MigrateUp(ctx, pool, dir); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	config := pool.Config()
+	config.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	readOnly, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatalf("connect read-only: %v", err)
+	}
+	defer readOnly.Close()
+	if err := MigrateUp(ctx, readOnly, dir); err != nil {
+		t.Fatalf("migrate with writes refused: %v", err)
+	}
+}
