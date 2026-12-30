@@ -67,6 +67,16 @@ func TestKEV3Phase2bV38ShapePostgres(t *testing.T) {
 			t.Errorf("shape(%s) = %v, want %v", c.args, got, c.want)
 		}
 	}
+	// pg_restore checks the constraint with an empty search_path.
+	var restorable bool
+	var searchPath, shape string
+	okKEV3(t, "schema", p.conn.QueryRow(p.ctx, `SELECT current_setting('search_path'),quote_ident(current_schema())||'.ke_v3_waiver_shape'`).Scan(&searchPath, &shape))
+	okKEV3(t, "restore path", p.conn.QueryRow(p.ctx, `SELECT set_config('search_path','',false)`).Scan(new(string)))
+	okKEV3(t, "shape on restore path", p.conn.QueryRow(p.ctx, `SELECT `+shape+`('nas_terminal','day_unit',5,1,'exact_partition')`).Scan(&restorable))
+	okKEV3(t, "search path", p.conn.QueryRow(p.ctx, `SELECT set_config('search_path',$1,false)`, searchPath).Scan(new(string)))
+	if !restorable {
+		t.Error("a valid waiver fails its shape check on the restore path")
+	}
 	for _, c := range []struct{ class, kind, want string }{
 		{"nas_terminal", "exact_partition", "55a639a0"}, {"nas_terminal", "retired_receipt_chain", keV3RulingV38},
 		{"v3_transfer", "", "88e288c9"}, {"retired_plan_ref", "retired_plan_set", keV3RulingV38},
