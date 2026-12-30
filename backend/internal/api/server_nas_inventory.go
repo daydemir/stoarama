@@ -421,10 +421,12 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 	}
 	applyCompletion := req.Complete
 	if applyCompletion {
+		// Sweep only live rows. Rewriting rows that are already missing bloats the
+		// table by its whole history on every completion, and on every retry.
 		_, err = tx.Exec(r.Context(), `
 			UPDATE nas_inventory_files
 			SET state='missing', verified_at=NULL, client_updated_at=$3, server_received_at=now()
-			WHERE connection_id=$1 AND seen_generation<>$2 AND client_updated_at <= $4
+			WHERE connection_id=$1 AND state IN('present','mismatch') AND seen_generation<>$2 AND client_updated_at <= $4
 			  AND relative_path<>'#recycle' AND relative_path NOT LIKE '#recycle/%' AND relative_path<>'joined' AND relative_path NOT LIKE 'joined/%'
 		`, connectionID, req.Generation, req.ScanCompletedAt, req.ScanStartedAt)
 		if err != nil {
@@ -433,7 +435,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 		}
 		_, err = tx.Exec(r.Context(), `
 			UPDATE nas_inventory_unmatched_files SET state='missing',client_updated_at=$3,server_received_at=now()
-			WHERE connection_id=$1 AND seen_generation<>$2 AND client_updated_at<=$4
+			WHERE connection_id=$1 AND state='present' AND seen_generation<>$2 AND client_updated_at<=$4
 			  AND relative_path<>'#recycle' AND relative_path NOT LIKE '#recycle/%' AND relative_path<>'joined' AND relative_path NOT LIKE 'joined/%'
 		`, connectionID, req.Generation, req.ScanCompletedAt, req.ScanStartedAt)
 		if err != nil {

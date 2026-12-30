@@ -668,10 +668,14 @@ func TestNASInventorySyncIsMonotonicAndCompletionSweepIsRaceSafe(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO nas_inventory_files(connection_id,clip_id,recording_id,relative_path,size_bytes,sha256,state,verified_at,seen_generation,client_updated_at) VALUES
 		($1,11,20,'clips/old.mp4',3,$2,'present',$3,'prior',$4),
 		($1,12,20,'clips/inflight.mp4',3,$2,'present',$3,'prior',$5),
-		($1,13,20,'#recycle/retained.mp4',3,$2,'present',$3,'prior',$4)`, connectionID, sha, now, scanStart.Add(-time.Minute), scanStart.Add(time.Minute)); err != nil {
+		($1,13,20,'#recycle/retained.mp4',3,$2,'present',$3,'prior',$4),
+		($1,14,20,'clips/long-gone.mp4',3,$2,'missing',NULL,'prior',$4)`, connectionID, sha, now, scanStart.Add(-time.Minute), scanStart.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO nas_inventory_unmatched_files(connection_id,relative_path,size_bytes,sha256,state,seen_generation,client_updated_at) VALUES($1,'#recycle/unmatched-retained.mp4',3,$2,'present','prior',$3)`, connectionID, sha, scanStart.Add(-time.Minute)); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO nas_inventory_unmatched_files(connection_id,relative_path,size_bytes,sha256,state,seen_generation,client_updated_at) VALUES
+		($1,'#recycle/unmatched-retained.mp4',3,$2,'present','prior',$3),
+		($1,'clips/unmatched-old.mp4',3,$2,'present','prior',$3),
+		($1,'clips/unmatched-long-gone.mp4',3,$2,'missing','prior',$3)`, connectionID, sha, scanStart.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	complete := nasInventorySyncRequest{Generation: "scan-complete", DatasetSchema: "raw-dataset-v2", RootExclusions: []string{"#recycle"}, ScanStartedAt: &scanStart, ScanCompletedAt: &now, Digest: strings.Repeat("b", 64), Complete: true}
@@ -688,8 +692,23 @@ func TestNASInventorySyncIsMonotonicAndCompletionSweepIsRaceSafe(t *testing.T) {
 	if rec := callSync(progress); rec.Code != http.StatusOK {
 		t.Fatalf("establish complete generation status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	alreadyMissing := func() string {
+		var versions string
+		if err := pool.QueryRow(ctx, `SELECT (SELECT ctid::text FROM nas_inventory_files WHERE connection_id=$1 AND clip_id=14)||(SELECT ctid::text FROM nas_inventory_unmatched_files WHERE connection_id=$1 AND relative_path='clips/unmatched-long-gone.mp4')`, connectionID).Scan(&versions); err != nil {
+			t.Fatal(err)
+		}
+		return versions
+	}
+	beforeSweep := alreadyMissing()
 	if rec := callSync(complete); rec.Code != http.StatusOK {
 		t.Fatalf("complete sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if afterSweep := alreadyMissing(); afterSweep != beforeSweep {
+		t.Fatalf("completion sweep rewrote already-missing rows: %s -> %s", beforeSweep, afterSweep)
+	}
+	var unmatchedOldState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM nas_inventory_unmatched_files WHERE connection_id=$1 AND relative_path='clips/unmatched-old.mp4'`, connectionID).Scan(&unmatchedOldState); err != nil || unmatchedOldState != "missing" {
+		t.Fatalf("completion sweep unmatched old=%q err=%v", unmatchedOldState, err)
 	}
 	var oldState, inflightState, recycleState string
 	if err := pool.QueryRow(ctx, `SELECT max(state) FILTER(WHERE clip_id=11),max(state) FILTER(WHERE clip_id=12),max(state) FILTER(WHERE clip_id=13) FROM nas_inventory_files WHERE connection_id=$1`, connectionID).Scan(&oldState, &inflightState, &recycleState); err != nil {
