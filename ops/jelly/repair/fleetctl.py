@@ -21,7 +21,7 @@ def pinned(path, variable):
 
 def main():
     try:
-        if len(sys.argv) < 2 or sys.argv[1] not in ("fleet-build", "fleet-publish"):
+        if len(sys.argv) < 2 or sys.argv[1] not in ("fleet-build", "fleet-publish", "fleet-read-profile"):
             raise ValueError
         here = Path(__file__).resolve().parent
         binary = here / "stoaramactl.bin"

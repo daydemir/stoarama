@@ -59,6 +59,10 @@ func runCollationV2(ctx context.Context, cfg config.Config, args []string) {
 	defer stop()
 	fs := flag.NewFlagSet("collation-v2 "+args[0], flag.ExitOnError)
 	switch args[0] {
+	case "fleet-read-profile":
+		if err := fleetReadProfile(ctx, cfg, args[1:]); err != nil {
+			log.Fatal(err)
+		}
 	case "fleet-build":
 		if err := fleetBuild(ctx, cfg, args[1:]); err != nil {
 			log.Fatal(err)
