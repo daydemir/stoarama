@@ -28,6 +28,49 @@ func (c *Client) ForCollationRecovery(hourID string) *Client {
 	return &bound
 }
 
+// CollationRecoveryPhase names an observed phase, never an operation key or
+// provider error. Durations overlap across independently published parts.
+type CollationRecoveryPhase string
+
+const (
+	CollationDBIntent      CollationRecoveryPhase = "db_intent"
+	CollationDBWireAdmit   CollationRecoveryPhase = "db_wire_admit"
+	CollationPrePutHead    CollationRecoveryPhase = "pre_put_head"
+	CollationPut           CollationRecoveryPhase = "put"
+	CollationDBWireRelease CollationRecoveryPhase = "db_wire_release"
+	CollationReadbackHead  CollationRecoveryPhase = "readback_head"
+	CollationReadbackBody  CollationRecoveryPhase = "readback_body"
+	CollationDBComplete    CollationRecoveryPhase = "db_complete"
+)
+
+// CollationRecoveryTiming carries metadata only. No key, body, credentials or
+// error text is exposed. StartedAt and Elapsed permit calculation of phase
+// wall-clock unions rather than adding concurrent requests' durations.
+type CollationRecoveryTiming struct {
+	HourID      string
+	OperationID int64
+	SizeBytes   int64
+	Phase       CollationRecoveryPhase
+	StartedAt   time.Time
+	Elapsed     time.Duration
+	OK          bool
+}
+
+// WithCollationRecoveryProfile returns a shallow copy. The observer must be
+// concurrency-safe and is invoked only by recovery writes, after each phase.
+func (c *Client) WithCollationRecoveryProfile(observer func(CollationRecoveryTiming)) *Client {
+	bound := *c
+	bound.collationProfile = observer
+	return &bound
+}
+
+func (c *Client) reportCollationTiming(id, size int64, phase CollationRecoveryPhase, start time.Time, err error) {
+	if c.collationProfile != nil {
+		c.collationProfile(CollationRecoveryTiming{HourID: c.collationRecoveryHourID, OperationID: id,
+			SizeBytes: size, Phase: phase, StartedAt: start, Elapsed: time.Since(start), OK: err == nil})
+	}
+}
+
 // putCollationRecovery is PutReaderIfAbsentVerified for a recovery client.
 // Under its wire admission it HEADs the key and sends no PUT when the object
 // is present; otherwise it sends one create-only PUT whose ChecksumSHA256 is
@@ -49,40 +92,51 @@ func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput
 	// The intent's insert trigger admits it only inside the approved scope; it
 	// commits before any network request.
 	var operationID int64
-	if err := c.writerDB.QueryRow(ctx, `INSERT INTO r2_retirement_writer_operations(bucket,collation_recovery_hour_id,object_key,size_bytes,sha256)
-		VALUES($1,$2,$3,$4,$5) RETURNING id`, c.bucket, c.collationRecoveryHourID, key, size, sha).Scan(&operationID); err != nil {
+	start := time.Now()
+	err = c.writerDB.QueryRow(ctx, `INSERT INTO r2_retirement_writer_operations(bucket,collation_recovery_hour_id,object_key,size_bytes,sha256)
+		VALUES($1,$2,$3,$4,$5) RETURNING id`, c.bucket, c.collationRecoveryHourID, key, size, sha).Scan(&operationID)
+	c.reportCollationTiming(operationID, size, CollationDBIntent, start, err)
+	if err != nil {
 		return ObjectHead{}, false, errors.New("collation recovery write admission refused or unavailable")
 	}
 	finish := func(cause error) error {
 		finishCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		if _, err := c.writerDB.Exec(finishCtx, `UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1 AND completed_at IS NULL`, operationID); err != nil {
+		start := time.Now()
+		_, err := c.writerDB.Exec(finishCtx, `UPDATE r2_retirement_writer_operations SET completed_at=clock_timestamp() WHERE id=$1 AND completed_at IS NULL`, operationID)
+		c.reportCollationTiming(operationID, size, CollationDBComplete, start, err)
+		if err != nil {
 			return fmt.Errorf("%w; intent retained", cause)
 		}
 		return cause
 	}
+	start = time.Now()
 	wire, err := c.writerDB.Begin(ctx)
 	if err == nil {
 		_, err = wire.Exec(ctx, `SELECT collation_v2_recovery_admit_wire($1)`, operationID)
 	}
+	c.reportCollationTiming(operationID, size, CollationDBWireAdmit, start, err)
 	if err != nil {
 		if wire != nil {
-			_ = wire.Rollback(context.Background())
+			start = time.Now()
+			rollbackErr := wire.Rollback(context.Background())
+			c.reportCollationTiming(operationID, size, CollationDBWireRelease, start, rollbackErr)
 		}
 		return ObjectHead{}, false, finish(errors.New("collation recovery wire admission refused; no PUT sent"))
 	}
 	// The wire transaction share-locks the intent row; it must end before this
 	// session completes that row.
-	release := func() { _ = wire.Rollback(context.Background()) }
-	created, sent, err := c.headThenPut(ctx, in)
-	release()
+	created, sent, err := c.headThenPut(ctx, in, operationID, size)
+	start = time.Now()
+	rollbackErr := wire.Rollback(context.Background())
+	c.reportCollationTiming(operationID, size, CollationDBWireRelease, start, rollbackErr)
 	if err != nil {
 		if sent {
 			return ObjectHead{}, false, err
 		}
 		return ObjectHead{}, false, finish(err)
 	}
-	head, err := c.readBackExact(ctx, key, size, sha)
+	head, err := c.readBackExactProfiled(ctx, key, size, sha, operationID)
 	if err != nil {
 		if created {
 			return ObjectHead{}, false, err
@@ -94,7 +148,10 @@ func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput
 	defer cancel()
 	// At least this PUT's own intent, no longer share-locked, must complete.
 	var settled int
-	if err := c.writerDB.QueryRow(finishCtx, `SELECT collation_v2_recovery_settle($1,$2)`, c.bucket, key).Scan(&settled); err != nil {
+	start = time.Now()
+	err = c.writerDB.QueryRow(finishCtx, `SELECT collation_v2_recovery_settle($1,$2)`, c.bucket, key).Scan(&settled)
+	c.reportCollationTiming(operationID, size, CollationDBComplete, start, err)
+	if err != nil {
 		return ObjectHead{}, false, errors.New("R2 writer completion not durable; intent retained")
 	}
 	if settled == 0 {
@@ -106,14 +163,25 @@ func (c *Client) putCollationRecovery(ctx context.Context, in *s3.PutObjectInput
 // headThenPut reports whether the PUT created the object, and whether a
 // request that may still write was sent: false for a present key, a HEAD
 // failure, a 412 or any other definitive 4xx refusal.
-func (c *Client) headThenPut(ctx context.Context, in *s3.PutObjectInput) (created, sent bool, err error) {
+func (c *Client) headThenPut(ctx context.Context, in *s3.PutObjectInput, operationID, size int64) (created, sent bool, err error) {
 	key := aws.ToString(in.Key)
-	if _, err := c.Head(ctx, key); err == nil {
+	start := time.Now()
+	_, err = c.Head(ctx, key)
+	// A real HEAD 404 is a successful absence check, not a failed phase.
+	headErr := err
+	if IsNotFound(err) {
+		headErr = nil
+	}
+	c.reportCollationTiming(operationID, size, CollationPrePutHead, start, headErr)
+	if err == nil {
 		return false, false, nil
 	} else if !IsNotFound(err) {
 		return false, false, fmt.Errorf("collation recovery HEAD %s: %w", key, err)
 	}
-	if _, err := c.s3.PutObject(ctx, in); err != nil {
+	start = time.Now()
+	_, err = c.s3.PutObject(ctx, in)
+	c.reportCollationTiming(operationID, size, CollationPut, start, err)
+	if err != nil {
 		if isPreconditionFailed(err) {
 			return false, false, nil
 		}

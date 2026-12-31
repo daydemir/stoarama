@@ -3,9 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/smithy-go"
+	"github.com/daydemir/stoarama/backend/internal/collation"
+	"github.com/daydemir/stoarama/backend/internal/r2"
 )
 
 func TestFetchCollationManifestRace(t *testing.T) {
@@ -45,6 +50,44 @@ func TestFetchCollationManifestRace(t *testing.T) {
 			}
 			if found && string(body) != `{}` {
 				t.Fatalf("body=%q", body)
+			}
+		})
+	}
+}
+
+func TestVerifyCollationOutputHeadsBoundedAndExact(t *testing.T) {
+	outputs := make([]collation.Output, 24)
+	for i := range outputs {
+		outputs[i] = collation.Output{Part: i + 1, ObjectKey: fmt.Sprintf("part-%d", i+1), SizeBytes: int64(i + 1)}
+	}
+	for _, bad := range []string{"", "missing", "size"} {
+		t.Run(fmt.Sprintf("bad=%s", bad), func(t *testing.T) {
+			var active, peak, calls atomic.Int32
+			err := verifyCollationOutputHeads(context.Background(), "manifest", outputs, func(_ context.Context, key string) (r2.ObjectHead, error) {
+				n := active.Add(1)
+				defer active.Add(-1)
+				for old := peak.Load(); n > old; old = peak.Load() {
+					if peak.CompareAndSwap(old, n) {
+						break
+					}
+				}
+				calls.Add(1)
+				time.Sleep(5 * time.Millisecond)
+				var part int
+				if _, err := fmt.Sscanf(key, "part-%d", &part); err != nil {
+					return r2.ObjectHead{}, err
+				}
+				if part == 9 && bad == "missing" {
+					return r2.ObjectHead{}, errors.New("not found")
+				}
+				size := int64(part)
+				if part == 9 && bad == "size" {
+					size++
+				}
+				return r2.ObjectHead{SizeBytes: size}, nil
+			})
+			if (err != nil) != (bad != "") || calls.Load() != int32(len(outputs)) || peak.Load() > 8 || peak.Load() < 2 {
+				t.Fatalf("err=%v calls=%d peak=%d", err, calls.Load(), peak.Load())
 			}
 		})
 	}

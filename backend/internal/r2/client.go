@@ -48,6 +48,7 @@ type Client struct {
 	// fence (migration 0262).
 	collationRecoveryHourID string
 	repairRecoveryScopeID   int64
+	collationProfile        func(CollationRecoveryTiming)
 }
 
 type Config struct {
@@ -535,11 +536,26 @@ var errImmutableMismatch = errors.New("immutable object content mismatch")
 // readBackExact proves key's current generation holds exactly size bytes with
 // sha256 sha, by reading every byte of that generation.
 func (c *Client) readBackExact(ctx context.Context, key string, size int64, sha string) (ObjectHead, error) {
+	return c.readBackExactProfiled(ctx, key, size, sha, 0)
+}
+
+// A nonzero recovery operation ID enables phase timing. The same exact HEAD
+// and full generation-bound readback run regardless of profiling.
+func (c *Client) readBackExactProfiled(ctx context.Context, key string, size int64, sha string, operationID int64) (ObjectHead, error) {
+	start := time.Now()
 	head, err := c.Head(ctx, key)
+	if operationID != 0 {
+		c.reportCollationTiming(operationID, size, CollationReadbackHead, start, err)
+	}
 	if err != nil {
 		return ObjectHead{}, fmt.Errorf("verify immutable object %s: %w", key, err)
 	}
-	return c.readBackHeadExact(ctx, key, head, size, sha)
+	start = time.Now()
+	verified, err := c.readBackHeadExact(ctx, key, head, size, sha)
+	if operationID != 0 {
+		c.reportCollationTiming(operationID, size, CollationReadbackBody, start, err)
+	}
+	return verified, err
 }
 
 // readBackHeadExact verifies the exact generation named by a successful HEAD.
