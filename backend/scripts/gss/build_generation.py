@@ -385,7 +385,7 @@ def new_body(p, out, store):
         return None if body == old else body
     gz = p.endswith('.gz')
     obj = out[p[:-3] if gz else p]
-    if json.loads(gzip.decompress(old) if gz else old) == obj:
+    if p not in getattr(store, 'seed_holds', {}) and json.loads(gzip.decompress(old) if gz else old) == obj:
         return None
     body = dumps(obj)
     return gzip.compress(body, compresslevel=9, mtime=0) if gz else body
@@ -416,11 +416,14 @@ def select_days(parent, store, days):
     return present
 
 
-def annotate_availability(out, store, best14):
+def annotate_availability(out, store, best14, recording_ids=None):
     """Set availability, best14_start, best14_end and best14_days_ready on each metadata stream."""
     counts = {a: 0 for a in Availability}
     for s in out['/public/metadata.json']['streams']:
         rid = s['id']
+        if recording_ids is not None and rid not in recording_ids:
+            counts[Availability(s['availability'])] += 1
+            continue
         days = sorted(best14[rid])
         if len(days) != 14:
             raise SystemExit(f'recording {rid}: best14 needs 14 days, got {len(days)}')
@@ -442,7 +445,7 @@ def annotate_availability(out, store, best14):
     return {a.value: n for a, n in counts.items()}
 
 
-def build(parent, store, present, holds, gen_id, now, note, out_dir, best14=None, added=None, file_holds=(), refresh_paths=False):
+def build(parent, store, present, holds, gen_id, now, note, out_dir, best14=None, added=None, file_holds=(), refresh_paths=False, new_recordings=None):
     """Write the generation into out_dir (must not exist; None is a dry run that
     writes nothing). Returns the summary.
 
@@ -464,9 +467,11 @@ def build(parent, store, present, holds, gen_id, now, note, out_dir, best14=None
     if dup:
         raise SystemExit(f'{len(dup)} delivery paths are listed by more than one file, e.g. {dup[:3]}')
     assets = store.assets
-    out, changed = rebuild(store, parent['recording_ids'], present, gen_id, now, refresh_paths)
-    availability = annotate_availability(out, store, best14) if best14 is not None else None
-    published = {o['key'] for o in parent['assets'].values()}
+    selected = parent['recording_ids'] if new_recordings is None else new_recordings
+    out, changed = rebuild(store, selected, present, gen_id, now, refresh_paths)
+    availability = annotate_availability(out, store, best14, new_recordings) if best14 is not None else None
+    seed_holds = getattr(store, 'seed_holds', {})
+    published = {o['key'] for p, o in parent['assets'].items() if p not in seed_holds}
     hold_by_key = {h['object_key']: h for h in holds}
     new_assets = copy.deepcopy(assets)
     uploads = {}
@@ -474,6 +479,10 @@ def build(parent, store, present, holds, gen_id, now, note, out_dir, best14=None
     if out_dir is not None:
         os.makedirs(out_dir)
     for p in assets:
+        # The additive build leaves every parent per-recording asset and
+        # unrelated global asset byte-for-byte intact; rebuild only new rows.
+        if new_recordings is not None and p.removesuffix('.gz') not in out:
+            continue
         body = new_body(p, out, store)
         if body is None:
             continue
@@ -486,7 +495,7 @@ def build(parent, store, present, holds, gen_id, now, note, out_dir, best14=None
         new_assets[p] = dict(assets[p], etag=f'"{etag}"', key=key, sha256=sha, size_bytes=len(body), verified=True)
         if key in published:
             continue
-        replaced = hold_by_key.get(assets[p]['key'])
+        replaced = seed_holds.get(p) if p in seed_holds else hold_by_key.get(assets[p]['key'])
         if replaced is None:
             raise SystemExit(f'no delivery_keep_holds row for the base asset {p} ({assets[p]["key"]})')
         hold = {'bucket': BUCKET, 'object_key': key, 'etag': etag, 'size_bytes': len(body),
@@ -543,10 +552,14 @@ class OverlayStore(AssetStore):
 
     def __init__(self, base, overlay):
         self.__dict__.update(base.__dict__)
+        self._base = base
         self.overlay = overlay
 
+    def raw(self, path):
+        return self._base.raw(path)
+
     def load(self, path):
-        return copy.deepcopy(self.overlay[path]) if path in self.overlay else super().load(path)
+        return copy.deepcopy(self.overlay[path]) if path in self.overlay else self._base.load(path)
 
 
 def epoch(ts):
@@ -564,7 +577,7 @@ def read_grades(path):
     return {(int(r['recording_id']), r['local_date']): r['grade'] for r in read_tsv(path, ('recording_id', 'local_date', 'grade'))}
 
 
-def ledger_generation(inputs, hours, store, grades, is_assembly, windows):
+def ledger_generation(inputs, hours, store, grades, is_assembly, windows, recording_ids=None):
     """(overlay of rebuilt base assets, present file ids, added or renamed registry files,
     new file holds).
 
@@ -587,7 +600,7 @@ def ledger_generation(inputs, hours, store, grades, is_assembly, windows):
         by_rid[h.recording_id].append(h)
     overlay, present, added, file_holds, renamed, published, periods, new_repairs = {}, set(), {}, [], {}, [], {}, []
     parent_inputs = {'sha256:' + r['sha256']: [str(i) for i in r['input_ids']] for r in store.load('/public/growth.json')['repairs']}
-    for rid in reg['recording_ids']:
+    for rid in reg['recording_ids'] if recording_ids is None else recording_ids:
         hs = sorted(by_rid[rid], key=lambda h: h.slot)
         tz = MS[rid]['timezone']
         man = store.load(f'/public/manifests/{rid}.json')
@@ -957,6 +970,12 @@ def main(argv=None):
     led.add_argument('--clock-uploads')
     led.add_argument('--grades', help='best14-grades.tsv (recording_id, local_date, grade)')
     led.add_argument('--ledger-out', help='write the ledger of the new generation here (best14-ledger*.tsv, summary)')
+    led.add_argument('--add-recordings', help='exact reviewed additive request JSON (new recordings, metadata, output identities)')
+    led.add_argument('--adds-sha256', help='required reviewed additive request SHA256')
+    led.add_argument('--parent-ledger', help='exact served Best-14 days TSV')
+    led.add_argument('--parent-coverage', help='exact served best14-ledger*.tsv directory')
+    led.add_argument('--parent-grades', help='exact existing grades TSV')
+    led.add_argument('--add-evidence', help='reviewed exact QA, output and optional join gate evidence named SHA256.json')
     ap.add_argument('--note', required=True, help='publication_note of the new generation')
     out = ap.add_mutually_exclusive_group(required=True)
     out.add_argument('--out', help='output directory (must not exist)')
@@ -966,7 +985,13 @@ def main(argv=None):
         missing = [n for n in ('registry', 'extract', 'holds', 'listing', 'grades') if getattr(a, n) is None]
         if missing or a.parent or a.base:
             raise SystemExit(f'--ledger takes --registry (not --parent/--base) and needs --{", --".join(missing) or "registry"}')
-        summary = main_ledger(a)
+        if a.add_recordings:
+            import additive_roster
+            summary = additive_roster.build_additive(a)
+        else:
+            if a.adds_sha256 or a.parent_ledger or a.parent_coverage or a.parent_grades or a.add_evidence:
+                raise SystemExit('additive review inputs require --add-recordings')
+            summary = main_ledger(a)
     else:
         if not (a.parent and a.base) or a.dry_run:
             raise SystemExit('--files/--days need --parent, --base and --out')

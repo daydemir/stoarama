@@ -5,7 +5,8 @@
 # preview/viewer/download/ledger gates. Any failure after arming the swap
 # attempts a conditional rollback, and an unverified rollback exits 8.
 #
-# GSS_LEDGER_SHA256 is the controller's reviewed digest of $G/best14-days.tsv.
+# GSS_LEDGER_SHA256 binds the reviewed Best-14 ledger (the candidate build
+# only for an additive publication; otherwise $G/best14-days.tsv).
 # The cycle refuses to start unless that exact file hashes to it, ships the bytes
 # with the staged build, and passes the digest to every remote pointer step, so
 # the generation the pin moves to always carries the ledger that was reviewed.
@@ -19,9 +20,21 @@ LOCK=$HOME/.stoarama-gss-cycle.lock
 case $GSS_LEDGER_SHA256 in *[!0-9a-f]*|'') echo "GSS_LEDGER_SHA256 is not 64 lowercase hex characters" >&2; exit 2 ;; esac
 [ ${#GSS_LEDGER_SHA256} = 64 ] || { echo "GSS_LEDGER_SHA256 is not 64 lowercase hex characters" >&2; exit 2; }
 mkdir "$LOCK" || { echo "UNRESOLVED: publication lock unavailable at $LOCK; reconcile any prior cycle before retrying" >&2; exit 8; }
+ADDITIVE=${GSS_ADDITIVE_ROSTER:-0}
+LEDGER_SOURCE="$G/best14-days.tsv"
+if [ "$#" -eq 2 ]; then
+  if [ -f "$2/generation/additions.json" ] || [ "$ADDITIVE" = 1 ]; then
+    [ "$ADDITIVE" = 1 ] && [ -n "${STOARAMA_PUBLISH_CLAIM:-}" ] && [ -f "$2/generation/additions.json" ] || {
+      echo "REFUSED: additive roster requires the single reviewed publisher claim" >&2; rmdir "$LOCK"; exit 2;
+    }
+    LEDGER_SOURCE="$2/generation/best14-days.tsv"
+  fi
+elif [ "$ADDITIVE" != 0 ]; then
+  echo "REFUSED: additive roster needs an existing reviewed build" >&2; rmdir "$LOCK"; exit 2
+fi
 # The reviewed bytes name the generation this cycle publishes. Refuse before
 # the build, the stage or any pointer step if the file on disk is not them.
-python3 -I - "$G/best14-days.tsv" "$GSS_LEDGER_SHA256" <<'PY' || { echo "REFUSED: the reviewed Best-14 ledger bytes changed" >&2; rmdir "$LOCK"; exit 2; }
+python3 -I - "$LEDGER_SOURCE" "$GSS_LEDGER_SHA256" <<'PY' || { echo "REFUSED: the reviewed Best-14 ledger bytes changed" >&2; rmdir "$LOCK"; exit 2; }
 import hashlib, sys
 raise SystemExit(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() != sys.argv[2])
 PY
@@ -166,9 +179,9 @@ s = json.load(open(sys.argv[1]))
 gen, parent = s["generation"], s["parent_generation"]
 if gen == parent or not all(re.fullmatch("[0-9a-f]{32}", x) for x in (gen, parent)):
     raise ValueError("invalid candidate/parent pair")
-print(gen, parent, int(s["availability"]["available"]), int(s["regressed_stream_days"]))
+print(gen, parent, int(s["availability"]["available"]), int(s["regressed_stream_days"]), sum(s["availability"].values()))
 ' "$OUT/generation/summary.json")
-read -r GEN PREV AV REG <<EOF
+read -r GEN PREV AV REG ROSTER <<EOF
 $SUMMARY
 EOF
 ATTEMPT=$(python3 -I -c '
@@ -207,6 +220,10 @@ for smoke in viewer_smoke.py download_smoke.py; do
   python3 -I "$S/$smoke" --registry "$OUT/generation/registry.json.gz" --assets "$OUT/generation/objects" "$OUT/in/assets" > "$OUT.$smoke.log" 2>&1 \
     || { tail -5 "$OUT.$smoke.log"; echo "REFUSED $GEN: offline $smoke failed"; exit 7; }
 done
+# Bind the owned claim to this exact cycle before any stage writes.
+if [ -n "${STOARAMA_PUBLISH_CLAIM:-}" ]; then
+  "$HOME/stoarama-delivery-jobs/bin/publish-job.py" prestage "$OUT" "$GEN" "$PREV" || { echo "REFUSED: reviewed publisher claim changed" >&2; exit 3; }
+fi
 D8=gen-ledger-$(echo "$GEN" | cut -c1-8)
 rsync -a "$OUT/generation/" "jelly@jellys-mac-mini:stoarama-gss-freeze/$D8/"
 if ssh -o BatchMode=yes jelly@jellys-mac-mini "cd ~/stoarama-gss-freeze || exit 1; /usr/bin/python3 -I gss_gen.py stage $D8 --ledger-sha256 $GSS_LEDGER_SHA256 > stage-$D8.log 2>&1; stage_rc=\$?; tail -3 stage-$D8.log || :; exit \"\$stage_rc\""; then
@@ -219,6 +236,10 @@ else
   fi
   echo "STAGE FAILED $GEN; nothing swapped" >&2
   exit 5
+fi
+# Re-check the exact claim and staged registry inside the sole cycle lock.
+if [ -n "${STOARAMA_PUBLISH_CLAIM:-}" ]; then
+  "$HOME/stoarama-delivery-jobs/bin/publish-job.py" preswap "$OUT" "$GEN" "$PREV" || { echo "REFUSED: reviewed publisher claim changed" >&2; exit 3; }
 fi
 # Arm BEFORE SSH: a disconnect may happen after a successful remote write.
 armed=1
@@ -247,12 +268,17 @@ post || { echo "POST-SWAP GATE FAILED" >&2; exit 4; }
 ledger_tmp=$(mktemp -d "$G/.gss-ledger.XXXXXX")
 mkdir "$ledger_tmp/new" "$ledger_tmp/old"
 cp "$OUT"/ledger/best14-ledger*.tsv "$ledger_tmp/new/"
+if [ "$ADDITIVE" = 1 ]; then
+  # The old reviewed dates and grades remain untouched until all post-swap
+  # gates pass, and share the existing durable backup/rollback path.
+  cp "$OUT/generation/best14-days.tsv" "$OUT/generation/best14-grades.tsv" "$ledger_tmp/new/"
+fi
 if [ -e "$OUT/ledger/best14-ledger-summary.txt" ]; then
   cp "$OUT/ledger/best14-ledger-summary.txt" "$ledger_tmp/new/"
 else
   printf '%s\n' "$LINE" > "$ledger_tmp/new/best14-ledger-summary.txt"
 fi
-printf '%s\n' "Ledger status ($(date -u +%FT%TZ)): ledger files describe live gen $GEN, $AV/60 available (all post-swap gates passed)." > "$ledger_tmp/new/best14-ledger-STATUS.txt"
+printf '%s\n' "Ledger status ($(date -u +%FT%TZ)): ledger files describe live gen $GEN, $AV/$ROSTER available (all post-swap gates passed)." > "$ledger_tmp/new/best14-ledger-STATUS.txt"
 ledger_records prepare
 ledger_started=1
 ledger_records publish

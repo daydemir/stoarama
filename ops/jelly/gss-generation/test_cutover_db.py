@@ -58,14 +58,14 @@ def ledger_bytes(windows=WINDOWS):
     return ('\n'.join(rows) + '\n').encode()
 
 
-def registry_bytes(gen, parent):
+def registry_bytes(gen, parent, windows=WINDOWS):
     metadata = gzip.compress(json.dumps({'streams': [
-        {'id': r, 'best14_start': w[0], 'best14_end': w[1]} for r, w in sorted(WINDOWS.items())]}).encode(), mtime=0)
+        {'id': r, 'best14_start': w[0], 'best14_end': w[1]} for r, w in sorted(windows.items())]}).encode(), mtime=0)
     key = 'assets/%s/metadata.json' % hashlib.sha256(metadata).hexdigest()
     asset = {'key': key, 'etag': '"' + hashlib.md5(metadata).hexdigest() + '"',
              'sha256': hashlib.sha256(metadata).hexdigest(), 'size_bytes': len(metadata)}
     body = gzip.compress(json.dumps({
-        'generation': gen, 'parent_generation': parent, 'recording_ids': sorted(WINDOWS),
+        'generation': gen, 'parent_generation': parent, 'recording_ids': sorted(windows),
         'files': {}, 'assets': {'/public/metadata.json': asset}}).encode(), mtime=0)
     return body, {key: metadata}
 
@@ -225,6 +225,30 @@ class CutoverRouteTests(unittest.TestCase):
         self.assertEqual(self.store.state(), (PARENT, PARENT))
         self.assertEqual(self.served(), self.sql(
             self.scoped, "SELECT id FROM nas_cleanup_best14_loads WHERE generation='%s'" % PARENT).strip())
+
+    def test_additive_roster_and_rollback_use_distinct_ledgers(self):
+        # The existing conditional pointer/ledger primitive supports a
+        # larger roster. Production additive transition holds are separately
+        # required by the publisher; this is a disposable primitive test.
+        new=351
+        self.sql(self.scoped,"INSERT INTO streams(id,provider,external_id,name,slug,source_url,recording_state,local_timezone,"
+            "capture_type,source_family,execution_class,capture_family,expected_fps) VALUES(351,'t','351','s351','s351','https://t.invalid','off','Asia/Tokyo','hls','video_manifest','video_live','continuous_video',30);"
+            "INSERT INTO recordings(id,account_id,storage_destination_id,name,stream_url,cron_expr,cron_timezone,status,stream_id,paused_at)"
+            " VALUES(351,47,1,'r351','https://t.invalid','* * * * *','Asia/Tokyo','paused',351,now());")
+        windows=dict(WINDOWS);windows[new]=('2026-10-01','2026-10-14')
+        body,assets=registry_bytes(CANDIDATE,PARENT,windows)
+        self.store.objects[gss.P+'/generations/%s.json'%CANDIDATE]=body
+        self.store.metadata.update(assets)
+        raw=ledger_bytes(windows)
+        with tempfile.NamedTemporaryFile(suffix='.tsv',delete=False) as f:
+            f.write(raw)
+        self.addCleanup(os.unlink,f.name)
+        self.assertEqual(gss.swap(ATTEMPT,PARENT,CANDIDATE,ledger=f.name,digest=hashlib.sha256(raw).hexdigest()),0)
+        self.assertEqual(self.store.state(),(CANDIDATE,CANDIDATE))
+        self.assertEqual(self.sql(self.scoped,"SELECT count(*),count(DISTINCT stream_id) FROM nas_cleanup_best14_days WHERE load_id="+self.served()).strip(),'42	3')
+        self.assertEqual(gss.rollback(ATTEMPT,CANDIDATE,PARENT),0)
+        self.assertEqual(self.store.state(),(PARENT,PARENT))
+        self.assertEqual(self.sql(self.scoped,"SELECT count(*),count(DISTINCT stream_id) FROM nas_cleanup_best14_days WHERE load_id="+self.served()).strip(),'28	2')
 
     def test_a_different_ledger_under_a_known_digest_is_refused(self):
         altered = ledger_bytes({335: ('2026-07-24', '2026-08-06'), 419: WINDOWS[419]})
