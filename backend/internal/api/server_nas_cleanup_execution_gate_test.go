@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -440,6 +441,22 @@ func TestNASCleanupObservationRequestRetention(t *testing.T) {
 	}
 	if rows.Err() != nil || len(retained) != 2 || retained[0] != strings.Repeat("b", 32) || retained[1] != strings.Repeat("c", 32) {
 		t.Fatalf("retention: %v %v", retained, rows.Err())
+	}
+
+	// The scan is too slow for every heartbeat: a second call within the hour leaves it alone.
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO nas_cleanup_observation_requests(request_id,item_id,created_at) SELECT repeat('d',32),id,now()-interval '31 days' FROM nas_cleanup_items WHERE plan_id=$1 AND ordinal=1`, id); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		prunedAt int64
+		left     int
+	}{{time.Now().Unix(), 1}, {time.Now().Add(-time.Hour).Unix(), 0}} {
+		f.s.nasObservationPrunedAt.Store(step.prunedAt)
+		f.s.cleanupHousekeeping(f.ctx, 13)
+		var left int
+		if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM nas_cleanup_observation_requests WHERE request_id=repeat('d',32)`).Scan(&left); err != nil || left != step.left {
+			t.Fatalf("pruned at %d: %d old requests left, want %d (%v)", step.prunedAt, left, step.left, err)
+		}
 	}
 }
 

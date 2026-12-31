@@ -149,6 +149,12 @@ func (s *Server) cleanupHousekeeping(ctx context.Context, cid int64) {
 	if err := s.cleanupRecoverFreezes(ctx); err != nil {
 		log.Printf("nas cleanup freeze recovery deferred: %v", err)
 	}
+	// Retention is 30 days, so hourly is ample. This scans the item table, and
+	// running it on every heartbeat made the heartbeat outlast the NAS client.
+	last, now := s.nasObservationPrunedAt.Load(), time.Now().Unix()
+	if now-last < 3600 || !s.nasObservationPrunedAt.CompareAndSwap(last, now) {
+		return
+	}
 	if _, err := s.pool.Exec(ctx, cleanupPruneObservationRequestsSQL); err != nil {
 		log.Printf("nas cleanup request retention deferred: %v", err)
 	}
