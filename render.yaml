@@ -1,8 +1,9 @@
 databases:
   - name: stoarama-db
-    databaseName: stoarama
+    databaseName: stoarama_zpwf
     user: stoarama
-    plan: 1c-4g
+    plan: basic-256mb
+    diskSizeGB: 40
     storageAutoscalingEnabled: true
 
 services:
