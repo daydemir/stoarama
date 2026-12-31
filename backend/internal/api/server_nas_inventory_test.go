@@ -631,13 +631,14 @@ func TestNASInventorySyncIsMonotonicAndCompletionSweepIsRaceSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{pool: pool}
+	client := context.Background()
 	callSync := func(payload nasInventorySyncRequest) *httptest.ResponseRecorder {
 		body, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/account/connections/inventory/sync", bytes.NewReader(body))
-		req = req.WithContext(context.WithValue(req.Context(), accountPrincipalContextKey, accountPrincipal{AccountID: accountID, APIKeyID: ptrInt64(apiKeyID)}))
+		req = req.WithContext(context.WithValue(client, accountPrincipalContextKey, accountPrincipal{AccountID: accountID, APIKeyID: ptrInt64(apiKeyID)}))
 		rec := httptest.NewRecorder()
 		s.handleAccountConnectionInventorySync(rec, req)
 		return rec
@@ -700,8 +701,22 @@ func TestNASInventorySyncIsMonotonicAndCompletionSweepIsRaceSafe(t *testing.T) {
 		return versions
 	}
 	beforeSweep := alreadyMissing()
+	s.nasInventoryCompleting.Store(true)
+	if rec := callSync(complete); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("duplicate completion status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	s.nasInventoryCompleting.Store(false)
+	// The client gives up before a large completion ends. It must finish anyway,
+	// and the client's resend must then be acknowledged.
+	gone, hangUp := context.WithCancel(ctx)
+	hangUp()
+	client = gone
 	if rec := callSync(complete); rec.Code != http.StatusOK {
 		t.Fatalf("complete sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	client = ctx
+	if rec := callSync(complete); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"completion_stale":true`) {
+		t.Fatalf("resent completion status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if afterSweep := alreadyMissing(); afterSweep != beforeSweep {
 		t.Fatalf("completion sweep rewrote already-missing rows: %s -> %s", beforeSweep, afterSweep)
