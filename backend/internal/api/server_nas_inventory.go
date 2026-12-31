@@ -21,13 +21,14 @@ import (
 )
 
 const (
-	nasInventoryMaxBatch        = 500
-	nasInventoryMaxPage         = 500
-	nasInventoryFreshness       = 72 * time.Hour
-	nasInventoryScanProgressTTL = 24 * time.Hour
-	nasInventoryMaxFutureSkew   = 5 * time.Minute
-	nasInventoryMaxPathBytes    = 1024
-	nasInventoryMaxGeneration   = 128
+	nasInventoryMaxBatch          = 500
+	nasInventoryMaxPage           = 500
+	nasInventoryFreshness         = 72 * time.Hour
+	nasInventoryCompletionTimeout = 15 * time.Minute
+	nasInventoryScanProgressTTL   = 24 * time.Hour
+	nasInventoryMaxFutureSkew     = 5 * time.Minute
+	nasInventoryMaxPathBytes      = 1024
+	nasInventoryMaxGeneration     = 128
 )
 
 type nasInventoryFileReport struct {
@@ -198,10 +199,18 @@ func rebuildNASInventoryTreeDirectories(ctx context.Context, tx pgx.Tx, connecti
 		         CASE WHEN path_count>1 THEN 'ambiguous' WHEN reconciliation='confirmed' AND stale THEN 'stale' ELSE reconciliation END AS reconciliation,
 		         CASE WHEN strpos(reverse(relative_path),'/')=0 THEN '' ELSE left(relative_path,length(relative_path)-strpos(reverse(relative_path),'/')) END AS parent_path
 		  FROM ranked WHERE rank=1
-		), ancestry(file_path,directory_path) AS (
-		  SELECT relative_path,parent_path FROM files WHERE parent_path<>''
+		), leaves AS MATERIALIZED (
+		  -- Total each file's own directory first: far fewer rows to roll up than files.
+		  SELECT parent_path,sum(size_bytes) AS size_bytes,count(*) AS descendant_files,
+		         count(*) FILTER(WHERE reconciliation='mismatch') AS mismatch_files,
+		         count(*) FILTER(WHERE reconciliation='nas_only') AS nas_only_files,
+		         count(*) FILTER(WHERE reconciliation='stale') AS stale_files,
+		         count(*) FILTER(WHERE reconciliation='ambiguous') AS ambiguous_files
+		  FROM files WHERE parent_path<>'' GROUP BY parent_path
+		), ancestry(leaf_path,directory_path) AS (
+		  SELECT parent_path,parent_path FROM leaves
 		  UNION ALL
-		  SELECT file_path,
+		  SELECT leaf_path,
 		         CASE WHEN strpos(reverse(directory_path),'/')=0 THEN ''
 		              ELSE left(directory_path,length(directory_path)-strpos(reverse(directory_path),'/')) END
 		  FROM ancestry WHERE directory_path<>''
@@ -211,12 +220,12 @@ func rebuildNASInventoryTreeDirectories(ctx context.Context, tx pgx.Tx, connecti
 		              ELSE left(a.directory_path,length(a.directory_path)-strpos(reverse(a.directory_path),'/')) END AS parent_path,
 		         CASE WHEN strpos(reverse(a.directory_path),'/')=0 THEN a.directory_path
 		              ELSE right(a.directory_path,strpos(reverse(a.directory_path),'/')-1) END AS name,
-		         sum(f.size_bytes)::bigint AS size_bytes,count(*)::bigint AS descendant_files,
-		         count(*) FILTER(WHERE f.reconciliation='mismatch')::bigint AS mismatch_files,
-		         count(*) FILTER(WHERE f.reconciliation='nas_only')::bigint AS nas_only_files,
-		         count(*) FILTER(WHERE f.reconciliation='stale')::bigint AS stale_files,
-		         count(*) FILTER(WHERE f.reconciliation='ambiguous')::bigint AS ambiguous_files
-		  FROM ancestry a JOIN files f ON f.relative_path=a.file_path
+		         sum(l.size_bytes)::bigint AS size_bytes,sum(l.descendant_files)::bigint AS descendant_files,
+		         sum(l.mismatch_files)::bigint AS mismatch_files,
+		         sum(l.nas_only_files)::bigint AS nas_only_files,
+		         sum(l.stale_files)::bigint AS stale_files,
+		         sum(l.ambiguous_files)::bigint AS ambiguous_files
+		  FROM ancestry a JOIN leaves l ON l.parent_path=a.leaf_path
 		  WHERE a.directory_path<>'' GROUP BY a.directory_path
 		)
 		INSERT INTO nas_inventory_tree_directories
@@ -315,13 +324,28 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 		util.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	tx, err := s.pool.Begin(r.Context())
+	ctx := r.Context()
+	if req.Complete {
+		// Completing reads the whole inventory, which can outlast the client's
+		// request. Finish once regardless: the client resends the same completion,
+		// and gets its acknowledgement from the saved result.
+		if !s.nasInventoryCompleting.CompareAndSwap(false, true) {
+			w.Header().Set("Retry-After", "30")
+			util.WriteError(w, http.StatusServiceUnavailable, "inventory completion is still running")
+			return
+		}
+		defer s.nasInventoryCompleting.Store(false)
+		detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), nasInventoryCompletionTimeout)
+		defer cancel()
+		ctx = detached
+	}
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("begin inventory sync: %v", err))
 		return
 	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
-	if err := lockNASRetirementPublisher(r.Context(), tx); err != nil {
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockNASRetirementPublisher(ctx, tx); err != nil {
 		util.WriteError(w, 503, "NAS evidence fence unavailable")
 		return
 	}
@@ -330,7 +354,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 	var existingCompletedAt *time.Time
 	var activeGeneration, activeDatasetSchema string
 	var activeRootExclusions []byte
-	if err := tx.QueryRow(r.Context(), `SELECT id,inventory_scan_completed_at,inventory_in_progress_generation,inventory_in_progress_dataset_schema,inventory_in_progress_root_exclusions FROM connections WHERE api_key_id=$1 AND account_id=$2`+nasConnectionEvidenceLock, *principal.APIKeyID, principal.AccountID).Scan(&connectionID, &existingCompletedAt, &activeGeneration, &activeDatasetSchema, &activeRootExclusions); errors.Is(err, pgx.ErrNoRows) {
+	if err := tx.QueryRow(ctx, `SELECT id,inventory_scan_completed_at,inventory_in_progress_generation,inventory_in_progress_dataset_schema,inventory_in_progress_root_exclusions FROM connections WHERE api_key_id=$1 AND account_id=$2`+nasConnectionEvidenceLock, *principal.APIKeyID, principal.AccountID).Scan(&connectionID, &existingCompletedAt, &activeGeneration, &activeDatasetSchema, &activeRootExclusions); errors.Is(err, pgx.ErrNoRows) {
 		util.WriteError(w, http.StatusForbidden, "no connection for this key")
 		return
 	} else if err != nil {
@@ -357,7 +381,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 	// filesystem walk. Only scan pages carrying scan_started_at make the
 	// completed folder rollup temporarily inconsistent.
 	if !req.Complete && (req.ScanStartedAt != nil || req.Generation != "live") {
-		_, err = tx.Exec(r.Context(), `
+		_, err = tx.Exec(ctx, `
 			UPDATE connections SET
 			  inventory_in_progress_started_at=CASE
 			    WHEN inventory_in_progress_generation<>$1 THEN COALESCE($2,now())
@@ -372,14 +396,14 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 		}
 	}
 	if len(req.Files)+len(req.Unmatched) > 0 {
-		if _, err := tx.Exec(r.Context(), `UPDATE connections SET inventory_live_revision=inventory_live_revision+1 WHERE id=$1`, connectionID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE connections SET inventory_live_revision=inventory_live_revision+1 WHERE id=$1`, connectionID); err != nil {
 			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("advance inventory revision: %v", err))
 			return
 		}
 	}
 	for _, file := range req.Files {
 		parentPath, name := nasInventoryTreeParts(file.RelativePath)
-		_, err = tx.Exec(r.Context(), `
+		_, err = tx.Exec(ctx, `
 			INSERT INTO nas_inventory_files
 				(connection_id,clip_id,recording_id,relative_path,size_bytes,sha256,state,verified_at,file_mtime_ns,file_ctime_ns,file_inode,file_device,sidecar_relative_path,sidecar_size_bytes,sidecar_sha256,seen_generation,client_updated_at,server_received_at,tree_parent_path,tree_name)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,now(),$18,$19)
@@ -402,7 +426,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 	}
 	for _, file := range req.Unmatched {
 		parentPath, name := nasInventoryTreeParts(file.RelativePath)
-		_, err = tx.Exec(r.Context(), `
+		_, err = tx.Exec(ctx, `
 			INSERT INTO nas_inventory_unmatched_files
 				(connection_id,relative_path,size_bytes,sha256,state,file_mtime_ns,seen_generation,client_updated_at,server_received_at,tree_parent_path,tree_name)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8,now(),$9,$10)
@@ -423,7 +447,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 	if applyCompletion {
 		// Sweep only live rows. Rewriting rows that are already missing bloats the
 		// table by its whole history on every completion, and on every retry.
-		_, err = tx.Exec(r.Context(), `
+		_, err = tx.Exec(ctx, `
 			UPDATE nas_inventory_files
 			SET state='missing', verified_at=NULL, client_updated_at=$3, server_received_at=now()
 			WHERE connection_id=$1 AND state IN('present','mismatch') AND seen_generation<>$2 AND client_updated_at <= $4
@@ -433,7 +457,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("finalize inventory missing files: %v", err))
 			return
 		}
-		_, err = tx.Exec(r.Context(), `
+		_, err = tx.Exec(ctx, `
 			UPDATE nas_inventory_unmatched_files SET state='missing',client_updated_at=$3,server_received_at=now()
 			WHERE connection_id=$1 AND state='present' AND seen_generation<>$2 AND client_updated_at<=$4
 			  AND relative_path<>'#recycle' AND relative_path NOT LIKE '#recycle/%' AND relative_path<>'joined' AND relative_path NOT LIKE 'joined/%'
@@ -443,7 +467,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 			return
 		}
 		var clips, bytes, mismatches, unmatched int64
-		if err := tx.QueryRow(r.Context(), `
+		if err := tx.QueryRow(ctx, `
 			SELECT count(*) FILTER (WHERE state='present'),
 			       COALESCE(sum(size_bytes) FILTER (WHERE state='present'),0),
 			       count(*) FILTER (WHERE state='mismatch')
@@ -453,15 +477,15 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("summarize inventory: %v", err))
 			return
 		}
-		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM nas_inventory_unmatched_files WHERE connection_id=$1 AND state='present' AND relative_path<>'#recycle' AND relative_path NOT LIKE '#recycle/%' AND relative_path<>'joined' AND relative_path NOT LIKE 'joined/%'`, connectionID).Scan(&unmatched); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM nas_inventory_unmatched_files WHERE connection_id=$1 AND state='present' AND relative_path<>'#recycle' AND relative_path NOT LIKE '#recycle/%' AND relative_path<>'joined' AND relative_path NOT LIKE 'joined/%'`, connectionID).Scan(&unmatched); err != nil {
 			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("summarize unmatched inventory: %v", err))
 			return
 		}
-		if err := rebuildNASInventoryTreeDirectories(r.Context(), tx, connectionID, principal.AccountID, req.Generation); err != nil {
+		if err := rebuildNASInventoryTreeDirectories(ctx, tx, connectionID, principal.AccountID, req.Generation); err != nil {
 			util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("rebuild inventory tree: %v", err))
 			return
 		}
-		_, err = tx.Exec(r.Context(), `
+		_, err = tx.Exec(ctx, `
 			UPDATE connections SET inventory_generation=$1, inventory_scan_started_at=$2,
 			inventory_scan_completed_at=$3, inventory_reported_at=now(), inventory_clips=$4,
 			inventory_bytes=$5, inventory_mismatches=$6, inventory_unmatched=$7,
@@ -476,7 +500,7 @@ func (s *Server) handleAccountConnectionInventorySync(w http.ResponseWriter, r *
 			return
 		}
 	}
-	if err := tx.Commit(r.Context()); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		util.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("commit inventory sync: %v", err))
 		return
 	}

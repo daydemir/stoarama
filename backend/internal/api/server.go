@@ -44,6 +44,7 @@ import (
 type Server struct {
 	nasCleanupMu             sync.Mutex
 	nasObservationPrunedAt   atomic.Int64
+	nasInventoryCompleting   atomic.Bool
 	nasCleanupReportCache    *nasCleanupReport
 	nasCleanupInventoryIndex *cleanupFrozenIndex
 	nasCleanupRankingCache   map[int64]nasCleanupRankingsSnapshot
